@@ -1,0 +1,51 @@
+{
+  "name": "@crab-dev/aot-dom",
+  "version": "0.1.58",
+  "description": "Wake TSX authoring and on-demand browser DOM helpers",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hotlif/wake.git",
+    "directory": "npm/aot-dom"
+  },
+  "type": "module",
+  "main": "./dist/index.mjs",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./dist/index.mjs"
+    },
+    "./jsx-runtime": {
+      "types": "./types/jsx-runtime.d.ts",
+      "default": "./dist/jsx-runtime.mjs"
+    },
+    "./jsx-dev-runtime": {
+      "types": "./types/jsx-dev-runtime.d.ts",
+      "default": "./dist/jsx-dev-runtime.mjs"
+    },
+    "./static": {
+      "types": "./types/static.d.ts",
+      "default": "./dist/static.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/*.mjs",
+    "types",
+    "README.md",
+    "DOM.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "node ../../scripts/build/build-libraries.mjs aot-dom",
+    "test": "node test/run.mjs",
+    "typecheck": "node test/typecheck.mjs",
+    "pack:check": "npm pack --dry-run"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

@@ -1,0 +1,363 @@
+import type { Cleanup } from '../types/index.js'
+
+export interface Root {
+  parent?: Root
+  order: number
+  active: boolean
+  children: Set<Root>
+  observers?: Observer
+  fallback: Set<Job>
+  fallbackChildren: Set<Root>
+  cleanups: Cleanup[]
+  catchError?: (error: unknown) => void
+  domNodes?: ChildNode[]
+  before?: Set<Cleanup>
+}
+export interface Job {
+  order: number
+  afterChildren?: boolean
+  run(force?: boolean): void
+}
+interface Inputs {
+  source?: Source
+  sourceVersion?: number
+  dependencies?: Map<Source, number>
+}
+export interface Source extends Inputs {
+  version: number
+  subscriber?: Observer
+  subscribers?: [Observer, Observer] | Set<Observer>
+  refresh?: () => void
+}
+export interface Observer extends Job, Inputs {
+  active: boolean
+  root: Root
+  always: boolean
+  job?: Job
+  previousObserver?: Observer
+  nextObserver?: Observer
+  notify(immediate?: boolean): void
+  dispose(): void
+}
+type Signal<T> = Source & { value: T }
+type Writer<T> = (next: T, immediate?: boolean) => boolean | void
+
+export const cell = Symbol('cell')
+export const emptySet = new Set<never>()
+const directReads = new WeakMap()
+let observer
+// A publication invalidates validation stamps even when no subscriber is attached.
+let epoch = 0
+
+export function isTracking() { return !!observer?.active }
+
+export function untrack<T>(read: () => T): T {
+  const previous = observer
+  observer = undefined
+  try { return read() } finally { observer = previous }
+}
+
+function hasInputs(node: Inputs) { return !!(node.source || node.dependencies?.size) }
+
+function trackInputs(node: Inputs) {
+  if (node.source) track(node.source)
+  else if (node.dependencies) for (const source of node.dependencies.keys()) track(source)
+}
+
+// Reusing a table flips the sign of all newly recorded versions. Entries
+// with the old sign are stale, so we need no clearing pass or per-edge flag.
+// -1 - v includes zero and preserves versions wider than 32 bits.
+function inputVersion(node, version: number) { return node.negative ? -1 - version : version }
+
+export function track(source) {
+  if (!observer?.active) return
+  if (observer.passive && source.refresh) {
+    const seen = observer.seen ??= new Set()
+    if (seen.has(source)) return
+    seen.add(source)
+    trackInputs(source)
+    return
+  }
+  if (observer.dependencies) {
+    observer.dependencies.set(source, inputVersion(observer, source.version))
+  } else if (!observer.source || observer.source === source) {
+    observer.source = source
+    observer.sourceVersion = source.version
+  } else {
+    const dependencies = observer.priorInputs ?? new Map()
+    if (observer.priorInputs) observer.negative = !observer.negative
+    dependencies.set(observer.source, inputVersion(observer, observer.sourceVersion))
+    dependencies.set(source, inputVersion(observer, source.version))
+    observer.source = undefined
+    observer.dependencies = dependencies
+  }
+  if (!observer.passive && !observer.detached && source.subscriber !== observer) subscribe(source, observer)
+}
+
+function subscribe(source, subscriber) {
+  if (source.detached) {
+    source.detached = false
+    if (source.source) subscribe(source.source, source)
+    else if (source.dependencies) for (const dependency of source.dependencies.keys()) subscribe(dependency, source)
+  }
+  // A row field shared by a binding and an effect only needs two references.
+  const many = source.subscribers
+  if (Array.isArray(many)) {
+    if (many[0] !== subscriber && many[1] !== subscriber) {
+      source.subscribers = new Set([many[0], many[1], subscriber])
+    }
+  } else if (many) many.add(subscriber)
+  else if (!source.subscriber) source.subscriber = subscriber
+  else if (source.subscriber !== subscriber) {
+    source.subscribers = [source.subscriber, subscriber]
+    source.subscriber = undefined
+  }
+}
+
+export function hasSubscribers(source: Source) { return !!(source.subscriber || source.subscribers) }
+
+function unlink(source, subscriber) {
+  const many = source.subscribers
+  if (Array.isArray(many)) {
+    if (many[0] !== subscriber && many[1] !== subscriber) return
+    source.subscriber = many[0] === subscriber ? many[1] : many[0]
+    source.subscribers = undefined
+  } else if (many) {
+    if (many.delete(subscriber) && many.size === 2) source.subscribers = [...many]
+  } else if (source.subscriber === subscriber) {
+    source.subscriber = undefined
+  }
+  if (source.refresh && !source.detached && !hasSubscribers(source)) {
+    // Retain input versions for imperative reads, but release all upstream subscriptions.
+    source.detached = true
+    if (source.source) unlink(source.source, source)
+    else if (source.dependencies) for (const dependency of source.dependencies.keys()) unlink(dependency, source)
+  }
+}
+
+function clear(node) {
+  if (node.source) {
+    const source = node.source
+    node.source = undefined
+    unlink(source, node)
+  }
+  if (node.dependencies?.size) {
+    for (const source of node.dependencies.keys()) unlink(source, node)
+    node.dependencies.clear()
+  }
+}
+
+function evaluate(node, read) {
+  const previous = observer
+  const dependencies = node.dependencies
+  const source = node.source
+  const replacing = !!dependencies?.size
+  const detached = node.detached
+  if (replacing) {
+    // Only derivations guard against recursive evaluation. Effects may
+    // re-enter, so their in-progress dependency sets stay independent.
+    if (node.refresh) node.priorInputs = dependencies
+    node.dependencies = undefined
+  }
+  if (source) node.source = undefined
+  observer = node
+  try {
+    return read()
+  } finally {
+    observer = previous
+    if (source && !detached && node.source !== source && !node.dependencies?.has(source)) unlink(source, node)
+    if (replacing) reconcileInputs(node, dependencies, detached)
+  }
+}
+
+function reconcileInputs(node, priorInputs, detached) {
+  const next = node.dependencies
+  if (node.refresh) node.priorInputs = undefined
+  if (priorInputs === next) {
+    for (const prior of priorInputs.keys()) {
+      if ((priorInputs.get(prior) < 0) === node.negative) continue
+      priorInputs.delete(prior)
+      if (!detached) unlink(prior, node)
+    }
+  } else if (!detached) {
+    for (const prior of priorInputs.keys()) {
+      if (node.source !== prior && !next?.has(prior)) unlink(prior, node)
+    }
+  }
+}
+
+function changed(node) {
+  if (node.source) {
+    const { source, sourceVersion } = node
+    source.refresh?.()
+    return sourceVersion !== source.version
+  }
+  if (!node.dependencies?.size) return false
+  for (const [source, version] of node.dependencies) {
+    source.refresh?.()
+    if (version !== inputVersion(node, source.version)) return true
+  }
+  return false
+}
+
+// JSX spread operands are evaluated once when their view is created. Record
+// their initial reads without subscribing until the view is actually mounted.
+export function prepareRead<T>(read: () => T) {
+  const previous = observer
+  const snapshot = { active: true, passive: true, source: undefined, dependencies: undefined }
+  observer = snapshot
+  let value
+  try { value = read() } finally { observer = previous }
+  return {
+    value,
+    connect() {
+      if (changed(snapshot)) return read()
+      trackInputs(snapshot)
+      return value
+    },
+  }
+}
+
+export function publish(source, immediate) {
+  epoch++
+  const single = source.subscriber
+  if (single && !single.refresh) { single.notify(immediate); return }
+  if (!hasSubscribers(source)) return
+  const pending = [source]
+  while (pending.length) {
+    const current = pending.pop()
+    for (const subscriber of current.subscribers ?? [current.subscriber]) {
+      if (subscriber.refresh) {
+        // A publication during the write phase can promote already queued work.
+        if (subscriber.stale && (!immediate || subscriber.immediate)) continue
+        subscriber.stale = true
+        subscriber.immediate = immediate
+        if (hasSubscribers(subscriber)) pending.push(subscriber)
+      } else subscriber.notify(immediate)
+    }
+  }
+}
+
+export function writeSignal<T>(source: Signal<T>, next: T, immediate = false) {
+  if (Object.is(source.value, next)) return
+  source.value = next
+  source.version++
+  publish(source, immediate)
+  return true
+}
+
+export function createSignal<T>(
+  value?: T, update?: (owner: Root, source: Signal<T>, next: T) => void, owner?: Root,
+): [() => T, Writer<T>] {
+  const source = { value, version: 0, subscriber: undefined, subscribers: undefined }
+  const read = () => { track(source); return source.value }
+  read[cell] = source
+  directReads.set(read, source)
+  const write = update
+    ? next => update(owner, source, next)
+    : (next, immediate?: boolean) => writeSignal(source, next, immediate)
+  return [read, write]
+}
+
+export function createMemo<T>(read: () => T, pollUntracked = false): () => T {
+  let value, initialized = false, running = false, verified = -1
+  let failure: { error: unknown } | undefined
+  const node: Source & {
+    active: boolean; detached: boolean; stale: boolean; immediate?: boolean
+    priorInputs?: Map<Source, number>; negative: boolean
+  } = {
+    active: true, detached: true, version: 0, source: undefined, sourceVersion: 0,
+    dependencies: undefined, priorInputs: undefined, negative: false, stale: false, refresh,
+  }
+  function refresh() {
+    if (running) throw new Error('Circular AOT DOM derivation')
+    const poll = pollUntracked && !hasInputs(node)
+    if (initialized && !poll && !node.stale && (!node.detached || verified === epoch)) return
+    const start = epoch
+    running = true
+    try {
+      if (!initialized || poll || changed(node)) {
+        // A version probe can precede the subscriber's read. Deliver errors
+        // at the read site so a local catch can observe and recover from them.
+        try {
+          const next = evaluate(node, read)
+          if (!initialized || failure || !Object.is(value, next)) node.version++
+          value = next
+          failure = undefined
+        } catch (error) {
+          failure = { error }
+          node.version++
+        }
+        initialized = true
+      }
+      verified = start
+      node.stale = false
+      node.immediate = false
+    } finally { running = false }
+  }
+  return () => {
+    refresh()
+    if (hasInputs(node)) track(node)
+    if (failure) {
+      const { error } = failure
+      failure = undefined
+      initialized = false
+      throw error
+    }
+    return value
+  }
+}
+
+const effect = {
+  notify(immediate) { if (this.active) this.schedule(this, immediate) },
+  run(force = false) {
+    if (!this.active || (!force && !changed(this))) return
+    const { read, apply, direct } = this
+    let value
+    if (direct) {
+      if (!this.source) {
+        this.source = direct
+        subscribe(direct, this)
+      }
+      this.sourceVersion = direct.version
+      value = direct.value
+    } else {
+      value = evaluate(this, read)
+    }
+    if (!this.active) return
+    const previous = observer
+    observer = undefined
+    try { apply(value) } finally { observer = previous }
+  },
+  dispose() {
+    if (!this.active) return
+    this.active = false
+    clear(this)
+    const { previousObserver, nextObserver } = this
+    if (previousObserver) previousObserver.nextObserver = nextObserver
+    else this.root.observers = nextObserver
+    if (nextObserver) nextObserver.previousObserver = previousObserver
+    this.previousObserver = this.nextObserver = undefined
+  },
+}
+
+export function createEffect<T>(
+  root: Root, read: () => T, apply: (value: T) => void,
+  notify: (observer: Observer, immediate: boolean) => void, order = 0, always = false,
+): Observer {
+  const node = {
+    __proto__: effect, root, read, apply, schedule: notify, active: true, direct: directReads.get(read),
+    source: undefined, sourceVersion: 0, dependencies: undefined,
+    order, always, job: undefined, previousObserver: undefined, nextObserver: root.observers,
+  } as unknown as Observer
+  if (root.observers) root.observers.previousObserver = node
+  root.observers = node
+  return node
+}
+
+export function createRoot(parent: Root | undefined, order: number): Root {
+  return {
+    parent, order, active: true, children: emptySet, observers: undefined,
+    fallback: emptySet, fallbackChildren: emptySet, cleanups: [], domNodes: undefined,
+  }
+}
