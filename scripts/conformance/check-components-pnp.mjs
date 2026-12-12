@@ -4,47 +4,21 @@ import { existsSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
+import { PLATFORM_CONTRACTS, hostPlatform, platformDirectories } from '../shared/native-platforms.mjs'
 import { assertComponentsRuntime } from './components-runtime-smoke.mjs'
 
-const root = resolve(import.meta.dirname, '..')
-const fixture = resolve(root, 'fixtures/react-components-yarn-pnp')
+const root = resolve(import.meta.dirname, '../..')
+const fixture = resolve(root, 'fixtures/aot-dom-components-yarn-pnp')
+const domPackageName = '@crab-dev/aot-dom'
 const cssPackageName = '@crab-dev/css'
 const packageDirectories = [
   'npm/css',
+  'npm/aot-dom',
   'npm/wake',
-  'npm/wake-win32-x64-msvc',
-  'npm/wake-linux-x64-gnu',
-  'npm/wake-linux-arm64-gnu',
-  'npm/wake-darwin-x64',
-  'npm/wake-darwin-arm64',
+  ...platformDirectories,
 ]
-const platformPackageNames = [
-  '@crab-dev/wake-win32-x64-msvc',
-  '@crab-dev/wake-linux-x64-gnu',
-  '@crab-dev/wake-linux-arm64-gnu',
-  '@crab-dev/wake-darwin-x64',
-  '@crab-dev/wake-darwin-arm64',
-]
-const componentPrefixes = [
-  'rc-checkbox-',
-  'rc-dropdown-container-',
-  'rc-spin-',
-  'rc-virtual-',
-  'rc-alert-',
-  'rc-button-',
-  'rc-dialog-',
-  'rc-drawer-',
-  'rc-empty-',
-  'rc-line-edit-',
-  'rc-number-edit-',
-  'rc-segmented-',
-  'rc-select-',
-  'rc-switch-',
-  'rc-tag-',
-  'rc-text-edit-',
-  'rc-tooltip-',
-  'rc-tree-',
-]
+const platformPackageNames = Object.keys(PLATFORM_CONTRACTS)
+const componentPrefixes = ['workbench-shell', 'workbench-embedded', 'workbench-sidebar']
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -79,11 +53,8 @@ function runCorepack(args, options = {}) {
 }
 
 function nativeSuffix() {
-  if (process.platform === 'win32' && process.arch === 'x64') return 'win32-x64-msvc'
-  if (process.platform === 'darwin' && process.arch === 'x64') return 'darwin-x64'
-  if (process.platform === 'darwin' && process.arch === 'arm64') return 'darwin-arm64'
-  if (process.platform === 'linux' && process.arch === 'x64') return 'linux-x64-gnu'
-  if (process.platform === 'linux' && process.arch === 'arm64') return 'linux-arm64-gnu'
+  const contract = hostPlatform()
+  if (contract) return contract.suffix
   throw new Error(`Unsupported PnP gate platform: ${process.platform}/${process.arch}`)
 }
 
@@ -93,16 +64,16 @@ function escapeRegExp(value) {
 
 const fixtureManifest = JSON.parse(await readFile(join(fixture, 'package.json'), 'utf8'))
 const corepackVersion = runCorepack(['--version'], { capture: true }).stdout.trim()
-assert.equal(corepackVersion, '0.34.6', 'The PnP gate must run with Corepack 0.34.6')
-assert.equal(fixtureManifest.packageManager, 'yarn@4.16.0')
+assert.equal(corepackVersion, '0.37.0', 'The PnP gate must run with Corepack 0.37.0')
+assert.equal(fixtureManifest.packageManager, 'yarn@4.19.0')
 assert.deepEqual(
   Object.keys(fixtureManifest.dependencies).sort(),
-  ['@crab-dev/wake', 'react', 'react-dom'],
-  'The committed PnP fixture must declare only Wake, React, and React DOM',
+  [domPackageName, '@crab-dev/wake'],
+  'The committed PnP fixture must declare only Wake and AOT DOM',
 )
 
 const nativePath = resolve(
-  process.env.WAKE_NATIVE_PATH || join(root, 'npm/wake', `wake.${nativeSuffix()}.node`),
+  process.env.WAKE_NATIVE_PATH || join(root, 'npm/wake/dist', `wake.${nativeSuffix()}.node`),
 )
 assert.ok(
   existsSync(nativePath),
@@ -133,13 +104,14 @@ try {
 
   assert.deepEqual(
     [...packed.keys()].sort(),
-    [cssPackageName, '@crab-dev/wake', ...platformPackageNames].sort(),
-    'The PnP gate must pack CSS, Wake, and all five platform packages',
+    [cssPackageName, domPackageName, '@crab-dev/wake', ...platformPackageNames].sort(),
+    'The PnP gate must pack CSS, AOT DOM, Wake, and all platform packages',
   )
   const cssPack = packed.get(cssPackageName)
+  const domPack = packed.get(domPackageName)
   const mainPack = packed.get('@crab-dev/wake')
   assert.ok(
-    ['index.cjs', 'index.mjs', 'index.d.ts'].every((file) =>
+    ['dist/index.cjs', 'dist/index.mjs', 'dist/index.d.ts'].every((file) =>
       cssPack.files.some((entry) => entry.path === file),
     ),
     'The CSS tarball must include ESM, CommonJS, and declarations',
@@ -150,11 +122,11 @@ try {
     'The CSS package must not contain a native module',
   )
   assert.ok(
-    mainPack.files.some((file) => file.path === 'internal/components-runtime.mjs'),
+    mainPack.files.some((file) => file.path === 'dist/internal/components-runtime.mjs'),
     'Wake tarball must include the Components runtime module',
   )
   assert.ok(
-    mainPack.files.some((file) => file.path === 'internal/components-runtime.d.ts'),
+    mainPack.files.some((file) => file.path === 'types/internal/components-runtime.d.ts'),
     'Wake tarball must include the Components runtime declarations',
   )
   assert.equal(
@@ -164,7 +136,7 @@ try {
   )
 
   const internalRuntime = await readFile(
-    resolve(root, 'npm/wake/internal/components-runtime.mjs'),
+    resolve(root, 'npm/wake/dist/internal/components-runtime.mjs'),
     'utf8',
   )
   assert.doesNotMatch(
@@ -177,7 +149,9 @@ try {
   const projectManifest = JSON.parse(await readFile(projectManifestPath, 'utf8'))
   const localReference = (metadata) => `file:./.wake-packs/${basename(metadata.filename)}`
   projectManifest.dependencies['@crab-dev/wake'] = localReference(mainPack)
+  projectManifest.dependencies[domPackageName] = localReference(domPack)
   projectManifest.resolutions = Object.fromEntries([
+    [domPackageName, localReference(domPack)],
     ['@crab-dev/wake', localReference(mainPack)],
     [cssPackageName, localReference(cssPack)],
     ...platformPackageNames.map((name) => [name, localReference(packed.get(name))]),
@@ -190,7 +164,7 @@ try {
     env: environment,
     capture: true,
   }).stdout.trim()
-  assert.equal(yarnVersion, '4.16.0', 'The PnP gate must run with Yarn 4.16.0')
+  assert.equal(yarnVersion, '4.19.0', 'The PnP gate must run with Yarn 4.19.0')
   // This is a freshly materialized fixture whose local tarball checksums vary per build, so its
   // first install must create a temporary lockfile even when GitHub Actions defaults to immutable.
   runCorepack(['yarn', 'install', '--no-immutable'], {

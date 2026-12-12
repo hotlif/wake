@@ -2,16 +2,16 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseSyml } from '@yarnpkg/parsers'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(import.meta.dirname, '../..')
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const lock = parseSyml(readFileSync(join(root, 'yarn.lock'), 'utf8'))
 const yarnrc = parseSyml(readFileSync(join(root, '.yarnrc.yml'), 'utf8'))
 
-if (manifest.packageManager !== 'yarn@4.16.0') {
-  throw new Error(`packageManager must be yarn@4.16.0; found ${manifest.packageManager}`)
+if (manifest.packageManager !== 'yarn@4.19.0') {
+  throw new Error(`packageManager must be yarn@4.19.0; found ${manifest.packageManager}`)
 }
-if (manifest.devDependencies?.corepack !== '0.34.6') {
-  throw new Error('corepack must be exactly pinned to 0.34.6')
+if (manifest.devDependencies?.corepack !== '0.37.0') {
+  throw new Error('corepack must be exactly pinned to 0.37.0')
 }
 for (const [key, expected] of Object.entries({
   nodeLinker: 'pnp',
@@ -25,29 +25,6 @@ for (const [key, expected] of Object.entries({
   if (yarnrc[key] !== expected) {
     throw new Error(`.yarnrc.yml ${key} must equal ${JSON.stringify(expected)}`)
   }
-}
-const componentExtensions = [
-  'alert', 'button', 'card', 'checkbox', 'dialog', 'drawer', 'dropdown-container', 'empty',
-  'hooks', 'line-edit', 'number-edit', 'prose', 'segmented', 'select', 'skeleton', 'spin',
-  'switch', 'tag', 'text-edit', 'token-global', 'token-semantic', 'tooltip', 'tree', 'virtual',
-]
-for (const suffix of componentExtensions) {
-  const selector = `@crab-dev/rc-${suffix}@*`
-  const dependencies = yarnrc.packageExtensions?.[selector]?.dependencies
-  for (const [name, version] of Object.entries({
-    '@crab-dev/css': manifest.version,
-    '@types/react': '^19.2.18',
-    'lucide-react': '^1.23.0',
-    react: '19.2.8',
-    'react-dom': '19.2.8',
-  })) {
-    if (dependencies?.[name] !== version) {
-      throw new Error(`.yarnrc.yml ${selector} must extend ${name}@${version}`)
-    }
-  }
-}
-if (yarnrc.packageExtensions?.['lucide-react@*']?.dependencies?.['@types/react'] !== '^19.2.18') {
-  throw new Error('.yarnrc.yml must extend lucide-react with @types/react')
 }
 if (lock.__metadata?.version !== '10' || lock.__metadata?.cacheKey !== '10c0') {
   throw new Error('yarn.lock must use Yarn 4 lock format v10 and cache key 10c0')
@@ -109,13 +86,11 @@ for (const [path, current] of allManifests) {
 }
 
 for (const [name, version] of Object.entries({
-  'happy-dom': '20.11.6',
+  'happy-dom': '21.0.4',
   'entities': '7.0.1',
   'whatwg-mimetype': '3.0.0',
   'buffer-image-size': '0.6.4',
-  'ws': '8.21.3',
-  'react': '19.2.8',
-  'react-dom': '19.2.8',
+  'ws': '8.23.2',
 })) {
   const requested = manifest.dependencies?.[name] ?? manifest.devDependencies?.[name]
   if (requested !== version) throw new Error(`package.json must exactly pin ${name}@${version}`)
@@ -123,4 +98,4 @@ for (const [name, version] of Object.entries({
   if (!locked) throw new Error(`yarn.lock must contain ${name}@npm:${version}`)
 }
 
-console.log(`Yarn 4.16 PnP lock validated (${workspaces.size} workspaces).`)
+console.log(`Yarn 4.19 PnP lock validated (${workspaces.size} workspaces).`)

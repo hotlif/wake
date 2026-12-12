@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { platformDirectories } from '../shared/native-platforms.mjs'
 
 import {
   PLATFORM_PACKED_LIMIT,
@@ -8,23 +9,21 @@ import {
   PLATFORM_UNPACKED_LIMIT,
   expectedPlatformFiles,
   platformContract,
-} from './native-package-contract.mjs'
+} from '../shared/native-package-contract.mjs'
 import { verifyNativePackage } from './verify-native-package.mjs'
-import { verifyBrowserArtifact } from './verify-browser-artifact.mjs'
+import { verifyBrowserArtifact } from '../build/verify-browser-artifact.mjs'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(import.meta.dirname, '../..')
 const wakePackageDir = 'npm/wake'
+const domPackageDir = 'npm/aot-dom'
 const cssPackageDir = 'npm/css'
 const sdkPackageDir = 'npm/wake-lint-sdk'
 const allPackageDirs = [
   cssPackageDir,
+  domPackageDir,
   wakePackageDir,
   sdkPackageDir,
-  'npm/wake-win32-x64-msvc',
-  'npm/wake-linux-x64-gnu',
-  'npm/wake-linux-arm64-gnu',
-  'npm/wake-darwin-x64',
-  'npm/wake-darwin-arm64',
+  ...platformDirectories,
 ]
 const packageDirs = process.env.WAKE_PACK_TARGETS
   ? process.env.WAKE_PACK_TARGETS.split(',').map((value) => value.trim())
@@ -69,8 +68,8 @@ for (const { directory, value } of manifests) {
   if (value.version !== version) {
     throw new Error(`${directory} version ${value.version} does not match ${version}`)
   }
-  if (value.license !== 'MIT OR Apache-2.0') {
-    throw new Error(`${directory} must use the workspace dual license`)
+  if (value.license !== 'MIT') {
+    throw new Error(`${directory} must use the MIT license`)
   }
 }
 
@@ -89,9 +88,10 @@ const npmPrefix = []
 
 for (const { directory, value: packageManifest } of manifests) {
   const isWake = directory === wakePackageDir
+  const isDom = directory === domPackageDir
   const isCss = directory === cssPackageDir
   const isSdk = directory === sdkPackageDir
-  const isJavaScript = isWake || isCss || isSdk
+  const isJavaScript = isWake || isCss || isSdk || isDom
   const nativeVerification = isJavaScript
     ? undefined
     : verifyNativePackage(resolve(root, directory))
@@ -111,20 +111,20 @@ for (const { directory, value: packageManifest } of manifests) {
     throw new Error(`${directory} must not contain native binaries`)
   }
   if (isWake) {
-    verifyBrowserArtifact(resolve(root, directory, 'browser/wake_browser.wasm'))
+    verifyBrowserArtifact(resolve(root, directory, 'dist/browser/wake_browser.wasm'))
     for (const subpath of [
       '.',
       './experimental',
       './docs',
       './federation',
-      './federation/react',
+      './federation/dom',
       './browser',
       './browser/worker',
       './browser/service-worker',
       './browser/service-worker-handler',
       './browser/wasm',
       './test',
-      './test/react',
+      './test/dom',
       './internal/components-runtime',
       './package.json',
     ]) {
@@ -138,14 +138,23 @@ for (const { directory, value: packageManifest } of manifests) {
       }
     }
   }
+  if (isDom) {
+    for (const subpath of ['.', './jsx-runtime', './jsx-dev-runtime']) {
+      if (!packageManifest.exports?.[subpath]?.types || !packageManifest.exports[subpath].default) {
+        throw new Error(`AOT DOM requires runtime and declaration exports for ${subpath}`)
+      }
+    }
+    for (const target of publicPackageFiles(packageManifest)) {
+      if (!files.includes(target)) throw new Error(`AOT DOM tarball is missing ${target}`)
+    }
+  }
   if (isCss) {
     const expected = [
-      'LICENSE-APACHE',
-      'LICENSE-MIT',
+      'LICENSE',
       'README.md',
-      'index.cjs',
-      'index.d.ts',
-      'index.mjs',
+      'dist/index.cjs',
+      'dist/index.d.ts',
+      'dist/index.mjs',
       'package.json',
     ]
     if (JSON.stringify(files.slice().sort()) !== JSON.stringify(expected)) {
@@ -154,8 +163,7 @@ for (const { directory, value: packageManifest } of manifests) {
   }
   if (isSdk) {
     const expected = [
-      'LICENSE-APACHE',
-      'LICENSE-MIT',
+      'LICENSE',
       'README.md',
       'index.d.ts',
       'index.mjs',
@@ -183,7 +191,7 @@ for (const { directory, value: packageManifest } of manifests) {
       throw new Error(`${directory} test host must be executable`)
     }
   }
-  const limit = isCss || isSdk
+  const limit = isCss || isSdk || isDom
     ? 128 * 1024
     : isWake
       ? 4 * 1024 * 1024
@@ -215,7 +223,7 @@ for (const { directory, value: packageManifest } of manifests) {
       )
     }
   }
-  for (const required of ['LICENSE-MIT', 'LICENSE-APACHE', 'README.md']) {
+  for (const required of ['LICENSE', 'README.md']) {
     if (!files.includes(required)) {
       throw new Error(`${directory} is missing ${required}`)
     }

@@ -19,11 +19,12 @@ on:
       - 'crates/wake_js_runtime/**'
       - 'crates/wake_test*/**'
       - 'npm/wake/**'
-      - 'scripts/check-yarn-lock.mjs'
-      - 'scripts/check-release-coverage.mjs'
-      - 'scripts/native-package-contract.mjs'
-      - 'scripts/prepare-rusty-v8.mjs'
-      - 'scripts/rusty-v8-archive-path*.mjs'
+      - 'scripts/conformance/check-yarn-lock.mjs'
+      - 'scripts/release/check-release-coverage.mjs'
+      - 'scripts/shared/native-package-contract.mjs'
+      - 'scripts/shared/native-platforms.mjs'
+      - 'scripts/build/prepare-rusty-v8.mjs'
+      - 'scripts/build/rusty-v8-archive-path*.mjs'
       - 'crates/wake_css_in_js/**'
       - 'crates/wake_css_language/**'
       - 'crates/wake_css_lsp/**'
@@ -53,11 +54,12 @@ on:
       - 'crates/wake_js_runtime/**'
       - 'crates/wake_test*/**'
       - 'npm/wake/**'
-      - 'scripts/check-yarn-lock.mjs'
-      - 'scripts/check-release-coverage.mjs'
-      - 'scripts/native-package-contract.mjs'
-      - 'scripts/prepare-rusty-v8.mjs'
-      - 'scripts/rusty-v8-archive-path*.mjs'
+      - 'scripts/conformance/check-yarn-lock.mjs'
+      - 'scripts/release/check-release-coverage.mjs'
+      - 'scripts/shared/native-package-contract.mjs'
+      - 'scripts/shared/native-platforms.mjs'
+      - 'scripts/build/prepare-rusty-v8.mjs'
+      - 'scripts/build/rusty-v8-archive-path*.mjs'
       - 'crates/wake_css_in_js/**'
       - 'crates/wake_css_language/**'
       - 'crates/wake_css_lsp/**'
@@ -81,11 +83,11 @@ jobs:
     outputs:
       version: ${{ steps.extension-version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Verify extension release version
@@ -100,16 +102,19 @@ jobs:
           if [ "$REF_TYPE" = 'tag' ]; then
             test "$REF_NAME" = "vscode-css-v${version}"
           fi
-      - run: npm install --global corepack@0.34.6 --force
+      - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
-      - run: corepack yarn yarn:lock:check
+      - run: corepack yarn lock:check
       - run: cargo fetch --locked
-      - run: node scripts/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu
+      - run: node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu
       - run: cargo build --release -p wake_test_host -p wake_cli --locked --offline
         env:
           CARGO_NET_OFFLINE: "true"
+      - run: corepack yarn npm:build
+        env:
+          WAKE_CLI: ./target/release/wake
       - run: corepack yarn release:check
-      - run: corepack yarn vscode:css:check
+      - run: corepack yarn workspace crab-css check
         env:
           WAKE_BIN: ${{ github.workspace }}/target/release/wake
       - run: corepack yarn workspace crab-css update:css-data
@@ -126,12 +131,12 @@ jobs:
     needs: verify
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm install --global corepack@0.34.6 --force
+      - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - run: cargo build --release -p wake_css_lsp -p wake_cli --locked --offline
@@ -167,17 +172,17 @@ jobs:
             wake_binary: target/aarch64-apple-darwin/release/wake
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: ${{ matrix.rust_target }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
         with:
           key: vscode-css-${{ matrix.rust_target }}
-      - run: npm install --global corepack@0.34.6 --force
+      - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: cargo fetch --locked --target ${{ matrix.rust_target }}
       - run: cargo build --release -p wake_css_lsp -p wake_cli --target ${{ matrix.rust_target }} --locked --offline
@@ -190,7 +195,7 @@ jobs:
           --out ${{ github.workspace }}/artifacts
         env:
           WAKE_BIN: ${{ github.workspace }}/${{ matrix.wake_binary }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: crab-css-${{ matrix.vsce_target }}-${{ needs.verify.outputs.version }}
           path: artifacts/*.vsix
@@ -218,14 +223,14 @@ jobs:
     container:
       image: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: ${{ matrix.rust_target }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm install --global corepack@0.34.6 --force
+      - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: cargo fetch --locked --target ${{ matrix.rust_target }}
       - run: cargo build --release -p wake_css_lsp -p wake_cli --target ${{ matrix.rust_target }} --locked --offline
@@ -244,7 +249,7 @@ jobs:
             --target ${{ matrix.vsce_target }} \
             --binary "$PWD/${{ matrix.binary }}" \
             --out "$PWD/artifacts"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: crab-css-${{ matrix.vsce_target }}-${{ needs.verify.outputs.version }}
           path: artifacts/*.vsix
@@ -260,8 +265,8 @@ jobs:
       attestations: write
     steps:
       - name: Check out release source for provenance
-        uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+        uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: crab-css-*-${{ needs.verify.outputs.version }}
           path: release-artifacts
@@ -278,7 +283,7 @@ jobs:
           for target in "${expected[@]}"; do
             test -f "release-artifacts/crab-css-${target}-${VERSION}.vsix"
           done
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@v4
         if: github.event.repository.visibility == 'public'
         with:
           subject-path: release-artifacts/*.vsix

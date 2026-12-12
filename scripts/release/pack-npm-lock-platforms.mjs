@@ -1,16 +1,10 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { PLATFORM_CONTRACTS, platformSuffixes } from '../shared/native-platforms.mjs'
 
-const repositoryRoot = resolve(import.meta.dirname, '..')
+const repositoryRoot = resolve(import.meta.dirname, '../..')
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-const releasePlatforms = [
-  'win32-x64-msvc',
-  'linux-x64-gnu',
-  'linux-arm64-gnu',
-  'darwin-x64',
-  'darwin-arm64',
-]
 
 function option(name) {
   const index = process.argv.indexOf(`--${name}`)
@@ -22,14 +16,14 @@ function option(name) {
 
 const artifacts = resolve(option('artifacts'))
 const excluded = option('exclude')
-if (!releasePlatforms.includes(excluded)) {
+if (!platformSuffixes.includes(excluded)) {
   throw new Error(`Unknown host platform ${excluded}`)
 }
 mkdirSync(artifacts, { recursive: true })
 
-for (const platform of releasePlatforms) {
+for (const { suffix: platform, directory } of Object.values(PLATFORM_CONTRACTS)) {
   if (platform === excluded) continue
-  const packageDirectory = resolve(repositoryRoot, 'npm', `wake-${platform}`)
+  const packageDirectory = resolve(repositoryRoot, directory)
   const manifest = JSON.parse(readFileSync(resolve(packageDirectory, 'package.json'), 'utf8'))
   const archive = resolve(artifacts, `crab-dev-wake-${platform}-${manifest.version}.tgz`)
   if (existsSync(archive)) throw new Error(`Refusing to overwrite npm archive ${archive}`)

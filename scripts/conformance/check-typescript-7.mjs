@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const require = createRequire(import.meta.url)
 const pnpapi = require('pnpapi')
 const compilerRoot = pnpapi.resolveToUnqualified('@typescript/native', fileURLToPath(import.meta.url))
@@ -35,9 +35,8 @@ const temporary = mkdtempSync(resolve(tmpdir(), 'wake-typescript-7-'))
 try {
   const config = JSON.parse(readFileSync(project, 'utf8'))
   config.compilerOptions.paths = {
-    react: [resolve(pnpPackageRoot('@types/react'), 'index.d.ts')],
-    'react/*': [resolve(pnpPackageRoot('@types/react'), '*')],
-    csstype: [resolve(pnpPackageRoot('csstype'), 'index.d.ts')],
+    '@crab-dev/aot-dom': [resolve(pnpPackageRoot('@crab-dev/aot-dom'), 'types/index.d.ts')],
+    '@crab-dev/aot-dom/*': [resolve(pnpPackageRoot('@crab-dev/aot-dom'), 'types/*')],
   }
   config.include = [resolve(repoRoot, 'fixtures/typescript-7/src')]
   const pnpProject = resolve(temporary, 'tsconfig.json')

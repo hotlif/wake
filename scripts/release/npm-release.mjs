@@ -61,7 +61,7 @@ export async function registryHasArchive(name, version, integrity) {
 }
 
 export function publicationOrder(main) {
-  return [...Object.keys(main.optionalDependencies), '@crab-dev/css', '@crab-dev/wake-lint-sdk', main.name]
+  return [...Object.keys(main.optionalDependencies), '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name]
 }
 
 async function publish() {

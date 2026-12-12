@@ -12,28 +12,14 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
+import { hostPlatform, platformSuffixes } from '../shared/native-platforms.mjs'
 import { checkInstalledTestHost, runInstalledLintSmoke } from './npm-consumer-lint-smoke.mjs'
 
-const repositoryRoot = resolve(import.meta.dirname, '..')
+const repositoryRoot = resolve(import.meta.dirname, '../..')
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 const childEnvironment = { ...process.env }
 delete childEnvironment.NODE_OPTIONS
 delete childEnvironment.npm_execpath
-
-const hostPlatforms = new Map([
-  ['win32-x64', 'win32-x64-msvc'],
-  ['linux-x64', 'linux-x64-gnu'],
-  ['linux-arm64', 'linux-arm64-gnu'],
-  ['darwin-x64', 'darwin-x64'],
-  ['darwin-arm64', 'darwin-arm64'],
-])
-const releasePlatforms = [
-  'win32-x64-msvc',
-  'linux-x64-gnu',
-  'linux-arm64-gnu',
-  'darwin-x64',
-  'darwin-arm64',
-]
 
 function parseArguments(values) {
   const supported = new Set(['artifacts', 'platform', 'project', 'version'])
@@ -115,10 +101,8 @@ const artifacts = resolve(
     ?? process.env.WAKE_NPM_ARTIFACTS
     ?? join(repositoryRoot, 'artifacts'),
 )
-const platform = argumentsMap.get('platform')
-  ?? process.env.WAKE_NPM_PLATFORM
-  ?? hostPlatforms.get(`${process.platform}-${process.arch}`)
-const expectedPlatform = hostPlatforms.get(`${process.platform}-${process.arch}`)
+const expectedPlatform = hostPlatform()?.suffix
+const platform = argumentsMap.get('platform') ?? process.env.WAKE_NPM_PLATFORM ?? expectedPlatform
 if (!expectedPlatform) {
   throw new Error(`Wake has no npm consumer target for ${process.platform}-${process.arch}`)
 }
@@ -150,6 +134,7 @@ assertNoPnpAncestor(project)
 
 const archiveNames = {
   wake: `crab-dev-wake-${version}.tgz`,
+  dom: `crab-dev-aot-dom-${version}.tgz`,
   css: `crab-dev-css-${version}.tgz`,
   platform: `crab-dev-wake-${platform}-${version}.tgz`,
 }
@@ -164,7 +149,7 @@ const archives = Object.fromEntries(
 )
 const platformPackage = `@crab-dev/wake-${platform}`
 const optionalPlatformArchives = new Map(
-  releasePlatforms
+  platformSuffixes
     .filter((candidate) => candidate !== platform)
     .map((candidate) => {
       const name = `@crab-dev/wake-${candidate}`
@@ -180,14 +165,13 @@ const dependencies = {
   '@crab-dev/css': fileDependency(project, archives.css),
   '@crab-dev/wake': fileDependency(project, archives.wake),
   [platformPackage]: fileDependency(project, archives.platform),
-  react: '19.2.8',
-  'react-dom': '19.2.8',
+  '@crab-dev/aot-dom': fileDependency(project, archives.dom),
 }
 const optionalDependencies = Object.fromEntries(
   [...optionalPlatformArchives].map(([name, value]) => [name, fileDependency(project, value.archive)]),
 )
 const devDependencies = Object.fromEntries(
-  ['@types/node', '@types/react', 'typescript'].map((name) => {
+  ['@types/node', 'typescript'].map((name) => {
     const value = workspaceManifest.devDependencies?.[name]
     if (typeof value !== 'string' || value.length === 0) {
       throw new Error(`The workspace must pin ${name} for the external npm typecheck`)
@@ -230,12 +214,12 @@ writeFileSync(
   "export const value = 'WAKE_NPM_WORKSPACE_CLASSIC'\n",
 )
 writeFileSync(
-  join(project, 'packages/app/src/index.js'),
-  "import { value } from 'wake-npm-consumer-shared'; console.log(value); export { value };\n",
+  join(project, 'packages/app/src/index.tsx'),
+  "import { value } from 'wake-npm-consumer-shared'; import { mount } from '@crab-dev/aot-dom'; mount(document.body, <p>{value}</p>); export { value };\n",
 )
 writeFileSync(
   join(project, 'wake.config.toml'),
-  '[html]\nentry = "packages/app/src/index.js"\n',
+  '[html]\nentry = "packages/app/src/index.tsx"\n',
 )
 writeFileSync(
   join(project, 'smoke.test.mjs'),
@@ -243,6 +227,9 @@ writeFileSync(
 )
 writeFileSync(join(project, 'consumer.ts'), `import { build, type BuildOptions, type FederationOptions } from '@crab-dev/wake'
 import { defineDocsUI, type HeaderProps } from '@crab-dev/wake/docs'
+import { mount, type Child } from '@crab-dev/aot-dom'
+const mountView = (view: Child) => mount(document.body, view)
+void mountView
 const docsUI = defineDocsUI({ Header: (_props: HeaderProps) => null })
 void docsUI
 import {
@@ -253,7 +240,7 @@ import {
 import {
   createFederatedIsolatedBridge,
   type IsolatedBridgeController,
-} from '@crab-dev/wake/federation/react'
+} from '@crab-dev/wake/federation/dom'
 
 const federation: FederationOptions = {
   enabled: true,
@@ -325,6 +312,7 @@ if (!lockedRoot || packageLock.lockfileVersion < 3) {
 const expectedPackages = new Map([
   ['@crab-dev/wake', archiveNames.wake],
   ['@crab-dev/css', archiveNames.css],
+  ['@crab-dev/aot-dom', archiveNames.dom],
   [platformPackage, archiveNames.platform],
 ])
 for (const [name, archiveName] of expectedPackages) {
@@ -365,7 +353,7 @@ if (normalizeCase(workspaceLink) !== normalizeCase(workspaceSource)) {
   throw new Error(`npm workspace link points to ${workspaceLink}; expected ${workspaceSource}`)
 }
 
-const wakeCli = join(project, 'node_modules', '@crab-dev', 'wake', 'bin', 'wake.mjs')
+const wakeCli = join(project, 'node_modules', '@crab-dev', 'wake', 'dist', 'bin', 'wake.mjs')
 if (!existsSync(wakeCli)) throw new Error(`Missing installed Wake CLI ${wakeCli}`)
 run(process.execPath, [wakeCli, '--version'], project)
 runInstalledLintSmoke(project, wakeCli)
@@ -377,12 +365,17 @@ run(process.execPath, ['-e', [
 ].join(';')], project)
 run(process.execPath, ['--input-type=module', '-e', [
   "import {version} from '@crab-dev/wake'",
+  "import {mount} from '@crab-dev/aot-dom'",
+  "import {jsx} from '@crab-dev/aot-dom/jsx-runtime'",
+  "import {jsxDEV} from '@crab-dev/aot-dom/jsx-dev-runtime'",
+  "import {mountStatic,jsxStatic} from '@crab-dev/aot-dom/static'",
+  "if(![mount,jsx,jsxDEV,mountStatic,jsxStatic].every(fn=>typeof fn==='function'))process.exit(1)",
   "import {cx} from '@crab-dev/css'",
   `if(version()!=='${version}'||cx('wake',{esm:true})!=='wake esm')process.exit(1)`,
 ].join(';')], project)
 run(process.execPath, ['--input-type=module', '-e', [
   "import {FEDERATION_RUNTIME_ABI,createFederationRuntime} from '@crab-dev/wake/federation'",
-  "import {createFederatedIsolatedBridge,createHostRenderedLazyFactory} from '@crab-dev/wake/federation/react'",
+  "import {createFederatedIsolatedBridge,createHostRenderedLazyFactory} from '@crab-dev/wake/federation/dom'",
   "const runtime=createFederationRuntime({global:{},transport:{fetchManifest(){},loadScript(){}}})",
   "const lazy=createHostRenderedLazyFactory(async()=>({default:'federated'}))",
   "const loaded=await lazy()",

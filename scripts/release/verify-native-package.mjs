@@ -13,9 +13,9 @@ import {
   expectedPlatformFiles,
   platformContract,
   readEngineProvenance,
-} from './native-package-contract.mjs'
+} from '../shared/native-package-contract.mjs'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(import.meta.dirname, '../..')
 
 function readJson(path, description) {
   try {
@@ -115,13 +115,8 @@ export function verifyNativePackage(packageDirectory) {
   if (actualThirdPartyLicenses !== expectedThirdPartyLicenses) {
     throw new Error(`${packageManifest.name} third-party licenses are stale`)
   }
-  for (const licenseFile of ['LICENSE-MIT', 'LICENSE-APACHE']) {
-    if (
-      normalizedText(resolve(directory, licenseFile))
-      !== normalizedText(resolve(root, 'npm/wake', licenseFile))
-    ) {
-      throw new Error(`${packageManifest.name} ${licenseFile} is stale`)
-    }
+  if (normalizedText(resolve(directory, 'LICENSE')) !== normalizedText(resolve(root, 'LICENSE'))) {
+    throw new Error(`${packageManifest.name} LICENSE is stale`)
   }
 
   return {
@@ -134,7 +129,7 @@ export function verifyNativePackage(packageDirectory) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const packageDirectory = process.argv[2]
   if (!packageDirectory || process.argv.length !== 3) {
-    throw new Error('Usage: node scripts/verify-native-package.mjs <package-directory>')
+    throw new Error('Usage: node scripts/release/verify-native-package.mjs <package-directory>')
   }
   const result = verifyNativePackage(packageDirectory)
   console.log(

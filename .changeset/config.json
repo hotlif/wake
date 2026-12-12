@@ -2,6 +2,7 @@
   "changelog": "@changesets/cli/changelog",
   "commit": false,
   "fixed": [[
+    "@crab-dev/aot-dom",
     "@crab-dev/css",
     "@crab-dev/wake",
     "@crab-dev/wake-darwin-arm64",

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(import.meta.dirname, '../..')
 export const systemBrowserConformanceManifestPath = resolve(
   root,
   'engineering/system-browser-conformance.json',
@@ -427,7 +427,7 @@ export function evaluateStableBrowserReadiness(value) {
 }
 
 function usage() {
-  return 'Usage: node scripts/check-system-browser-conformance.mjs ' +
+  return 'Usage: node scripts/conformance/check-system-browser-conformance.mjs ' +
     '--manifest-only true | --stable-readiness <ready|blocked> | ' +
     '--target <target> (--identity <json-file> | --result <json-file> | --unavailable true)'
 }

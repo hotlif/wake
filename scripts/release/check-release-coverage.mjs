@@ -1,29 +1,25 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-import {
-  PLATFORM_CONTRACTS,
-  expectedPlatformFiles,
-} from './native-package-contract.mjs'
-import { readSystemBrowserConformanceManifest } from './check-system-browser-conformance.mjs'
+import { PLATFORM_CONTRACTS } from '../shared/native-platforms.mjs'
+import { expectedPlatformFiles } from '../shared/native-package-contract.mjs'
+import { readSystemBrowserConformanceManifest } from '../conformance/check-system-browser-conformance.mjs'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(import.meta.dirname, '../..')
 const npmRoot = resolve(root, 'npm')
 const workflowPath = resolve(root, '.github/workflows/release-npm.yml')
-const workflow = readFileSync(workflowPath, 'utf8')
-const ciWorkflow = readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8')
+const workflow = readFileSync(workflowPath, 'utf8').replaceAll('\r\n', '\n')
+const ciWorkflow = readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8').replaceAll('\r\n', '\n')
 const npmConsumerScript = readFileSync(
-  resolve(root, 'scripts/check-npm-consumer.mjs'),
+  resolve(root, 'scripts/release/check-npm-consumer.mjs'),
   'utf8',
 )
-const npmPackScript = readFileSync(resolve(root, 'scripts/check-npm-packs.mjs'), 'utf8')
-const workspaceManifest = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
+const npmPackScript = readFileSync(resolve(root, 'scripts/release/check-npm-packs.mjs'), 'utf8')
 const browserManifest = readSystemBrowserConformanceManifest()
 const vscodeWorkflow = readFileSync(
   resolve(root, '.github/workflows/vscode-css.yml'),
   'utf8',
 )
-const yarnConfig = readFileSync(resolve(root, '.yarnrc.yml'), 'utf8')
 
 const releaseJobs = [...workflow.matchAll(/^  ([a-zA-Z0-9_-]+):\r?$/gm)]
 const ciJobs = [...ciWorkflow.matchAll(/^  ([a-zA-Z0-9_-]+):\r?$/gm)]
@@ -147,19 +143,19 @@ if (packages.length === 0) {
   throw new Error('No publishable npm packages were discovered under npm/*')
 }
 for (const required of [
-  'node scripts/stage-test-host.mjs',
-  'node scripts/prepare-rusty-v8.mjs',
+  'node scripts/build/stage-test-host.mjs',
+  'node scripts/build/prepare-rusty-v8.mjs',
   'package/test-host/wake-test-host',
   'package/native-manifest.json',
   'package/sbom.spdx.json',
   'package/THIRD_PARTY_LICENSES.txt',
-  'node scripts/verify-native-package.mjs',
-  'corepack yarn browser:conformance:test',
+  'node scripts/release/verify-native-package.mjs',
+  'node scripts/conformance/check-system-browser-conformance.test.mjs',
   'check-system-browser-conformance.mjs',
   '67108864',
   '58720256',
   '201326592',
-  'React browser and screenshot smoke',
+  'AOT DOM browser and screenshot smoke',
   'visual.browser.test.mjs',
   "toMatchScreenshot('published-ready')",
 ]) {
@@ -187,7 +183,7 @@ if (!ciBrowserJobMatch) {
 const ciBrowserJob = ciBrowserJobMatch[0]
 const packRootJob = releaseJob('pack-root')
 requireJobMarkers('audit-tarballs', auditTarballsJob.source, [
-  '4194304', 'browser/wake_browser.wasm', 'browser-wasm.mjs', 'verifyBrowserArtifact',
+  '4194304', 'dist/browser/wake_browser.wasm', 'dist/browser-wasm.mjs', 'verifyBrowserArtifact',
 ])
 requireJobMarkers('verify', verifyJob.source, [
   'runs-on: ubuntu-24.04', 'WAKE_BROWSER_PACKAGE_DIR', 'WAKE_BROWSER_WASM_PATH',
@@ -197,7 +193,7 @@ requireOrderedJobMarkers('verify', verifyJob.source, [
   'wasm32-unknown-unknown', 'corepack yarn browser:build', 'corepack yarn npm:pack:check', 'name: browser-compiler',
 ])
 requireOrderedJobMarkers('pack-root', packRootJob.source, [
-  'name: browser-compiler', 'path: npm/wake/browser', 'corepack yarn npm:pack:check', 'npm pack ./npm/wake ',
+  'name: browser-compiler', 'path: npm/wake/dist/browser', 'corepack yarn npm:pack:check', 'npm pack ./npm/wake ',
 ])
 for (const name of ['npm-package-artifacts', 'node']) {
   const source = ciJob(name).source
@@ -207,25 +203,30 @@ for (const name of ['npm-package-artifacts', 'node']) {
   }
 }
 if (!ciBrowserJob.includes('-p wake_browser --test browser -- --ignored') || !ciBrowserJob.includes('corepack yarn browser:build')) {
-  throw new Error('Browser CI must execute Worker/WASM, preview and React sharing conformance')
+  throw new Error('Browser CI must execute Worker/WASM, preview and AOT DOM sharing conformance')
 }
-const ciNodeJobMatch = ciWorkflow.match(/\r?\n  node:\r?\n/)
-if (!ciNodeJobMatch) {
-  throw new Error('ci.yml must define the node job')
+const ciNodeJob = ciJob('node').source
+if (!(ciNpmPackageArtifactsJob.index < ciNpmConsumerJob.index
+  && ciNpmConsumerJob.index < ciJob('architecture').index)) {
+  throw new Error('ci.yml must place npm-consumer after npm-package-artifacts and before architecture')
 }
-const ciNodeJob = ciWorkflow.slice(ciNodeJobMatch.index)
+if (verifyJob.index >= buildNativeJob.index) {
+  throw new Error('release-npm.yml must place verify before build-native')
+}
 if (!(auditTarballsJob.index < prepublishSmokeJob.index
   && prepublishSmokeJob.index < publishJob.index)) {
   throw new Error('local tarball smoke must run after audit-tarballs and before publish')
 }
 let yarnPnpMarkerIndex = -1
 for (const marker of [
-  'actions/checkout@v4',
-  'actions/setup-node@v6',
+  'actions/checkout@v7',
+  'actions/setup-node@v7',
   'node-version: 24',
-  'npm install --global corepack@0.34.6',
+  'npm install --global corepack@0.37.0',
   'corepack yarn install --immutable --check-cache',
-  'corepack yarn yarn:lock:check',
+  'corepack yarn lock:check',
+  'corepack yarn npm:build\n',
+  'name: wake-js-libraries',
   'corepack yarn pnp:conformance:check',
 ]) {
   const index = ciYarnPnpJob.source.indexOf(marker)
@@ -244,15 +245,16 @@ for (const marker of [
   'platform: linux-x64-gnu',
   'corepack yarn install --immutable --check-cache',
   'cargo fetch --locked',
-  'node scripts/prepare-rusty-v8.mjs --target ${{ matrix.target }}',
+  'node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}',
   'corepack yarn native:build',
   'git diff --exit-code -- Cargo.lock',
-  'node scripts/stage-test-host.mjs --package-dir npm/${{ matrix.package_dir }}',
+  'node scripts/build/stage-test-host.mjs --package-dir npm/${{ matrix.package_dir }}',
   'corepack yarn npm:pack:check',
   'npm pack ./npm/wake --ignore-scripts --pack-destination artifacts',
   'npm pack ./npm/css --ignore-scripts --pack-destination artifacts',
+  'npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts',
   'npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts',
-  'node scripts/pack-npm-lock-platforms.mjs --artifacts artifacts --exclude ${{ matrix.platform }}',
+  'node scripts/release/pack-npm-lock-platforms.mjs --artifacts artifacts --exclude ${{ matrix.platform }}',
   'name: npm-consumer-${{ matrix.platform }}',
 ]) {
   const index = ciNpmPackageArtifactsJob.source.indexOf(marker)
@@ -273,7 +275,7 @@ for (const marker of [
   'platform: linux-x64-gnu',
   'name: npm-consumer-${{ matrix.platform }}',
   'Clean npm ci consumer outside the PnP source tree',
-  'node scripts/check-npm-consumer.mjs',
+  'node scripts/release/check-npm-consumer.mjs',
   'WAKE_NPM_PROJECT: ${{ runner.temp }}/wake-npm-consumer',
 ]) {
   if (!ciNpmConsumerJob.source.includes(marker)) {
@@ -304,12 +306,15 @@ for (const marker of [
   'assertNoPnpAncestor(project)',
   "join(project, 'node_modules')",
   'WAKE_NPM_WORKSPACE_CLASSIC',
+  'node_modules/wake-npm-consumer-shared',
   "'@crab-dev/wake/federation'",
-  "'@crab-dev/wake/federation/react'",
+  "'@crab-dev/wake/federation/dom'",
   "join(project, 'consumer.ts')",
+  "'@crab-dev/aot-dom': fileDependency(project, archives.dom)",
+  "'@crab-dev/aot-dom', archiveNames.dom",
   "join(project, 'tsconfig.json')",
   'skipLibCheck: false',
-  "join(project, 'node_modules', '@crab-dev', 'wake', 'bin', 'wake.mjs')",
+  "join(project, 'node_modules', '@crab-dev', 'wake', 'dist', 'bin', 'wake.mjs')",
   "[wakeCli, '--version']",
   "[wakeCli, 'test'",
 ]) {
@@ -317,16 +322,17 @@ for (const marker of [
     throw new Error(`check-npm-consumer.mjs is missing contract marker ${marker}`)
   }
 }
+const wakeManifest = packages.find(pkg => pkg.manifest.name === '@crab-dev/wake')?.manifest
 if (
-  workspaceManifest.scripts?.['npm:test:wake:federation']
-  !== 'node --test npm/wake/test/federation.test.mjs npm/wake/test/federation-react.test.mjs'
+  wakeManifest?.scripts?.['test:federation']
+  !== 'node --test test/federation.test.mjs test/federation-dom.test.mjs'
 ) {
-  throw new Error('npm:test:wake:federation must own the source-tree Federation runtime gate')
+  throw new Error('@crab-dev/wake test:federation must own the source-tree Federation runtime gate')
 }
 for (const marker of [
   'publicPackageFiles(packageManifest)',
   "'./federation'",
-  "'./federation/react'",
+  "'./federation/dom'",
   'The main package tarball is missing public target',
 ]) {
   if (!npmPackScript.includes(marker)) {
@@ -349,42 +355,53 @@ for (const name of [
     throw new Error(`ci.yml ${name} job must depend on yarn-pnp before source installation`)
   }
 }
+for (const job of ['npm-package-artifacts', 'architecture', 'clippy', 'test', 'lint-product', 'browser-conformance', 'bench-smoke', 'docs', 'css', 'node']) {
+  if (!ciJob(job).source.includes('name: wake-js-libraries')) {
+    throw new Error(`ci.yml ${job} must restore the built npm libraries`)
+  }
+}
+for (const job of ['build-native', 'pack-root']) {
+  requireJobMarkers(job, releaseJob(job).source, ['name: wake-js-libraries', 'path: npm'])
+}
 requireOrderedJobMarkers('verify', verifyJob.source, [
-  'actions/setup-node@v6',
-  'npm install --global corepack@0.34.6',
+  'actions/setup-node@v7',
+  'npm install --global corepack@0.37.0',
   'corepack yarn install --immutable --check-cache',
-  'corepack yarn yarn:lock:check',
+  'corepack yarn lock:check',
+  'corepack yarn npm:build\n',
+  'name: wake-js-libraries',
+  'corepack yarn pnp:conformance:check',
   'corepack yarn release:check',
-  'corepack yarn npm:test:wake:federation',
-  'corepack yarn npm:typecheck:wake',
-  'corepack yarn npm:typecheck:css',
+  'corepack yarn workspace @crab-dev/wake test:federation',
+  'corepack yarn npm:typecheck\n',
   'corepack yarn npm:pack:check',
 ])
 requireOrderedJobMarkers('audit-tarballs', auditTarballsJob.source, [
-  'actions/setup-node@v6',
+  'actions/setup-node@v7',
   'node-version: 24',
   'corepack yarn install --immutable --check-cache',
-  'node scripts/verify-native-package.mjs',
+  'node scripts/release/verify-native-package.mjs',
 ])
 requireJobMarkers('verify', verifyJob.source, [
   'cargo fetch --locked',
-  'node scripts/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',
+  'node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',
   'cargo test --workspace --locked --offline',
   'cargo clippy --workspace --all-targets --locked --offline -- -D warnings',
   'cargo build -p wake_test_host -p wake_cli --locked --offline',
   './target/debug/wake test npm/css/test/runtime.test.mjs --serial',
+  './target/debug/wake test npm/aot-dom/test/*.test.mjs --environment dom --serial',
   'node --test npm/css/test/realm.node.mjs',
-  'WAKE_PACK_TARGETS: npm/css,npm/wake',
+  'WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom',
 ])
 requireJobMarkers('audit-tarballs', auditTarballsJob.source, [
-  'bin/wake.mjs',
-  'index.cjs index.mjs index.d.ts',
-  'federation.mjs federation.d.mts',
-  'federation-react.mjs federation-react.d.ts',
-  'test-react.cjs test-react.mjs test-react.d.ts',
-  'internal/components-runtime.mjs internal/components-runtime.d.ts',
+  'dist/bin/wake.mjs',
+  'dist/index.cjs dist/index.mjs types/index.d.ts',
+  'dist/federation.mjs types/federation.d.ts',
+  'dist/federation-dom.mjs types/federation-dom.d.ts',
+  'dist/test-dom.cjs dist/test-dom.mjs types/test-dom.d.ts',
+  'dist/internal/components-runtime.mjs types/internal/components-runtime.d.ts',
 ])
-if (verifyJob.source.includes('npm run npm:test:css')) {
+if (/workspace @crab-dev\/css test|corepack yarn npm:test\b/.test(verifyJob.source)) {
   throw new Error('release verify must use the freshly built Wake CLI and host for CSS tests')
 }
 for (const [name, job, lockMarkers] of [
@@ -398,13 +415,12 @@ for (const [name, job, lockMarkers] of [
 ]) {
   requireOrderedJobMarkers(name, job.source, [
     'cargo fetch --locked',
-    'node scripts/prepare-rusty-v8.mjs --target ${{ matrix.target }}',
+    'node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}',
     ...lockMarkers.slice(0, -1),
     'cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}',
-    'corepack yarn exec napi build',
-    '-- --locked --offline',
+    'corepack yarn node scripts/build/build-native.mjs --addon-only --target ${{ matrix.target }}',
     lockMarkers.at(-1),
-    'node scripts/stage-test-host.mjs',
+    'node scripts/build/stage-test-host.mjs',
   ])
   if (job.source.includes('cargo fetch --locked --target')) {
     throw new Error(`${name} must fetch the complete locked graph before offline napi metadata`)
@@ -420,17 +436,17 @@ requireJobMarkers('prepublish-smoke', prepublishSmokeJob.source, [
   'runner: macos-15-intel',
   'runner: macos-15',
   'pattern: npm-*',
-  'actions/checkout@v4',
+  'actions/checkout@v7',
   'node-version: ${{ matrix.node }}',
   "Clean install this build's local tarballs",
   'WAKE_NPM_ARTIFACTS: ${{ github.workspace }}/artifacts',
   'Select external npm consumer project',
   'WAKE_NPM_PROJECT=%s\\n',
   '$RUNNER_TEMP/wake-npm-consumer',
-  'node scripts/check-npm-consumer.mjs',
+  'node scripts/release/check-npm-consumer.mjs',
   'Wake Test CLI, runTests and TestContext smoke',
   'cd "$WAKE_NPM_PROJECT"',
-  'node node_modules/@crab-dev/wake/bin/wake.mjs test smoke.test.mjs --serial',
+  'node node_modules/@crab-dev/wake/dist/bin/wake.mjs test smoke.test.mjs --serial',
   'runTests(options)',
   'createTestContext(options)',
   'context.startWatch()',
@@ -446,7 +462,7 @@ requireJobMarkers('prepublish-smoke', prepublishSmokeJob.source, [
   'ubuntu-24.04-arm',
   'WAKE_RELEASE_BROWSER_PATH',
   'Reviewed system browser is unavailable at $WAKE_RELEASE_BROWSER_PATH',
-  'React browser and screenshot smoke from local tarballs',
+  'AOT DOM browser and screenshot smoke from local tarballs',
   "toMatchScreenshot('local-ready')",
   '--browser-path "$WAKE_RELEASE_BROWSER_PATH"',
   '--reporter json',
@@ -503,11 +519,20 @@ if (ciBrowserJob.includes('continue-on-error')) {
 requireOrderedJobMarkers('ci node', ciNodeJob, [
   'corepack yarn install --immutable --check-cache',
   'cargo fetch --locked',
-  'node scripts/prepare-rusty-v8.mjs --target x86_64-pc-windows-msvc',
+  'node scripts/build/prepare-rusty-v8.mjs --target x86_64-pc-windows-msvc',
   'corepack yarn native:build',
   'git diff --exit-code -- Cargo.lock',
-  'node scripts/stage-test-host.mjs',
+  'node scripts/build/stage-test-host.mjs --package-dir npm/wake-win32-x64-msvc',
+  'corepack yarn workspace @crab-dev/wake test\n',
+  'node --test npm/css/test/realm.node.mjs',
+  'corepack yarn workspace @crab-dev/wake typecheck',
+  'corepack yarn workspace @crab-dev/aot-dom test',
+  'corepack yarn workspace @crab-dev/aot-dom typecheck',
+  'corepack yarn npm:pack:check',
 ])
+if (/Copy-Item .*\.node/.test(ciNodeJob)) {
+  throw new Error('CI node must stage the full local platform package')
+}
 if (ciNodeJob.includes('cargo fetch --locked --target')) {
   throw new Error('CI node must fetch the complete locked graph before offline napi metadata')
 }
@@ -525,7 +550,7 @@ requireJobMarkers('publish', publishJob.source, [
   'needs: [verify, audit-tarballs, prepublish-smoke]',
   "if: github.event_name == 'workflow_run'",
   'environment: npm-release',
-  'node scripts/npm-release.mjs publish',
+  'node scripts/release/npm-release.mjs publish',
   'NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}',
 ])
 requireJobMarkers('smoke', registrySmokeJob.source, [
@@ -561,13 +586,13 @@ if (workflow.includes('test-host/node')) {
 }
 for (const [marker, expectedCount] of [
   ['cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}', 2],
-  ['-- --locked --offline', 2],
+  ['corepack yarn node scripts/build/build-native.mjs --addon-only --target ${{ matrix.target }}', 2],
   ['git diff --exit-code -- Cargo.lock', 1],
   ['cp Cargo.lock "$RUNNER_TEMP/Cargo.lock.before"', 1],
   ['cmp Cargo.lock "$RUNNER_TEMP/Cargo.lock.before"', 1],
   ['archive_details="$(tar -tvzf "$archive")"', 1],
   ['<<<"$archive_details"', 2],
-  ['CARGO_NET_OFFLINE: "true"', 5],
+  ['CARGO_NET_OFFLINE: "true"', 6],
 ]) {
   const count = workflow.split(marker).length - 1
   if (count !== expectedCount) {
@@ -633,10 +658,10 @@ for (const { directory, manifest } of packages) {
   }
 }
 
-const wakeLoader = readFileSync(resolve(root, 'npm/wake/loader.cjs'), 'utf8')
+const wakeLoader = readFileSync(resolve(root, 'npm/wake/dist/loader.cjs'), 'utf8')
 if (
-  !wakeLoader.includes("'wake-test-host.exe'")
-  || !wakeLoader.includes("'wake-test-host'")
+  !/(['"])wake-test-host\.exe\1/.test(wakeLoader)
+  || !/(['"])wake-test-host\1/.test(wakeLoader)
 ) {
   throw new Error('npm loader must resolve the canonical wake-test-host basename')
 }
@@ -655,14 +680,15 @@ if (extensionManifest.private !== true) {
 
 const vscodeVerifyJob = vscodeJob('verify')
 const vscodeVerifyMarkers = [
-  'npm install --global corepack@0.34.6',
+  'npm install --global corepack@0.37.0',
   'corepack yarn install --immutable --check-cache',
-  'corepack yarn yarn:lock:check',
+  'corepack yarn lock:check',
   'cargo fetch --locked',
-  'node scripts/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',
+  'node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',
   'cargo build --release -p wake_test_host -p wake_cli --locked --offline',
+  'corepack yarn npm:build',
   'corepack yarn release:check',
-  'corepack yarn vscode:css:check',
+  'corepack yarn workspace crab-css check',
   'WAKE_BIN: ${{ github.workspace }}/target/release/wake',
 ]
 requireOrderedVscodeJobMarkers('verify', vscodeVerifyJob.source, vscodeVerifyMarkers)
@@ -678,10 +704,10 @@ for (const marker of ["'yarn.lock'", "'.yarnrc.yml'"]) {
     throw new Error(`vscode-css.yml must run when ${marker} changes`)
   }
 }
-if (!vscodeWorkflow.includes("'scripts/check-yarn-lock.mjs'")) {
+if (!vscodeWorkflow.includes("'scripts/conformance/check-yarn-lock.mjs'")) {
   throw new Error('vscode-css.yml must run when the Yarn lock preflight changes')
 }
-for (const forbidden of ['npm run native:build', 'napi build', 'stage-test-host']) {
+for (const forbidden of ['native:build', 'build-native.mjs', 'napi build', 'stage-test-host']) {
   if (vscodeVerifyJob.source.includes(forbidden)) {
     throw new Error(`vscode-css.yml verify job must not stage the retired Node test path: ${forbidden}`)
   }
@@ -764,7 +790,7 @@ for (const [name, source] of [
   ['WAKE_BIN resolver', extensionWakeBinary],
 ]) {
   for (const forbidden of [
-    'npm/wake/bin/wake.mjs',
+    'npm/wake/dist/bin/wake.mjs',
     'node_modules',
     'releaseBinary',
     "'cargo'",
@@ -794,7 +820,7 @@ for (const required of [
   'github-release:',
   'contents: write',
   'Check out release source for provenance',
-  'actions/attest-build-provenance@v3',
+  'actions/attest-build-provenance@v4',
   'gh release',
   'needs.verify.outputs.version',
   'export WAKE_BIN="$PWD/${{ matrix.wake_binary }}"',
@@ -826,17 +852,6 @@ if (!packageScript.includes('extensionManifest.version')) {
 if (!packageScript.includes("'--no-dependencies'")) {
   throw new Error('Bundled VSIX packaging must disable dependency collection under Yarn PnP')
 }
-for (const marker of [
-  '"@secretlint/resolver@10.2.2":',
-  '"@secretlint/secretlint-formatter-sarif": "10.2.2"',
-  '"@secretlint/secretlint-rule-no-dotenv": "10.2.2"',
-  '"@secretlint/secretlint-rule-preset-recommend": "10.2.2"',
-]) {
-  if (!yarnConfig.includes(marker)) {
-    throw new Error(`Yarn PnP must extend VSCE's dynamic Secretlint resolver with ${marker}`)
-  }
-}
-
 console.log(
   `npm automatic release coverage: ${packages.length}/${packages.length} (${packages.map(({ manifest }) => manifest.name).join(', ')})`,
 )

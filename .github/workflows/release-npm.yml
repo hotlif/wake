@@ -36,17 +36,17 @@ jobs:
     steps:
       - if: github.event_name == 'workflow_dispatch'
         run: echo "Manual verification runs through the prepublish matrix."
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: github.event_name == 'workflow_run'
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         if: github.event_name == 'workflow_run'
         with:
           node-version: 24
       - if: github.event_name == 'workflow_run'
-        run: npm install --global corepack@0.34.6 --force
+        run: npm install --global corepack@0.37.0 --force
       - if: github.event_name == 'workflow_run'
         run: corepack yarn install --immutable --check-cache
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -54,7 +54,7 @@ jobs:
       - name: Check the verified canary head
         if: github.event_name == 'workflow_run'
         id: verified
-        run: node scripts/npm-release.mjs head
+        run: node scripts/release/npm-release.mjs head
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Prepare Release PR or select the release matrix
@@ -64,7 +64,7 @@ jobs:
         with:
           pr-base-branch: canary
           version-script: corepack yarn changeset:version
-          publish-script: node scripts/npm-release.mjs candidate
+          publish-script: node scripts/release/npm-release.mjs candidate
           create-github-releases: false
           push-git-tags: false
           pr-title: "chore(release): version Wake npm packages"
@@ -78,24 +78,23 @@ jobs:
       version: ${{ steps.package-version.outputs.version }}
       source_date_epoch: ${{ steps.source-date.outputs.epoch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
           targets: wasm32-unknown-unknown
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm install --global corepack@0.34.6 --force
+      - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
-      - run: corepack yarn yarn:lock:check
-      - run: corepack yarn pnp:conformance:check
+      - run: corepack yarn lock:check
       - name: Fetch locked Rust dependencies
         run: cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown
       - name: Verify pinned Rusty V8 input
-        run: node scripts/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu
+        run: node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu
       - name: Read package version
         id: package-version
         shell: bash
@@ -106,16 +105,29 @@ jobs:
         id: source-date
         shell: bash
         run: printf 'epoch=%s\n' "$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
+      - run: corepack yarn npm:build
+        env:
+          CARGO_NET_OFFLINE: "true"
+      - run: git diff --exit-code -- crates/wake_app/assets/federation-runtime.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wake-js-libraries
+          path: |
+            npm/css/dist
+            npm/aot-dom/dist
+            npm/wake/dist
+          if-no-files-found: error
+      - run: corepack yarn pnp:conformance:check
+      - run: corepack yarn npm:build:check
       - run: corepack yarn versions:check
-      - run: corepack yarn browser:conformance:test
+      - run: node scripts/conformance/check-system-browser-conformance.test.mjs
       - run: corepack yarn release:check
-      - run: corepack yarn npm:test:wake:federation
-      - run: corepack yarn npm:typecheck:wake
-      - run: corepack yarn npm:typecheck:css
+      - run: corepack yarn workspace @crab-dev/wake test:federation
+      - run: corepack yarn npm:typecheck
       - run: corepack yarn browser:build
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/wake-lint-sdk
+          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-lint-sdk
       - name: Test and build from verified inputs
         run: |
           cargo test --workspace --locked --offline
@@ -125,6 +137,8 @@ jobs:
           CARGO_NET_OFFLINE: "true"
       - name: Test CSS with this build's Wake Test host
         run: ./target/debug/wake test npm/css/test/runtime.test.mjs --serial
+      - name: Test AOT DOM with this build's Wake Test host
+        run: ./target/debug/wake test npm/aot-dom/test/*.test.mjs --environment dom --serial
       - name: Test the explicit Node realm boundary
         run: node --test npm/css/test/realm.node.mjs
       - name: Verify browser compiler from the packed npm artifact
@@ -135,18 +149,18 @@ jobs:
           set -euo pipefail
           identity="$RUNNER_TEMP/wake-browser-preview-identity.json"
           cargo run --locked --offline --quiet -p wake_test_browser --example system_browser_identity > "$identity"
-          node scripts/check-system-browser-conformance.mjs --target linux-x64-gnu --identity "$identity"
+          node scripts/conformance/check-system-browser-conformance.mjs --target linux-x64-gnu --identity "$identity"
           preview="$RUNNER_TEMP/wake-browser-package"
           mkdir -p "$preview"
           npm pack ./npm/wake --ignore-scripts --pack-destination "$preview"
           tar -xzf "$preview/crab-dev-wake-${{ steps.package-version.outputs.version }}.tgz" -C "$preview"
           export WAKE_BROWSER_PACKAGE_DIR="$preview/package"
-          export WAKE_BROWSER_WASM_PATH="$preview/package/browser/wake_browser.wasm"
+          export WAKE_BROWSER_WASM_PATH="$preview/package/dist/browser/wake_browser.wasm"
           cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: browser-compiler
-          path: npm/wake/browser/wake_browser.wasm
+          path: npm/wake/dist/browser/wake_browser.wasm
           if-no-files-found: error
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -177,59 +191,58 @@ jobs:
     env:
       SOURCE_DATE_EPOCH: ${{ needs.verify.outputs.source_date_epoch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
-      - run: npm install --global corepack@0.34.6 --force
+      - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - name: Fetch locked Rust dependencies
         # napi build runs offline cargo metadata for the complete locked graph.
         run: cargo fetch --locked
       - name: Verify pinned Rusty V8 input
-        run: node scripts/prepare-rusty-v8.mjs --target ${{ matrix.target }}
+        run: node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}
       - run: cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}
         env:
           CARGO_NET_OFFLINE: "true"
       - run: >-
-          corepack yarn exec napi build --platform --release --strip
-          --cwd crates/wake_node
-          --output-dir ../../npm/wake
-          --package-json-path ../../npm/wake/package.json
-          --no-js --dts native.d.ts
-          --target ${{ matrix.target }}
-          -- --locked --offline
+          corepack yarn node scripts/build/build-native.mjs --addon-only --target ${{ matrix.target }}
         env:
           CARGO_NET_OFFLINE: "true"
       - run: git diff --exit-code -- Cargo.lock
       - name: Stage platform package
         run: >-
-          node scripts/stage-test-host.mjs
+          node scripts/build/stage-test-host.mjs
           --package-dir npm/${{ matrix.package_dir }}
           --target ${{ matrix.target }}
           --suffix ${{ matrix.suffix }}
-          --binding npm/wake/wake.${{ matrix.suffix }}.node
+          --binding npm/wake/dist/wake.${{ matrix.suffix }}.node
           --host target/${{ matrix.target }}/release/${{ matrix.host_binary }}
+      - uses: actions/download-artifact@v8
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        with:
+          name: wake-js-libraries
+          path: npm
       - name: Verify Components under Yarn PnP
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
-          $env:WAKE_NATIVE_PATH = (Resolve-Path npm/wake/wake.win32-x64-msvc.node).Path
+          $env:WAKE_NATIVE_PATH = (Resolve-Path npm/wake/dist/wake.win32-x64-msvc.node).Path
           corepack yarn pnp:components:check
       - run: node -e "require('node:fs').mkdirSync('artifacts', {recursive:true})"
       - run: corepack yarn npm:pack:check
         env:
           WAKE_PACK_TARGETS: npm/${{ matrix.package_dir }}
       - run: npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-${{ matrix.suffix }}
           path: artifacts/*.tgz
@@ -259,54 +272,48 @@ jobs:
     container:
       image: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm install --global corepack@0.34.6 --force
+      - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - name: Fetch locked Rust dependencies
         # napi build runs offline cargo metadata for the complete locked graph.
         run: cargo fetch --locked
       - name: Verify pinned Rusty V8 input
-        run: node scripts/prepare-rusty-v8.mjs --target ${{ matrix.target }}
+        run: node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}
       - name: Snapshot locked dependency graph
         run: cp Cargo.lock "$RUNNER_TEMP/Cargo.lock.before"
       - run: cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}
         env:
           CARGO_NET_OFFLINE: "true"
       - run: >-
-          corepack yarn exec napi build --platform --release --strip
-          --cwd crates/wake_node
-          --output-dir ../../npm/wake
-          --package-json-path ../../npm/wake/package.json
-          --no-js --dts native.d.ts
-          --target ${{ matrix.target }}
-          -- --locked --offline
+          corepack yarn node scripts/build/build-native.mjs --addon-only --target ${{ matrix.target }}
         env:
           CARGO_NET_OFFLINE: "true"
       - name: Verify locked dependency graph stayed unchanged
         run: cmp Cargo.lock "$RUNNER_TEMP/Cargo.lock.before"
       - name: Verify glibc baseline
         run: |
-          highest="$(readelf --version-info npm/wake/wake.${{ matrix.suffix }}.node | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+          highest="$(readelf --version-info npm/wake/dist/wake.${{ matrix.suffix }}.node | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
           test "$(printf '%s\n' "$highest" 'GLIBC_2.28' | sort -V | tail -1)" = 'GLIBC_2.28'
           highest_host="$(readelf --version-info target/${{ matrix.target }}/release/${{ matrix.host_binary }} | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
           test "$(printf '%s\n' "$highest_host" 'GLIBC_2.28' | sort -V | tail -1)" = 'GLIBC_2.28'
       - name: Run native binding on glibc 2.28
-        run: WAKE_NATIVE_PATH="$PWD/npm/wake/wake.${{ matrix.suffix }}.node" node -e "console.log(require(process.env.WAKE_NATIVE_PATH).version())"
+        run: WAKE_NATIVE_PATH="$PWD/npm/wake/dist/wake.${{ matrix.suffix }}.node" node -e "console.log(require(process.env.WAKE_NATIVE_PATH).version())"
       - name: Stage platform package
         run: >-
-          node scripts/stage-test-host.mjs
+          node scripts/build/stage-test-host.mjs
           --package-dir npm/${{ matrix.package_dir }}
           --target ${{ matrix.target }}
           --suffix ${{ matrix.suffix }}
-          --binding npm/wake/wake.${{ matrix.suffix }}.node
+          --binding npm/wake/dist/wake.${{ matrix.suffix }}.node
           --host target/${{ matrix.target }}/release/${{ matrix.host_binary }}
       - run: mkdir -p artifacts
       - run: node -e "require('node:fs').mkdirSync('artifacts', {recursive:true})"
@@ -314,7 +321,7 @@ jobs:
         env:
           WAKE_PACK_TARGETS: npm/${{ matrix.package_dir }}
       - run: npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-${{ matrix.suffix }}
           path: artifacts/*.tgz
@@ -324,26 +331,31 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm install --global corepack@0.34.6 --force
+      - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: wake-js-libraries
+          path: npm
+      - uses: actions/download-artifact@v8
         with:
           name: browser-compiler
-          path: npm/wake/browser
+          path: npm/wake/dist/browser
       - run: mkdir -p artifacts
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/wake-lint-sdk
+          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-lint-sdk
       - run: npm pack ./npm/wake --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/css --ignore-scripts --pack-destination artifacts
+      - run: npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/wake-lint-sdk --ignore-scripts --pack-destination artifacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-javascript
           path: artifacts/*.tgz
@@ -357,15 +369,15 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm install --global corepack@0.34.6 --force
+      - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: npm-*
           path: artifacts
@@ -376,6 +388,7 @@ jobs:
           expected_version='${{ needs.verify.outputs.version }}'
           expected_names=(
             '@crab-dev/css'
+            '@crab-dev/aot-dom'
             '@crab-dev/wake'
             '@crab-dev/wake-lint-sdk'
             '@crab-dev/wake-win32-x64-msvc'
@@ -391,8 +404,7 @@ jobs:
           for archive in "${archives[@]}"; do
             list="$(tar -tzf "$archive")"
             grep -qx 'package/package.json' <<<"$list"
-            grep -qx 'package/LICENSE-MIT' <<<"$list"
-            grep -qx 'package/LICENSE-APACHE' <<<"$list"
+            grep -qx 'package/LICENSE' <<<"$list"
             grep -qx 'package/README.md' <<<"$list"
             name="$(tar -xOzf "$archive" package/package.json | node -e "let s='';process.stdin.on('data',c=>s+=c).on('end',()=>process.stdout.write(JSON.parse(s).name))")"
             version="$(tar -xOzf "$archive" package/package.json | node -e "let s='';process.stdin.on('data',c=>s+=c).on('end',()=>process.stdout.write(JSON.parse(s).version))")"
@@ -401,33 +413,40 @@ jobs:
             seen["$name"]=1
             native_count="$(grep -Ec '\.node$' <<<"$list" || true)"
             case "$name" in
+              '@crab-dev/aot-dom')
+                test "$native_count" -eq 0
+                test "$(stat -c%s "$archive")" -le 131072
+                for required in dist/index.mjs types/index.d.ts dist/jsx-runtime.mjs types/jsx-runtime.d.ts dist/jsx-dev-runtime.mjs types/jsx-dev-runtime.d.ts; do
+                  grep -qx "package/$required" <<<"$list"
+                done
+                ;;
               '@crab-dev/css')
                 test "$native_count" -eq 0
                 test "$(stat -c%s "$archive")" -le 131072
-                grep -qx 'package/index.cjs' <<<"$list"
-                grep -qx 'package/index.mjs' <<<"$list"
-                grep -qx 'package/index.d.ts' <<<"$list"
+                grep -qx 'package/dist/index.cjs' <<<"$list"
+                grep -qx 'package/dist/index.mjs' <<<"$list"
+                grep -qx 'package/dist/index.d.ts' <<<"$list"
                 ;;
               '@crab-dev/wake')
                 test "$native_count" -eq 0
                 test "$(stat -c%s "$archive")" -le 4194304
                 for required in \
-                  bin/wake.mjs \
-                  index.cjs index.mjs index.d.ts \
-                  experimental.cjs experimental.mjs experimental.d.ts \
-                  federation.mjs federation.d.mts \
-                  federation-react.mjs federation-react.d.ts \
-                  browser.mjs browser.d.ts browser-preview.mjs browser-worker.mjs browser-wasm.mjs \
-                  browser-service-worker.mjs browser-service-worker-handler.mjs browser-service-worker.d.mts \
-                  browser/wake_browser.wasm \
-                  test.cjs test.mjs test.d.ts \
-                  test-react.cjs test-react.mjs test-react.d.ts \
-                  internal/components-runtime.mjs internal/components-runtime.d.ts; do
+                  dist/bin/wake.mjs \
+                  dist/index.cjs dist/index.mjs types/index.d.ts \
+                  dist/experimental.cjs dist/experimental.mjs types/experimental.d.ts \
+                  dist/federation.mjs types/federation.d.ts \
+                  dist/federation-dom.mjs types/federation-dom.d.ts \
+                  dist/browser.mjs types/browser.d.ts dist/browser-preview.mjs dist/browser-worker.mjs dist/browser-wasm.mjs \
+                  dist/browser-service-worker.mjs dist/browser-service-worker-handler.mjs types/browser-service-worker.d.ts \
+                  dist/browser/wake_browser.wasm \
+                  dist/test.cjs dist/test.mjs types/test.d.ts \
+                  dist/test-dom.cjs dist/test-dom.mjs types/test-dom.d.ts \
+                  dist/internal/components-runtime.mjs types/internal/components-runtime.d.ts; do
                   grep -qx "package/$required" <<<"$list"
                 done
                 extracted="$(mktemp -d)"
                 tar -xzf "$archive" -C "$extracted"
-                node --input-type=module -e 'import { verifyBrowserArtifact } from "./scripts/verify-browser-artifact.mjs"; verifyBrowserArtifact(process.argv[1])' "$extracted/package/browser/wake_browser.wasm"
+                node --input-type=module -e 'import { verifyBrowserArtifact } from "./scripts/build/verify-browser-artifact.mjs"; verifyBrowserArtifact(process.argv[1])' "$extracted/package/dist/browser/wake_browser.wasm"
                 ;;
               '@crab-dev/wake-lint-sdk')
                 test "$native_count" -eq 0
@@ -454,11 +473,11 @@ jobs:
                 grep -qx 'package/native-manifest.json' <<<"$list"
                 grep -qx 'package/sbom.spdx.json' <<<"$list"
                 grep -qx 'package/THIRD_PARTY_LICENSES.txt' <<<"$list"
-                unexpected="$(grep -Ev '^package/(LICENSE-APACHE|LICENSE-MIT|README\.md|THIRD_PARTY_LICENSES\.txt|native-manifest\.json|package\.json|sbom\.spdx\.json|wake\.[^/]+\.node|test-host/wake-test-host(\.exe)?)$' <<<"$list" || true)"
+                unexpected="$(grep -Ev '^package/(LICENSE|README\.md|THIRD_PARTY_LICENSES\.txt|native-manifest\.json|package\.json|sbom\.spdx\.json|wake\.[^/]+\.node|test-host/wake-test-host(\.exe)?)$' <<<"$list" || true)"
                 test -z "$unexpected"
                 extracted="$(mktemp -d)"
                 tar -xzf "$archive" -C "$extracted"
-                node scripts/verify-native-package.mjs "$extracted/package"
+                node scripts/release/verify-native-package.mjs "$extracted/package"
                 ;;
               *)
                 echo "Unexpected npm package: $name" >&2
@@ -469,7 +488,7 @@ jobs:
           for expected_name in "${expected_names[@]}"; do
             test "${seen[$expected_name]:-}" = 1
           done
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@v4
         if: github.event.repository.visibility == 'public'
         with:
           subject-path: artifacts/*.tgz
@@ -512,28 +531,28 @@ jobs:
       WAKE_NPM_VERSION: ${{ needs.verify.outputs.version }}
       WAKE_RELEASE_BROWSER_PATH: ${{ matrix.browser_path }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: npm-*
           path: artifacts
           merge-multiple: true
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
       - name: Select external npm consumer project
         shell: bash
         run: printf 'WAKE_NPM_PROJECT=%s\n' "$RUNNER_TEMP/wake-npm-consumer" >> "$GITHUB_ENV"
       - name: Clean install this build's local tarballs
-        run: node scripts/check-npm-consumer.mjs
+        run: node scripts/release/check-npm-consumer.mjs
       - name: Wake Test CLI, runTests and TestContext smoke
         shell: bash
         run: |
           set -euo pipefail
           cd "$WAKE_NPM_PROJECT"
-          node node_modules/@crab-dev/wake/bin/wake.mjs test smoke.test.mjs --serial
+          node node_modules/@crab-dev/wake/dist/bin/wake.mjs test smoke.test.mjs --serial
           node <<'NODE'
           const { createTestContext, runTests } = require('@crab-dev/wake')
           async function main() {
@@ -601,39 +620,39 @@ jobs:
             exit 1
           fi
           printf 'Using reviewed system browser: %s\n' "$WAKE_RELEASE_BROWSER_PATH"
-      - name: React browser and screenshot smoke from local tarballs
+      - name: AOT DOM browser and screenshot smoke from local tarballs
         if: matrix.node == '24' && matrix.browser_evidence != 'unavailable'
         shell: bash
         run: |
           set -euo pipefail
           cd "$WAKE_NPM_PROJECT"
           trap 'status=$?; if [[ -f browser-result.json ]]; then cat browser-result.json; fi; exit "$status"' EXIT
-          node -e "require('node:fs').writeFileSync('visual.browser.test.mjs',\"import React from 'react';import {test,expect} from '@crab-dev/wake/test';import {render,screen} from '@crab-dev/wake/test/react';test('local browser runtime',async()=>{await render(React.createElement('button',{'aria-label':'Ready',style:{width:120,height:48}},'Ready'));expect(screen.getByRole('button',{name:'Ready'}).textContent).toBe('Ready');await expect(screen.getByRole('button',{name:'Ready'})).toMatchScreenshot('local-ready')})\\n\")"
-          node node_modules/@crab-dev/wake/bin/wake.mjs test visual.browser.test.mjs \
+          node -e "require('node:fs').writeFileSync('visual.browser.test.mjs',\"import {jsx} from '@crab-dev/aot-dom/jsx-runtime';import {test,expect} from '@crab-dev/wake/test';import {render,screen} from '@crab-dev/wake/test/dom';test('local browser runtime',async()=>{await render(jsx('button',{'aria-label':'Ready',style:{width:'120px',height:'48px'},children:'Ready'}));expect(screen.getByRole('button',{name:'Ready'}).textContent).toBe('Ready');await expect(screen.getByRole('button',{name:'Ready'})).toMatchScreenshot('local-ready')})\\n\")"
+          node node_modules/@crab-dev/wake/dist/bin/wake.mjs test visual.browser.test.mjs \
             --serial \
             --browser-path "$WAKE_RELEASE_BROWSER_PATH" \
             --reporter json \
             --output browser-result.json
-          node "$GITHUB_WORKSPACE/scripts/check-system-browser-conformance.mjs" \
+          node "$GITHUB_WORKSPACE/scripts/conformance/check-system-browser-conformance.mjs" \
             --target "${{ matrix.platform }}" \
             --result browser-result.json > "$RUNNER_TEMP/wake-browser-evidence.json"
-          node node_modules/@crab-dev/wake/bin/wake.mjs test visual.browser.test.mjs --serial --browser-path "$WAKE_RELEASE_BROWSER_PATH"
+          node node_modules/@crab-dev/wake/dist/bin/wake.mjs test visual.browser.test.mjs --serial --browser-path "$WAKE_RELEASE_BROWSER_PATH"
       - name: Record reviewed browser unavailability
         if: matrix.node == '24' && matrix.browser_evidence == 'unavailable'
         shell: bash
         run: |
-          node scripts/check-system-browser-conformance.mjs \
+          node scripts/conformance/check-system-browser-conformance.mjs \
             --target "${{ matrix.platform }}" \
             --unavailable true > "$RUNNER_TEMP/wake-browser-evidence.json"
       - name: Prove stable browser readiness remains blocked
         if: matrix.node == '24'
         shell: bash
         run: |
-          node scripts/check-system-browser-conformance.mjs \
+          node scripts/conformance/check-system-browser-conformance.mjs \
             --stable-readiness blocked > "$RUNNER_TEMP/wake-browser-stable-readiness.json"
       - name: Upload prepublish browser evidence
         if: always() && matrix.node == '24'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: browser-evidence-prepublish-${{ matrix.platform }}
           path: |
@@ -654,22 +673,22 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: npm-*
           path: artifacts
           merge-multiple: true
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - run: npm install --global npm@latest
       - name: Publish audited packages in dependency order
-        run: node scripts/npm-release.mjs publish
+        run: node scripts/release/npm-release.mjs publish
         env:
           GH_TOKEN: ${{ github.token }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -680,7 +699,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
       - name: Record the published version
@@ -702,7 +721,7 @@ jobs:
     container:
       image: ${{ matrix.image }}
     steps:
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
@@ -715,7 +734,7 @@ jobs:
           cd smoke
           npm init -y
           for attempt in {1..12}; do
-            if npm install --ignore-scripts --prefer-online "@crab-dev/wake@${WAKE_VERSION}" "@crab-dev/css@${WAKE_VERSION}"; then
+            if npm install --ignore-scripts --prefer-online "@crab-dev/wake@${WAKE_VERSION}" "@crab-dev/css@${WAKE_VERSION}" "@crab-dev/aot-dom@${WAKE_VERSION}"; then
               break
             fi
             if [[ "$attempt" -eq 12 ]]; then
@@ -764,10 +783,10 @@ jobs:
     env:
       WAKE_RELEASE_BROWSER_PATH: ${{ matrix.browser_path }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           registry-url: https://registry.npmjs.org
@@ -780,7 +799,7 @@ jobs:
           cd smoke
           npm init -y
           for attempt in {1..12}; do
-            if npm install --ignore-scripts --prefer-online "@crab-dev/wake@${WAKE_VERSION}" "@crab-dev/css@${WAKE_VERSION}"; then
+            if npm install --ignore-scripts --prefer-online "@crab-dev/wake@${WAKE_VERSION}" "@crab-dev/css@${WAKE_VERSION}" "@crab-dev/aot-dom@${WAKE_VERSION}"; then
               break
             fi
             if [[ "$attempt" -eq 12 ]]; then
@@ -798,25 +817,24 @@ jobs:
           node -e "require('node:fs').writeFileSync('smoke.test.mjs',\"import {test,expect} from '@crab-dev/wake/test';test('native host',()=>expect(42).toBe(42))\\n\")"
           npx wake test smoke.test.mjs --serial
           node -e "require('@crab-dev/wake').runTests({root:process.cwd(),patterns:['smoke.test.mjs']}).then(r=>{if(!r.success||r.counts.tests.passed!==1)process.exitCode=1})"
-      - name: React browser and screenshot smoke
+      - name: AOT DOM browser and screenshot smoke
         if: matrix.node == 24 && matrix.browser_evidence != 'unavailable'
         shell: bash
         run: |
           set -euo pipefail
           cd smoke
           trap 'status=$?; if [[ -f browser-result.json ]]; then cat browser-result.json; fi; exit "$status"' EXIT
-          npm install --ignore-scripts --prefer-online "react@19.2.8" "react-dom@19.2.8"
           if [[ ! -f "$WAKE_RELEASE_BROWSER_PATH" ]]; then
             echo "::error::Reviewed system browser is unavailable at $WAKE_RELEASE_BROWSER_PATH on $RUNNER_OS/$RUNNER_ARCH"
             exit 1
           fi
-          node -e "require('node:fs').writeFileSync('visual.browser.test.mjs',\"import React from 'react';import {test,expect} from '@crab-dev/wake/test';import {render,screen} from '@crab-dev/wake/test/react';test('published browser runtime',async()=>{await render(React.createElement('button',{'aria-label':'Ready',style:{width:120,height:48}},'Ready'));expect(screen.getByRole('button',{name:'Ready'}).textContent).toBe('Ready');await expect(screen.getByRole('button',{name:'Ready'})).toMatchScreenshot('published-ready')})\\n\")"
+          node -e "require('node:fs').writeFileSync('visual.browser.test.mjs',\"import {jsx} from '@crab-dev/aot-dom/jsx-runtime';import {test,expect} from '@crab-dev/wake/test';import {render,screen} from '@crab-dev/wake/test/dom';test('published browser runtime',async()=>{await render(jsx('button',{'aria-label':'Ready',style:{width:'120px',height:'48px'},children:'Ready'}));expect(screen.getByRole('button',{name:'Ready'}).textContent).toBe('Ready');await expect(screen.getByRole('button',{name:'Ready'})).toMatchScreenshot('published-ready')})\\n\")"
           npx wake test visual.browser.test.mjs \
             --serial \
             --browser-path "$WAKE_RELEASE_BROWSER_PATH" \
             --reporter json \
             --output browser-result.json
-          node "$GITHUB_WORKSPACE/scripts/check-system-browser-conformance.mjs" \
+          node "$GITHUB_WORKSPACE/scripts/conformance/check-system-browser-conformance.mjs" \
             --target "${{ matrix.platform }}" \
             --result browser-result.json > "$RUNNER_TEMP/wake-browser-evidence.json"
           npx wake test visual.browser.test.mjs --serial --browser-path "$WAKE_RELEASE_BROWSER_PATH"
@@ -824,18 +842,18 @@ jobs:
         if: matrix.node == 24 && matrix.browser_evidence == 'unavailable'
         shell: bash
         run: |
-          node scripts/check-system-browser-conformance.mjs \
+          node scripts/conformance/check-system-browser-conformance.mjs \
             --target "${{ matrix.platform }}" \
             --unavailable true > "$RUNNER_TEMP/wake-browser-evidence.json"
       - name: Prove stable browser readiness remains blocked
         if: matrix.node == 24
         shell: bash
         run: |
-          node scripts/check-system-browser-conformance.mjs \
+          node scripts/conformance/check-system-browser-conformance.mjs \
             --stable-readiness blocked > "$RUNNER_TEMP/wake-browser-stable-readiness.json"
       - name: Upload postpublish browser evidence
         if: always() && matrix.node == 24
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: browser-evidence-postpublish-${{ matrix.platform }}
           path: |

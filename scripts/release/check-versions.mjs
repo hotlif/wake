@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { platformDirectories } from '../shared/native-platforms.mjs'
 import { parseSyml } from '@yarnpkg/parsers'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(import.meta.dirname, '../..')
 const cargo = readFileSync(resolve(root, 'Cargo.toml'), 'utf8')
 const cargoLock = readFileSync(resolve(root, 'Cargo.lock'), 'utf8')
 const cargoVersion = cargo.match(/^version = "([^"]+)"$/m)?.[1]
@@ -22,14 +23,11 @@ function cargoPackage(name) {
 }
 
 const publishedDirectories = [
+  'npm/aot-dom',
   'npm/css',
   'npm/wake',
   'npm/wake-lint-sdk',
-  'npm/wake-win32-x64-msvc',
-  'npm/wake-linux-x64-gnu',
-  'npm/wake-linux-arm64-gnu',
-  'npm/wake-darwin-x64',
-  'npm/wake-darwin-arm64',
+  ...platformDirectories,
 ]
 const manifests = new Map()
 const manifestDirectories = new Map()
@@ -103,8 +101,8 @@ for (const source of testRuntimeSources.rustCrates ?? []) {
 if (requiredRustCrates.size) {
   throw new Error(`Missing test runtime crates: ${[...requiredRustCrates].join(', ')}`)
 }
-if (!/^deno_core\s*=\s*\{[^\n]*version\s*=\s*"=0\.410\.0"[^\n]*\}/m.test(cargo)) {
-  throw new Error('deno_core must be an exact crates.io workspace dependency at 0.410.0')
+if (!/^deno_core\s*=\s*\{[^\n]*version\s*=\s*"=0\.414\.0"[^\n]*\}/m.test(cargo)) {
+  throw new Error('deno_core must be an exact crates.io workspace dependency at 0.414.0')
 }
 if (/^deno_core\s*=\s*\{[^\n]*(?:path|git)\s*=/m.test(cargo) || /^\[patch\.crates-io\]/m.test(cargo)) {
   throw new Error('test runtime crates cannot use path/git dependencies or crates.io patches')
@@ -115,12 +113,6 @@ const requiredTestSources = new Set([
   'whatwg-mimetype',
   'buffer-image-size',
   'ws',
-  'react',
-  'react-dom',
-  '@testing-library/react',
-  '@testing-library/dom',
-  '@testing-library/user-event',
-  '@testing-library/jest-dom',
 ])
 const embeddedDomPackages = new Set([
   'happy-dom',
@@ -155,13 +147,18 @@ for (const source of testRuntimeSources.sources ?? []) {
   }
   if (source.name === 'happy-dom') {
     const adapters = source.wakeAdapters ?? []
-    const outputReset = adapters.find(({ id }) => id === 'html-output-default-value-reset')
+    const standards = new Map([
+      ['html-output-default-value-reset', 'https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element'],
+      ['css-property-clone', 'https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block'],
+    ])
     if (
-      adapters.length !== 1 ||
-      outputReset?.standard !==
-        'https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element' ||
-      outputReset?.owner !== 'Wake' ||
-      outputReset?.root !== 'crates/wake_js_runtime/runtime/happy-dom'
+      adapters.length !== standards.size ||
+      [...standards].some(([id, standard]) => !adapters.some((adapter) => (
+        adapter.id === id &&
+        adapter.standard === standard &&
+        adapter.owner === 'Wake' &&
+        adapter.root === 'crates/wake_js_runtime/runtime/happy-dom'
+      )))
     ) {
       throw new Error('Happy DOM compatibility must remain a Wake-owned runtime adapter')
     }
@@ -171,12 +168,6 @@ for (const source of testRuntimeSources.sources ?? []) {
     manifests.get('wake-workspace').devDependencies?.[source.name]
   const exactPackages = new Set([
     'happy-dom',
-    'react',
-    'react-dom',
-    '@testing-library/react',
-    '@testing-library/dom',
-    '@testing-library/user-event',
-    '@testing-library/jest-dom',
   ])
   if (exactPackages.has(source.name) && requested !== source.version) {
     throw new Error(`${source.name} must be exactly pinned to ${source.version}; found ${requested ?? 'missing'}`)
@@ -223,7 +214,15 @@ if (
 const mainManifest = manifests.get('@crab-dev/wake')
 const cssManifest = manifests.get('@crab-dev/css')
 const workspaceManifest = manifests.get('wake-workspace')
+// Version bumps run before any generated modules exist. npm:build:check verifies the emitted JS.
+const domSource = readFileSync(resolve(root, 'npm/aot-dom/src/index.ts'), 'utf8')
+if (/^export const version = '([^']+)'/m.exec(domSource)?.[1] !== cargoVersion) {
+  throw new Error('@crab-dev/aot-dom source version must equal ' + cargoVersion)
+}
 for (const manifest of [workspaceManifest, mainManifest]) {
+  if (manifest.dependencies?.['@crab-dev/aot-dom'] !== cargoVersion) {
+    throw new Error(manifest.name + ' must pin @crab-dev/aot-dom to ' + cargoVersion)
+  }
   const cssVersion = manifest.dependencies?.[cssManifest.name]
   if (cssVersion !== cargoVersion) {
     throw new Error(

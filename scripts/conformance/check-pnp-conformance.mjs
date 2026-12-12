@@ -5,7 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(import.meta.dirname, '../..')
 const probe = join(root, 'target', 'debug', 'examples', `pnp_probe${process.platform === 'win32' ? '.exe' : ''}`)
 const typeFixture = join(root, 'fixtures', 'pnp-type-consumer')
 
@@ -123,7 +123,7 @@ async function makeProject(directory, packs, {
   await json(join(directory, 'package.json'), {
     name: `pnp-${basename(directory)}`,
     private: true,
-    packageManager: 'yarn@4.16.0',
+    packageManager: 'yarn@4.19.0',
     dependencies,
     dependenciesMeta: Object.fromEntries(unplugged.map((name) => [name, { unplugged: true }])),
   })
@@ -160,9 +160,9 @@ async function checkTypeConsumer(temporary, { typecheck = true } = {}) {
   // Deployment resources have no importable type API. Their bytes are checked by the
   // tarball/browser gates; keep this exception exact so new API exports still require types.
   const resourceExports = new Map([
-    ['./browser/worker', './browser-worker.mjs'],
-    ['./browser/service-worker', './browser-service-worker.mjs'],
-    ['./browser/wasm', './browser/wake_browser.wasm'],
+    ['./browser/worker', './dist/browser-worker.mjs'],
+    ['./browser/service-worker', './dist/browser-service-worker.mjs'],
+    ['./browser/wasm', './dist/browser/wake_browser.wasm'],
   ])
   const declarationPaths = [...new Set(Object.entries(wakeManifest.exports).flatMap(([subpath, entry]) => {
     if (subpath === './package.json') return []
@@ -190,13 +190,15 @@ async function checkTypeConsumer(temporary, { typecheck = true } = {}) {
     module: wakeManifest.module,
     types: wakeManifest.types,
     exports: wakeManifest.exports,
+    dependencies: { '@crab-dev/aot-dom': wakeManifest.dependencies['@crab-dev/aot-dom'] },
     files: declarationPaths,
   })
-  // This archive tests the published declaration map and bytes. Runtime dependencies and
+  // This archive keeps declaration dependencies. Runtime-only dependencies and
   // platform binaries are exercised by the separate Components PnP and npm consumer gates.
   const sources = new Map([
     ['@crab-dev/wake', wakeProjection],
     ['@crab-dev/css', join(root, 'npm', 'css')],
+    ['@crab-dev/aot-dom', join(root, 'npm', 'aot-dom')],
     ['@wake/pnp-shared-tsconfig', join(typeFixture, 'shared-config')],
   ])
   const packed = new Map()
@@ -208,7 +210,7 @@ async function checkTypeConsumer(temporary, { typecheck = true } = {}) {
     packed.set(name, `file:./packs/${basename(archive)}`)
   }
   const dependencies = Object.fromEntries([
-    ...['@crab-dev/wake', '@crab-dev/css', '@wake/pnp-shared-tsconfig']
+    ...['@crab-dev/wake', '@crab-dev/css', '@crab-dev/aot-dom', '@wake/pnp-shared-tsconfig']
       .map((name) => [name, packed.get(name)]),
     ...(typecheck ? [
       ['@types/node', sourcePackageVersion('@types/node')],
@@ -223,7 +225,7 @@ async function checkTypeConsumer(temporary, { typecheck = true } = {}) {
     name: 'wake-pnp-type-consumer',
     private: true,
     type: 'module',
-    packageManager: 'yarn@4.16.0',
+    packageManager: 'yarn@4.19.0',
     dependencies,
     resolutions: Object.fromEntries(
       [...packed].filter(([name]) => name.startsWith('@crab-dev/')),
@@ -242,22 +244,24 @@ async function checkTypeConsumer(temporary, { typecheck = true } = {}) {
     'enableScripts: false',
     '',
   ].join('\n'))
-  assert.equal(corepack(['yarn', '--version'], { cwd: project, capture: true }), '4.16.0')
+  assert.equal(corepack(['yarn', '--version'], { cwd: project, capture: true }), '4.19.0')
   corepack(['yarn', 'install', '--no-immutable'], { cwd: project })
   assert.ok(existsSync(join(project, '.pnp.cjs')), 'The type consumer must use PnP')
 
-  for (const name of ['@crab-dev/wake', '@crab-dev/css', '@wake/pnp-shared-tsconfig']) {
+  for (const name of ['@crab-dev/wake', '@crab-dev/css', '@crab-dev/aot-dom', '@wake/pnp-shared-tsconfig']) {
     compare(project, project, name, `independent packed ${name}`, 'zip')
   }
   const typeEntryProbe = [
     'const fs=require("node:fs"),path=require("node:path"),api=require("pnpapi");',
     'const issuer=process.argv[1]+path.sep,entries=[];',
-    'for(const [name,subpath] of [["@crab-dev/wake","."],["@crab-dev/wake","./test"],["@crab-dev/css","."]]){',
+    'for(const [name,subpath] of [["@crab-dev/wake","."],["@crab-dev/wake","./test"],["@crab-dev/wake","./test/dom"],["@crab-dev/css","."],["@crab-dev/aot-dom","."],["@crab-dev/aot-dom","./jsx-runtime"],["@crab-dev/aot-dom","./jsx-dev-runtime"]]){',
     'const manifestPath=api.resolveToUnqualified(`${name}/package.json`,issuer);',
     'const manifest=JSON.parse(fs.readFileSync(manifestPath,"utf8"));',
     'const entry=path.resolve(path.dirname(manifestPath),manifest.exports[subpath].types);',
     'if(!fs.statSync(entry).isFile())throw new Error(`Missing ${name}${subpath} types: ${entry}`);',
     'entries.push(entry);}',
+    'const wake=api.resolveToUnqualified("@crab-dev/wake/package.json",issuer);',
+    'if(api.resolveToUnqualified("@crab-dev/aot-dom",wake)!==api.resolveToUnqualified("@crab-dev/aot-dom",issuer))throw new Error("Wake and its consumer must use one AOT DOM package");',
     'const shared=api.resolveToUnqualified("@wake/pnp-shared-tsconfig/strict.json",issuer);',
     'if(!fs.statSync(shared).isFile())throw new Error(`Missing shared tsconfig: ${shared}`);',
     'console.log(JSON.stringify({entries,shared}));',
@@ -353,10 +357,10 @@ try {
 
   completed = true
   console.log(mode === 'all'
-    ? 'Yarn 4.16 differential PnP conformance passed: alias, direct, peer/virtual, unplugged, fallback, ignore, nested roots, compression 0/9, shared tsconfig, Wake type projection and packed CSS types.'
+    ? 'Yarn 4.19 differential PnP conformance passed: alias, direct, peer/virtual, unplugged, fallback, ignore, nested roots, compression 0/9, shared tsconfig, Wake type projection and packed CSS and AOT DOM types.'
     : mode === '--type-consumer-only'
-      ? 'Yarn 4.16 independent PnP type consumer passed: shared tsconfig, Wake type projection and packed CSS types.'
-      : 'Yarn 4.16 local PnP entries passed: shared tsconfig, Wake type projection and packed CSS declaration paths.')
+      ? 'Yarn 4.19 independent PnP type consumer passed: shared tsconfig, Wake type projection and packed CSS and AOT DOM types.'
+      : 'Yarn 4.19 local PnP entries passed: shared tsconfig, Wake type projection and packed CSS and AOT DOM declaration paths.')
 } finally {
   if (completed || process.env.WAKE_PNP_KEEP_TEMP !== '1') await rm(temporary, { recursive: true, force: true })
   else console.error(`PnP conformance fixture retained at ${temporary}`)
