@@ -324,6 +324,26 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 id,
                 init,
             };
+            // Liveness is resolved after parsing. Reserve the alias before semantic analysis.
+            if kind == VarKind::Const
+                && let Some(value) = init
+            {
+                if let Pattern::Ident(name) = id
+                    && matches!(value, Expression::Arrow(_))
+                {
+                    self.jsx_hook_declaration |= self.hook_name(*name);
+                }
+                if !self.ctx.top_level && !self.jsx_derivation_candidate {
+                    if let (Pattern::Array(_), Expression::Call(call)) = (id, value)
+                        && let Expression::Identifier(callee) = call.callee
+                    {
+                        // An aliased state import may be declared later in the module.
+                        self.jsx_array_calls.push(callee.name);
+                    } else {
+                        self.jsx_derivation_candidate = true;
+                    }
+                }
+            }
             if init.is_some() {
                 self.source_assignment(
                     wake_ecma_ast::SourceAssignmentKind::Variable,
@@ -1164,6 +1184,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         } else {
             None
         };
+        self.jsx_hook_declaration |= id.is_some_and(|name| self.hook_name(name));
         let type_scope = self.declaration_type_scope_mark();
         self.ts_type_parameters(TsTypeParameterContext::FunctionLike); // `function foo<T>(...)`
 

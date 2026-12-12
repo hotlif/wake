@@ -14,7 +14,7 @@
 //! These are parser-owned source facts, not a stable plugin AST or a full JS/TS source tree.
 
 /// Stable parser implementation identity for caller-owned cache keys.
-pub const PIPELINE_VERSION: &str = "wake-ecma-parser-v42";
+pub const PIPELINE_VERSION: &str = "wake-ecma-parser-v56";
 
 mod declaration;
 mod expr;
@@ -102,10 +102,10 @@ impl ParseOutput {
 #[derive(Clone, Copy, Debug)]
 pub struct ParseOptions<'o> {
     /// JSX 运行时来源包，实际 import `<source>/jsx-runtime`（dev 下 `/jsx-dev-runtime`）。
-    /// 对齐 Babel/TS 的 `jsxImportSource`；默认 `"react"`。
+    /// 对齐 Babel/TS 的 `jsxImportSource`；默认 `"@crab-dev/aot-dom"`。
     pub jsx_import_source: &'o str,
     /// 使用 **dev runtime**：`jsxDEV(type, props, key, isStaticChildren, source, self)`，
-    /// 额外携带 `{fileName,lineNumber,columnNumber}`，供 React DevTools 显示组件栈。
+    /// 额外携带 `{fileName,lineNumber,columnNumber}`，供 开发工具 显示组件栈。
     pub jsx_dev: bool,
     /// dev runtime 的 `fileName`（源文件路径）。
     pub file_name: &'o str,
@@ -116,7 +116,7 @@ pub struct ParseOptions<'o> {
 impl Default for ParseOptions<'_> {
     fn default() -> Self {
         ParseOptions {
-            jsx_import_source: "react",
+            jsx_import_source: "@crab-dev/aot-dom",
             jsx_dev: false,
             file_name: "",
             transform_features: wake_ecma_transform::FeatureSet::default(),
@@ -326,6 +326,12 @@ pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
     jsx: bool,
     /// 本模块 lowering 后实际引用的 automatic-runtime binding；也是 import 裁剪的唯一事实源。
     jsx_runtime_usage: AutomaticJsxUsage,
+    jsx_derivation_candidate: bool,
+    jsx_array_calls: Vec<Atom>,
+    jsx_hook_declaration: bool,
+    jsx_template_vars: Vec<Atom>,
+    jsx_full_attributes: bool,
+    jsx_keyed_component: bool,
     /// 解析选项（JSX 运行时口径）。
     options: ParseOptions<'src>,
     /// 换行偏移表，惰性构建——仅 JSX dev runtime 需要把 span 换算成行列。
@@ -348,9 +354,11 @@ pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
     /// 预驻留的 `"require"` Atom：`require(...)` 依赖检测用 `id.name == require_atom`（u32 比较）
     /// 取代每次调用 `with_resolved` 锁分片 + 字符串比较。
     require_atom: Atom,
-    /// JSX props/source key 与全部候选 runtime alias 的惰性预驻留：非 JSX 模块永不触发，
+    /// JSX props/source key 与基础 runtime alias 的惰性预驻留：非 JSX 模块永不触发，
     /// JSX 模块首个元素按固定顺序驻留一次后复用，保持 Atom 分配稳定。
     jsx_atoms: Cell<Option<JsxAtoms>>,
+    /// 只在 AOT DOM 展开属性出现时计算别名，普通 JSX 无需扫描该名字。
+    jsx_merge_props_alias: OnceCell<Atom>,
     /// 含 Unicode escape 的源码需要按 lexer 解码后的标识符检查 synthetic import 冲突。
     /// 使用字符串集合避免预扫描改变 Interner 的 Atom 分配顺序。
     jsx_source_identifiers: OnceCell<FxHashSet<String>>,
@@ -426,6 +434,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             ts: source_type.is_typescript(),
             jsx: source_type.is_jsx(),
             jsx_runtime_usage: AutomaticJsxUsage::default(),
+            jsx_derivation_candidate: false,
+            jsx_array_calls: Vec::new(),
+            jsx_hook_declaration: false,
+            jsx_template_vars: Vec::new(),
+            jsx_full_attributes: false,
+            jsx_keyed_component: false,
             has_top_level_await: false,
             saw_private_in: false,
             diagnostics: Vec::new(),
@@ -435,6 +449,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             ident_cache: RefCell::new(FxHashMap::default()),
             require_atom: interner.intern("require"),
             jsx_atoms: Cell::new(None),
+            jsx_merge_props_alias: OnceCell::new(),
             jsx_source_identifiers: OnceCell::new(),
             transform_temp: 0,
             transform_temp_scopes: Vec::new(),
@@ -786,14 +801,18 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             }
         }
 
-        let transform_temps = self.pop_transform_temp_scope();
+        let mut transform_temps = self.pop_transform_temp_scope();
+        transform_temps.append(&mut self.jsx_template_vars);
         program.body = self.inject_transform_temp_declaration(program.body, &transform_temps);
 
         // 用到 JSX：在模块顶部注入 automatic runtime 的 import，并记录依赖（DESIGN §4.3）。
         // 降级产出的实际 runtime callee/Fragment 由此 import 绑定；codegen 与依赖扇出全走现有机制。
-        if !self.jsx_runtime_usage.is_empty() {
-            let (import, dependency) = self.build_jsx_runtime_import();
-            // React/Next.js 等工具把 `"use client"` / `"use server"` 当真正的 Directive
+        let (cache, hooks) = self.aot_candidates(&program.body);
+        if !self.jsx_runtime_usage.is_empty() || cache || hooks {
+            let static_mount = self.specialize_static_mount(&mut program.body);
+            let factory = self.mount_factory(&mut program.body, static_mount);
+            let (import, dependency) = self.build_jsx_runtime_import(factory, hooks);
+            // 部分工具把 `"use client"` / `"use server"` 当真正的 Directive
             // Prologue。运行时 import 必须位于完整的连续字符串指令之后，否则会悄悄改变
             // 文件语义。transform temp 声明也在指令之后，因此 import 会自然排在它之前。
             let directive_count = program

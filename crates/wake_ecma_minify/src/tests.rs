@@ -44,7 +44,7 @@ fn public_optimize_returns_only_valid_owned_typed_state() {
 
 #[test]
 fn pass_order_is_an_explicit_stable_contract() {
-    assert_eq!(PIPELINE_VERSION, "wake-closure-minifier-v22");
+    assert_eq!(PIPELINE_VERSION, "wake-closure-minifier-v37");
     assert_eq!(
         ONE_TIME_PASS_ORDER,
         &[
@@ -199,6 +199,32 @@ fn sealed_module_plan_drives_retained_dependency_edges() {
     let optimized = optimize(parsed.module, &interner, &input).expect("dependency filtering");
     assert_eq!(optimized.retained_dependencies().len(), 1);
     assert_eq!(optimized.retained_dependencies()[0].specifier, "live");
+}
+
+#[test]
+fn compact_loader_is_opt_in_and_part_of_the_cache_identity() {
+    let source = "export const answer=42;";
+    let interner = Interner::new();
+    let build = |compact, reserved: &[&str]| {
+        let mut input = OptimizeInput::new(source);
+        input.set_bundled_commonjs(true);
+        input.set_compact_bundled_loader(compact);
+        input.reserved_names = reserved.iter().map(|name| (*name).to_owned()).collect();
+        let output = optimize(parsed(source, &interner).module, &interner, &input).unwrap();
+        let symbol = output.typed_module_plan().runtime().internal_require.symbol;
+        let name = output
+            .typed_program()
+            .symbol(symbol)
+            .unwrap()
+            .emitted_name();
+        (output.fingerprint(), name.to_owned())
+    };
+    let fixed = build(false, &[]);
+    let compact = build(true, &[]);
+    assert_ne!(fixed.0, compact.0);
+    assert_eq!(fixed.1, "__wake_require__");
+    assert_eq!(compact.1, "$r");
+    assert_eq!(build(true, &["$r"]).1, fixed.1);
 }
 
 #[test]

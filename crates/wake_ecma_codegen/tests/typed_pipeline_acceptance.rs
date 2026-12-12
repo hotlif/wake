@@ -514,7 +514,7 @@ fn hex_source(source: &str) -> String {
 }
 
 fn execute_in_node(source: &str) -> String {
-    // JSX/TSX parsing injects `react/jsx-runtime`; the bundled public path correctly lowers it to
+    // JSX/TSX parsing injects `@crab-dev/aot-dom/jsx-runtime`; the bundled public path correctly lowers it to
     // an external require, so provide that dependency through the VM sandbox instead of editing
     // emitted JavaScript.
     let encoded = hex_source(source);
@@ -527,7 +527,7 @@ const jsx=(type,props)=>({{type,props}});
 const sandbox={{
   console:{{log:(...values)=>logs.push(values)}},
   require:specifier=>{{
-    if(specifier==="react/jsx-runtime"||specifier==="react/jsx-dev-runtime")return {{__esModule:true,jsx,jsxs:jsx,jsxDEV:jsx,Fragment:Symbol.for("wake.fragment")}};
+    if(specifier==="@crab-dev/aot-dom/jsx-runtime"||specifier==="@crab-dev/aot-dom/jsx-dev-runtime")return {{__esModule:true,jsx,jsxs:jsx,jsxDEV:jsx,Fragment:Symbol.for("wake.fragment")}};
     throw new Error(`unexpected external ${{specifier}}`);
   }}
 }};

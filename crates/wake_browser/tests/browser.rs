@@ -15,6 +15,7 @@ fn browser_package(root: &Path) -> std::path::PathBuf {
     std::env::var_os("WAKE_BROWSER_PACKAGE_DIR")
         .map(Into::into)
         .unwrap_or_else(|| root.join("npm/wake"))
+        .join("dist")
 }
 
 fn launch_browser() -> BrowserDriver {
@@ -362,64 +363,42 @@ fn browser_worker_preview_end_to_end() {
     assert_eq!(result.get("ok"), Some(&json!(true)), "{result}");
 }
 
-fn cached_package(root: &Path, name: &str, version: &str, files: &mut BTreeMap<String, Vec<u8>>) {
-    let prefix = format!("{name}-npm-{version}-");
-    let paths = std::fs::read_dir(root.join(".yarn/cache"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(&prefix)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        paths.len(),
-        1,
-        "expected the locked {name}@{version} archive"
-    );
-    let archive = wake_common::zip::ZipArchive::parse(std::fs::read(&paths[0]).unwrap()).unwrap();
-    fn collect(
-        archive: &wake_common::zip::ZipArchive,
-        directory: &str,
-        files: &mut BTreeMap<String, Vec<u8>>,
-    ) {
-        for child in archive.read_dir(directory) {
-            if child.ends_with('/') {
-                collect(archive, &child, files);
-            } else {
-                files.insert(child.clone(), archive.read(&child).unwrap().unwrap());
-            }
-        }
-    }
-    collect(&archive, &format!("node_modules/{name}"), files);
+#[test]
+#[ignore = "requires built WASM and a system browser"]
+fn browser_aot_dom_host_sharing_css_and_tsx() {
+    check_aot_dom_host(true);
 }
 
 #[test]
-#[ignore = "requires built WASM, locked React archives and a system browser"]
-fn browser_react_host_sharing_css_and_tsx() {
-    check_react_host(true);
+#[ignore = "requires built WASM and a system browser"]
+fn browser_aot_dom_production_host_sharing_css_and_tsx() {
+    check_aot_dom_host(false);
 }
 
-#[test]
-#[ignore = "requires built WASM, locked React archives and a system browser"]
-fn browser_react_production_host_sharing_css_and_tsx() {
-    check_react_host(false);
-}
-
-fn check_react_host(development: bool) {
+fn check_aot_dom_host(development: bool) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap();
     let mut dependencies = BTreeMap::new();
-    cached_package(root, "react", "19.2.8", &mut dependencies);
-    cached_package(root, "react-dom", "19.2.8", &mut dependencies);
-    cached_package(root, "scheduler", "0.27.0", &mut dependencies);
-    for name in ["package.json", "index.mjs", "index.cjs"] {
+    dependencies.insert(
+        "node_modules/@crab-dev/aot-dom/package.json".to_owned(),
+        std::fs::read(root.join("npm/aot-dom/package.json")).unwrap(),
+    );
+    for entry in std::fs::read_dir(root.join("npm/aot-dom/dist")).unwrap() {
+        let file = entry.unwrap();
+        let path = file.path();
+        let name = file.file_name();
+        let name = name.to_str().unwrap();
+        if name.ends_with(".mjs") {
+            dependencies.insert(
+                format!("node_modules/@crab-dev/aot-dom/dist/{name}"),
+                std::fs::read(path).unwrap(),
+            );
+        }
+    }
+    for name in ["package.json", "dist/index.mjs", "dist/index.cjs"] {
         dependencies.insert(
             format!("node_modules/@crab-dev/css/{name}"),
             std::fs::read(root.join("npm/css").join(name)).unwrap(),
@@ -430,7 +409,20 @@ fn check_react_host(development: bool) {
             .iter()
             .map(|(path, bytes)| (Path::new("/__host__").join(path), bytes.clone())),
     );
-    host_fs.insert("/__host__/host.ts", b"import * as React from 'react';import * as ReactDOM from 'react-dom';import * as Client from 'react-dom/client';import * as JSX from 'react/jsx-runtime';import * as JSXDev from 'react/jsx-dev-runtime';globalThis.__wakeBrowserTestShared={react:React,'react-dom':ReactDOM,'react-dom/client':Client,'react/jsx-runtime':JSX,'react/jsx-dev-runtime':JSXDev};".to_vec());
+    host_fs.insert(
+        "/__host__/host.ts",
+        br#"
+        import * as DOM from '@crab-dev/aot-dom';
+        import * as JSX from '@crab-dev/aot-dom/jsx-runtime';
+        import * as JSXDev from '@crab-dev/aot-dom/jsx-dev-runtime';
+        globalThis.__wakeBrowserTestShared = {
+            '@crab-dev/aot-dom': DOM,
+            '@crab-dev/aot-dom/jsx-runtime': JSX,
+            '@crab-dev/aot-dom/jsx-dev-runtime': JSXDev
+        };
+    "#
+        .to_vec(),
+    );
     let mut options = wake_bundler::BuildOptions::default();
     options
         .define
@@ -462,7 +454,7 @@ fn check_react_host(development: bool) {
         "fixture-host-{}",
         wake_federation_build::short_hash(host.bundle.as_bytes())
     );
-    let host_shared: BTreeMap<_, _> = ["react", "react-dom", "react-dom/client", "react/jsx-runtime", "react/jsx-dev-runtime"].into_iter().map(|key| {
+    let host_shared: BTreeMap<_, _> = ["@crab-dev/aot-dom", "@crab-dev/aot-dom/jsx-runtime", "@crab-dev/aot-dom/jsx-dev-runtime"].into_iter().map(|key| {
         let resolved = resolver.resolve_module(key, Path::new("/__host__")).unwrap();
         let wake_resolver::ModuleIdentity::Package { package, .. } = resolved.identity else { panic!("expected package") };
         (key, json!({"name": package.name, "version":package.version, "packageContext":package.context.unwrap_or_else(|| "default".into()), "buildVariant":host_variant}))
@@ -479,7 +471,7 @@ fn check_react_host(development: bool) {
     files.insert(
         "/".into(),
         (
-            b"<!doctype html><title>Wake browser React</title><script src='/host.js'></script>"
+            b"<!doctype html><title>Wake browser AOT DOM</title><script src='/host.js'></script>"
                 .to_vec(),
             "text/html",
         ),
@@ -520,9 +512,9 @@ fn check_react_host(development: bool) {
         );
     }
     files.insert(
-        "/react-fixture.mjs".into(),
+        "/aot-dom-fixture.mjs".into(),
         (
-            std::fs::read(root.join("crates/wake_browser/tests/react-fixture.mjs")).unwrap(),
+            std::fs::read(root.join("crates/wake_browser/tests/aot-dom-fixture.mjs")).unwrap(),
             "text/javascript",
         ),
     );
@@ -539,6 +531,6 @@ fn check_react_host(development: bool) {
     let page = context.new_page("about:blank").unwrap();
     page.navigate(&format!("http://{}/", server.address))
         .unwrap();
-    let result = page.evaluate_with_timeout(r#"(async()=>{try{return await (await import('/react-fixture.mjs')).run()}catch(error){return {ok:false,error:String(error),stack:error.stack,diagnostics:error.diagnostics}}})()"#, Some(120_000)).unwrap();
+    let result = page.evaluate_with_timeout(r#"(async()=>{try{return await (await import('/aot-dom-fixture.mjs')).run()}catch(error){return {ok:false,error:String(error),stack:error.stack,diagnostics:error.diagnostics}}})()"#, Some(120_000)).unwrap();
     assert_eq!(result.get("ok"), Some(&json!(true)), "{result}");
 }

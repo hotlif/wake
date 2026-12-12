@@ -19,8 +19,8 @@ use wake_ecma_minify::codegen_bridge::{
 };
 
 use crate::{
-    GeneratedModuleRequest, GeneratedModuleRequestRole, GeneratedModuleRuntimeCapabilities,
-    GeneratedModuleRuntimeNames, Mapping, ModuleMappings,
+    ExpressionPosition, GeneratedModuleRequest, GeneratedModuleRequestRole,
+    GeneratedModuleRuntimeCapabilities, GeneratedModuleRuntimeNames, Mapping, ModuleMappings,
 };
 
 /// Emit a fully finalized optimizer-owned program without collecting source mappings.
@@ -556,7 +556,7 @@ impl<'program> TypedEmitter<'program> {
                 expression,
                 directive,
             } => {
-                let wrap = self.starts_problematic(expression)
+                let wrap = self.needs_leading_group(expression, ExpressionPosition::Statement)
                     || (!directive
                         && matches!(
                             self.node(expression).data(),
@@ -1583,29 +1583,40 @@ impl<'program> TypedEmitter<'program> {
         }
     }
 
-    fn starts_problematic(&self, id: NodeId) -> bool {
-        match self.node(id).data() {
-            IrNodeData::ObjectExpression { .. }
-            | IrNodeData::Function {
-                context: FunctionContext::Expression,
-                ..
-            }
-            | IrNodeData::Class {
-                context: ClassContext::Expression,
-                ..
-            } => true,
-            IrNodeData::AssignmentExpression { left, .. }
-            | IrNodeData::BinaryExpression { left, .. }
-            | IrNodeData::LogicalExpression { left, .. } => self.starts_problematic(*left),
-            IrNodeData::MemberExpression { object, .. } => self.starts_problematic(*object),
-            IrNodeData::CallExpression { callee, .. } => self.starts_problematic(*callee),
-            IrNodeData::ConditionalExpression { test, .. } => self.starts_problematic(*test),
-            IrNodeData::SequenceExpression { expressions } => self
-                .items(*expressions)
-                .first()
-                .is_some_and(|first| self.starts_problematic(*first)),
-            IrNodeData::TaggedTemplateExpression { tag, .. } => self.starts_problematic(*tag),
-            _ => false,
+    fn needs_leading_group(&self, mut id: NodeId, position: ExpressionPosition) -> bool {
+        loop {
+            id = match self.node(id).data() {
+                IrNodeData::ObjectExpression { .. } => return true,
+                IrNodeData::Function {
+                    context: FunctionContext::Expression,
+                    ..
+                }
+                | IrNodeData::Class {
+                    context: ClassContext::Expression,
+                    ..
+                } => return position == ExpressionPosition::Statement,
+                IrNodeData::AssignmentExpression { left, .. }
+                | IrNodeData::BinaryExpression { left, .. }
+                | IrNodeData::LogicalExpression { left, .. } => *left,
+                IrNodeData::MemberExpression { object, .. } => *object,
+                IrNodeData::CallExpression { callee, .. } => *callee,
+                IrNodeData::ConditionalExpression { test, .. } => *test,
+                IrNodeData::UpdateExpression {
+                    argument,
+                    prefix: false,
+                    ..
+                } => *argument,
+                IrNodeData::TaggedTemplateExpression { tag, .. } => *tag,
+                IrNodeData::SequenceExpression { expressions }
+                    if position == ExpressionPosition::Statement =>
+                {
+                    let Some(&first) = self.items(*expressions).first() else {
+                        return false;
+                    };
+                    first
+                }
+                _ => return false,
+            };
         }
     }
 
@@ -1777,7 +1788,7 @@ impl<'program> TypedEmitter<'program> {
         match body_kind {
             ArrowBodyKind::Block => self.emit_node(body),
             ArrowBodyKind::Expression => {
-                let object = matches!(self.node(body).data(), IrNodeData::ObjectExpression { .. });
+                let object = self.needs_leading_group(body, ExpressionPosition::ArrowBody);
                 if object {
                     self.syntax("(");
                 }
@@ -2028,7 +2039,19 @@ impl<'program> TypedEmitter<'program> {
         if shorthand && !computed && self.key_matches_value(key, value) {
             self.emit_node(value);
         } else {
-            self.emit_property_key(key, computed);
+            // Only plain data properties. Keep computed keys, methods, class members,
+            // lone surrogates and non-identifiers on their normal grammar paths.
+            if self.minify
+                && !computed
+                && key.kind == PropertyKeyKind::String
+                && let IrNodeData::Name { .. } = self.node(key.value).data()
+                && let (text, _, NameSyntax::String) = self.name_text(key.value)
+                && wake_ecma_minify::codegen_bridge::is_ascii_identifier_name(text)
+            {
+                self.source_token(key.value, text);
+            } else {
+                self.emit_property_key(key, computed);
+            }
             self.syntax(": ");
             self.emit_expr(value, P_ASSIGN);
         }

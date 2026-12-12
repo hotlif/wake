@@ -6,6 +6,7 @@
 //! optimization path remains.
 
 mod const_eval;
+mod fingerprint;
 mod optimizer;
 mod owned_optimizer;
 
@@ -39,6 +40,7 @@ pub mod codegen_bridge {
         TypedModuleSpecifierRewrite, TypedResolvedModule, finalize_owned_typed_modules,
         finalize_typed_modules,
     };
+    pub use crate::typed_passes::is_ascii_identifier_name;
 }
 
 pub use const_eval::ConstVal;

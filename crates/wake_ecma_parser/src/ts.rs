@@ -1405,7 +1405,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
     /// 消费装饰器 `@expr`（一个或多个）。用于类/成员/参数装饰器，使被装饰代码可解析。
     /// **注意**：当前仅擦除装饰器，不生成其运行时语义（legacy `__decorate`/`__param` 转换属大型
-    /// 独立切片，React TSX 基本不用装饰器）。装饰器表达式本身按 LHS 消费（`@a.b(c)` 等）。
+    /// 独立切片，TSX 基本不用装饰器）。装饰器表达式本身按 LHS 消费（`@a.b(c)` 等）。
     pub(crate) fn skip_decorators(&mut self) {
         let _ = self.parse_decorators();
     }

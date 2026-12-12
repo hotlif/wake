@@ -24,6 +24,7 @@ struct GenericArrowCheckpoint {
     ctx: Context,
     dependency_len: usize,
     jsx_runtime_usage: AutomaticJsxUsage,
+    jsx_template_count: usize,
     has_top_level_await: bool,
     transform_temp: u32,
     transform_temp_scopes: Vec<Option<Vec<Atom>>>,
@@ -1860,6 +1861,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             ctx: self.ctx,
             dependency_len: self.dependencies.len(),
             jsx_runtime_usage: self.jsx_runtime_usage,
+            jsx_template_count: self.jsx_template_vars.len(),
             has_top_level_await: self.has_top_level_await,
             transform_temp: self.transform_temp,
             transform_temp_scopes: self.transform_temp_scopes.clone(),
@@ -1878,6 +1880,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.ctx = checkpoint.ctx;
         self.dependencies.truncate(checkpoint.dependency_len);
         self.jsx_runtime_usage = checkpoint.jsx_runtime_usage;
+        self.jsx_template_vars
+            .truncate(checkpoint.jsx_template_count);
         self.has_top_level_await = checkpoint.has_top_level_await;
         self.transform_temp = checkpoint.transform_temp;
         self.transform_temp_scopes = checkpoint.transform_temp_scopes;

@@ -72,7 +72,7 @@ static CLASS: [Class; 256] = build_class_table();
 
 /// ASCII 标识符延续字符表：`a-z A-Z 0-9 $ _` 为 `true`，其余（含 ≥0x80）为 `false`。
 /// 标识符快路径用单次查表取代 `is_ascii_alphanumeric() || $ || _` 的多次范围比较——
-/// 标识符是真实代码里最大宗的 token（react-dom 占 42% 字节），这条循环是热中之热。
+/// 标识符扫描是处理 JavaScript 源码的热点。
 const fn build_id_cont_table() -> [bool; 256] {
     let mut t = [false; 256];
     let mut i = 0;
@@ -780,8 +780,8 @@ impl<'a> Lexer<'a> {
         let hay = &self.bytes[self.pos..];
         // memchr 只能同时找 3 个字节；第 4 个 `\r` 单独找。**关键**：只在首个
         // quote/`\`/`\n` 之前找 `\r`——更靠后的 `\r` 不可能是更早的停止点。否则当源码用
-        // 纯 LF 行尾（`\r` 全无，如 react-dom）时，`memchr(\r)` 会每次扫到 EOF，
-        // 令字符串多的大文件退化到 O(字符串数 × 剩余长度)（实测 react-dom 因此慢 ~6×）。
+        // 纯 LF 行尾（无 `\r`）时，`memchr(\r)` 会每次扫到 EOF，
+        // 令字符串多的大文件退化到 O(字符串数 × 剩余长度)。
         let a = memchr3(quote, b'\\', b'\n', hay);
         let bound = a.unwrap_or(hay.len());
         // `\r`（若有）必落在 `[0, bound)` 内，严格早于 `a`，故它就是更早的停止点；否则用 `a`。

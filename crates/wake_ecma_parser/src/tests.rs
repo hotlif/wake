@@ -837,9 +837,77 @@ fn object_property<'a>(
 }
 
 #[test]
+fn basic_jsx_is_only_selected_for_a_closed_production_mount() {
+    fn helpers(source: &str, options: ParseOptions<'_>) -> Vec<String> {
+        let interner = Interner::new();
+        let output = parse_with(source, &interner, SourceType::Tsx, options);
+        assert!(!output.has_errors(), "{source}: {:?}", output.diagnostics);
+        output.module.with_ast(|program| {
+            automatic_runtime_binding_names(automatic_runtime_import(program), &interner)
+        })
+    }
+    let source = "import { mount as show, useState } from '@crab-dev/aot-dom';
+        function Counter(){const [n,set] = useState(0);return <button onClick={()=>set(advance(n))}>{n}</button>}
+        show(document.getElementById('app'), <main><Counter/><Counter/></main>)";
+    assert_eq!(
+        helpers(source, ParseOptions::default()),
+        ["jsxBasic", "jsxBasic"]
+    );
+    for options in [
+        ParseOptions {
+            jsx_dev: true,
+            ..ParseOptions::default()
+        },
+        ParseOptions {
+            jsx_import_source: "custom",
+            ..ParseOptions::default()
+        },
+    ] {
+        assert!(!helpers(source, options).iter().any(|s| s == "jsxBasic"));
+    }
+    for (old, replacement) in [
+        ("<Counter/>", "<Counter key={n}/>"),
+        ("<Counter/>", "<Counter label='a'/>"),
+        ("<Counter/>", "<Elsewhere/>"),
+        ("<Counter/>", "<UI.Counter/>"),
+        ("<Counter/>", "<svg/>"),
+        ("<Counter/>", "<input/>"),
+        ("<Counter/>", "<div {...attrs}/>"),
+        ("<Counter/>", "<p style={{color:'red'}}/>"),
+        ("<Counter/>", "<>{count}</>"),
+        ("<Counter/>", "<div ref={handle}/>"),
+        ("()=>set(advance(n))", "enabled ? run : cancel"),
+        ("()=>set(advance(n))", "() => <input value={n}/>"),
+        ("function Counter()", "export function Counter()"),
+        ("function Counter()", "function Counter(options)"),
+        ("function Counter()", "import './other'; function Counter()"),
+        ("show(document", "other(document"),
+    ] {
+        let changed = source.replacen(old, replacement, 1);
+        assert_ne!(changed, source);
+        assert!(
+            !helpers(&changed, ParseOptions::default())
+                .iter()
+                .any(|s| s == "jsxBasic"),
+            "{changed}"
+        );
+    }
+}
+
+#[test]
 fn automatic_jsx_imports_only_the_helpers_used_by_lowered_calls() {
     let cases: &[(&str, bool, &[&str])] = &[
         ("const view = <C />;", false, &["jsx"]),
+        (
+            "const view = <C {...props} />;",
+            false,
+            &["jsx", "mergeProps"],
+        ),
+        (
+            "const view = <C {...props} />;",
+            true,
+            &["jsxDEV", "mergeProps"],
+        ),
         ("const view = <C>{a}</C>;", false, &["jsx"]),
         ("const view = <C>{[a, b]}</C>;", false, &["jsx"]),
         ("const view = <C>{a}{b}</C>;", false, &["jsxs"]),
@@ -880,9 +948,9 @@ fn automatic_jsx_imports_only_the_helpers_used_by_lowered_calls() {
         assert_eq!(
             dependency.specifier.as_str().unwrap(),
             if development {
-                "react/jsx-dev-runtime"
+                "@crab-dev/aot-dom/jsx-dev-runtime"
             } else {
-                "react/jsx-runtime"
+                "@crab-dev/aot-dom/jsx-runtime"
             },
             "{source}"
         );
@@ -980,14 +1048,14 @@ fn automatic_jsx_production_children_key_and_spread_contract() {
     assert_eq!(out.dependencies.len(), 1);
     assert_eq!(
         out.dependencies[0].specifier.as_str().unwrap(),
-        "react/jsx-runtime"
+        "@crab-dev/aot-dom/jsx-runtime"
     );
 
     out.module.with_ast(|program| {
         let import = automatic_runtime_import(program);
         assert_eq!(
             interner.resolve_js(import.source).as_str(),
-            Some("react/jsx-runtime")
+            Some("@crab-dev/aot-dom/jsx-runtime")
         );
         let jsx = automatic_runtime_alias(import, &interner, "jsx");
         let jsxs = automatic_runtime_alias(import, &interner, "jsxs");
@@ -1032,12 +1100,120 @@ fn automatic_jsx_production_children_key_and_spread_contract() {
             2,
             "missing key keeps the two-argument ABI"
         );
-        assert!(
-            matches!(multiple.arguments[1], Expression::Call(_)),
-            "legacy targets lower JSX prop spread before the runtime call"
+        let merge = call_expression(multiple.arguments[1]);
+        assert_eq!(
+            identifier_atom(merge.callee),
+            automatic_runtime_alias(import, &interner, "mergeProps")
         );
-        assert!(program.object_spread_helper.is_some());
+        assert_eq!(merge.arguments.len(), 2);
+        assert_eq!(
+            interner.resolve(identifier_atom(merge.arguments[0])),
+            "props"
+        );
+        assert!(matches!(
+            object_property(merge.arguments[1], &interner, "children"),
+            Expression::Array(_)
+        ));
+        assert!(program.object_spread_helper.is_none());
     });
+}
+
+#[test]
+fn automatic_jsx_spread_preserves_order_groups_and_aliases() {
+    let source = "const _mergeProps = 1, __wake_merge_props = 2; \
+        const view = <Box a={a} b={b} {...first} {...second()} key={id} c={c}>{z}</Box>; \
+        const only = <i {...all} />;";
+    for jsx_dev in [false, true] {
+        let interner = Interner::new();
+        let out = parse_with(
+            source,
+            &interner,
+            SourceType::Tsx,
+            ParseOptions {
+                jsx_dev,
+                ..ParseOptions::default()
+            },
+        );
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(out.dependencies.len(), 1);
+        out.module.with_ast(|program| {
+            let import = automatic_runtime_import(program);
+            let alias = automatic_runtime_alias(import, &interner, "mergeProps");
+            assert_eq!(interner.resolve(alias), "__wake_merge_props1");
+            assert_eq!(import.specifiers.len(), 2);
+            let view = call_expression(variable_initializer(program, &interner, "view"));
+            assert_eq!(view.arguments[2].span().slice(source), "id");
+            let merge = call_expression(view.arguments[1]);
+            assert_eq!(identifier_atom(merge.callee), alias);
+            assert_eq!(merge.span, view.span);
+            let [head, first, second, tail] = merge.arguments.as_slice() else {
+                panic!("expected a leading group, two spreads and a trailing group");
+            };
+            assert_eq!(first.span().slice(source), "first");
+            assert_eq!(second.span().slice(source), "second()");
+            for (group, keys) in [(*head, ["a", "b"]), (*tail, ["c", "children"])] {
+                let Expression::Object(object) = group else {
+                    panic!("expected a property group")
+                };
+                assert_eq!(object.properties.len(), keys.len());
+                for (member, expected) in object.properties.iter().zip(keys) {
+                    let ObjectMember::Property(prop) = member else {
+                        panic!("unexpected spread")
+                    };
+                    let PropertyKey::Ident(name) = prop.key else {
+                        panic!("expected a named property")
+                    };
+                    assert_eq!(interner.resolve(name.name), expected);
+                }
+            }
+            assert_eq!(
+                object_property(*tail, &interner, "children")
+                    .span()
+                    .slice(source),
+                "z"
+            );
+            let only = call_expression(variable_initializer(program, &interner, "only"));
+            let one = call_expression(only.arguments[1]);
+            assert_eq!(identifier_atom(one.callee), alias);
+            assert_eq!(one.arguments.len(), 1);
+            assert_eq!(one.arguments[0].span().slice(source), "all");
+        });
+    }
+}
+
+#[test]
+fn automatic_jsx_spread_custom_source_keeps_native_and_legacy_objects() {
+    for legacy in [false, true] {
+        let interner = Interner::new();
+        let mut options = ParseOptions {
+            jsx_import_source: "custom",
+            ..ParseOptions::default()
+        };
+        if legacy {
+            options
+                .transform_features
+                .insert(wake_ecma_transform::EcmaFeature::ObjectRestSpread);
+        }
+        let out = parse_with(
+            "const view = <Box {...attrs} />;",
+            &interner,
+            SourceType::Tsx,
+            options,
+        );
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        out.module.with_ast(|program| {
+            let import = automatic_runtime_import(program);
+            assert_eq!(automatic_runtime_binding_names(import, &interner), ["jsx"]);
+            let view = call_expression(variable_initializer(program, &interner, "view"));
+            if legacy {
+                assert!(program.object_spread_helper.is_some());
+                assert!(matches!(view.arguments[1], Expression::Call(_)));
+            } else {
+                assert!(matches!(view.arguments[1], Expression::Object(obj)
+                    if matches!(obj.properties.as_slice(), [ObjectMember::Spread(_)])));
+            }
+        });
+    }
 }
 
 #[test]
@@ -1058,7 +1234,7 @@ fn automatic_jsx_development_runtime_preserves_unicode_source_location() {
     assert_eq!(out.dependencies.len(), 1);
     assert_eq!(
         out.dependencies[0].specifier.as_str().unwrap(),
-        "react/jsx-dev-runtime"
+        "@crab-dev/aot-dom/jsx-dev-runtime"
     );
 
     out.module.with_ast(|program| {
@@ -1149,7 +1325,7 @@ fn automatic_jsx_custom_source_keeps_directives_and_dependency_in_sync() {
         &interner,
         SourceType::Tsx,
         ParseOptions {
-            jsx_import_source: "preact",
+            jsx_import_source: "@example/jsx",
             ..ParseOptions::default()
         },
     );
@@ -1157,7 +1333,7 @@ fn automatic_jsx_custom_source_keeps_directives_and_dependency_in_sync() {
     assert_eq!(out.dependencies.len(), 1);
     assert_eq!(
         out.dependencies[0].specifier.as_str().unwrap(),
-        "preact/jsx-runtime"
+        "@example/jsx/jsx-runtime"
     );
     out.module.with_ast(|program| {
         assert!(matches!(program.body[0], Statement::Expression(_)));
@@ -1167,7 +1343,7 @@ fn automatic_jsx_custom_source_keeps_directives_and_dependency_in_sync() {
         };
         assert_eq!(
             interner.resolve_js(import.source).as_str(),
-            Some("preact/jsx-runtime")
+            Some("@example/jsx/jsx-runtime")
         );
     });
 }

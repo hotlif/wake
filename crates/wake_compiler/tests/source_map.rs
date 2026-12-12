@@ -57,7 +57,7 @@ fn typescript_erasure_and_synthetic_jsx_runtime_keep_precise_anchors() {
     assert_exact_unmapped(
         output.code(),
         &mappings,
-        "\"react/jsx-runtime\"",
+        "\"@crab-dev/aot-dom/jsx-runtime\"",
         "the parser-injected runtime request has no source token",
     );
     assert_exact_mapping(

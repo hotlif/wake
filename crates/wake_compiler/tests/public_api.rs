@@ -17,7 +17,7 @@ fn public_api_snapshot_is_an_owned_facade() {
     let _: TranspileFn = transpile_module;
     let options = TranspileOptions::new(Language::TypeScript)
         .with_target(Target::Browsers(vec![BrowserTarget::new("chrome", "120")]))
-        .with_jsx(AutomaticJsxOptions::development().with_import_source("react"))
+        .with_jsx(AutomaticJsxOptions::development().with_import_source("@crab-dev/aot-dom"))
         .with_module_output(ModuleOutput::CommonJs)
         .with_source_map(SourceMapMode::Detached);
     assert_eq!(options.language(), Language::TypeScript);
@@ -138,5 +138,5 @@ fn clean_external_consumer_needs_only_wake_compiler_types() {
 
     let code = compile("export const App = (): JSX.Element => <main />;")
         .expect("an external crate can consume only the facade");
-    assert!(code.contains("react/jsx-runtime"), "{code}");
+    assert!(code.contains("@crab-dev/aot-dom/jsx-runtime"), "{code}");
 }

@@ -7,7 +7,7 @@ use wake_compiler::{
 };
 
 #[test]
-fn typescript_react_jsx_transpiles_to_owned_esm_with_detached_map() {
+fn typescript_aot_jsx_transpiles_to_owned_esm_with_detached_map() {
     let source = "export const View = (name: string) => <section>{name}</section>;";
     let options = TranspileOptions::new(Language::TypeScript)
         .with_jsx(AutomaticJsxOptions::production())
@@ -17,7 +17,7 @@ fn typescript_react_jsx_transpiles_to_owned_esm_with_detached_map() {
         .expect("TSX should transpile");
 
     assert!(
-        output.code().contains("react/jsx-runtime"),
+        output.code().contains("@crab-dev/aot-dom/jsx-runtime"),
         "{}",
         output.code()
     );
@@ -30,7 +30,7 @@ fn typescript_react_jsx_transpiles_to_owned_esm_with_detached_map() {
     assert_eq!(map["sources"][0], "src/view.tsx");
     assert_eq!(map["sourcesContent"][0], source);
     assert!(output.module_requests().iter().any(|request| {
-        request.specifier() == "react/jsx-runtime"
+        request.specifier() == "@crab-dev/aot-dom/jsx-runtime"
             && request.kind() == ModuleRequestKind::Import
             && matches!(request.origin(), ModuleRequestOrigin::Synthetic)
     }));
@@ -157,33 +157,37 @@ fn commonjs_tracks_raw_require_and_dynamic_import_without_conflating_kinds() {
 }
 
 #[test]
-fn commonjs_converts_the_synthetic_react_runtime_import() {
+fn commonjs_converts_the_synthetic_aot_runtime_import() {
     let source = "export const view = <><i />{2}</>;";
     let options = TranspileOptions::new(Language::JavaScript)
         .with_jsx(AutomaticJsxOptions::production())
         .with_module_output(ModuleOutput::CommonJs);
     let output = transpile_module(SourceText::new("view.jsx", source), &options)
-        .expect("React automatic runtime should lower with the module");
+        .expect("AOT DOM automatic runtime should lower with the module");
 
     assert!(
-        !output.code().contains("from \"react/jsx-runtime\""),
+        !output
+            .code()
+            .contains("from \"@crab-dev/aot-dom/jsx-runtime\""),
         "{}",
         output.code()
     );
     assert!(
-        output.code().contains("require(\"react/jsx-runtime\")"),
+        output
+            .code()
+            .contains("require(\"@crab-dev/aot-dom/jsx-runtime\")"),
         "{}",
         output.code()
     );
     assert!(output.module_requests().iter().any(|request| {
-        request.specifier() == "react/jsx-runtime"
+        request.specifier() == "@crab-dev/aot-dom/jsx-runtime"
             && request.kind() == ModuleRequestKind::Import
             && matches!(request.origin(), ModuleRequestOrigin::Synthetic)
     }));
 }
 
 #[test]
-fn react_runtime_imports_only_helpers_used_by_the_lowered_module() {
+fn aot_runtime_imports_only_helpers_used_by_the_lowered_module() {
     let production =
         TranspileOptions::new(Language::JavaScript).with_jsx(AutomaticJsxOptions::production());
     let single = transpile_module(
@@ -238,9 +242,11 @@ fn react_runtime_imports_only_helpers_used_by_the_lowered_module() {
             .clone()
             .with_module_output(ModuleOutput::CommonJs),
     )
-    .expect("single CommonJS React module");
+    .expect("single CommonJS AOT DOM module");
     assert!(
-        commonjs.code().contains("require(\"react/jsx-runtime\")"),
+        commonjs
+            .code()
+            .contains("require(\"@crab-dev/aot-dom/jsx-runtime\")"),
         "{}",
         commonjs.code()
     );

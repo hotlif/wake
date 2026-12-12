@@ -14,21 +14,30 @@
 //! 开闭标签必须精确匹配（含成员名、命名空间和片段）；不匹配生成 parser 错误，不能视为有效源码。
 //!
 //! **runtime 口径**由 [`crate::ParseOptions`] 决定：
-//! - `jsx_import_source`（默认 `"react"`）→ 导入 `<source>/jsx-runtime`；
+//! - `jsx_import_source`（默认 `"@crab-dev/aot-dom"`）→ 导入 `<source>/jsx-runtime`；
 //! - `jsx_dev` → 改用 **dev runtime**：`_jsxDEV(type, props, key, isStaticChildren,
-//!   {fileName,lineNumber,columnNumber}, this)`（对齐 tsc `--jsx react-jsxdev`），
-//!   供 React DevTools 显示组件栈。
+//!   {fileName,lineNumber,columnNumber}, this)`（对齐 tsc 的开发期 automatic JSX 转换），
+//!   供开发工具显示组件栈。
+//!
+//! 默认 AOT DOM 的展开属性在生产与开发模式都按源码顺序分段。例如
+//! `<Box a={x} {...p} b={y}>{z}</Box>` 的第二个参数为
+//! `_mergeProps({ a: x }, p, { b: y, children: z })`。相邻的展开源之间不生成空对象。
+//! 只有存在展开属性时才从同一 JSX 入口按需导入 `mergeProps`。展开表达式在这里原样保留，
+//! 便于后续步骤分析其依赖。自定义 JSX 来源继续使用普通对象展开及目标语法降级。
+//! 默认生产模式的封闭挂载模块可整体改用 `jsxBasic`。仅当所有自动调用都只需
+//! 无属性本地组件、简单 HTML、固定文本属性、子节点和直接事件函数时选择。静态挂载优先，
+//! 其余具名导入 mount 的生产入口按属性需求选择写入方式。固定宿主模板单独导入 jsxTemplate。
 //!
 //! JSX 属性字符串使用独立的原生词法模式：允许原始换行，反斜杠不转义引号；实体仍由 JSX 解码。
-//! 未覆盖：classic runtime / `@jsx` pragma——**不在 legacy tool 对齐范围**（legacy tool 显式配置
-//! `@babel/preset-react` 的 `runtime: "automatic"`）。
+//! 支持 automatic runtime，不解析 classic runtime 的 `@jsx` pragma。
 
 use wake_common::{Atom, Span};
 use wake_ecma_ast::{
-    ArrayExpression, Dependency, DependencyKind, Expression, Ident, ImportDeclaration,
-    ImportSpecifier, MemberExpression, MemberProperty, ModuleExportName, ObjectExpression,
+    ArrayExpression, AssignmentExpression, AssignmentOperator, CallExpression, Dependency,
+    DependencyKind, Expression, Ident, ImportDeclaration, ImportSpecifier, LogicalExpression,
+    LogicalOperator, MemberExpression, MemberProperty, ModuleExportName, ObjectExpression,
     ObjectMember, ObjectProperty, PropertyKey, PropertyKind, SpreadElement, Statement,
-    StringLiteral,
+    StringLiteral, Visit, walk_expression,
 };
 use wake_ecma_lexer::{Lexer, Token, TokenKind};
 use wake_ecma_transform::{
@@ -37,6 +46,178 @@ use wake_ecma_transform::{
 };
 
 use crate::{Parser, SourceNodeKind, SourceTokenContext};
+
+mod rows;
+mod text;
+
+const STATIC_DOM: &str = "@crab-dev/aot-dom/static";
+
+// These literal attributes have the same string semantics on HTML and SVG
+// parents. Exclude setters, event names, CSS, refs and arbitrary computed keys.
+fn fixed_attribute(interner: &wake_common::Interner, property: &ObjectProperty<'_>) -> bool {
+    if property.computed
+        || property.method
+        || property.kind != PropertyKind::Init
+        || !matches!(property.value, Expression::StringLiteral(_))
+    {
+        return false;
+    }
+    fn allowed(name: &str) -> bool {
+        matches!(name, "className" | "htmlFor" | "id" | "title" | "role")
+            || name
+                .strip_prefix("aria-")
+                .or_else(|| name.strip_prefix("data-"))
+                .is_some_and(|suffix| {
+                    !suffix.is_empty()
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+    }
+    match property.key {
+        PropertyKey::Ident(id) => interner.with_resolved(id.name, allowed),
+        PropertyKey::String(key) => interner.resolve_js(key.value).as_str().is_some_and(allowed),
+        _ => false,
+    }
+}
+
+// Include component properties in this check. A dynamic tag can resolve to
+// a string, so classification cannot rely on the tag's spelling alone.
+fn simple_attribute(name: &str) -> bool {
+    match name {
+        "className" | "htmlFor" => true,
+        "style" | "ref" | "value" | "checked" | "disabled" | "hidden" | "indeterminate"
+        | "multiple" | "muted" | "open" | "required" | "selected" => false,
+        _ => {
+            name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                || (name.starts_with("on") && name.bytes().all(|b| b.is_ascii_alphabetic()))
+        }
+    }
+}
+
+#[derive(Default)]
+struct HostTemplateWork {
+    hosts: usize,
+    static_attributes: usize,
+    bytes: usize,
+}
+
+struct BasicMount<'s> {
+    interner: &'s wake_common::Interner,
+    atoms: crate::JsxAtoms,
+    components: wake_common::FxHashSet<Atom>,
+    valid: bool,
+    has_element: bool,
+    has_attributes: bool,
+}
+
+impl BasicMount<'_> {
+    fn automatic(&self, call: &CallExpression<'_>) -> bool {
+        matches!(call.callee, Expression::Identifier(id) if id.span == call.span &&
+            (id.name == self.atoms.jsx || id.name == self.atoms.jsxs))
+    }
+
+    fn child(&self, child: Expression<'_>) -> bool {
+        match child {
+            Expression::Identifier(_)
+            | Expression::StringLiteral(_)
+            | Expression::NumberLiteral(_) => true,
+            Expression::Call(call) => self.automatic(call),
+            Expression::Array(items) => items
+                .elements
+                .iter()
+                .all(|item| item.is_some_and(|e| self.child(e))),
+            _ => false,
+        }
+    }
+
+    fn accepts(&mut self, call: &CallExpression<'_>) -> bool {
+        // A third argument is a key. A non-literal props argument may be a spread.
+        let [tag, Expression::Object(props)] = call.arguments.as_slice() else {
+            return false;
+        };
+        if let Expression::Identifier(id) = tag {
+            return props.properties.is_empty() && self.components.contains(&id.name);
+        }
+        let Expression::StringLiteral(tag) = tag else {
+            return false;
+        };
+        if !matches!(
+            self.interner.resolve_js(tag.value).as_str(),
+            Some(
+                "button"
+                    | "div"
+                    | "span"
+                    | "p"
+                    | "main"
+                    | "section"
+                    | "article"
+                    | "header"
+                    | "footer"
+                    | "label"
+                    | "output"
+                    | "strong"
+                    | "b"
+                    | "i"
+                    | "em"
+                    | "ul"
+                    | "li"
+                    | "ol"
+                    | "nav"
+                    | "aside"
+                    | "a"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+            )
+        ) {
+            return false;
+        }
+        self.has_element = true;
+        props.properties.iter().all(|member| {
+            let ObjectMember::Property(p) = member else {
+                return false;
+            };
+            if fixed_attribute(self.interner, p) {
+                self.has_attributes = true;
+                return true;
+            }
+            let PropertyKey::Ident(key) = p.key else {
+                return false;
+            };
+            if p.computed || p.method || p.kind != PropertyKind::Init {
+                return false;
+            }
+            if key.name == self.atoms.children {
+                return self.child(p.value);
+            }
+            matches!(p.value, Expression::Arrow(_) | Expression::Function(_))
+                && self.interner.with_resolved(key.name, |name| {
+                    name.starts_with("on")
+                        && name.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic)
+                })
+        })
+    }
+}
+
+impl<'a> Visit<'a> for BasicMount<'_> {
+    fn visit_expression(&mut self, expression: &Expression<'a>) {
+        if !self.valid {
+            return;
+        }
+        if let Expression::Call(call) = expression
+            && self.automatic(call)
+            && !self.accepts(call)
+        {
+            self.valid = false;
+            return;
+        }
+        walk_expression(self, expression);
+    }
+}
 
 impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// 驻留任意字符串为 Atom。
@@ -91,8 +272,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let fallback = match binding {
             AutomaticJsxBinding::Jsx => "__wake_jsx",
             AutomaticJsxBinding::Jsxs => "__wake_jsxs",
+            AutomaticJsxBinding::JsxTemplate => "__wake_jsx_template",
             AutomaticJsxBinding::Fragment => "__wake_fragment",
             AutomaticJsxBinding::JsxDev => "__wake_jsx_dev",
+            AutomaticJsxBinding::MergeProps => "__wake_merge_props",
+            AutomaticJsxBinding::Derive => "__wake_derive",
+            AutomaticJsxBinding::HookArgs => "__wake_hook_args",
         };
         for suffix in 0_u32.. {
             let candidate = if suffix == 0 {
@@ -133,7 +318,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             .contains(candidate)
     }
 
-    /// JSX 常量名的惰性预驻留：首次调用按固定顺序驻留 props/source key 与全部候选 alias，
+    /// JSX 常量名的惰性预驻留：首次调用按固定顺序驻留 props/source key 与基础 alias，
     /// 之后复用（Atom 为 `Copy`），省去每个 JSX 元素对固定分片的锁 + 哈希 + 查找。
     fn jsx_atoms(&self) -> crate::JsxAtoms {
         if let Some(a) = self.jsx_atoms.get() {
@@ -603,53 +788,371 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             members.push(ObjectMember::Property(prop));
         }
 
-        let props_object = self.alloc(ObjectExpression {
+        if !self.jsx_full_attributes
+            && !self.options.jsx_dev
+            && self.options.jsx_import_source == "@crab-dev/aot-dom"
+        {
+            self.jsx_full_attributes = members.iter().any(|member| {
+                let ObjectMember::Property(p) = member else {
+                    return true;
+                };
+                p.computed
+                    || p.prototype_setter
+                    || !match p.key {
+                        PropertyKey::Ident(id) => {
+                            self.interner.with_resolved(id.name, simple_attribute)
+                        }
+                        PropertyKey::String(key) => self
+                            .interner
+                            .resolve_js(key.value)
+                            .as_str()
+                            .is_some_and(simple_attribute),
+                        _ => false,
+                    }
+            });
+        }
+        self.jsx_keyed_component |= key.is_some() && matches!(type_expr, Expression::Identifier(_));
+        let props = self.jsx_props(span, members);
+        let atoms = self.jsx_atoms();
+        let mut call = AutomaticJsxCall {
+            span,
+            element: type_expr,
+            props,
+            key,
+            static_children: use_jsxs,
+        };
+        let kind = if self.options.jsx_dev {
+            AutomaticJsxCallKind::Development {
+                jsx_dev: atoms.jsx_dev,
+                source: self.jsx_dev_source(span, lo),
+            }
+        } else if key.is_none()
+            && !self.ctx.top_level
+            && self.options.jsx_import_source == "@crab-dev/aot-dom"
+            && let Some((spec, slots)) = self.host_template(span, type_expr, props)
+        {
+            call.element = spec;
+            call.props = slots;
+            AutomaticJsxCallKind::Template {
+                helper: self.automatic_jsx_alias(AutomaticJsxBinding::JsxTemplate),
+            }
+        } else {
+            AutomaticJsxCallKind::Production {
+                jsx: atoms.jsx,
+                jsxs: atoms.jsxs,
+            }
+        };
+        let (expression, binding) = lower_automatic_jsx_call(self.arena, self.interner, kind, call);
+        self.jsx_runtime_usage.insert(binding);
+        expression
+    }
+
+    fn host_template(
+        &mut self,
+        span: Span,
+        tag: Expression<'a>,
+        props: Expression<'a>,
+    ) -> Option<(Expression<'a>, Expression<'a>)> {
+        // Six host tuples and four static attributes cannot fit in shorter inputs.
+        let budget = (span.hi - span.lo) as usize;
+        if budget < 6 * 10 + 4 * 10 {
+            return None;
+        }
+        let mut work = HostTemplateWork::default();
+        let mut slots = self.new_vec();
+        let tree = self.host_template_node(&mut work, &mut slots, tag, props)?;
+        if work.hosts < 6 || work.static_attributes < 4 || work.bytes + 12 > budget {
+            return None;
+        }
+        // One lazy module var per site. A cyclic importer can call the component
+        // before module evaluation, so avoid an eager initializer or a TDZ.
+        let mut name = format!("_host{}", self.jsx_template_vars.len());
+        while self.automatic_jsx_alias_taken(&name) {
+            name.push('_');
+        }
+        let atom = self.interner.intern(&name);
+        self.jsx_template_vars.push(atom);
+        let reference = || self.ident_expr_atom(Span::DUMMY, atom);
+        let spec = Expression::Logical(self.alloc(LogicalExpression {
+            span: Span::DUMMY,
+            operator: LogicalOperator::Or,
+            left: reference(),
+            right: Expression::Assignment(self.alloc(AssignmentExpression {
+                span: Span::DUMMY,
+                operator: AssignmentOperator::Assign,
+                left: reference(),
+                right: tree,
+            })),
+        }));
+        let slots = Expression::Object(self.alloc(ObjectExpression {
+            span,
+            properties: slots,
+        }));
+        Some((spec, slots))
+    }
+
+    fn host_template_slot(
+        &self,
+        slots: &mut wake_ecma_ast::AVec<'a, ObjectMember<'a>>,
+        value: Expression<'a>,
+        child: bool,
+    ) -> usize {
+        // Even fields hold attributes, odd fields hold children. Sequence
+        // numbers preserve evaluation order when the object is constructed.
+        let index = slots.len() * 2 + usize::from(child);
+        let key = PropertyKey::Ident(Ident::new(
+            Span::DUMMY,
+            self.interner.intern(&format!("s{index}")),
+        ));
+        slots.push(ObjectMember::Property(self.alloc(ObjectProperty {
+            span: value.span(),
+            key,
+            value,
+            kind: PropertyKind::Init,
+            method: false,
+            shorthand: false,
+            computed: false,
+            prototype_setter: false,
+        })));
+        index
+    }
+
+    fn host_template_node(
+        &self,
+        work: &mut HostTemplateWork,
+        slots: &mut wake_ecma_ast::AVec<'a, ObjectMember<'a>>,
+        tag: Expression<'a>,
+        props: Expression<'a>,
+    ) -> Option<Expression<'a>> {
+        let (Expression::StringLiteral(tag), Expression::Object(props)) = (tag, props) else {
+            return None;
+        };
+        let tag_name = self.interner.resolve_js(tag.value);
+        let tag_name = tag_name.as_str()?;
+        if work.hosts == 24
+            || !matches!(
+                tag_name,
+                "a" | "article"
+                    | "aside"
+                    | "div"
+                    | "em"
+                    | "footer"
+                    | "header"
+                    | "li"
+                    | "main"
+                    | "nav"
+                    | "ol"
+                    | "p"
+                    | "section"
+                    | "span"
+                    | "strong"
+                    | "table"
+                    | "tbody"
+                    | "td"
+                    | "tfoot"
+                    | "th"
+                    | "thead"
+                    | "tr"
+                    | "ul"
+            )
+        {
+            return None;
+        }
+        work.hosts += 1;
+        work.bytes += tag_name.len() + 8;
+        let mut attrs = self.new_vec();
+        let text = |value: &str| {
+            Expression::StringLiteral(self.alloc(StringLiteral {
+                span: Span::DUMMY,
+                value: self.interner.intern_js(value),
+            }))
+        };
+        let mut children = None;
+        let mut seen = Vec::new();
+        let mut live_attribute = false;
+        for member in &props.properties {
+            let ObjectMember::Property(p) = member else {
+                return None;
+            };
+            if p.computed || p.kind != PropertyKind::Init || p.prototype_setter {
+                return None;
+            }
+            let name = match p.key {
+                PropertyKey::Ident(id) => self.interner.resolve(id.name).to_owned(),
+                PropertyKey::String(s) => self.interner.resolve_js(s.value).as_str()?.to_owned(),
+                _ => return None,
+            };
+            if name == "children" {
+                if children.replace(p.value).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            // Direct children attributes which are followed by other
+            // attributes may evaluate earlier than those attributes.
+            if children.is_some() {
+                return None;
+            }
+            if seen.contains(&name) {
+                return None;
+            }
+            let is_static = name == "className"
+                || name.strip_prefix("aria-").is_some_and(|s| {
+                    !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                });
+            let static_value = match p.value {
+                Expression::StringLiteral(value) if is_static => {
+                    Some(self.interner.resolve_js(value.value))
+                }
+                _ => None,
+            };
+            if let Some(value) = &static_value {
+                let value = value.as_str()?;
+                if live_attribute || !value.bytes().all(|byte| (32..=126).contains(&byte)) {
+                    return None;
+                }
+                let attribute = if name == "className" { "class" } else { &name };
+                work.bytes += attribute.len()
+                    + value.len()
+                    + 6
+                    + value
+                        .bytes()
+                        .filter(|byte| matches!(byte, b'"' | b'\\'))
+                        .count();
+                attrs.push(Some(text(attribute)));
+                attrs.push(Some(p.value));
+                work.static_attributes += 1;
+            } else if name == "className"
+                || (name.strip_prefix("on").is_some_and(|s| {
+                    s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                        && s.bytes().all(|b| b.is_ascii_alphabetic())
+                }) && matches!(p.value, Expression::Arrow(_) | Expression::Function(_)))
+            {
+                let index = self.host_template_slot(slots, p.value, false);
+                work.bytes += name.len() + 5 + index.checked_ilog10().unwrap_or(0) as usize;
+                attrs.push(Some(text(&name)));
+                attrs.push(Some(self.num_lit(index as f64)));
+                live_attribute = true;
+            } else {
+                return None;
+            }
+            seen.push(name);
+        }
+        let array = |elements| {
+            Expression::Array(self.alloc(ArrayExpression {
+                span: Span::DUMMY,
+                elements,
+            }))
+        };
+        let branches = match children {
+            None => {
+                work.bytes += 1;
+                self.num_lit(0.0)
+            }
+            Some(Expression::Array(list)) => {
+                let mut branches = self.new_vec();
+                work.bytes += list.elements.len() + 1;
+                for child in &list.elements {
+                    let (tag, props) = self.host_template_child((*child)?)?;
+                    branches.push(Some(self.host_template_node(work, slots, tag, props)?));
+                }
+                array(branches)
+            }
+            Some(child) => {
+                if let Some((tag, props)) = self.host_template_child(child) {
+                    self.host_template_node(work, slots, tag, props)?
+                } else {
+                    let index = self.host_template_slot(slots, child, true);
+                    work.bytes += index.ilog10() as usize + 1;
+                    self.num_lit(index as f64)
+                }
+            }
+        };
+        let mut tuple = self.new_vec();
+        tuple.extend([
+            Some(Expression::StringLiteral(tag)),
+            Some(array(attrs)),
+            Some(branches),
+        ]);
+        Some(array(tuple))
+    }
+
+    fn host_template_child(
+        &self,
+        child: Expression<'a>,
+    ) -> Option<(Expression<'a>, Expression<'a>)> {
+        let Expression::Call(call) = child else {
+            return None;
+        };
+        let atoms = self.jsx_atoms();
+        if !matches!(call.callee, Expression::Identifier(id)
+            if id.span == call.span && (id.name == atoms.jsx || id.name == atoms.jsxs))
+        {
+            return None;
+        }
+        match call.arguments.as_slice() {
+            [tag @ Expression::StringLiteral(_), props] => Some((*tag, *props)),
+            _ => None,
+        }
+    }
+
+    fn merge_props_alias(&self) -> Atom {
+        *self
+            .jsx_merge_props_alias
+            .get_or_init(|| self.automatic_jsx_alias(AutomaticJsxBinding::MergeProps))
+    }
+
+    fn jsx_props(
+        &mut self,
+        span: Span,
+        members: wake_ecma_ast::AVec<'a, ObjectMember<'a>>,
+    ) -> Expression<'a> {
+        let has_spread = members.iter().any(|m| matches!(m, ObjectMember::Spread(_)));
+        if has_spread && self.options.jsx_import_source == "@crab-dev/aot-dom" {
+            self.jsx_runtime_usage
+                .insert(AutomaticJsxBinding::MergeProps);
+            let mut arguments = self.new_vec();
+            let mut group = self.new_vec();
+            let object =
+                |properties| Expression::Object(self.alloc(ObjectExpression { span, properties }));
+            for member in members {
+                if let ObjectMember::Spread(spread) = member {
+                    if !group.is_empty() {
+                        arguments.push(object(group));
+                        group = self.new_vec();
+                    }
+                    arguments.push(spread.argument);
+                } else {
+                    group.push(member);
+                }
+            }
+            if !group.is_empty() {
+                arguments.push(object(group));
+            }
+            return Expression::Call(self.alloc(CallExpression {
+                span,
+                callee: self.ident_expr_atom(span, self.merge_props_alias()),
+                arguments,
+                optional: false,
+            }));
+        }
+
+        let object = self.alloc(ObjectExpression {
             span,
             properties: members,
         });
-        let props = if self.lowers(wake_ecma_transform::EcmaFeature::ObjectRestSpread)
-            && props_object
-                .properties
-                .iter()
-                .any(|member| matches!(member, ObjectMember::Spread(_)))
-        {
+        if has_spread && self.lowers(wake_ecma_transform::EcmaFeature::ObjectRestSpread) {
             let helper = self.object_spread_helper_atom();
             wake_ecma_transform::lower_object_spread(
                 self.arena,
                 self.interner,
                 helper,
                 self.options.transform_features,
-                props_object,
+                object,
             )
         } else {
-            Expression::Object(props_object)
-        };
-
-        let atoms = self.jsx_atoms();
-        let kind = match self.automatic_jsx_runtime() {
-            AutomaticJsxRuntime::Production => AutomaticJsxCallKind::Production {
-                jsx: atoms.jsx,
-                jsxs: atoms.jsxs,
-            },
-            AutomaticJsxRuntime::Development => AutomaticJsxCallKind::Development {
-                jsx_dev: atoms.jsx_dev,
-                source: self.jsx_dev_source(span, lo),
-            },
-        };
-        let (expression, binding) = lower_automatic_jsx_call(
-            self.arena,
-            self.interner,
-            kind,
-            AutomaticJsxCall {
-                span,
-                element: type_expr,
-                props,
-                key,
-                static_children: use_jsxs,
-            },
-        );
-        self.jsx_runtime_usage.insert(binding);
-        expression
+            Expression::Object(object)
+        }
     }
 
     /// dev runtime 的第 5 参：`{ fileName, lineNumber, columnNumber }`（行列均 1 基，
@@ -706,25 +1209,437 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         (idx as u32 + 1, col as u32)
     }
 
-    /// 构造并返回按需注入的 `react/jsx-runtime` import（供 `parse_program` 在用到 JSX 时插入 body[0]）。
-    pub(crate) fn build_jsx_runtime_import(&self) -> (Statement<'a>, Dependency) {
+    /// With one named import and one expression statement there is exactly
+    /// one binding for the mount call. No aliases escape, and no user code
+    /// can observe the specialized JSX representation. Redirect the AST and
+    /// its dependency record together so graph discovery sees the same ABI.
+    pub(crate) fn specialize_static_mount(
+        &mut self,
+        body: &mut [Statement<'a>],
+    ) -> Option<&'static str> {
+        if self.options.jsx_dev || self.options.jsx_import_source != "@crab-dev/aot-dom" {
+            return None;
+        }
+        let [Statement::Import(import), Statement::Expression(statement)] = body else {
+            return None;
+        };
+        let [
+            ImportSpecifier::Named {
+                span,
+                imported: ModuleExportName::Ident(original),
+                local,
+            },
+        ] = import.specifiers.as_slice()
+        else {
+            return None;
+        };
+        if self.interner.resolve_js(import.source).as_str() != Some("@crab-dev/aot-dom")
+            || import.attributes.is_some()
+            || !self.interner.with_resolved(original.name, |s| s == "mount")
+        {
+            return None;
+        }
+        let Expression::Call(call) = statement.expression else {
+            return None;
+        };
+        let [target, tree] = call.arguments.as_slice() else {
+            return None;
+        };
+        let mut has_attributes = false;
+        if call.optional
+            || !matches!(call.callee,Expression::Identifier(id) if id.name==local.name)
+            || !self.static_mount_target(*target, local.name)
+            || !self.static_html_tree(*tree, &mut has_attributes)
+        {
+            return None;
+        }
+        let [dependency] = self.dependencies.as_mut_slice() else {
+            return None;
+        };
+        if dependency.kind != DependencyKind::Import
+            || dependency.specifier.as_str() != Some("@crab-dev/aot-dom")
+        {
+            return None;
+        }
+        dependency.specifier = STATIC_DOM.into();
+        let mut specifiers = self.new_vec();
+        specifiers.push(ImportSpecifier::Named {
+            span: *span,
+            local: *local,
+            imported: ModuleExportName::Ident(Ident::new(
+                original.span,
+                self.intern_str("mountStatic"),
+            )),
+        });
+        body[0] = Statement::Import(self.alloc(ImportDeclaration {
+            span: import.span,
+            specifiers,
+            source: self.interner.intern_js(STATIC_DOM),
+            attributes: None,
+        }));
+        Some(if has_attributes {
+            "jsxStaticAttrs"
+        } else {
+            "jsxStatic"
+        })
+    }
+
+    fn static_mount_target(&self, target: Expression<'a>, mount: Atom) -> bool {
+        match target {
+            Expression::Identifier(id) => id.name != mount,
+            Expression::Call(call)
+                if !call.optional
+                    && matches!(call.arguments.as_slice(), [Expression::StringLiteral(_)]) =>
+            {
+                let Expression::Member(member) = call.callee else {
+                    return false;
+                };
+                let (Expression::Identifier(doc), MemberProperty::Ident(method)) =
+                    (member.object, member.property)
+                else {
+                    return false;
+                };
+                !member.optional
+                    && doc.name != mount
+                    && self.interner.with_resolved(doc.name, |s| s == "document")
+                    && self.interner.with_resolved(method.name, |s| {
+                        matches!(s, "getElementById" | "querySelector")
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn static_html_tree(&self, tree: Expression<'a>, has_attributes: &mut bool) -> bool {
+        let Expression::Call(call) = tree else {
+            return false;
+        };
+        let atoms = self.jsx_atoms();
+        // Generated callees cover the complete JSX span. User calls to a
+        // similarly spelled function cannot satisfy this condition.
+        if !matches!(call.callee, Expression::Identifier(id) if id.span==call.span && (id.name==atoms.jsx || id.name==atoms.jsxs))
+        {
+            return false;
+        }
+        let [Expression::StringLiteral(tag), Expression::Object(props)] = call.arguments.as_slice()
+        else {
+            return false;
+        };
+        let tag = self.interner.resolve_js(tag.value);
+        let Some(name) = tag.as_str() else {
+            return false;
+        };
+        if matches!(name, "svg" | "math")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return false;
+        }
+        props.properties.iter().all(|member| {
+            let ObjectMember::Property(p) = member else {
+                return false;
+            };
+            if fixed_attribute(self.interner, p) {
+                *has_attributes = true;
+                return true;
+            }
+            if p.computed
+                || p.method
+                || p.kind != PropertyKind::Init
+                || !matches!(p.key,PropertyKey::Ident(id) if id.name==atoms.children)
+            {
+                return false;
+            }
+            // The general writer ignores children on HTML void elements, but
+            // the same local name under an SVG parent can accept children.
+            if matches!(
+                name,
+                "area"
+                    | "base"
+                    | "br"
+                    | "col"
+                    | "embed"
+                    | "hr"
+                    | "img"
+                    | "input"
+                    | "link"
+                    | "meta"
+                    | "source"
+                    | "track"
+                    | "wbr"
+            ) {
+                return false;
+            }
+            let mut child = |value| {
+                matches!(
+                    value,
+                    Expression::StringLiteral(_) | Expression::NumberLiteral(_)
+                ) || self.static_html_tree(value, has_attributes)
+            };
+            match p.value {
+                Expression::Array(a) => a.elements.iter().all(|e| e.is_some_and(&mut child)),
+                other => child(other),
+            }
+        })
+    }
+
+    /// A single closed mount needs one family of imported bindings either way.
+    /// Reject imports, exports or JSX requiring the general DOM path before
+    /// selecting the smaller implementation. No new requests or per-site code.
+    fn is_basic_mount(&self, body: &[Statement<'a>], has_attributes: &mut bool) -> bool {
+        if self.options.jsx_dev
+            || self.options.jsx_import_source != "@crab-dev/aot-dom"
+            || self.dependencies.len() != 1
+        {
+            return false;
+        }
+        let [
+            Statement::Import(import),
+            functions @ ..,
+            Statement::Expression(entry),
+        ] = body
+        else {
+            return false;
+        };
+        if functions.is_empty()
+            || import.attributes.is_some()
+            || self.interner.resolve_js(import.source).as_str() != Some("@crab-dev/aot-dom")
+        {
+            return false;
+        }
+        let mut mount = None;
+        for specifier in &import.specifiers {
+            let ImportSpecifier::Named {
+                imported: ModuleExportName::Ident(name),
+                local,
+                ..
+            } = specifier
+            else {
+                return false;
+            };
+            match self.interner.resolve(name.name).as_str() {
+                "mount" if mount.is_none() => mount = Some(local.name),
+                "useState" | "useCell" => {}
+                _ => return false,
+            }
+        }
+        let Some(mount) = mount else { return false };
+        let Expression::Call(call) = entry.expression else {
+            return false;
+        };
+        let [target, Expression::Call(tree)] = call.arguments.as_slice() else {
+            return false;
+        };
+        if call.optional
+            || !matches!(call.callee, Expression::Identifier(id) if id.name == mount)
+            || !self.static_mount_target(*target, mount)
+        {
+            return false;
+        }
+        let mut check = BasicMount {
+            interner: self.interner,
+            atoms: self.jsx_atoms(),
+            components: Default::default(),
+            has_element: false,
+            has_attributes: false,
+            valid: true,
+        };
+        if !check.automatic(tree) {
+            return false;
+        }
+        for statement in functions {
+            let Statement::FunctionDeclaration(function) = statement else {
+                return false;
+            };
+            let Some(id) = function.id else { return false };
+            if !function.params.is_empty()
+                || function.is_async
+                || function.is_generator
+                || function.body.is_none()
+            {
+                return false;
+            }
+            check.components.insert(id.name);
+        }
+        for statement in &body[1..] {
+            check.visit_statement(statement);
+            if !check.valid {
+                return false;
+            }
+        }
+        *has_attributes = check.has_attributes;
+        check.has_element
+    }
+
+    pub(crate) fn mount_factory(
+        &mut self,
+        body: &mut [Statement<'a>],
+        static_mount: Option<&'static str>,
+    ) -> Option<&'static str> {
+        if static_mount.is_some() {
+            return static_mount;
+        }
+        if self.options.jsx_dev || self.options.jsx_import_source != "@crab-dev/aot-dom" {
+            return None;
+        }
+        let mut has_attributes = false;
+        if self.is_basic_mount(body, &mut has_attributes) {
+            if self.specialize_text_mount(body) {
+                return Some("jsxText");
+            }
+            return Some(if has_attributes {
+                "jsxBasicAttrs"
+            } else {
+                "jsxBasic"
+            });
+        }
+        // Templates are independent of the writer used by ordinary elements.
+        let entry = body.iter().any(|statement| {
+            matches!(statement, Statement::Import(import)
+                if self.interner.resolve_js(import.source).as_str() == Some("@crab-dev/aot-dom")
+                && import.specifiers.iter().any(|specifier| matches!(specifier,
+                    ImportSpecifier::Named { imported: ModuleExportName::Ident(id), .. }
+                    if self.interner.with_resolved(id.name, |name| name == "mount"))))
+        });
+        if !entry || self.jsx_full_attributes {
+            return None;
+        }
+        Some(if self.has_fixed_rows(body) {
+            "jsxRows"
+        } else {
+            "jsxHtml"
+        })
+    }
+
+    pub(crate) fn hook_name(&self, id: Ident) -> bool {
+        self.interner.with_resolved(id.name, |name| {
+            name.strip_prefix("use")
+                .and_then(|s| s.as_bytes().first())
+                .is_some_and(u8::is_ascii_uppercase)
+        })
+    }
+
+    // Reserve bindings just for eligible modules. The semantic pass decides
+    // which calls and projections actually need them.
+    pub(crate) fn aot_candidates(&mut self, body: &[Statement<'a>]) -> (bool, bool) {
+        let jsx = !self.jsx_runtime_usage.is_empty();
+        if self.options.jsx_import_source != "@crab-dev/aot-dom"
+            || (!jsx
+                && !self.jsx_derivation_candidate
+                && !self.jsx_hook_declaration
+                && self.jsx_array_calls.is_empty())
+        {
+            return (false, false);
+        }
+        let mut state_imports = wake_common::FxHashSet::default();
+        let mut imported = false;
+        let mut core = false;
+        for &statement in body {
+            let Statement::Import(import) = statement else {
+                continue;
+            };
+            match self.interner.resolve_js(import.source).as_str() {
+                Some("@crab-dev/aot-dom") => {
+                    core = true;
+                    if !self.jsx_derivation_candidate && !self.jsx_array_calls.is_empty() {
+                        for spec in &import.specifiers {
+                            if let ImportSpecifier::Named {
+                                imported: ModuleExportName::Ident(id),
+                                local,
+                                ..
+                            } = spec
+                                && self
+                                    .interner
+                                    .with_resolved(id.name, |s| matches!(s, "useState" | "useCell"))
+                            {
+                                state_imports.insert(local.name);
+                            }
+                        }
+                    }
+                }
+                Some(
+                    "react"
+                    | "preact/hooks"
+                    | "@crab-dev/aot-dom/jsx-runtime"
+                    | "@crab-dev/aot-dom/jsx-dev-runtime",
+                ) => {}
+                _ => {
+                    imported |= import.specifiers.iter().any(|s| match s {
+                        ImportSpecifier::Named {
+                            imported: ModuleExportName::Ident(id),
+                            ..
+                        } => self.hook_name(*id),
+                        ImportSpecifier::Namespace { .. } => true,
+                        _ => false,
+                    })
+                }
+            }
+        }
+        self.jsx_derivation_candidate |= self
+            .jsx_array_calls
+            .iter()
+            .any(|name| !state_imports.contains(name));
+        let targeted = jsx || core || (self.jsx_hook_declaration && imported);
+        (
+            targeted && self.jsx_derivation_candidate,
+            targeted && (imported || self.jsx_hook_declaration),
+        )
+    }
+
+    /// 构造并返回按需注入的 `@crab-dev/aot-dom/jsx-runtime` import（供 `parse_program` 在用到 JSX 时插入 body[0]）。
+    pub(crate) fn build_jsx_runtime_import(
+        &self,
+        factory: Option<&'static str>,
+        hooks: bool,
+    ) -> (Statement<'a>, Dependency) {
+        let static_mount = matches!(factory, Some("jsxStatic" | "jsxStaticAttrs" | "jsxText"));
         let runtime = self.automatic_jsx_runtime();
-        let specifier = runtime.specifier(self.options.jsx_import_source);
+        let specifier = if static_mount {
+            STATIC_DOM.to_owned()
+        } else {
+            runtime.specifier(self.options.jsx_import_source)
+        };
         let source = self.interner.intern_js(specifier.as_str());
         let atoms = self.jsx_atoms();
         let mut specs = self.new_vec::<ImportSpecifier>();
-        for binding in runtime.used_imports(self.jsx_runtime_usage) {
+        let mut usage = self.jsx_runtime_usage;
+        // A Hook returning an inline object or tuple can need a shared
+        // computation without declaring any intermediate const.
+        if (self.jsx_derivation_candidate || self.jsx_hook_declaration)
+            && !static_mount
+            && self.options.jsx_import_source == "@crab-dev/aot-dom"
+        {
+            usage.insert(AutomaticJsxBinding::Derive);
+        }
+        if !static_mount && hooks {
+            usage.insert(AutomaticJsxBinding::HookArgs);
+        }
+        for binding in runtime.used_imports(usage) {
             let local = match binding {
                 AutomaticJsxBinding::Jsx => atoms.jsx,
                 AutomaticJsxBinding::Jsxs => atoms.jsxs,
                 AutomaticJsxBinding::Fragment => atoms.fragment,
                 AutomaticJsxBinding::JsxDev => atoms.jsx_dev,
+                AutomaticJsxBinding::MergeProps => self.merge_props_alias(),
+                AutomaticJsxBinding::JsxTemplate
+                | AutomaticJsxBinding::Derive
+                | AutomaticJsxBinding::HookArgs => self.automatic_jsx_alias(binding),
             };
             specs.push(ImportSpecifier::Named {
                 span: Span::DUMMY,
                 imported: ModuleExportName::Ident(Ident::new(
                     Span::DUMMY,
-                    self.intern_str(binding.imported()),
+                    self.intern_str(
+                        if matches!(
+                            binding,
+                            AutomaticJsxBinding::Jsx | AutomaticJsxBinding::Jsxs
+                        ) {
+                            factory.unwrap_or_else(|| binding.imported())
+                        } else {
+                            binding.imported()
+                        },
+                    ),
                 )),
                 local: Ident::new(Span::DUMMY, local),
             });

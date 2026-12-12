@@ -347,7 +347,7 @@ impl<'source> ParseInput<'source> {
             source,
             source_type,
             target: TargetEnv::esnext(),
-            jsx_import_source: "react",
+            jsx_import_source: "@crab-dev/aot-dom",
             jsx_development: false,
             file_name: "",
         }
@@ -1445,6 +1445,7 @@ impl CompilerBackend {
                 }
             }
             input.set_bundled_commonjs(true);
+            input.set_compact_bundled_loader(options.minify);
         } else if options.mode == ModuleMode::PreserveCommonJs {
             input.set_preserve_commonjs(true);
         }

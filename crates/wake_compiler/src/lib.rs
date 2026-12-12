@@ -1,4 +1,4 @@
-//! Owned, single-module JavaScript/TypeScript/React JSX compiler facade.
+//! Owned, single-module JavaScript/TypeScript/AOT DOM JSX compiler facade.
 
 use std::fmt;
 
@@ -86,7 +86,7 @@ pub enum Target {
     Browsers(Vec<BrowserTarget>),
 }
 
-/// React-compatible automatic JSX runtime configuration.
+/// AOT DOM automatic JSX runtime configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomaticJsxOptions {
     development: bool,
@@ -97,14 +97,14 @@ impl AutomaticJsxOptions {
     pub fn production() -> Self {
         Self {
             development: false,
-            import_source: "react".into(),
+            import_source: "@crab-dev/aot-dom".into(),
         }
     }
 
     pub fn development() -> Self {
         Self {
             development: true,
-            import_source: "react".into(),
+            import_source: "@crab-dev/aot-dom".into(),
         }
     }
 

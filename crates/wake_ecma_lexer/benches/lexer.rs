@@ -11,7 +11,7 @@ use wake_ecma_lexer::{Lexer, tokenize};
 /// 一段代表性的 JS/TS 源码（标识符、运算符、字符串、模板、注释、数字混合）。
 const SNIPPET: &str = r#"
 // module: a representative slice of real-world code
-import { useState, useEffect } from "react";
+import { useState, useEffect } from "@crab-dev/aot-dom";
 const API_BASE = `https://api.example.com/v${2}`;
 export function useCounter(initial = 0) {
   const [count, setCount] = useState(initial);

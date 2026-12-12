@@ -5,6 +5,13 @@
 //! strings or span overlays. Finalization recognizes sentinels by symbol identity, replaces every
 //! request transactionally, and finalization rejects any live sentinel before typed codegen.
 
+mod finalize;
+use crate::fingerprint::Fnv64;
+use finalize::{
+    finalize_requests, identifier_symbol, rewrite_native_specifiers, rewrite_resource_urls,
+    validate_final_facts,
+};
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -174,6 +181,9 @@ pub struct TypedModulePlan {
     runtime_capabilities: TypedModuleRuntimeCapabilities,
     namespace_requests: Vec<NamespaceRequest>,
     local_bindings: Vec<TypedRuntimeBinding>,
+    /// Only the synthetic const of an anonymous default export is a value snapshot.
+    /// A named declaration or an export alias can observe later assignments.
+    default_snapshot: Option<SymbolId>,
     retained_liveness: BTreeSet<TypedModuleSymbol>,
     requests: Vec<TypedModuleRequestEdge>,
     has_top_level_await: bool,
@@ -263,6 +273,9 @@ impl TypedModulePlan {
         }
         for binding in &self.local_bindings {
             hash.write(format!("local={}:{};", binding.symbol, binding.original_name).as_bytes());
+        }
+        if let Some(symbol) = self.default_snapshot {
+            hash.write(format!("default_snapshot={symbol};").as_bytes());
         }
         for root in &self.retained_liveness {
             hash.write(format!("live={}:{};", root.module.0, root.symbol).as_bytes());
@@ -720,6 +733,7 @@ fn allocate_module_plan(
         runtime_capabilities: TypedModuleRuntimeCapabilities::default(),
         namespace_requests: Vec::new(),
         local_bindings: Vec::new(),
+        default_snapshot: None,
         retained_liveness,
         requests: Vec::new(),
         has_top_level_await,
@@ -914,7 +928,9 @@ fn repair_parser_lowered_import_bindings(
         let Some(source) = string_value(program, *source) else {
             continue;
         };
-        if !source.ends_with("/jsx-runtime") && !source.ends_with("/jsx-dev-runtime") {
+        let static_dom = source == "@crab-dev/aot-dom/static";
+        if !static_dom && !source.ends_with("/jsx-runtime") && !source.ends_with("/jsx-dev-runtime")
+        {
             continue;
         }
         for &specifier in program
@@ -942,7 +958,24 @@ fn repair_parser_lowered_import_bindings(
             let Some(imported) = module_name_text(program, *imported) else {
                 continue;
             };
-            if !matches!(imported.as_str(), "jsx" | "jsxs" | "jsxDEV" | "Fragment") {
+            let generated_helper = if static_dom {
+                matches!(
+                    imported.as_str(),
+                    "jsxStatic" | "jsxStaticAttrs" | "jsxText"
+                )
+            } else {
+                matches!(imported.as_str(), "jsx" | "jsxs" | "jsxDEV" | "Fragment")
+                    || (matches!(
+                        imported.as_str(),
+                        "jsxBasic" | "jsxBasicAttrs" | "jsxHtml" | "jsxRows" | "jsxTemplate"
+                    ) && source == "@crab-dev/aot-dom/jsx-runtime")
+                    || (matches!(imported.as_str(), "mergeProps" | "derive" | "hookArgs")
+                        && matches!(
+                            source,
+                            "@crab-dev/aot-dom/jsx-runtime" | "@crab-dev/aot-dom/jsx-dev-runtime"
+                        ))
+            };
+            if !generated_helper {
                 continue;
             }
             repairs.push(Repair {
@@ -981,6 +1014,10 @@ fn repair_parser_lowered_import_bindings(
                             ..
                         }
                     )
+                } else if repair.imported == "hookArgs" {
+                    record.parent().is_some_and(|parent| program.node(parent.parent()).is_some_and(|member| {
+                        member.origin()==record.origin() && matches!(member.data(),IrNodeData::MemberExpression{object,..} if *object==node)
+                    }))
                 } else {
                     record.parent().is_some_and(|parent| {
                         parent.role() == ChildRole::Callee
@@ -1138,11 +1175,7 @@ fn validate_no_pending_module_requests_after_validation(
     program: &TypedProgram,
     plan: &TypedModulePlan,
 ) -> Result<(), TypedModuleError> {
-    let sentinels = plan
-        .pending_bindings()
-        .into_iter()
-        .map(|binding| binding.symbol)
-        .collect::<BTreeSet<_>>();
+    let sentinels = plan.pending_bindings().map(|binding| binding.symbol);
     let mut count = 0_usize;
     let mut found = BTreeSet::new();
     for node in program.subtree_preorder(program.root())? {
@@ -1181,34 +1214,32 @@ pub fn seal_typed_module_plan(
             message: "a finalized module plan cannot be resealed".into(),
         });
     }
-    let requests = live_module_requests(program, plan)?;
-    validate_pending_request_shapes(program, plan)?;
-    let live_symbols = program
-        .preorder_validated()?
-        .into_iter()
-        .filter_map(|node| {
-            let IrNodeData::Name { name } = program.node(node)?.data() else {
-                return None;
-            };
-            program.name(*name)?.symbol()
-        })
-        .collect::<HashSet<_>>();
-    let mut next = plan.clone();
-    next.requests = requests;
-    next.runtime_capabilities = collect_runtime_capabilities(program, &next)?;
-    next.retained_liveness
-        .retain(|root| live_symbols.contains(&root.symbol));
-    next.sealed_revision = Some(program.revision());
-    *plan = next;
+    // These queries observe one immutable revision. Keep their diagnostic order,
+    // but build the ordered list of reachable nodes only once. Commit the plan
+    // after all fallible checks so an invalid request leaves the old seal intact.
+    let nodes = program.preorder_validated()?;
+    let requests = live_module_requests(program, plan, &nodes)?;
+    let mut live_symbols = if plan.retained_liveness.is_empty() {
+        Vec::new()
+    } else {
+        vec![false; program.symbols().len()]
+    };
+    validate_pending_request_shapes(program, plan, &nodes, &mut live_symbols)?;
+    plan.runtime_capabilities = collect_runtime_capabilities(program, plan, &nodes);
+    plan.requests = requests;
+    plan.retained_liveness
+        .retain(|root| live_symbols.get(root.symbol as usize) == Some(&true));
+    plan.sealed_revision = Some(program.revision());
     Ok(())
 }
 
 fn collect_runtime_capabilities(
     program: &TypedProgram,
     plan: &TypedModulePlan,
-) -> Result<TypedModuleRuntimeCapabilities, TypedModuleError> {
+    nodes: &[NodeId],
+) -> TypedModuleRuntimeCapabilities {
     let mut capabilities = TypedModuleRuntimeCapabilities::default();
-    for node in program.preorder_validated()? {
+    for &node in nodes {
         let IrNodeData::MemberExpression {
             object,
             property,
@@ -1223,17 +1254,19 @@ fn collect_runtime_capabilities(
         }
         if name_record(program, *property).is_some_and(|(_, name)| name.original() == "metaUrl") {
             capabilities.meta_url = true;
+            break;
         }
     }
-    Ok(capabilities)
+    capabilities
 }
 
 fn live_module_requests(
     program: &TypedProgram,
     plan: &TypedModulePlan,
+    nodes: &[NodeId],
 ) -> Result<Vec<TypedModuleRequestEdge>, TypedModuleError> {
     let mut output = Vec::new();
-    for node in program.preorder_validated()? {
+    for &node in nodes {
         let record = program.node(node).expect("validated live node");
         match record.data() {
             IrNodeData::ImportDeclaration { source, .. }
@@ -1308,13 +1341,11 @@ fn live_module_requests(
 fn validate_pending_request_shapes(
     program: &TypedProgram,
     plan: &TypedModulePlan,
+    nodes: &[NodeId],
+    live_symbols: &mut [bool],
 ) -> Result<(), TypedModuleError> {
-    let sentinels = plan
-        .pending_bindings()
-        .into_iter()
-        .map(|binding| binding.symbol)
-        .collect::<BTreeSet<_>>();
-    for node in program.preorder_validated()? {
+    let sentinels = plan.pending_bindings().map(|binding| binding.symbol);
+    for &node in nodes {
         let IrNodeData::Name { name } = program.node(node).expect("validated node").data() else {
             continue;
         };
@@ -1322,6 +1353,9 @@ fn validate_pending_request_shapes(
         let Some(symbol) = record.symbol() else {
             continue;
         };
+        if let Some(live) = live_symbols.get_mut(symbol as usize) {
+            *live = true;
+        }
         if !sentinels.contains(&symbol) {
             continue;
         }
@@ -3181,6 +3215,7 @@ fn lower_export_default(
 
     let runtime =
         allocate_runtime_binding(program, reserved, "__wake_default_export", DeclKind::Const)?;
+    plan.default_snapshot = Some(runtime.symbol);
     plan.local_bindings.push(runtime.clone());
     let binding = Binding::from(&runtime);
     let initializer = match kind {
@@ -3455,989 +3490,6 @@ fn is_unresolved_require(program: &TypedProgram, callee: NodeId) -> bool {
         && name.original() == "require"
 }
 
-fn validate_final_facts(
-    facts: &TypedFinalModuleFacts,
-) -> Result<HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>, TypedModuleError> {
-    let mut resolved = HashMap::new();
-    for module in &facts.modules {
-        if module.specifier.is_empty() {
-            return Err(TypedModuleError::InvalidInput {
-                phase: TypedModulePhase::Finalize,
-                message: "resolved module specifier must not be empty".into(),
-            });
-        }
-        if let TypedFinalModuleTarget::External {
-            rewritten_specifier,
-        } = &module.target
-            && rewritten_specifier.is_empty()
-        {
-            return Err(TypedModuleError::InvalidInput {
-                phase: TypedModulePhase::Finalize,
-                message: format!(
-                    "external rewrite for `{}` must not be empty",
-                    module.specifier
-                ),
-            });
-        }
-        if let TypedFinalModuleTarget::RuntimeDynamic { request, expose } = &module.target {
-            if request.is_empty() {
-                return Err(TypedModuleError::InvalidInput {
-                    phase: TypedModulePhase::Finalize,
-                    message: format!(
-                        "runtime-owned request for `{}` must not be empty",
-                        module.specifier
-                    ),
-                });
-            }
-            if module.request_kind != TypedModuleRequestKind::DynamicImport {
-                return Err(TypedModuleError::InvalidInput {
-                    phase: TypedModulePhase::Finalize,
-                    message: format!(
-                        "runtime-owned request `{}` must originate from a dynamic import",
-                        module.specifier
-                    ),
-                });
-            }
-            if expose.as_ref().is_some_and(String::is_empty) {
-                return Err(TypedModuleError::InvalidInput {
-                    phase: TypedModulePhase::Finalize,
-                    message: format!(
-                        "runtime-owned request for `{}` has an empty expose identity",
-                        module.specifier
-                    ),
-                });
-            }
-        }
-        if let TypedFinalModuleTarget::RuntimeShared { request, scope } = &module.target
-            && (request.is_empty() || scope.is_empty())
-        {
-            return Err(TypedModuleError::InvalidInput {
-                phase: TypedModulePhase::Finalize,
-                message: format!(
-                    "runtime shared request and scope for `{}` must not be empty",
-                    module.specifier
-                ),
-            });
-        }
-        if resolved
-            .insert(
-                (module.specifier.clone(), module.request_kind),
-                module.target.clone(),
-            )
-            .is_some()
-        {
-            return Err(TypedModuleError::InvalidInput {
-                phase: TypedModulePhase::Finalize,
-                message: format!(
-                    "duplicate final facts for `{}'/{:?}",
-                    module.specifier, module.request_kind
-                ),
-            });
-        }
-    }
-    let mut rewrite_keys = HashSet::new();
-    for rewrite in &facts.request_rewrites {
-        if rewrite.specifier.is_empty() || rewrite.rewritten_specifier.is_empty() {
-            return Err(TypedModuleError::InvalidInput {
-                phase: TypedModulePhase::Finalize,
-                message: "kind-specific rewrites must have non-empty source and target".into(),
-            });
-        }
-        if !rewrite_keys.insert((rewrite.specifier.clone(), rewrite.request_kind)) {
-            return Err(TypedModuleError::InvalidInput {
-                phase: TypedModulePhase::Finalize,
-                message: format!(
-                    "duplicate kind-specific rewrite for `{}'/{:?}",
-                    rewrite.specifier, rewrite.request_kind
-                ),
-            });
-        }
-    }
-    Ok(resolved)
-}
-
-fn resolved_target<'a>(
-    resolved: &'a HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>,
-    specifier: &str,
-    kind: TypedModuleRequestKind,
-) -> Option<&'a TypedFinalModuleTarget> {
-    resolved.get(&(specifier.to_owned(), kind))
-}
-
-fn rewrite_with_kind<'a>(
-    facts: &'a TypedFinalModuleFacts,
-    specifier: &str,
-    kind: TypedModuleRequestKind,
-) -> Option<&'a str> {
-    facts
-        .request_rewrites
-        .iter()
-        .find(|rewrite| rewrite.specifier == specifier && rewrite.request_kind == kind)
-        .map(|rewrite| rewrite.rewritten_specifier.as_str())
-}
-
-fn apply_external_rewrite(
-    target: TypedFinalModuleTarget,
-    facts: &TypedFinalModuleFacts,
-    specifier: &str,
-    kind: TypedModuleRequestKind,
-) -> TypedFinalModuleTarget {
-    match target {
-        TypedFinalModuleTarget::External {
-            rewritten_specifier,
-        } => TypedFinalModuleTarget::External {
-            rewritten_specifier: rewrite_with_kind(facts, specifier, kind)
-                .unwrap_or(&rewritten_specifier)
-                .to_owned(),
-        },
-        internal => internal,
-    }
-}
-
-fn finalize_requests(
-    program: &mut TypedProgram,
-    plan: &mut TypedModulePlan,
-    resolved: &HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>,
-    facts: &TypedFinalModuleFacts,
-    report: &mut TypedFinalModuleReport,
-    generated_module_requests: &mut Vec<TypedGeneratedModuleRequest>,
-) -> Result<(), TypedModuleError> {
-    let nodes = program.preorder_validated()?;
-    for node in nodes.into_iter().rev() {
-        let Some(record) = program.node(node) else {
-            continue;
-        };
-        if record.is_tombstone() {
-            continue;
-        }
-        let IrNodeData::CallExpression {
-            callee, arguments, ..
-        } = record.data()
-        else {
-            continue;
-        };
-        let Some(symbol) = identifier_symbol(program, *callee) else {
-            continue;
-        };
-        let kind = if symbol == plan.static_import_request.symbol {
-            Some(TypedModuleRequestKind::StaticImport)
-        } else if symbol == plan.require_request.symbol {
-            Some(TypedModuleRequestKind::Require)
-        } else if symbol == plan.dynamic_request.symbol {
-            Some(TypedModuleRequestKind::DynamicImport)
-        } else {
-            None
-        };
-        if symbol == plan.default_read.symbol {
-            finalize_default_read(program, plan, node, *arguments, resolved, facts, report)?;
-            continue;
-        }
-        if symbol == plan.namespace_read.symbol {
-            finalize_namespace_read(program, plan, node, *arguments, resolved, facts)?;
-            continue;
-        }
-        let Some(kind) = kind else { continue };
-        let arguments = program
-            .list(*arguments)
-            .expect("validated request arguments")
-            .items()
-            .to_vec();
-        if arguments.is_empty() {
-            return Err(module_error(
-                TypedModulePhase::Finalize,
-                Some(node),
-                "module request sentinel has no source argument",
-            ));
-        }
-        let specifier = string_value(program, arguments[0])
-            .ok_or_else(|| {
-                module_error(
-                    TypedModulePhase::Finalize,
-                    Some(arguments[0]),
-                    "module request source is not a string literal",
-                )
-            })?
-            .to_owned();
-        let target = resolved_target(resolved, &specifier, kind)
-            .cloned()
-            .unwrap_or_else(|| TypedFinalModuleTarget::External {
-                rewritten_specifier: rewrite_with_kind(facts, &specifier, kind)
-                    .unwrap_or(&specifier)
-                    .to_owned(),
-            });
-        let target = apply_external_rewrite(target, facts, &specifier, kind);
-        let request_role = if kind == TypedModuleRequestKind::StaticImport
-            && static_request_value_is_discarded(program, node)
-            && matches!(
-                target,
-                TypedFinalModuleTarget::Internal {
-                    async_dependency: false,
-                    ..
-                }
-            ) {
-            TypedGeneratedModuleRequestRole::DiscardedStatic
-        } else {
-            TypedGeneratedModuleRequestRole::Value
-        };
-        let origin = program.node(node).expect("request node").origin();
-        let replacement = match kind {
-            TypedModuleRequestKind::StaticImport => {
-                if arguments.len() != 1 {
-                    return Err(module_error(
-                        TypedModulePhase::Finalize,
-                        Some(node),
-                        "static request sentinel must have exactly one argument",
-                    ));
-                }
-                report.lowered_static_requests += 1;
-                let namespace = request_namespace_symbol(program, node);
-                let namespace_interop = namespace.is_some_and(|symbol| {
-                    plan.namespace_requires_interop(symbol)
-                        && !matches!(
-                            target,
-                            TypedFinalModuleTarget::Internal { is_esm: true, .. }
-                        )
-                });
-                final_static_request(
-                    program,
-                    plan,
-                    &target,
-                    origin,
-                    true,
-                    namespace_interop,
-                    report,
-                )?
-            }
-            TypedModuleRequestKind::Require => {
-                if arguments.len() != 1 {
-                    return Err(module_error(
-                        TypedModulePhase::Finalize,
-                        Some(node),
-                        "require sentinel must have exactly one argument",
-                    ));
-                }
-                report.lowered_require_requests += 1;
-                final_static_request(program, plan, &target, origin, false, false, report)?
-            }
-            TypedModuleRequestKind::DynamicImport => {
-                if arguments.len() > 2 {
-                    return Err(module_error(
-                        TypedModulePhase::Finalize,
-                        Some(node),
-                        "dynamic request sentinel has too many arguments",
-                    ));
-                }
-                let options = arguments
-                    .get(1)
-                    .copied()
-                    .map(|options| program.clone_detached_subtree(options))
-                    .transpose()?;
-                report.lowered_dynamic_requests += 1;
-                final_dynamic_request(
-                    program,
-                    plan,
-                    &target,
-                    options,
-                    origin,
-                    facts.lower_external_dynamic_to_require,
-                )?
-            }
-        };
-        program.replace_node(node, replacement.root)?;
-        if let (Some(target_node), TypedFinalModuleTarget::Internal { module_id, .. }) =
-            (replacement.target_node, &target)
-        {
-            generated_module_requests.push(TypedGeneratedModuleRequest {
-                target_node,
-                target: *module_id,
-                role: request_role,
-                specifier: specifier.clone(),
-                kind,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Static imports are module-top-level syntax. Statement merging may place their generated request
-/// into a root sequence, so walk only through direct sequence parents and require the enclosing
-/// expression statement to belong to the Program body. A non-final sequence operand is discarded
-/// regardless of the outer value; the final operand is discarded only when that outer sequence is.
-fn static_request_value_is_discarded(program: &TypedProgram, request: NodeId) -> bool {
-    let mut current = request;
-    loop {
-        let Some(parent_link) = program.node(current).and_then(IrNode::parent) else {
-            return false;
-        };
-        let parent = parent_link.parent();
-        match program.node(parent).map(IrNode::data) {
-            Some(IrNodeData::SequenceExpression { expressions }) => {
-                let Some(items) = program.list(*expressions).map(|list| list.items()) else {
-                    return false;
-                };
-                let Some(&last) = items.last() else {
-                    return false;
-                };
-                // Parent/list membership was validated before finalization. Only the final
-                // sequence element contributes the sequence value, so this proof remains O(1)
-                // even for generated barrels with thousands of adjacent requests.
-                if last != current {
-                    return sequence_is_in_program_expression_statement(program, parent);
-                }
-                current = parent;
-            }
-            Some(IrNodeData::ExpressionStatement { expression, .. }) if *expression == current => {
-                return expression_statement_is_in_program(program, parent);
-            }
-            _ => return false,
-        }
-    }
-}
-
-fn sequence_is_in_program_expression_statement(
-    program: &TypedProgram,
-    mut sequence: NodeId,
-) -> bool {
-    loop {
-        let Some(parent) = program
-            .node(sequence)
-            .and_then(IrNode::parent)
-            .map(|link| link.parent())
-        else {
-            return false;
-        };
-        match program.node(parent).map(IrNode::data) {
-            Some(IrNodeData::SequenceExpression { .. }) => sequence = parent,
-            Some(IrNodeData::ExpressionStatement { expression, .. }) if *expression == sequence => {
-                return expression_statement_is_in_program(program, parent);
-            }
-            _ => return false,
-        }
-    }
-}
-
-fn expression_statement_is_in_program(program: &TypedProgram, statement: NodeId) -> bool {
-    program
-        .node(statement)
-        .and_then(IrNode::parent)
-        .is_some_and(|parent| {
-            matches!(
-                program.node(parent.parent()).map(IrNode::data),
-                Some(IrNodeData::Program { .. })
-            )
-        })
-}
-
-fn identifier_symbol(program: &TypedProgram, node: NodeId) -> Option<SymbolId> {
-    name_record(program, node).and_then(|(_, name)| name.symbol())
-}
-
-fn request_namespace_symbol(program: &TypedProgram, request: NodeId) -> Option<SymbolId> {
-    let declarator = program.node(request)?.parent()?.parent();
-    let IrNodeData::VariableDeclarator { binding, .. } = program.node(declarator)?.data() else {
-        return None;
-    };
-    identifier_symbol(program, *binding)
-}
-
-struct FinalizedModuleRequest {
-    root: NodeId,
-    target_node: Option<NodeId>,
-}
-
-fn final_static_request(
-    program: &mut TypedProgram,
-    plan: &mut TypedModulePlan,
-    target: &TypedFinalModuleTarget,
-    origin: IrOrigin,
-    allow_await: bool,
-    namespace_interop: bool,
-    report: &mut TypedFinalModuleReport,
-) -> Result<FinalizedModuleRequest, TypedModuleError> {
-    let factory = SyntheticFactory::new(program);
-    let (loaded, target_node) = match target {
-        TypedFinalModuleTarget::External {
-            rewritten_specifier,
-        } => {
-            let source = factory.string(rewritten_specifier)?;
-            let require = if plan.mode == TypedModuleMode::BundledCommonJs {
-                plan.runtime_capabilities.external_require = true;
-                let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-                factory.member(require, "external")?
-            } else {
-                preserved_host_global(&factory, plan, "require")?
-            };
-            let call = factory.call(require, vec![source])?;
-            set_derived_origin(&factory, call, origin).map(|root| (root, None))
-        }
-        TypedFinalModuleTarget::Internal {
-            module_id,
-            async_dependency,
-            ..
-        } => {
-            let id = factory.number(f64::from(module_id.0))?;
-            let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-            let call = factory.call(require, vec![id])?;
-            let call = set_derived_origin(&factory, call, origin)?;
-            if *async_dependency && allow_await {
-                report.requires_async_module = true;
-                let awaited = factory
-                    .program
-                    .borrow_mut()
-                    .append_detached_node_with(derived_origin(origin), |_| {
-                        Ok(IrNodeData::AwaitExpression { argument: call })
-                    })?;
-                Ok((awaited, Some(id)))
-            } else {
-                Ok((call, Some(id)))
-            }
-        }
-        TypedFinalModuleTarget::RuntimeDynamic { request, .. } => {
-            Err(TypedModuleError::InvalidInput {
-                phase: TypedModulePhase::Finalize,
-                message: format!(
-                    "runtime-owned request `{request}` cannot be emitted by a static import or require"
-                ),
-            })
-        }
-        TypedFinalModuleTarget::RuntimeShared { request, scope } => {
-            plan.runtime_capabilities.shared = true;
-            let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-            let shared = factory.member(require, "shared")?;
-            let request = factory.string(request)?;
-            let scope = factory.string(scope)?;
-            let call = factory.call(shared, vec![request, scope])?;
-            set_derived_origin(&factory, call, origin).map(|root| (root, None))
-        }
-    }?;
-    let root = if namespace_interop {
-        namespace_interop_expression(&factory, plan, loaded, origin)
-    } else {
-        Ok(loaded)
-    }?;
-    Ok(FinalizedModuleRequest { root, target_node })
-}
-
-fn final_dynamic_request(
-    program: &mut TypedProgram,
-    plan: &mut TypedModulePlan,
-    target: &TypedFinalModuleTarget,
-    options: Option<NodeId>,
-    origin: IrOrigin,
-    lower_external_to_require: bool,
-) -> Result<FinalizedModuleRequest, TypedModuleError> {
-    let factory = SyntheticFactory::new(program);
-    match target {
-        TypedFinalModuleTarget::External {
-            rewritten_specifier,
-        } => {
-            let source = factory.string(rewritten_specifier)?;
-            if lower_external_to_require && options.is_none() {
-                let (external, resolve) = if plan.mode == TypedModuleMode::BundledCommonJs {
-                    plan.runtime_capabilities.external_require = true;
-                    plan.runtime_capabilities.promise_resolve = true;
-                    let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-                    let external = factory.member(require, "external")?;
-                    let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-                    let resolve = factory.member(require, "promiseResolve")?;
-                    (external, resolve)
-                } else {
-                    let external = preserved_host_global(&factory, plan, "require")?;
-                    let promise = preserved_host_global(&factory, plan, "Promise")?;
-                    let resolve = factory.member(promise, "resolve")?;
-                    (external, resolve)
-                };
-                let loaded = factory.call(external, vec![source])?;
-                let promise = factory.call(resolve, vec![loaded])?;
-                let then = factory.member(promise, "then")?;
-                let namespace = namespace_interop_function(&factory, plan)?;
-                let call = factory.call(then, vec![namespace])?;
-                return set_derived_origin(&factory, call, origin).map(|root| {
-                    FinalizedModuleRequest {
-                        root,
-                        target_node: None,
-                    }
-                });
-            }
-            let root = factory
-                .program
-                .borrow_mut()
-                .append_detached_node_with(derived_origin(origin), |_| {
-                    Ok(IrNodeData::ImportExpression { source, options })
-                })?;
-            Ok(FinalizedModuleRequest {
-                root,
-                target_node: None,
-            })
-        }
-        TypedFinalModuleTarget::Internal {
-            module_id,
-            dynamic_chunk,
-            is_esm,
-            ..
-        } => {
-            let id = factory.number(f64::from(module_id.0))?;
-            if let Some(chunk) = dynamic_chunk {
-                let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-                let import = factory.member(require, "import")?;
-                let chunk = factory.number(f64::from(chunk.0))?;
-                let call = factory.call(import, vec![chunk, id])?;
-                set_derived_origin(&factory, call, origin).map(|root| FinalizedModuleRequest {
-                    root,
-                    target_node: Some(id),
-                })
-            } else {
-                let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-                let loaded = factory.call(require, vec![id])?;
-                plan.runtime_capabilities.promise_resolve = true;
-                let resolve = binding_reference(&factory, &plan.runtime.internal_require)?;
-                let resolve = factory.member(resolve, "promiseResolve")?;
-                let promise = factory.call(resolve, vec![loaded])?;
-                let call = if *is_esm {
-                    promise
-                } else {
-                    let then = factory.member(promise, "then")?;
-                    let namespace = namespace_interop_function(&factory, plan)?;
-                    factory.call(then, vec![namespace])?
-                };
-                set_derived_origin(&factory, call, origin).map(|root| FinalizedModuleRequest {
-                    root,
-                    target_node: Some(id),
-                })
-            }
-        }
-        TypedFinalModuleTarget::RuntimeDynamic { request, expose } => {
-            if options.is_some() {
-                return Err(TypedModuleError::InvalidInput {
-                    phase: TypedModulePhase::Finalize,
-                    message: format!(
-                        "runtime-owned request `{request}` does not support import attributes"
-                    ),
-                });
-            }
-            plan.runtime_capabilities.runtime_import = true;
-            let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-            let runtime_import = factory.member(require, "runtimeImport")?;
-            let request = factory.string(request)?;
-            let mut arguments = vec![request];
-            if let Some(expose) = expose {
-                arguments.push(factory.string(expose)?);
-            }
-            let call = factory.call(runtime_import, arguments)?;
-            set_derived_origin(&factory, call, origin).map(|root| FinalizedModuleRequest {
-                root,
-                target_node: None,
-            })
-        }
-        TypedFinalModuleTarget::RuntimeShared { request, scope } => {
-            if options.is_some() {
-                return Err(TypedModuleError::InvalidInput {
-                    phase: TypedModulePhase::Finalize,
-                    message: format!(
-                        "runtime shared request `{request}` does not support import attributes"
-                    ),
-                });
-            }
-            plan.runtime_capabilities.shared = true;
-            plan.runtime_capabilities.promise_resolve = true;
-            let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-            let shared = factory.member(require, "shared")?;
-            let request = factory.string(request)?;
-            let scope = factory.string(scope)?;
-            let loaded = factory.call(shared, vec![request, scope])?;
-            let resolve = binding_reference(&factory, &plan.runtime.internal_require)?;
-            let resolve = factory.member(resolve, "promiseResolve")?;
-            let promise = factory.call(resolve, vec![loaded])?;
-            let then = factory.member(promise, "then")?;
-            let namespace = namespace_interop_function(&factory, plan)?;
-            let call = factory.call(then, vec![namespace])?;
-            set_derived_origin(&factory, call, origin).map(|root| FinalizedModuleRequest {
-                root,
-                target_node: None,
-            })
-        }
-    }
-}
-
-fn namespace_interop_expression(
-    factory: &SyntheticFactory<'_>,
-    plan: &mut TypedModulePlan,
-    loaded: NodeId,
-    origin: IrOrigin,
-) -> Result<NodeId, TypedModuleError> {
-    let wrapper = namespace_interop_function(factory, plan)?;
-    let call = factory.call(wrapper, vec![loaded])?;
-    set_derived_origin(factory, call, origin)
-}
-
-fn namespace_interop_function(
-    factory: &SyntheticFactory<'_>,
-    plan: &mut TypedModulePlan,
-) -> Result<NodeId, TypedModuleError> {
-    let mut reserved = collect_reserved_names(&factory.program.borrow());
-    let value = allocate_runtime_binding(
-        &mut factory.program.borrow_mut(),
-        &mut reserved,
-        "__wake_namespace_value",
-        DeclKind::Param,
-    )?;
-    plan.local_bindings.push(value.clone());
-    let value = Binding::from(&value);
-
-    let truthy = factory.reference(&value)?;
-    let marker_object = factory.reference(&value)?;
-    let marker = factory.member(marker_object, "__esModule")?;
-    let test = factory.logical(LogicalOperator::And, truthy, marker)?;
-    let consequent = factory.reference(&value)?;
-
-    let assign = if plan.mode == TypedModuleMode::BundledCommonJs {
-        plan.runtime_capabilities.object_assign = true;
-        let require = binding_reference(factory, &plan.runtime.internal_require)?;
-        factory.member(require, "objectAssign")?
-    } else {
-        let object = preserved_host_global(factory, plan, "Object")?;
-        factory.member(object, "assign")?
-    };
-    let empty = factory.object(Vec::new())?;
-    let named = factory.reference(&value)?;
-    let default_value = factory.reference(&value)?;
-    let default_property = factory.data_property("default", default_value)?;
-    let default_object = factory.object(vec![default_property])?;
-    let alternate = factory.call(assign, vec![empty, named, default_object])?;
-    let body = factory.conditional(test, consequent, alternate)?;
-    ordinary_function_expression(factory, std::slice::from_ref(&value), body)
-}
-
-fn finalize_namespace_read(
-    program: &mut TypedProgram,
-    plan: &mut TypedModulePlan,
-    request: NodeId,
-    arguments: ListId,
-    resolved: &HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>,
-    facts: &TypedFinalModuleFacts,
-) -> Result<(), TypedModuleError> {
-    let arguments = program
-        .list(arguments)
-        .expect("validated namespace-read arguments")
-        .items()
-        .to_vec();
-    if arguments.len() != 1 {
-        return Err(module_error(
-            TypedModulePhase::Finalize,
-            Some(request),
-            "namespace-read sentinel must have exactly one raw namespace argument",
-        ));
-    }
-    let raw_symbol = identifier_symbol(program, arguments[0]).ok_or_else(|| {
-        module_error(
-            TypedModulePhase::Finalize,
-            Some(arguments[0]),
-            "namespace-read argument has no owned SymbolId",
-        )
-    })?;
-    let specifier = plan
-        .namespace_specifier(raw_symbol)
-        .ok_or_else(|| {
-            module_error(
-                TypedModulePhase::Finalize,
-                Some(request),
-                format!("raw namespace symbol {raw_symbol} has no module request"),
-            )
-        })?
-        .to_owned();
-    let target = resolved_target(resolved, &specifier, TypedModuleRequestKind::StaticImport)
-        .cloned()
-        .unwrap_or_else(|| TypedFinalModuleTarget::External {
-            rewritten_specifier: rewrite_with_kind(
-                facts,
-                &specifier,
-                TypedModuleRequestKind::StaticImport,
-            )
-            .unwrap_or(&specifier)
-            .to_owned(),
-        });
-    let origin = program.node(request).expect("namespace read").origin();
-    let raw = binding_for_symbol_current(program, raw_symbol)?;
-    let factory = SyntheticFactory::new(program);
-    let raw = current_binding_reference(&factory, &raw)?;
-    let replacement = match target {
-        TypedFinalModuleTarget::Internal { is_esm: true, .. } => {
-            set_derived_origin(&factory, raw, origin)?
-        }
-        TypedFinalModuleTarget::Internal { is_esm: false, .. }
-        | TypedFinalModuleTarget::External { .. }
-        | TypedFinalModuleTarget::RuntimeDynamic { .. }
-        | TypedFinalModuleTarget::RuntimeShared { .. } => {
-            namespace_interop_expression(&factory, plan, raw, origin)?
-        }
-    };
-    factory
-        .program
-        .borrow_mut()
-        .replace_node(request, replacement)?;
-    Ok(())
-}
-
-fn finalize_default_read(
-    program: &mut TypedProgram,
-    plan: &TypedModulePlan,
-    request: NodeId,
-    arguments: ListId,
-    resolved: &HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>,
-    facts: &TypedFinalModuleFacts,
-    report: &mut TypedFinalModuleReport,
-) -> Result<(), TypedModuleError> {
-    let arguments = program
-        .list(arguments)
-        .expect("validated default-read arguments")
-        .items()
-        .to_vec();
-    if arguments.len() != 1 {
-        return Err(module_error(
-            TypedModulePhase::Finalize,
-            Some(request),
-            "default-read sentinel must have exactly one namespace argument",
-        ));
-    }
-    let namespace_symbol = identifier_symbol(program, arguments[0]).ok_or_else(|| {
-        module_error(
-            TypedModulePhase::Finalize,
-            Some(arguments[0]),
-            "default-read namespace has no owned SymbolId",
-        )
-    })?;
-    let specifier = plan.namespace_specifier(namespace_symbol).ok_or_else(|| {
-        module_error(
-            TypedModulePhase::Finalize,
-            Some(request),
-            format!("namespace symbol {namespace_symbol} has no module request"),
-        )
-    })?;
-    let target = resolved_target(resolved, specifier, TypedModuleRequestKind::StaticImport)
-        .cloned()
-        .unwrap_or_else(|| TypedFinalModuleTarget::External {
-            rewritten_specifier: rewrite_with_kind(
-                facts,
-                specifier,
-                TypedModuleRequestKind::StaticImport,
-            )
-            .unwrap_or(specifier)
-            .to_owned(),
-        });
-    let origin = program.node(request).expect("default read").origin();
-    let strip_receiver = is_receiver_position(program, request);
-    let factory = SyntheticFactory::new(program);
-    let replacement = match target {
-        TypedFinalModuleTarget::Internal { is_esm: true, .. } => {
-            let object = factory
-                .program
-                .borrow_mut()
-                .clone_detached_subtree(arguments[0])?;
-            let member = factory.member(object, "default")?;
-            if strip_receiver {
-                sequence_zero(&factory, member, origin)?
-            } else {
-                set_derived_origin(&factory, member, origin)?
-            }
-        }
-        TypedFinalModuleTarget::Internal { is_esm: false, .. }
-        | TypedFinalModuleTarget::External { .. }
-        | TypedFinalModuleTarget::RuntimeDynamic { .. }
-        | TypedFinalModuleTarget::RuntimeShared { .. } => {
-            let test_object = factory
-                .program
-                .borrow_mut()
-                .clone_detached_subtree(arguments[0])?;
-            let marker_object = factory
-                .program
-                .borrow_mut()
-                .clone_detached_subtree(arguments[0])?;
-            let marker = factory.member(marker_object, "__esModule")?;
-            let test = factory.logical(LogicalOperator::And, test_object, marker)?;
-            let consequent_object = factory
-                .program
-                .borrow_mut()
-                .clone_detached_subtree(arguments[0])?;
-            let consequent = factory.member(consequent_object, "default")?;
-            let alternate = factory
-                .program
-                .borrow_mut()
-                .clone_detached_subtree(arguments[0])?;
-            let conditional = factory.conditional(test, consequent, alternate)?;
-            set_derived_origin(&factory, conditional, origin)?
-        }
-    };
-    factory
-        .program
-        .borrow_mut()
-        .replace_node(request, replacement)?;
-    report.lowered_default_reads += 1;
-    Ok(())
-}
-
-fn binding_for_symbol_current(
-    program: &TypedProgram,
-    symbol: SymbolId,
-) -> Result<CurrentBinding, TypedModuleError> {
-    let original_name = program
-        .symbol(symbol)
-        .ok_or_else(|| {
-            module_error(
-                TypedModulePhase::Finalize,
-                None,
-                format!("unknown namespace symbol {symbol}"),
-            )
-        })?
-        .original_name()
-        .to_owned();
-    let emitted = program
-        .preorder_validated()?
-        .into_iter()
-        .filter_map(|node| {
-            let IrNodeData::Name { name } = program.node(node)?.data() else {
-                return None;
-            };
-            let name = program.name(*name)?;
-            (name.symbol() == Some(symbol)).then(|| name.emitted().to_owned())
-        })
-        .collect::<BTreeSet<_>>();
-    if emitted.len() != 1 {
-        return Err(module_error(
-            TypedModulePhase::Finalize,
-            None,
-            format!(
-                "namespace symbol {symbol} must have one current emitted spelling, found {emitted:?}"
-            ),
-        ));
-    }
-    Ok(CurrentBinding {
-        original_name,
-        emitted_name: emitted.into_iter().next().expect("one spelling"),
-        symbol,
-    })
-}
-
-fn current_binding_reference(
-    factory: &SyntheticFactory<'_>,
-    binding: &CurrentBinding,
-) -> Result<NodeId, TypedModuleError> {
-    let identifier = factory.identifier(
-        &binding.original_name,
-        NameRole::Reference,
-        Some(binding.symbol),
-    )?;
-    if binding.original_name != binding.emitted_name {
-        let occurrence = {
-            let program = factory.program.borrow();
-            let IrNodeData::Identifier { name } =
-                program.node(identifier).expect("new identifier").data()
-            else {
-                unreachable!()
-            };
-            let IrNodeData::Name { name } = program.node(*name).expect("new name").data() else {
-                unreachable!()
-            };
-            *name
-        };
-        factory
-            .program
-            .borrow_mut()
-            .set_emitted_name(occurrence, &binding.emitted_name)?;
-    }
-    Ok(identifier)
-}
-
-fn rewrite_native_specifiers(
-    program: &mut TypedProgram,
-    facts: &TypedFinalModuleFacts,
-    report: &mut TypedFinalModuleReport,
-) -> Result<(), TypedModuleError> {
-    let nodes = program.preorder_validated()?;
-    for node in nodes {
-        let Some(link) = program.node(node).and_then(|node| node.parent()) else {
-            continue;
-        };
-        if !matches!(
-            link.role(),
-            ChildRole::ImportSource | ChildRole::ModuleSource
-        ) {
-            continue;
-        }
-        // Dynamic imports were already finalized with their DynamicImport rewrite profile.
-        // Their source edge also uses `ImportSource`, so do not overwrite it with the static
-        // import/re-export profile while rewriting native module declarations.
-        if matches!(
-            program.node(link.parent()).map(|node| node.data()),
-            Some(IrNodeData::ImportExpression { .. })
-        ) {
-            continue;
-        }
-        let Some(source) = string_value(program, node).map(str::to_owned) else {
-            continue;
-        };
-        let rewrite = rewrite_with_kind(facts, &source, TypedModuleRequestKind::StaticImport)
-            .or_else(|| {
-                match facts.modules.iter().find(|entry| {
-                    entry.specifier == source
-                        && entry.request_kind == TypedModuleRequestKind::StaticImport
-                }) {
-                    Some(TypedResolvedModule {
-                        target:
-                            TypedFinalModuleTarget::External {
-                                rewritten_specifier,
-                            },
-                        ..
-                    }) => Some(rewritten_specifier.as_str()),
-                    _ => None,
-                }
-            });
-        let Some(rewrite) = rewrite else { continue };
-        if rewrite == source {
-            continue;
-        }
-        match program.node(node).expect("native source").data() {
-            IrNodeData::StringLiteral { .. } => program.replace_node_data(
-                node,
-                IrNodeData::StringLiteral {
-                    value: rewrite.into(),
-                },
-            )?,
-            IrNodeData::Name { name } => program.set_emitted_name(*name, rewrite.to_owned())?,
-            _ => unreachable!("string_value accepted only literal/name syntax"),
-        }
-        report.rewritten_native_specifiers += 1;
-    }
-    Ok(())
-}
-
-fn rewrite_resource_urls(
-    program: &mut TypedProgram,
-    facts: &TypedFinalModuleFacts,
-) -> Result<(), TypedModuleError> {
-    if facts.resource_urls.is_empty() {
-        return Ok(());
-    }
-    for node in program.preorder_validated()? {
-        let Some(record) = program.node(node) else {
-            continue;
-        };
-        let IrNodeData::StringLiteral { value } = record.data() else {
-            continue;
-        };
-        let span = match record.origin() {
-            IrOrigin::Source(span) => Some(span),
-            IrOrigin::Derived { anchor, .. } | IrOrigin::Synthetic { anchor, .. } => anchor,
-        };
-        let Some((_, _, url)) = facts.resource_urls.iter().find(|(source_span, source, _)| {
-            span == Some(*source_span) && value.as_str() == Some(source.as_str())
-        }) else {
-            continue;
-        };
-        program.replace_node_data(node, IrNodeData::StringLiteral { value: url.into() })?;
-    }
-    Ok(())
-}
-
 fn insert_esmodule_marker(
     program: &mut TypedProgram,
     plan: &TypedModulePlan,
@@ -4465,6 +3517,48 @@ fn insert_esmodule_marker(
     Ok(())
 }
 
+// Keep the ordinary closure throughout optimization. At the final boundary only a
+// plain read of the exact synthetic const can move out of that closure. In particular,
+// never evaluate a user expression, namespace getter or live binding early.
+fn default_snapshot_read(
+    program: &TypedProgram,
+    plan: &TypedModulePlan,
+    name: NodeId,
+    getter: NodeId,
+) -> Option<NodeId> {
+    let snapshot = plan.default_snapshot?;
+    if string_value(program, name) != Some("default") || !compact_exports(program, plan) {
+        return None;
+    }
+    let IrNodeData::Function {
+        context: FunctionContext::Expression,
+        name: None,
+        parameters,
+        body: Some(body),
+        is_async: false,
+        is_generator: false,
+    } = *program.node(getter)?.data()
+    else {
+        return None;
+    };
+    if !program.list(parameters)?.items().is_empty() {
+        return None;
+    }
+    let IrNodeData::FunctionBody { statements, .. } = *program.node(body)?.data() else {
+        return None;
+    };
+    let &[statement] = program.list(statements)?.items() else {
+        return None;
+    };
+    let IrNodeData::ReturnStatement {
+        argument: Some(value),
+    } = *program.node(statement)?.data()
+    else {
+        return None;
+    };
+    (identifier_symbol(program, value) == Some(snapshot)).then_some(value)
+}
+
 fn finalize_runtime_sentinels(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
@@ -4490,21 +3584,30 @@ fn finalize_runtime_sentinels(
         let arguments = program
             .list(*arguments)
             .expect("validated runtime arguments")
-            .items()
-            .to_vec();
+            .items();
         let replacement = if symbol == plan.runtime.export_live.symbol {
-            if arguments.len() != 3 {
+            let &[exports, name, getter] = arguments else {
                 return Err(module_error(
                     TypedModulePhase::Finalize,
                     Some(node),
                     "export-live sentinel must have exports, name and getter arguments",
                 ));
+            };
+            let exports = program.clone_detached_subtree(exports)?;
+            if let Some(read) = default_snapshot_read(program, plan, name, getter) {
+                let value = program.clone_detached_subtree(read)?;
+                let factory = SyntheticFactory::new(program);
+                plan.runtime_capabilities.object_define_property = true;
+                let require = binding_reference(&factory, &plan.runtime.internal_require)?;
+                let define = factory.member(require, "d")?;
+                let call = factory.call(define, vec![exports, value])?;
+                set_derived_origin(&factory, call, origin)?
+            } else {
+                let name = program.clone_detached_subtree(name)?;
+                let getter = program.clone_detached_subtree(getter)?;
+                let factory = SyntheticFactory::new(program);
+                object_define_property(&factory, plan, exports, name, getter, true, origin)?
             }
-            let exports = program.clone_detached_subtree(arguments[0])?;
-            let name = program.clone_detached_subtree(arguments[1])?;
-            let getter = program.clone_detached_subtree(arguments[2])?;
-            let factory = SyntheticFactory::new(program);
-            object_define_property(&factory, plan, exports, name, getter, true, origin)?
         } else if symbol == plan.runtime.mark_esmodule.symbol {
             if arguments.len() != 1 {
                 return Err(module_error(
@@ -4529,6 +3632,7 @@ fn finalize_runtime_sentinels(
             let call = factory.call(define, vec![exports, name, descriptor])?;
             set_derived_origin(&factory, call, origin)?
         } else if symbol == plan.runtime.export_all.symbol {
+            let arguments = arguments.to_vec();
             if arguments.len() < 3 {
                 return Err(module_error(
                     TypedModulePhase::Finalize,
@@ -4685,6 +3789,13 @@ fn finalize_runtime_sentinels(
     Ok(())
 }
 
+fn compact_exports(program: &TypedProgram, plan: &TypedModulePlan) -> bool {
+    plan.mode == TypedModuleMode::BundledCommonJs
+        && program
+            .symbol(plan.runtime.internal_require.symbol)
+            .is_some_and(|symbol| symbol.emitted_name() == crate::COMPACT_BUNDLED_REQUIRE)
+}
+
 fn object_define_property(
     factory: &SyntheticFactory<'_>,
     plan: &mut TypedModulePlan,
@@ -4694,6 +3805,17 @@ fn object_define_property(
     enumerable: bool,
     origin: IrOrigin,
 ) -> Result<NodeId, TypedModuleError> {
+    // Keep the anonymous function as the value of a "get" property so JS still infers
+    // its observable name. Only a factory with the compact loader ABI has the shortcut.
+    if enumerable && compact_exports(&factory.program.borrow(), plan) {
+        plan.runtime_capabilities.object_define_property = true;
+        let require = binding_reference(factory, &plan.runtime.internal_require)?;
+        let define = factory.member(require, "d")?;
+        let getter = factory.data_property("get", getter)?;
+        let descriptor = factory.object(vec![getter])?;
+        let call = factory.call(define, vec![object_value, name, descriptor])?;
+        return set_derived_origin(factory, call, origin);
+    }
     let enumerable = factory.boolean(enumerable)?;
     let enumerable = factory.data_property("enumerable", enumerable)?;
     let getter = factory.data_property("get", getter)?;
@@ -4760,1347 +3882,5 @@ fn binary_expression(
         })?)
 }
 
-struct Fnv64(u64);
-
-impl Fnv64 {
-    const fn new() -> Self {
-        Self(0xcbf29ce484222325)
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x100000001b3);
-        }
-    }
-
-    const fn finish(self) -> u64 {
-        self.0
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use wake_common::Interner;
-    use wake_ecma_ast::SourceType;
-
-    fn lower(source: &str, source_type: SourceType) -> TypedProgram {
-        let interner = Interner::new();
-        let parsed = wake_ecma_parser::parse(source, &interner, source_type);
-        assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
-        parsed.module.with_ast(|program| {
-            let semantic = wake_ecma_semantic::analyze(program, &interner);
-            TypedProgram::lower(program, &interner, Some(&semantic)).unwrap()
-        })
-    }
-
-    fn cjs_options() -> TypedModuleOptions {
-        TypedModuleOptions {
-            mode: TypedModuleMode::BundledCommonJs,
-            ..TypedModuleOptions::default()
-        }
-    }
-
-    fn plan(program: &mut TypedProgram, options: &TypedModuleOptions) -> TypedModulePlan {
-        let analysis = TypedAnalysis::rebuild(program).unwrap();
-        plan_typed_modules(program, &analysis, options).unwrap()
-    }
-
-    fn external_facts(specifiers: &[&str]) -> TypedFinalModuleFacts {
-        TypedFinalModuleFacts {
-            modules: specifiers
-                .iter()
-                .map(|specifier| TypedResolvedModule {
-                    specifier: (*specifier).to_owned(),
-                    request_kind: TypedModuleRequestKind::StaticImport,
-                    target: TypedFinalModuleTarget::External {
-                        rewritten_specifier: (*specifier).to_owned(),
-                    },
-                })
-                .collect(),
-            ..TypedFinalModuleFacts::default()
-        }
-    }
-
-    fn count_nodes(program: &TypedProgram, predicate: impl Fn(&IrNodeData) -> bool) -> usize {
-        program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .filter(|&node| predicate(program.node(node).unwrap().data()))
-            .count()
-    }
-
-    fn name_text(program: &TypedProgram, node: NodeId) -> Option<&str> {
-        name_record(program, node).map(|(_, name)| name.original())
-    }
-
-    fn emitted_string(program: &TypedProgram, node: NodeId) -> Option<&str> {
-        match program.node(node)?.data() {
-            IrNodeData::StringLiteral { value } => value.as_str(),
-            IrNodeData::Name { name } => {
-                let name = program.name(*name)?;
-                (name.syntax() == NameSyntax::String).then(|| name.emitted())
-            }
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn imports_are_structural_and_receiver_safe() {
-        let mut program = lower(
-            "import value,{named as local} from 'dep';import * as ns from 'other';value();local();use(ns.item);",
-            SourceType::Module,
-        );
-        let mut plan = plan(&mut program, &cjs_options());
-        assert_eq!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::ImportDeclaration { .. }
-            )),
-            0
-        );
-        assert!(matches!(
-            validate_no_pending_module_requests(&program, &plan),
-            Err(TypedModuleError::PendingRequests { .. })
-        ));
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        assert_eq!(plan.requests().len(), 2);
-        finalize_typed_modules(&mut program, &mut plan, &external_facts(&["dep", "other"]))
-            .unwrap();
-        validate_no_pending_module_requests(&program, &plan).unwrap();
-        assert!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::SequenceExpression { .. }
-            )) >= 1
-        );
-        assert!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::ConditionalExpression { .. }
-            )) >= 1
-        );
-        program.validate().unwrap();
-    }
-
-    #[test]
-    fn many_import_reads_are_rewritten_from_analysis_identity() {
-        let source = format!(
-            "import{{value}}from'dep';{}",
-            "consume(value);".repeat(1_024)
-        );
-        let mut program = lower(&source, SourceType::Module);
-        let plan = plan(&mut program, &cjs_options());
-
-        assert_eq!(plan.requests().len(), 1);
-        assert!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::MemberExpression { .. }
-            )) >= 1_024
-        );
-        program.validate().unwrap();
-    }
-
-    #[test]
-    fn bundled_module_attributes_are_consumed_but_preserved_commonjs_rejects_them() {
-        let source = "import data from 'a' with {type:'json'};use(data);export {value} from 'b' with {type:'json'};export * from 'c' with {type:'json'};";
-        let mut bundled = lower(source, SourceType::Module);
-        let plan = plan(&mut bundled, &cjs_options());
-        assert_eq!(plan.requests().len(), 3);
-        assert_eq!(
-            count_nodes(&bundled, |data| matches!(
-                data,
-                IrNodeData::ImportAttributes { .. }
-            )),
-            0
-        );
-
-        let mut preserved = lower(source, SourceType::Module);
-        let analysis = TypedAnalysis::rebuild(&preserved).unwrap();
-        let error = plan_typed_modules(
-            &mut preserved,
-            &analysis,
-            &TypedModuleOptions {
-                mode: TypedModuleMode::PreserveCommonJs,
-                ..TypedModuleOptions::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("import attributes"), "{error}");
-    }
-
-    #[test]
-    fn imported_binding_can_be_reexported_when_export_occurrence_has_no_symbol() {
-        let mut program = lower(
-            "import {changing} from 'dep';export {changing as observed};",
-            SourceType::Module,
-        );
-        let mut plan = plan(&mut program, &cjs_options());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        finalize_typed_modules(
-            &mut program,
-            &mut plan,
-            &TypedFinalModuleFacts {
-                modules: vec![TypedResolvedModule {
-                    specifier: "dep".into(),
-                    request_kind: TypedModuleRequestKind::StaticImport,
-                    target: TypedFinalModuleTarget::Internal {
-                        module_id: TypedModuleId(1),
-                        is_esm: true,
-                        async_dependency: false,
-                        dynamic_chunk: None,
-                    },
-                }],
-                ..TypedFinalModuleFacts::default()
-            },
-        )
-        .unwrap();
-        validate_no_pending_module_requests(&program, &plan).unwrap();
-        let strings = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| emitted_string(&program, node).map(str::to_owned))
-            .collect::<BTreeSet<_>>();
-        assert!(strings.contains("changing"));
-        assert!(strings.contains("observed"));
-    }
-
-    #[test]
-    fn parser_lowered_jsx_runtime_bindings_are_repaired_structurally() {
-        let mut program = lower(
-            "const view=<div><span>hi</span><b>bye</b></div>;use(view);",
-            SourceType::Jsx,
-        );
-        assert!(repair_parser_lowered_import_bindings(&mut program).unwrap());
-        let analysis = TypedAnalysis::rebuild(&program).unwrap();
-        for expected in ["_jsx", "_jsxs"] {
-            let symbol = program
-                .names()
-                .iter()
-                .find(|name| {
-                    name.original() == expected
-                        && name.role() == NameRole::ImportBinding
-                        && name.symbol().is_some()
-                })
-                .and_then(crate::typed_ir::IrName::symbol)
-                .unwrap_or_else(|| panic!("missing repaired {expected} import binding"));
-            let occurrences = program
-                .preorder()
-                .unwrap()
-                .into_iter()
-                .filter_map(|node| {
-                    let (_, name) = name_record(&program, node)?;
-                    (name.original() == expected).then(|| {
-                        (
-                            node,
-                            program.node(node).map(|record| record.origin()),
-                            program.node(node).and_then(|record| record.parent()),
-                            name.role(),
-                            name.symbol(),
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            assert!(
-                analysis.reference_count(symbol) > 0,
-                "repaired {expected} binding has no generated call references: {occurrences:?}"
-            );
-        }
-        let mut plan = plan(&mut program, &cjs_options());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        assert!(plan.requests().iter().any(|request| {
-            request.kind == TypedModuleRequestKind::StaticImport
-                && request.specifier == "react/jsx-runtime"
-        }));
-    }
-
-    #[test]
-    fn parser_lowered_jsx_repair_preserves_collision_free_local_shadow() {
-        let mut program = lower(
-            "const view=<div/>;function invoke(_jsx){return _jsx('user')}use(view,invoke);",
-            SourceType::Jsx,
-        );
-        assert!(repair_parser_lowered_import_bindings(&mut program).unwrap());
-        let imported = program
-            .names()
-            .iter()
-            .find(|name| name.original() == "__wake_jsx" && name.role() == NameRole::ImportBinding)
-            .and_then(crate::typed_ir::IrName::symbol)
-            .expect("repaired JSX import symbol");
-        let shadow = program
-            .names()
-            .iter()
-            .find(|name| {
-                name.original() == "_jsx"
-                    && name.role() == NameRole::Binding
-                    && name.symbol().is_some_and(|symbol| symbol != imported)
-            })
-            .and_then(crate::typed_ir::IrName::symbol)
-            .expect("function-local _jsx shadow symbol");
-        assert_ne!(imported, shadow);
-        let analysis = TypedAnalysis::rebuild(&program).unwrap();
-        assert!(analysis.reference_count(imported) > 0);
-        assert!(analysis.reference_count(shadow) > 0);
-
-        let mut plan = plan_typed_modules(&mut program, &analysis, &cjs_options()).unwrap();
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        assert!(plan.requests().iter().any(|request| {
-            request.kind == TypedModuleRequestKind::StaticImport
-                && request.specifier == "react/jsx-runtime"
-        }));
-    }
-
-    #[test]
-    fn exports_reexports_all_and_final_marker_are_ordinary_ir() {
-        let mut program = lower(
-            "export const own=1;export {remote as renamed} from 'dep';export * from 'all';export default function named(){}",
-            SourceType::Module,
-        );
-        let mut plan = plan(&mut program, &cjs_options());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        finalize_typed_modules(&mut program, &mut plan, &external_facts(&["dep", "all"])).unwrap();
-        assert_eq!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::ExportNamedDeclaration { .. }
-                    | IrNodeData::ExportAllDeclaration { .. }
-                    | IrNodeData::ExportDefaultDeclaration { .. }
-            )),
-            0
-        );
-        assert!(program.preorder().unwrap().into_iter().any(|node| {
-            matches!(
-                program.node(node).unwrap().data(),
-                IrNodeData::StringLiteral { value } if value == "__esModule"
-            )
-        }));
-        assert!(program.preorder().unwrap().into_iter().any(|node| {
-            let IrNodeData::MemberExpression { property, .. } = program.node(node).unwrap().data()
-            else {
-                return false;
-            };
-            name_text(&program, *property) == Some("forEach")
-        }));
-        validate_no_pending_module_requests(&program, &plan).unwrap();
-    }
-
-    #[test]
-    fn exact_empty_liveness_executes_export_star_dependency_without_forwarding() {
-        let mut program = lower("export * from 'dep';", SourceType::Module);
-        let options = TypedModuleOptions {
-            mode: TypedModuleMode::BundledCommonJs,
-            preserve_all_exports: false,
-            export_stars: vec![LinkerExportStar::exact("dep", Vec::new())],
-            ..TypedModuleOptions::default()
-        };
-        let mut plan = plan(&mut program, &options);
-
-        assert!(plan.namespace_requests.is_empty());
-        assert_eq!(plan.requests().len(), 1);
-        assert_eq!(
-            count_nodes(&program, |data| {
-                let IrNodeData::Name { name } = data else {
-                    return false;
-                };
-                program
-                    .name(*name)
-                    .and_then(crate::typed_ir::IrName::symbol)
-                    == Some(plan.runtime.export_all.symbol)
-            }),
-            0
-        );
-
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        assert_eq!(
-            plan.requests(),
-            &[TypedModuleRequestEdge {
-                specifier: "dep".into(),
-                kind: TypedModuleRequestKind::StaticImport,
-                origin: plan.requests()[0].origin,
-            }]
-        );
-        finalize_typed_modules(&mut program, &mut plan, &external_facts(&["dep"])).unwrap();
-        validate_no_pending_module_requests(&program, &plan).unwrap();
-        assert_eq!(
-            count_nodes(&program, |data| {
-                let IrNodeData::CallExpression { callee, .. } = data else {
-                    return false;
-                };
-                matches!(
-                    program.node(*callee).map(IrNode::data),
-                    Some(IrNodeData::MemberExpression { property, .. })
-                        if name_text(&program, *property) == Some("external")
-                )
-            }),
-            1,
-            "the re-export target must still execute for side effects"
-        );
-        assert_eq!(
-            count_nodes(&program, |data| {
-                let IrNodeData::MemberExpression { property, .. } = data else {
-                    return false;
-                };
-                name_text(&program, *property) == Some("forEach")
-            }),
-            0,
-            "no runtime export-star forwarding should survive an exact empty proof"
-        );
-    }
-
-    #[test]
-    fn large_exact_export_star_uses_one_static_loop_without_namespace_enumeration() {
-        let mut program = lower("export * from 'dep';", SourceType::Module);
-        let options = TypedModuleOptions {
-            mode: TypedModuleMode::BundledCommonJs,
-            export_stars: vec![LinkerExportStar::exact(
-                "dep",
-                vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
-            )],
-            ..TypedModuleOptions::default()
-        };
-        let mut plan = plan(&mut program, &options);
-
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        finalize_typed_modules(&mut program, &mut plan, &external_facts(&["dep"])).unwrap();
-        validate_no_pending_module_requests(&program, &plan).unwrap();
-
-        assert_eq!(
-            count_nodes(&program, |data| {
-                let IrNodeData::MemberExpression { property, .. } = data else {
-                    return false;
-                };
-                name_text(&program, *property) == Some("forEach")
-            }),
-            1,
-            "three or more statically resolved names should share one forwarding callback"
-        );
-        assert!(!plan.runtime_capabilities.object_keys);
-        assert_eq!(
-            count_nodes(&program, |data| {
-                let IrNodeData::MemberExpression { property, .. } = data else {
-                    return false;
-                };
-                name_text(&program, *property) == Some("objectKeys")
-            }),
-            0,
-            "a closed export surface must not enumerate the dependency namespace at runtime"
-        );
-    }
-
-    #[test]
-    fn requested_or_namespace_export_star_keeps_forwarding() {
-        let exact_named = TypedModuleOptions {
-            mode: TypedModuleMode::BundledCommonJs,
-            preserve_all_exports: false,
-            export_stars: vec![LinkerExportStar::exact("dep", vec!["value".to_owned()])],
-            observed_export_names: BTreeSet::from(["value".to_owned()]),
-            ..TypedModuleOptions::default()
-        };
-        let mut named = lower("export * from 'dep';", SourceType::Module);
-        let named_plan = plan(&mut named, &exact_named);
-        assert_eq!(named_plan.namespace_requests.len(), 1);
-        assert!(named.preorder().unwrap().into_iter().any(|node| {
-            let IrNodeData::Name { name } = named.node(node).unwrap().data() else {
-                return false;
-            };
-            named.name(*name).and_then(crate::typed_ir::IrName::symbol)
-                == Some(named_plan.runtime.export_live.symbol)
-        }));
-
-        let mut namespace = lower("export * as ns from 'dep';", SourceType::Module);
-        let namespace_plan = plan(
-            &mut namespace,
-            &TypedModuleOptions {
-                export_stars: Vec::new(),
-                observed_export_names: BTreeSet::from(["ns".to_owned()]),
-                ..exact_named
-            },
-        );
-        assert_eq!(namespace_plan.namespace_requests.len(), 1);
-    }
-
-    #[test]
-    fn exact_public_names_filter_reexport_getters_but_keep_source_effects() {
-        let mut program = lower(
-            "export {default as kept,b as dead} from 'dep';export {c as dropped} from 'other';",
-            SourceType::Module,
-        );
-        let options = TypedModuleOptions {
-            mode: TypedModuleMode::BundledCommonJs,
-            preserve_all_exports: false,
-            observed_export_names: BTreeSet::from(["kept".to_owned()]),
-            ..TypedModuleOptions::default()
-        };
-        let mut plan = plan(&mut program, &options);
-
-        assert_eq!(plan.requests.len(), 2);
-        assert_eq!(plan.namespace_requests.len(), 1);
-        assert_eq!(
-            count_nodes(&program, |data| {
-                let IrNodeData::Name { name } = data else {
-                    return false;
-                };
-                program
-                    .name(*name)
-                    .and_then(crate::typed_ir::IrName::symbol)
-                    == Some(plan.runtime.export_live.symbol)
-            }),
-            1
-        );
-
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        finalize_typed_modules(&mut program, &mut plan, &external_facts(&["dep", "other"]))
-            .unwrap();
-        let strings = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| emitted_string(&program, node).map(str::to_owned))
-            .collect::<BTreeSet<_>>();
-        assert!(strings.contains("kept"));
-        assert!(!strings.contains("dead"));
-        assert!(!strings.contains("dropped"));
-        assert_eq!(
-            count_nodes(&program, |data| {
-                let IrNodeData::CallExpression { callee, .. } = data else {
-                    return false;
-                };
-                matches!(
-                    program.node(*callee).map(IrNode::data),
-                    Some(IrNodeData::MemberExpression { property, .. })
-                        if name_text(&program, *property) == Some("external")
-                )
-            }),
-            2,
-            "both re-export sources must still execute"
-        );
-    }
-
-    #[test]
-    fn observed_aliases_control_getters_independently_from_binding_retention() {
-        let mut program = lower(
-            "const value=1;consume(value);export {value as kept,value as deadAlias};",
-            SourceType::Module,
-        );
-        let value_symbol = program
-            .names()
-            .iter()
-            .find(|name| name.original() == "value" && name.role() == NameRole::Binding)
-            .and_then(crate::typed_ir::IrName::symbol)
-            .expect("value binding");
-        let mut options = TypedModuleOptions {
-            mode: TypedModuleMode::BundledCommonJs,
-            preserve_all_exports: false,
-            observed_export_names: BTreeSet::from(["kept".to_owned()]),
-            ..TypedModuleOptions::default()
-        };
-        options
-            .linker_liveness
-            .insert(options.module_id, value_symbol);
-        let first_plan = plan(&mut program, &options);
-        let strings = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| emitted_string(&program, node).map(str::to_owned))
-            .collect::<BTreeSet<_>>();
-        assert!(strings.contains("kept"));
-        assert!(!strings.contains("deadAlias"));
-
-        let mut different = options;
-        different.observed_export_names = BTreeSet::from(["deadAlias".to_owned()]);
-        let mut second = lower(
-            "const value=1;consume(value);export {value as kept,value as deadAlias};",
-            SourceType::Module,
-        );
-        let second_plan = plan(&mut second, &different);
-        assert_ne!(
-            first_plan.fingerprint_component(),
-            second_plan.fingerprint_component()
-        );
-    }
-
-    #[test]
-    fn anonymous_default_getter_follows_public_name_observation() {
-        let source = "export default sideEffect();";
-        let mut live = lower(source, SourceType::Module);
-        let live_options = TypedModuleOptions {
-            mode: TypedModuleMode::BundledCommonJs,
-            preserve_all_exports: false,
-            observed_export_names: BTreeSet::from(["default".to_owned()]),
-            ..TypedModuleOptions::default()
-        };
-        let live_plan = plan(&mut live, &live_options);
-        assert_eq!(
-            count_nodes(&live, |data| {
-                let IrNodeData::Name { name } = data else {
-                    return false;
-                };
-                live.name(*name).and_then(crate::typed_ir::IrName::symbol)
-                    == Some(live_plan.runtime.export_live.symbol)
-            }),
-            1
-        );
-
-        let mut dead = lower(source, SourceType::Module);
-        let dead_plan = plan(
-            &mut dead,
-            &TypedModuleOptions {
-                observed_export_names: BTreeSet::new(),
-                ..live_options
-            },
-        );
-        assert_eq!(
-            count_nodes(&dead, |data| {
-                let IrNodeData::Name { name } = data else {
-                    return false;
-                };
-                dead.name(*name).and_then(crate::typed_ir::IrName::symbol)
-                    == Some(dead_plan.runtime.export_live.symbol)
-            }),
-            0
-        );
-        assert!(dead.preorder().unwrap().into_iter().any(|node| {
-            let IrNodeData::CallExpression { callee, .. } = dead.node(node).unwrap().data() else {
-                return false;
-            };
-            name_text(&dead, *callee) == Some("sideEffect")
-        }));
-    }
-
-    #[test]
-    fn no_esmodule_is_a_final_link_fact_not_a_plan_identity() {
-        let source = "export const value=1;";
-        let mut marked = lower(source, SourceType::Module);
-        let mut marked_plan = plan(&mut marked, &cjs_options());
-        let plan_fingerprint = marked_plan.fingerprint_component();
-        seal_typed_module_plan(&marked, &mut marked_plan).unwrap();
-        let mut unmarked = marked.clone();
-        let mut unmarked_plan = marked_plan.clone();
-
-        finalize_typed_modules(
-            &mut marked,
-            &mut marked_plan,
-            &TypedFinalModuleFacts::default(),
-        )
-        .unwrap();
-        finalize_typed_modules(
-            &mut unmarked,
-            &mut unmarked_plan,
-            &TypedFinalModuleFacts {
-                no_esmodule: true,
-                ..TypedFinalModuleFacts::default()
-            },
-        )
-        .unwrap();
-        let marker_count = |program: &TypedProgram| {
-            count_nodes(
-                program,
-                |data| matches!(data, IrNodeData::StringLiteral { value } if value == "__esModule"),
-            )
-        };
-        assert_eq!(marker_count(&marked), 1);
-        assert_eq!(marker_count(&unmarked), 0);
-        assert_ne!(marked.fingerprint(), unmarked.fingerprint());
-        assert_ne!(plan_fingerprint, 0);
-    }
-
-    #[test]
-    fn absent_empty_and_exact_linker_liveness_have_distinct_export_semantics() {
-        let source = "export const first=1,second=2;";
-        let exported_names = |program: &TypedProgram| {
-            program
-                .preorder()
-                .unwrap()
-                .into_iter()
-                .filter_map(|node| emitted_string(program, node).map(str::to_owned))
-                .filter(|name| name == "first" || name == "second")
-                .collect::<BTreeSet<_>>()
-        };
-
-        let mut preserve_all = lower(source, SourceType::Module);
-        let preserve_plan = plan(&mut preserve_all, &cjs_options());
-        assert!(preserve_plan.preserve_all_exports);
-        assert_eq!(
-            exported_names(&preserve_all),
-            BTreeSet::from(["first".to_owned(), "second".to_owned()])
-        );
-
-        let mut preserve_none = lower(source, SourceType::Module);
-        let none_options = TypedModuleOptions {
-            mode: TypedModuleMode::BundledCommonJs,
-            preserve_all_exports: false,
-            ..TypedModuleOptions::default()
-        };
-        let none_plan = plan(&mut preserve_none, &none_options);
-        assert!(!none_plan.preserve_all_exports);
-        assert!(exported_names(&preserve_none).is_empty());
-        assert_ne!(
-            preserve_plan.fingerprint_component(),
-            none_plan.fingerprint_component(),
-            "None (preserve all) and Some(empty) liveness must not share cache identity"
-        );
-
-        let mut preserve_first = lower(source, SourceType::Module);
-        let first_symbol = preserve_first
-            .names()
-            .iter()
-            .find(|name| name.original() == "first" && name.role() == NameRole::Binding)
-            .and_then(crate::typed_ir::IrName::symbol)
-            .expect("first export symbol");
-        let mut exact_options = none_options;
-        exact_options
-            .observed_export_names
-            .insert("first".to_owned());
-        exact_options
-            .linker_liveness
-            .insert(exact_options.module_id, first_symbol);
-        let exact_plan = plan(&mut preserve_first, &exact_options);
-        assert_eq!(
-            exported_names(&preserve_first),
-            BTreeSet::from(["first".to_owned()])
-        );
-        assert!(exact_plan.retained_liveness().contains(&TypedModuleSymbol {
-            module: exact_options.module_id,
-            symbol: first_symbol,
-        }));
-    }
-
-    #[test]
-    fn exported_function_exposes_only_its_own_declaration_name() {
-        let mut program = lower(
-            "export function factorial(n){return n<2?1:n*factorial(n-1)}",
-            SourceType::Module,
-        );
-        let _plan = plan(&mut program, &cjs_options());
-        let strings = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| emitted_string(&program, node).map(str::to_owned))
-            .collect::<BTreeSet<_>>();
-        assert!(strings.contains("factorial"));
-        assert!(
-            !strings.contains("n"),
-            "function parameters are not exports"
-        );
-    }
-
-    #[test]
-    fn exact_liveness_filters_aliases_and_named_default_export() {
-        let source = "const keep=1,drop=2;export {keep as kept,drop as dropped};export default function App(){}";
-        let mut program = lower(source, SourceType::Module);
-        let keep = program
-            .names()
-            .iter()
-            .find(|name| name.original() == "keep" && name.role() == NameRole::Binding)
-            .and_then(crate::typed_ir::IrName::symbol)
-            .expect("keep symbol");
-        let mut options = cjs_options();
-        options.preserve_all_exports = false;
-        options.observed_export_names.insert("kept".to_owned());
-        options.linker_liveness.insert(options.module_id, keep);
-        let _plan = plan(&mut program, &options);
-        let strings = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| emitted_string(&program, node).map(str::to_owned))
-            .collect::<BTreeSet<_>>();
-        assert!(strings.contains("kept"));
-        assert!(!strings.contains("dropped"));
-        assert!(!strings.contains("default"));
-    }
-
-    #[test]
-    fn require_dynamic_import_cycles_and_external_fallback_lower_structurally() {
-        let mut program = lower(
-            "const a=require('a');const b=import('b');const c=require('external');",
-            SourceType::Module,
-        );
-        let mut plan = plan(&mut program, &TypedModuleOptions::default());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        let facts = TypedFinalModuleFacts {
-            modules: vec![
-                TypedResolvedModule {
-                    specifier: "a".into(),
-                    request_kind: TypedModuleRequestKind::Require,
-                    target: TypedFinalModuleTarget::Internal {
-                        module_id: TypedModuleId(2),
-                        is_esm: false,
-                        async_dependency: false,
-                        dynamic_chunk: None,
-                    },
-                },
-                TypedResolvedModule {
-                    specifier: "b".into(),
-                    request_kind: TypedModuleRequestKind::DynamicImport,
-                    target: TypedFinalModuleTarget::Internal {
-                        module_id: TypedModuleId(1),
-                        is_esm: false,
-                        async_dependency: false,
-                        dynamic_chunk: Some(TypedChunkId(9)),
-                    },
-                },
-            ],
-            request_rewrites: vec![TypedModuleSpecifierRewrite {
-                specifier: "external".into(),
-                request_kind: TypedModuleRequestKind::Require,
-                rewritten_specifier: "pkg".into(),
-            }],
-            resource_urls: Vec::new(),
-            lower_external_dynamic_to_require: false,
-            no_esmodule: false,
-        };
-        let report = finalize_typed_modules(&mut program, &mut plan, &facts).unwrap();
-        assert_eq!(report.lowered_static_requests, 0);
-        assert_eq!(report.lowered_require_requests, 2);
-        assert_eq!(report.lowered_dynamic_requests, 1);
-        assert!(program.preorder().unwrap().into_iter().any(|node| {
-            let IrNodeData::MemberExpression { property, .. } = program.node(node).unwrap().data()
-            else {
-                return false;
-            };
-            name_text(&program, *property) == Some("import")
-        }));
-        assert!(program.preorder().unwrap().into_iter().any(|node| {
-            matches!(
-                program.node(node).unwrap().data(),
-                IrNodeData::StringLiteral { value } if value == "pkg"
-            )
-        }));
-        validate_no_pending_module_requests(&program, &plan).unwrap();
-    }
-
-    #[test]
-    fn top_level_await_and_async_static_dependency_report_async_wrapper() {
-        let mut program = lower(
-            "import value from 'dep';await consume(value);",
-            SourceType::Module,
-        );
-        let mut plan = plan(&mut program, &cjs_options());
-        assert!(plan.has_top_level_await());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        let facts = TypedFinalModuleFacts {
-            modules: vec![TypedResolvedModule {
-                specifier: "dep".into(),
-                request_kind: TypedModuleRequestKind::StaticImport,
-                target: TypedFinalModuleTarget::Internal {
-                    module_id: TypedModuleId(3),
-                    is_esm: true,
-                    async_dependency: true,
-                    dynamic_chunk: None,
-                },
-            }],
-            ..TypedFinalModuleFacts::default()
-        };
-        let report = finalize_typed_modules(&mut program, &mut plan, &facts).unwrap();
-        assert!(report.requires_async_module);
-        assert!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::AwaitExpression { .. }
-            )) >= 2
-        );
-    }
-
-    #[test]
-    fn seal_rebuilds_only_live_requests_and_liveness_is_monotonic() {
-        let mut program = lower("import 'drop';const live=1;use(live);", SourceType::Module);
-        let live_symbol = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .find_map(|node| {
-                let (_, name) = name_record(&program, node)?;
-                (name.original() == "live" && name.role() == NameRole::Binding)
-                    .then_some(name.symbol()?)
-            })
-            .unwrap();
-        let mut options = cjs_options();
-        options
-            .linker_liveness
-            .insert(options.module_id, live_symbol);
-        options.linker_liveness.insert(TypedModuleId(99), u32::MAX);
-        let mut plan = plan(&mut program, &options);
-        let body = program_body(&program).unwrap();
-        let request_statement = program.list(body).unwrap().items()[0];
-        program.splice_list(body, 0..1, &[]).unwrap();
-        assert!(program.node(request_statement).unwrap().is_tombstone());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        assert!(plan.requests().is_empty());
-        assert_eq!(plan.retained_liveness().len(), 1);
-        assert!(plan.retained_liveness().contains(&TypedModuleSymbol {
-            module: options.module_id,
-            symbol: live_symbol,
-        }));
-    }
-
-    #[test]
-    fn runtime_capabilities_follow_bound_typed_nodes_not_text_or_local_lures() {
-        let mut runtime = lower("consume(__wake_require__.metaUrl());", SourceType::Script);
-        let mut runtime_plan = plan(&mut runtime, &cjs_options());
-        seal_typed_module_plan(&runtime, &mut runtime_plan).unwrap();
-        assert!(runtime_plan.runtime_capabilities().meta_url);
-
-        let mut lures = lower(
-            r#"const module=1,exports=2,__wake_require__={metaUrl(){return "local"}};
-consume(module,exports,__wake_require__.metaUrl(),"__wake_interop_default",`__wake_interop_star`,/__wake_require__\.metaUrl/);"#,
-            SourceType::Script,
-        );
-        let mut lure_plan = plan(&mut lures, &cjs_options());
-        seal_typed_module_plan(&lures, &mut lure_plan).unwrap();
-        assert_eq!(
-            lure_plan.runtime_capabilities(),
-            &TypedModuleRuntimeCapabilities::default()
-        );
-    }
-
-    #[test]
-    fn finalize_is_revision_checked_and_failure_is_atomic() {
-        let mut program = lower("const value=require('dep');", SourceType::Script);
-        let mut plan = plan(&mut program, &TypedModuleOptions::default());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        let origin = program.node(program.root()).unwrap().origin();
-        program.set_origin(program.root(), origin).unwrap();
-        let program_before = program.fingerprint();
-        let plan_before = plan.clone();
-        assert!(matches!(
-            finalize_typed_modules(&mut program, &mut plan, &TypedFinalModuleFacts::default()),
-            Err(TypedModuleError::StalePlan { .. })
-        ));
-        assert_eq!(program.fingerprint(), program_before);
-        assert_eq!(plan, plan_before);
-    }
-
-    #[test]
-    fn consuming_finalize_reuses_owned_arena_and_matches_atomic_output() {
-        let mut program = lower("const value=1;use(value);", SourceType::Script);
-        let mut module_plan = plan(&mut program, &TypedModuleOptions::default());
-        seal_typed_module_plan(&program, &mut module_plan).unwrap();
-
-        let original_nodes = program.nodes().as_ptr();
-        let mut atomic_program = program.clone();
-        let mut atomic_plan = module_plan.clone();
-        let atomic_report = finalize_typed_modules(
-            &mut atomic_program,
-            &mut atomic_plan,
-            &TypedFinalModuleFacts::default(),
-        )
-        .unwrap();
-
-        let (finalized, consuming_report) =
-            finalize_owned_typed_modules(program, module_plan, &TypedFinalModuleFacts::default())
-                .unwrap();
-
-        assert_eq!(finalized.program().nodes().as_ptr(), original_nodes);
-        assert_eq!(finalized.program(), &atomic_program);
-        assert_eq!(finalized.plan(), &atomic_plan);
-        assert_eq!(consuming_report, atomic_report);
-    }
-
-    #[test]
-    fn finalize_copies_post_mangle_spelling_for_new_namespace_reads() {
-        let mut program = lower(
-            "import value from 'dep';function consume(){return value}consume();",
-            SourceType::Module,
-        );
-        let mut plan = plan(&mut program, &cjs_options());
-        let namespace = plan.namespace_requests[0].symbol;
-        let analysis = TypedAnalysis::rebuild(&program).unwrap();
-        crate::typed_mangle::mangle_typed_program(
-            &mut program,
-            &analysis,
-            &["exports", "__wake_require__"],
-        )
-        .unwrap();
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        finalize_typed_modules(
-            &mut program,
-            &mut plan,
-            &TypedFinalModuleFacts {
-                modules: vec![TypedResolvedModule {
-                    specifier: "dep".into(),
-                    request_kind: TypedModuleRequestKind::StaticImport,
-                    target: TypedFinalModuleTarget::Internal {
-                        module_id: TypedModuleId(4),
-                        is_esm: true,
-                        async_dependency: false,
-                        dynamic_chunk: None,
-                    },
-                }],
-                ..TypedFinalModuleFacts::default()
-            },
-        )
-        .unwrap();
-        let spellings = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| {
-                let IrNodeData::Name { name } = program.node(node)?.data() else {
-                    return None;
-                };
-                let record = program.name(*name)?;
-                (record.symbol() == Some(namespace)).then(|| record.emitted().to_owned())
-            })
-            .collect::<BTreeSet<_>>();
-        assert_eq!(spellings.len(), 1);
-        validate_no_pending_module_requests(&program, &plan).unwrap();
-    }
-
-    #[test]
-    fn native_esm_specifiers_rewrite_without_changing_module_syntax() {
-        let mut program = lower(
-            "import value from 'old';export {value};",
-            SourceType::Module,
-        );
-        let mut plan = plan(&mut program, &TypedModuleOptions::default());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        let report = finalize_typed_modules(
-            &mut program,
-            &mut plan,
-            &TypedFinalModuleFacts {
-                request_rewrites: vec![TypedModuleSpecifierRewrite {
-                    specifier: "old".into(),
-                    request_kind: TypedModuleRequestKind::StaticImport,
-                    rewritten_specifier: "new".into(),
-                }],
-                ..TypedFinalModuleFacts::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(report.rewritten_native_specifiers, 1);
-        assert_eq!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::ImportDeclaration { .. }
-            )),
-            1
-        );
-        assert!(
-            program
-                .preorder()
-                .unwrap()
-                .into_iter()
-                .any(|node| emitted_string(&program, node) == Some("new"))
-        );
-    }
-
-    #[test]
-    fn import_and_require_of_same_specifier_use_distinct_resolution_profiles() {
-        let mut program = lower(
-            "import 'same';const loaded=require('same');",
-            SourceType::Module,
-        );
-        let mut plan = plan(&mut program, &TypedModuleOptions::default());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        assert!(plan.requests().iter().any(|edge| {
-            edge.specifier == "same" && edge.kind == TypedModuleRequestKind::StaticImport
-        }));
-        assert!(plan.requests().iter().any(|edge| {
-            edge.specifier == "same" && edge.kind == TypedModuleRequestKind::Require
-        }));
-        let facts = TypedFinalModuleFacts {
-            modules: vec![
-                TypedResolvedModule {
-                    specifier: "same".into(),
-                    request_kind: TypedModuleRequestKind::StaticImport,
-                    target: TypedFinalModuleTarget::External {
-                        rewritten_specifier: "ignored-import".into(),
-                    },
-                },
-                TypedResolvedModule {
-                    specifier: "same".into(),
-                    request_kind: TypedModuleRequestKind::Require,
-                    target: TypedFinalModuleTarget::External {
-                        rewritten_specifier: "ignored-require".into(),
-                    },
-                },
-            ],
-            request_rewrites: vec![
-                TypedModuleSpecifierRewrite {
-                    specifier: "same".into(),
-                    request_kind: TypedModuleRequestKind::StaticImport,
-                    rewritten_specifier: "import-profile".into(),
-                },
-                TypedModuleSpecifierRewrite {
-                    specifier: "same".into(),
-                    request_kind: TypedModuleRequestKind::Require,
-                    rewritten_specifier: "require-profile".into(),
-                },
-            ],
-            ..TypedFinalModuleFacts::default()
-        };
-        finalize_typed_modules(&mut program, &mut plan, &facts).unwrap();
-        let values = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| emitted_string(&program, node).map(str::to_owned))
-            .collect::<Vec<_>>();
-        assert!(values.contains(&"import-profile".to_owned()));
-        assert!(values.contains(&"require-profile".to_owned()));
-    }
-
-    #[test]
-    fn raw_require_never_awaits_an_async_internal_target() {
-        let mut program = lower("const loaded=require('dep');", SourceType::Script);
-        let mut plan = plan(&mut program, &TypedModuleOptions::default());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        let report = finalize_typed_modules(
-            &mut program,
-            &mut plan,
-            &TypedFinalModuleFacts {
-                modules: vec![TypedResolvedModule {
-                    specifier: "dep".into(),
-                    request_kind: TypedModuleRequestKind::Require,
-                    target: TypedFinalModuleTarget::Internal {
-                        module_id: TypedModuleId(7),
-                        is_esm: true,
-                        async_dependency: true,
-                        dynamic_chunk: None,
-                    },
-                }],
-                ..TypedFinalModuleFacts::default()
-            },
-        )
-        .unwrap();
-        assert!(!report.requires_async_module);
-        assert_eq!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::AwaitExpression { .. }
-            )),
-            0
-        );
-    }
-
-    #[test]
-    fn default_and_namespace_interop_distinguish_internal_esm_and_cjs() {
-        let source = "import value,* as namespace from 'dep';use(value,namespace);";
-        let build = |is_esm| {
-            let mut program = lower(source, SourceType::Module);
-            let mut plan = plan(&mut program, &cjs_options());
-            seal_typed_module_plan(&program, &mut plan).unwrap();
-            finalize_typed_modules(
-                &mut program,
-                &mut plan,
-                &TypedFinalModuleFacts {
-                    modules: vec![TypedResolvedModule {
-                        specifier: "dep".into(),
-                        request_kind: TypedModuleRequestKind::StaticImport,
-                        target: TypedFinalModuleTarget::Internal {
-                            module_id: TypedModuleId(8),
-                            is_esm,
-                            async_dependency: false,
-                            dynamic_chunk: None,
-                        },
-                    }],
-                    no_esmodule: true,
-                    ..TypedFinalModuleFacts::default()
-                },
-            )
-            .unwrap();
-            program
-        };
-        let esm = build(true);
-        let cjs = build(false);
-        let object_assigns = |program: &TypedProgram| {
-            program
-                .preorder()
-                .unwrap()
-                .into_iter()
-                .filter(|&node| {
-                    let IrNodeData::MemberExpression { property, .. } =
-                        program.node(node).unwrap().data()
-                    else {
-                        return false;
-                    };
-                    name_text(program, *property) == Some("objectAssign")
-                })
-                .count()
-        };
-        assert_eq!(object_assigns(&esm), 0);
-        assert_eq!(object_assigns(&cjs), 1);
-        assert!(
-            count_nodes(&cjs, |data| matches!(
-                data,
-                IrNodeData::ConditionalExpression { .. }
-            )) > count_nodes(&esm, |data| matches!(
-                data,
-                IrNodeData::ConditionalExpression { .. }
-            ))
-        );
-    }
-
-    #[test]
-    fn frozen_import_is_materialized_locally_without_blocking_module_planning() {
-        let mut program = lower(
-            "import {visible} from 'dep';function read(){eval('');return visible}const unrelated=1;use(unrelated);",
-            SourceType::Module,
-        );
-        let analysis = TypedAnalysis::rebuild(&program).unwrap();
-        let mut plan = plan_typed_modules(&mut program, &analysis, &cjs_options()).unwrap();
-        let visible = program
-            .names()
-            .iter()
-            .find(|name| name.original() == "visible" && name.role() == NameRole::Binding)
-            .and_then(crate::typed_ir::IrName::symbol)
-            .expect("materialized visible binding");
-        assert!(
-            TypedAnalysis::rebuild(&program)
-                .unwrap()
-                .symbol(visible)
-                .is_some_and(|facts| facts.is_frozen())
-        );
-        assert!(
-            program
-                .preorder()
-                .unwrap()
-                .into_iter()
-                .any(|node| { emitted_string(&program, node) == Some("visible") })
-        );
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        finalize_typed_modules(
-            &mut program,
-            &mut plan,
-            &TypedFinalModuleFacts {
-                modules: vec![TypedResolvedModule {
-                    specifier: "dep".into(),
-                    request_kind: TypedModuleRequestKind::StaticImport,
-                    target: TypedFinalModuleTarget::Internal {
-                        module_id: TypedModuleId(1),
-                        is_esm: true,
-                        async_dependency: false,
-                        dynamic_chunk: None,
-                    },
-                }],
-                ..TypedFinalModuleFacts::default()
-            },
-        )
-        .unwrap();
-        validate_no_pending_module_requests(&program, &plan).unwrap();
-    }
-
-    #[test]
-    fn external_dynamic_import_stays_native_and_uses_dynamic_rewrite_profile() {
-        let mut program = lower("const lazy=import('old');", SourceType::Module);
-        let mut plan = plan(&mut program, &TypedModuleOptions::default());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        finalize_typed_modules(
-            &mut program,
-            &mut plan,
-            &TypedFinalModuleFacts {
-                request_rewrites: vec![TypedModuleSpecifierRewrite {
-                    specifier: "old".into(),
-                    request_kind: TypedModuleRequestKind::DynamicImport,
-                    rewritten_specifier: "new".into(),
-                }],
-                ..TypedFinalModuleFacts::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::ImportExpression { .. }
-            )),
-            1
-        );
-        assert!(
-            program
-                .preorder()
-                .unwrap()
-                .into_iter()
-                .any(|node| emitted_string(&program, node) == Some("new"))
-        );
-        assert!(!program.preorder().unwrap().into_iter().any(|node| {
-            name_text(&program, node) == Some("require")
-                || name_text(&program, node) == Some("__wake_require__")
-        }));
-    }
-
-    #[test]
-    fn source_request_origin_anchors_the_final_external_require() {
-        let mut program = lower("import 'dep';", SourceType::Module);
-        let import_origin = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .find_map(|node| {
-                let record = program.node(node)?;
-                matches!(record.data(), IrNodeData::ImportDeclaration { .. })
-                    .then_some(record.origin())
-            })
-            .unwrap();
-        let options = TypedModuleOptions {
-            mode: TypedModuleMode::PreserveCommonJs,
-            ..TypedModuleOptions::default()
-        };
-        let mut plan = plan(&mut program, &options);
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        finalize_typed_modules(&mut program, &mut plan, &external_facts(&["dep"])).unwrap();
-        let final_origin = program
-            .preorder()
-            .unwrap()
-            .into_iter()
-            .find_map(|node| {
-                let record = program.node(node)?;
-                let IrNodeData::CallExpression { callee, .. } = record.data() else {
-                    return None;
-                };
-                (name_text(&program, *callee) == Some("require")).then_some(record.origin())
-            })
-            .unwrap();
-        assert_eq!(
-            source_anchor_for_test(final_origin),
-            source_anchor_for_test(import_origin)
-        );
-        assert!(matches!(final_origin, IrOrigin::Derived { .. }));
-    }
-
-    #[test]
-    fn default_reexport_uses_marker_safe_cjs_interop() {
-        let mut program = lower("export {default as value} from 'dep';", SourceType::Module);
-        let mut plan = plan(&mut program, &cjs_options());
-        seal_typed_module_plan(&program, &mut plan).unwrap();
-        finalize_typed_modules(
-            &mut program,
-            &mut plan,
-            &TypedFinalModuleFacts {
-                modules: vec![TypedResolvedModule {
-                    specifier: "dep".into(),
-                    request_kind: TypedModuleRequestKind::StaticImport,
-                    target: TypedFinalModuleTarget::Internal {
-                        module_id: TypedModuleId(10),
-                        is_esm: false,
-                        async_dependency: false,
-                        dynamic_chunk: None,
-                    },
-                }],
-                no_esmodule: true,
-                ..TypedFinalModuleFacts::default()
-            },
-        )
-        .unwrap();
-        assert!(
-            count_nodes(&program, |data| matches!(
-                data,
-                IrNodeData::ConditionalExpression { .. }
-            )) >= 1
-        );
-        validate_no_pending_module_requests(&program, &plan).unwrap();
-    }
-
-    fn source_anchor_for_test(origin: IrOrigin) -> Option<wake_common::Span> {
-        match origin {
-            IrOrigin::Source(span) => Some(span),
-            IrOrigin::Derived { anchor, .. } | IrOrigin::Synthetic { anchor, .. } => anchor,
-        }
-    }
-}
+mod tests;

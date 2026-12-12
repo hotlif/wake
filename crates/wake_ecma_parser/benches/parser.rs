@@ -11,12 +11,12 @@ use wake_ecma_parser::parse;
 
 /// 一段代表性的真实风格 JS/TS 模块（import/hooks/类/箭头/模板/解构/可选链混合）。
 const SNIPPET: &str = r#"
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect } from "@crab-dev/aot-dom";
 import { fetchData, postData } from "./api.js";
 
 export function useResource(id, options = {}) {
   const [state, setState] = useState({ loading: true, data: null, error: null });
-  const config = useMemo(() => ({ ...options, id, ts: Date.now }), [id, options]);
+  const config = { ...options, id, ts: Date.now };
   useEffect(() => {
     let cancelled = false;
     fetchData(config).then((data) => {
@@ -25,7 +25,7 @@ export function useResource(id, options = {}) {
       if (!cancelled) setState({ loading: false, data: null, error });
     });
     return () => { cancelled = true; };
-  }, [config]);
+  });
   const label = state.loading ? "loading..." : `loaded ${state.data?.length ?? 0} items`;
   return { ...state, label, retry: () => setState((s) => ({ ...s, loading: true })) };
 }

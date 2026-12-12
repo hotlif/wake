@@ -24,7 +24,22 @@ impl From<wake_ecma_ast::DependencyKind> for ModuleRequestKind {
 }
 
 /// Bump whenever pass semantics, ordering, or fingerprint inputs change.
-pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v22";
+pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v37";
+
+/// Project the same helper decisions as typed lowering onto the parser's
+/// reserved imports. No parser spans or semantic IDs enter the link summary.
+pub fn unused_aot_helpers(
+    program: &Program<'_>,
+    interner: &Interner,
+) -> [Option<wake_common::Atom>; 2] {
+    let semantic = wake_ecma_semantic::analyze(program, interner);
+    wake_aot_dom::analyze(program, interner, &semantic).unused_helpers()
+}
+
+/// Shared spellings for typed compact factories and the bundler's synthetic concat wrapper.
+pub const COMPACT_BUNDLED_REQUIRE: &str = "$r";
+pub const COMPACT_BUNDLED_MODULE: &str = "$m";
+pub const COMPACT_BUNDLED_EXPORTS: &str = "$e";
 pub const MAX_FIXED_POINT_ITERATIONS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -407,6 +422,7 @@ pub struct OptimizeInput<'source> {
     expression_replacements: Vec<TrustedExpressionEdit>,
     preserve_commonjs: bool,
     bundled_commonjs: bool,
+    pub(crate) compact_bundled_loader: bool,
     bundled_internal_esm_dependencies: FxHashSet<(String, ModuleRequestKind)>,
     removed_statement_spans: FxHashSet<Span>,
     removed_binding_spans: FxHashSet<Span>,
@@ -428,6 +444,7 @@ impl<'source> OptimizeInput<'source> {
             expression_replacements: Vec::new(),
             preserve_commonjs: false,
             bundled_commonjs: false,
+            compact_bundled_loader: false,
             bundled_internal_esm_dependencies: FxHashSet::default(),
             removed_statement_spans: FxHashSet::default(),
             removed_binding_spans: FxHashSet::default(),
@@ -448,6 +465,13 @@ impl<'source> OptimizeInput<'source> {
     #[doc(hidden)]
     pub fn set_bundled_commonjs(&mut self, enabled: bool) {
         self.bundled_commonjs = enabled;
+    }
+
+    /// Only callers consuming the generated runtime names can supply a renamed parameter.
+    /// Legacy standalone codegen consumers provide a fixed __wake_require__ binding.
+    #[doc(hidden)]
+    pub fn set_compact_bundled_loader(&mut self, enabled: bool) {
+        self.compact_bundled_loader = enabled;
     }
 
     pub(crate) const fn bundled_commonjs(&self) -> bool {
@@ -925,6 +949,7 @@ fn stable_fingerprint(
     hash.write_bool(input.drop_console);
     hash.write_bool(input.preserve_commonjs);
     hash.write_bool(input.bundled_commonjs);
+    hash.write_bool(input.compact_bundled_loader);
     let mut internal_dependencies: Vec<_> =
         input.bundled_internal_esm_dependencies.iter().collect();
     internal_dependencies.sort_unstable();
@@ -1054,20 +1079,16 @@ fn origin_key(origin: NodeOrigin) -> (u8, u32, u32, u8) {
     }
 }
 
-struct StableHasher(u64);
+// Variable-length fields are length-prefixed. The IR and module plans hash raw bytes.
+struct StableHasher(crate::fingerprint::Fnv64);
 
 impl StableHasher {
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x00000100000001b3;
     const fn new() -> Self {
-        Self(Self::OFFSET)
+        Self(crate::fingerprint::Fnv64::new())
     }
     fn write(&mut self, bytes: &[u8]) {
         self.write_u64(bytes.len() as u64);
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(Self::PRIME);
-        }
+        self.0.write(bytes);
     }
     fn write_str(&mut self, value: &str) {
         self.write(value.as_bytes());
@@ -1076,10 +1097,7 @@ impl StableHasher {
         self.write(&[u8::from(value)]);
     }
     fn write_u64(&mut self, value: u64) {
-        for byte in value.to_le_bytes() {
-            self.0 ^= u64::from(byte);
-            self.0 = self.0.wrapping_mul(Self::PRIME);
-        }
+        self.0.write(&value.to_le_bytes());
     }
     fn write_span(&mut self, span: Span) {
         self.write_u64(u64::from(span.lo));
@@ -1094,6 +1112,6 @@ impl StableHasher {
         }
     }
     const fn finish(self) -> u64 {
-        self.0
+        self.0.finish()
     }
 }

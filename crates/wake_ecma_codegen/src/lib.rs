@@ -5,11 +5,13 @@
 //! SourceMap（[`sourcemap`] 模块）：mapped 发射入口采集「产物行列 ↔ 源字节偏移」映射；
 //! 不请求时零开销，且 mapped/unmapped 的 JavaScript 主体逐字节一致。普通 AST 入口使用
 //! 纯 readable emitter；optimized-program 入口只发射优化器拥有的 typed IR。
+//! 箭头函数的表达式体不能以裸 `{` 开头。对象字面量后接属性访问、调用或运算时，
+//! 两条发射路径都必须保留分组，避免把表达式误解析为函数块。
 //!
 //! 入口：[`codegen`]（默认 dev 可读风格）。往返 `parse → codegen → parse` 语义等价（见测试）。
 
 /// Stable emitter implementation identity for caller-owned cache keys.
-pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v4";
+pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v5";
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -1064,7 +1066,7 @@ impl<'i> Codegen<'i> {
             Statement::Empty(_) => self.push(";"),
             Statement::Expression(e) => {
                 // 避免以 `{`/`function`/`class` 开头被误解析为块/声明。
-                let needs_paren = starts_with_problematic(&e.expression);
+                let needs_paren = needs_leading_group(&e.expression, ExpressionPosition::Statement);
                 if needs_paren {
                     self.push("(");
                 }
@@ -2312,7 +2314,7 @@ impl<'i> Codegen<'i> {
         match a.body {
             ArrowBody::Block(b) => self.emit_block(&b.statements),
             ArrowBody::Expression(e) => {
-                let needs = matches!(e, Expression::Object(_));
+                let needs = needs_leading_group(&e, ExpressionPosition::ArrowBody);
                 if needs {
                     self.push("(");
                 }
@@ -2371,19 +2373,38 @@ impl<'i> Codegen<'i> {
     }
 }
 
-/// 表达式起始是否会与语句上下文冲突（`{`→块、`function`/`class`→声明）。
-fn starts_with_problematic(expr: &Expression) -> bool {
-    match expr {
-        Expression::Object(_) | Expression::Function(_) | Expression::Class(_) => true,
-        Expression::Assignment(a) => starts_with_problematic(&a.left),
-        Expression::Binary(b) => starts_with_problematic(&b.left),
-        Expression::Logical(l) => starts_with_problematic(&l.left),
-        Expression::Member(m) => starts_with_problematic(&m.object),
-        Expression::Call(c) => starts_with_problematic(&c.callee),
-        Expression::Conditional(c) => starts_with_problematic(&c.test),
-        Expression::Sequence(s) => s.expressions.first().is_some_and(starts_with_problematic),
-        Expression::TaggedTemplate(t) => starts_with_problematic(&t.tag),
-        _ => false,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpressionPosition {
+    Statement,
+    ArrowBody,
+}
+
+/// Follow the left edge to the first token. Function and class expressions are valid
+/// arrow bodies, but a leading object would start a block in either position.
+fn needs_leading_group(mut expr: &Expression, position: ExpressionPosition) -> bool {
+    loop {
+        expr = match expr {
+            Expression::Object(_) => return true,
+            Expression::Function(_) | Expression::Class(_) => {
+                return position == ExpressionPosition::Statement;
+            }
+            Expression::Assignment(a) => &a.left,
+            Expression::Binary(b) => &b.left,
+            Expression::Logical(l) => &l.left,
+            Expression::Member(m) => &m.object,
+            Expression::Call(c) => &c.callee,
+            Expression::Conditional(c) => &c.test,
+            Expression::Update(u) if !u.prefix => &u.argument,
+            Expression::TaggedTemplate(t) => &t.tag,
+            // P_ASSIGN already groups a sequence in a concise arrow body.
+            Expression::Sequence(s) if position == ExpressionPosition::Statement => {
+                let Some(first) = s.expressions.first() else {
+                    return false;
+                };
+                first
+            }
+            _ => return false,
+        };
     }
 }
 
