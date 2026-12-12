@@ -3,9 +3,9 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@crab-dev/wake": "0.1.58",
-    "@crab-dev/css": "0.1.58",
-    "@crab-dev/aot-dom": "0.1.58"
+    "@crab-dev/wake": "0.2.0",
+    "@crab-dev/css": "0.2.0",
+    "@crab-dev/aot-dom": "0.2.0"
   },
   "devDependencies": {
     "typescript": "7.0.2"

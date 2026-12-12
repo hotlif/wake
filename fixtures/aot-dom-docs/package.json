@@ -10,7 +10,7 @@
     "components:build": "cargo run -q --manifest-path ../../Cargo.toml -p wake_cli -- docs build . --mode components"
   },
   "dependencies": {
-    "@crab-dev/aot-dom": "0.1.58"
+    "@crab-dev/aot-dom": "0.2.0"
   },
   "devDependencies": {
     "typescript": "^7.0.2"

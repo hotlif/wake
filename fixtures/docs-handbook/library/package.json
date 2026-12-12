@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "devDependencies": {
-    "@crab-dev/wake": "0.1.58"
+    "@crab-dev/wake": "0.2.0"
   },
   "type": "module",
   "main": "./cjs/index.cjs",

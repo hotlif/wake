@@ -20,7 +20,7 @@ import { ResultPanel, Callout, NextActions, NextLink } from "../site/components.
 在两个项目根分别安装相同版本的依赖：
 
 ```bash title="分别在 host 和 remote 执行"
-npm install @crab-dev/aot-dom@0.1.58
+npm install @crab-dev/aot-dom@0.2.0
 ```
 
 在两边的 `tsconfig.json` 中设置 `compilerOptions.jsx = "preserve"` 和 `compilerOptions.jsxImportSource = "@crab-dev/aot-dom"`。以下文件路径分别相对各自项目根。
@@ -61,7 +61,7 @@ scope = "aot-dom"
 ```toml title="host/wake.config.toml 与 remote/wake.config.toml"
 [federation.shared."@crab-dev/aot-dom"]
 scope = "aot-dom"
-required_version = "0.1.58"
+required_version = "0.2.0"
 singleton = true
 strict = true
 fallback = true
@@ -70,7 +70,7 @@ owner = "catalog"
 
 [federation.shared."@crab-dev/aot-dom/jsx-runtime"]
 scope = "aot-dom"
-required_version = "0.1.58"
+required_version = "0.2.0"
 singleton = true
 strict = true
 fallback = true
@@ -79,7 +79,7 @@ owner = "catalog"
 
 [federation.shared."@crab-dev/aot-dom/jsx-dev-runtime"]
 scope = "aot-dom"
-required_version = "0.1.58"
+required_version = "0.2.0"
 singleton = true
 strict = true
 fallback = true

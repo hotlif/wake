@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@crab-dev/aot-dom": "0.1.58"
+    "@crab-dev/aot-dom": "0.2.0"
   }
 }
