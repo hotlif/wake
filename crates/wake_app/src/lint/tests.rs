@@ -20,7 +20,7 @@ fn markdown_virtual_source_preserves_offsets_and_only_exposes_javascript_fences(
 fn execution_matrix(workers: usize) -> serde_json::Value {
     let root = tempfile::tempdir().unwrap();
     let scheduler = execution::Scheduler::new(Arc::new(wake_turbo::Executor::new(workers)));
-    fs::write(root.path().join("wake.config.toml"), "[lint.rules]\n'style/quotes'='warn'\n'style/eol-last'='error'\n'react/self-closing-comp'='error'\n[[lint.overrides]]\nfiles=['**/*.ts']\n[lint.overrides.rules]\n'js/no-debugger'='warn'\n").unwrap();
+    fs::write(root.path().join("wake.config.toml"), "[lint.rules]\n'style/quotes'='warn'\n'style/eol-last'='error'\n'aot-dom/self-closing-comp'='error'\n[[lint.overrides]]\nfiles=['**/*.ts']\n[lint.overrides.rules]\n'js/no-debugger'='warn'\n").unwrap();
     let sources = [
         ("a.js", "debugger;\nconst greeting = \"🙂\";"),
         ("b.ts", "const value: string = \"hello\";\ndebugger;"),

@@ -12,9 +12,7 @@ function clientOptions(): LanguageClientOptions {
   return {
     documentSelector: [
       { scheme: 'file', language: 'javascript' },
-      { scheme: 'file', language: 'javascriptreact' },
       { scheme: 'file', language: 'typescript' },
-      { scheme: 'file', language: 'typescriptreact' },
     ],
     synchronize: { configurationSection: 'wakeLint' },
   }

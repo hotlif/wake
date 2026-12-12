@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(import.meta.dirname, '../..')
 const binary = resolve(root, 'target', 'debug', process.platform === 'win32' ? 'wake.exe' : 'wake')
 const project = mkdtempSync(join(tmpdir(), 'wake-lint-real-project-'))
 
@@ -36,7 +36,7 @@ files = ["src/**/*.js", "src/**/*.mjs", "src/**/*.cjs", "src/**/*.jsx", "src/**/
 "docs/**/*.md" = "markdown"
 [lint.rules]
 "js/no-debugger" = "warn"
-"react/self-closing-comp" = "error"
+"aot-dom/self-closing-comp" = "error"
 "ts/no-explicit-any" = "error"
 `)
   writeFileSync(join(project, 'src/index.js'), 'debugger;\n')
@@ -58,7 +58,7 @@ files = ["src/**/*.js", "src/**/*.mjs", "src/**/*.cjs", "src/**/*.jsx", "src/**/
   assert.equal(checked.json.files.length, 12)
   const diagnostics = checked.json.files.flatMap((file) => file.diagnostics)
   assert.equal(diagnostics.filter((item) => item.code === 'js/no-debugger').length, 7)
-  assert.equal(diagnostics.filter((item) => item.code === 'react/self-closing-comp').length, 2)
+  assert.equal(diagnostics.filter((item) => item.code === 'aot-dom/self-closing-comp').length, 2)
   assert.equal(diagnostics.filter((item) => item.code === 'ts/no-explicit-any').length, 1)
   assert.equal(readFileSync(join(project, 'docs/guide.md'), 'utf8'), markdown)
 
@@ -143,7 +143,7 @@ files = ["packages/*/src/**/*.js"]
       setup(rootDir) {
         mkdirSync(join(rootDir, 'src'), { recursive: true })
         mkdirSync(join(rootDir, '.yarn', 'cache', 'dep-npm-1.0.0', 'node_modules', 'dep'), { recursive: true })
-        writeFileSync(join(rootDir, 'package.json'), JSON.stringify({ name: 'wake-smoke-pnp', packageManager: 'yarn@4.16.0' }))
+        writeFileSync(join(rootDir, 'package.json'), JSON.stringify({ name: 'wake-smoke-pnp', packageManager: 'yarn@4.19.0' }))
         writeFileSync(join(rootDir, 'wake.config.toml'), `[lint]
 files = ["src/**/*.js"]
 [lint.rules]
@@ -181,12 +181,12 @@ files = ["src/**/*.js"]
 
   const repositoryFixtures = [
     {
-      name: 'react-ts-app',
+      name: 'aot-dom-ts-app',
       paths: ['src'],
       expectedFiles: ['src/index.tsx'],
     },
     {
-      name: 'react-docs',
+      name: 'aot-dom-docs',
       paths: ['src', 'docs'],
       ruleArgs: [
         '--rule',
@@ -203,7 +203,7 @@ files = ["src/**/*.js"]
       ],
     },
     {
-      name: 'react-components-yarn-pnp',
+      name: 'aot-dom-components-yarn-pnp',
       paths: ['docs', 'workspaces/rc-pnp/docs'],
       expectedFiles: [
         'docs/components/demos/basic.demo.tsx',
@@ -211,25 +211,32 @@ files = ["src/**/*.js"]
       ],
     },
     {
-      name: 'react-ts-app-yarn-pnp',
+      name: 'aot-dom-ts-app-yarn-pnp',
+      requiresPnpInstall: true,
       paths: ['src'],
       expectedFiles: ['src/App.tsx', 'src/index.tsx', 'src/types.ts', 'src/utils.ts'],
     },
     {
-      name: 'react-docs-workspaces-alpha',
-      root: resolve(root, 'fixtures', 'react-docs-workspaces', 'components', 'rc-alpha'),
+      name: 'aot-dom-docs-workspaces-alpha',
+      root: resolve(root, 'fixtures', 'aot-dom-docs-workspaces', 'components', 'rc-alpha'),
       paths: ['docs'],
       expectedFiles: ['docs/components/demos/basic.demo.tsx'],
     },
     {
-      name: 'react-docs-workspaces-beta',
-      root: resolve(root, 'fixtures', 'react-docs-workspaces', 'components', 'rc-beta'),
+      name: 'aot-dom-docs-workspaces-beta',
+      root: resolve(root, 'fixtures', 'aot-dom-docs-workspaces', 'components', 'rc-beta'),
       paths: ['docs'],
       expectedFiles: ['docs/components/demos/basic.demo.tsx'],
     },
   ]
   for (const fixture of repositoryFixtures) {
     const fixtureRoot = fixture.root ?? resolve(root, 'fixtures', fixture.name)
+    if (fixture.requiresPnpInstall) {
+      assert.ok(
+        existsSync(join(fixtureRoot, '.pnp.cjs')),
+        `Prepare ${fixture.name} with corepack yarn --cwd fixtures/${fixture.name} install --immutable`,
+      )
+    }
     const result = runAt(fixtureRoot, [...(fixture.ruleArgs ?? []), ...fixture.paths])
     assert.equal(result.status, 0, fixture.name)
     assert.deepEqual(result.json.files.map((file) => file.path), fixture.expectedFiles, fixture.name)

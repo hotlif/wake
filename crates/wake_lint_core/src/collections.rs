@@ -191,7 +191,7 @@ pub(crate) fn check_keys(
     levels: &BTreeMap<String, RuleLevel>,
     diagnostics: &mut Vec<LintDiagnostic>,
 ) {
-    let level = levels["react/jsx-key"];
+    let level = levels["aot-dom/jsx-key"];
     if level == RuleLevel::Off {
         return;
     }
@@ -214,7 +214,7 @@ pub(crate) fn check_keys(
         let (span, missing) = keys.sites[&key];
         if missing {
             diagnostics.push(LintDiagnostic {
-                rule_id: "react/jsx-key".into(),
+                rule_id: "aot-dom/jsx-key".into(),
                 level,
                 message_id: "key".into(),
                 message:
@@ -311,7 +311,7 @@ pub(crate) fn check_indexes(
     levels: &BTreeMap<String, RuleLevel>,
     diagnostics: &mut Vec<LintDiagnostic>,
 ) {
-    let level = levels["react/no-array-index-key"];
+    let level = levels["aot-dom/no-array-index-key"];
     if level == RuleLevel::Off {
         return;
     }
@@ -351,7 +351,7 @@ pub(crate) fn check_indexes(
     visitor.visit_program(program);
     for (start, end) in visitor.output {
         diagnostics.push(LintDiagnostic {
-            rule_id: "react/no-array-index-key".into(),
+            rule_id: "aot-dom/no-array-index-key".into(),
             level,
             message_id: "index".into(),
             message: "Use a stable item identity instead of the array callback index as a key."

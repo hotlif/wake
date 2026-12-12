@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
 
-const repository = resolve(import.meta.dirname, '..')
+const repository = resolve(import.meta.dirname, '../..')
 const binary = resolve(repository, 'target', 'debug', process.platform === 'win32' ? 'wake.exe' : 'wake')
 // Node loads .pnp.cjs from its real path, so Yarn's issuer must use that same identity.
 // In particular, macOS exposes its temporary directory through /var -> /private/var.
@@ -57,7 +57,7 @@ try {
     version: '1.0.0',
     private: true,
     type: 'module',
-    packageManager: 'yarn@4.16.0',
+    packageManager: 'yarn@4.19.0',
     dependencies: { [packageName]: 'file:./plugin' },
   }))
   writeFileSync(join(project, 'yarn.lock'), '')

@@ -188,6 +188,9 @@ impl LanguageServer for Backend {
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let item = params.text_document;
+        if !matches!(item.language_id.as_str(), "javascript" | "typescript") {
+            return;
+        }
         self.documents.write().await.insert(
             item.uri.clone(),
             Document {

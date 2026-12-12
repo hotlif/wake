@@ -95,13 +95,13 @@ fn misused_promise_void_return_object_options_are_closed_and_default_missing_mem
 #[test]
 fn presets_and_parameter_defaults_have_stable_effective_values() {
     let options = configured(
-        serde_json::json!({"recommended":false, "presets":["react@1", "style"],
+        serde_json::json!({"recommended":false, "presets":["aot-dom@1", "style"],
         "rules":{"style/eol-last":{"level":"error","options":{"linebreak":"crlf"}}}}),
     );
     let result = wake_lint_core::fix_text("const x = <X></X>;", SourceType::Jsx, &options).unwrap();
     assert_eq!(result.output, "const x = <X/>;\r\n");
     assert!(!result.result.has_errors());
-    let unknown = configured(serde_json::json!({"presets":["react@2"]}));
+    let unknown = configured(serde_json::json!({"presets":["aot-dom@2"]}));
     assert!(lint_text("", SourceType::Module, &unknown).is_err());
 }
 
@@ -143,5 +143,17 @@ fn equivalent_parameter_spellings_materialize_identically_and_presets_are_closed
         serde_json::json!({"rules":{"js/eqeqeq":{"level":"off","extra":true}}}),
     ] {
         assert!(serde_json::from_value::<LintOptions>(value).is_err());
+    }
+}
+
+#[test]
+fn unknown_presets_and_foreign_rules_are_not_aliases() {
+    for settings in [
+        serde_json::json!({"presets":["vendor@1"]}),
+        serde_json::json!({"presets":["all@1"]}),
+        serde_json::json!({"rules":{"vendor/rules-of-hooks":"error"}}),
+        serde_json::json!({"rules":{"vendor/jsx-key":"off"}}),
+    ] {
+        assert!(lint_text("", SourceType::Tsx, &configured(settings)).is_err());
     }
 }

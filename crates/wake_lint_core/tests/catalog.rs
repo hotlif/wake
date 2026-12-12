@@ -12,7 +12,7 @@ fn catalog_is_sorted_closed_and_describes_enabled_diagnostics() {
     assert_eq!(rule("js/no-console").analysis, "scope");
     assert_eq!(rule("js/no-unreachable").analysis, "control-flow");
     assert_eq!(
-        rule("react-hooks/rules-of-hooks").analysis,
+        rule("aot-dom/rules-of-hooks").analysis,
         "scope-control-flow"
     );
     assert_eq!(rule("js/no-constant-binary-expression").analysis, "syntax");
@@ -46,7 +46,7 @@ fn catalog_is_sorted_closed_and_describes_enabled_diagnostics() {
             "variables"
         ]
     );
-    assert_eq!(rule("react/no-danger").languages, ["jsx", "tsx"]);
+    assert_eq!(rule("aot-dom/no-danger").languages, ["jsx", "tsx"]);
     assert!(rule("style/quotes").fixable);
     assert_eq!(
         rule("style/quotes").options_schema["properties"]["quote"]["enum"],
@@ -66,7 +66,7 @@ fn catalog_is_sorted_closed_and_describes_enabled_diagnostics() {
             .collect(),
         ..LintOptions::default()
     };
-    let source = "// @ts-ignore\nnamespace N { export const n = 1; } interface Empty {} const x: any = value!; var a = [,,]; debugger; console.log(a); function f(ok) { if (ok) return 1; } const C = <div key='a' key='b' children='x' dangerouslySetInnerHTML={x}></div>; a = a; a == a; x === NaN;";
+    let source = "// @ts-ignore\nnamespace N { export const n = 1; } interface Empty {} const x: any = value!; var a = [,,]; debugger; console.log(a); function f(ok) { if (ok) return 1; } const C = <div key='a' key='b' children='x' innerHTML={x}></div>; a = a; a == a; x === NaN;";
     let graph = ModuleGraph::new(vec![
         ModuleFile::new(
             "fixture".into(),

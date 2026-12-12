@@ -51,7 +51,7 @@ fn safe_fixes_reparse_and_keep_jsx_attributes_comments_and_newline_style() {
     let mut options = LintOptions::default();
     options
         .rules
-        .insert("react/self-closing-comp".into(), RuleLevel::Error.into());
+        .insert("aot-dom/self-closing-comp".into(), RuleLevel::Error.into());
     options
         .rules
         .insert("style/eol-last".into(), RuleLevel::Warn.into());
@@ -78,7 +78,7 @@ fn safe_fixes_reparse_and_keep_jsx_attributes_comments_and_newline_style() {
             .output,
         "<C prop={<D/>}/>\n"
     );
-    let suppressed = "// wake-lint-disable-next-line react/self-closing-comp\n<C></C>\n";
+    let suppressed = "// wake-lint-disable-next-line aot-dom/self-closing-comp\n<C></C>\n";
     assert_eq!(
         fix_text(suppressed, SourceType::Tsx, &options)
             .unwrap()
@@ -111,7 +111,7 @@ fn self_closing_fix_never_discards_comments_in_a_closing_tag() {
     let mut options = LintOptions::default();
     options
         .rules
-        .insert("react/self-closing-comp".into(), RuleLevel::Error.into());
+        .insert("aot-dom/self-closing-comp".into(), RuleLevel::Error.into());
     let source = "<C></C /* retain this comment */>";
     let fixed = fix_text(source, SourceType::Tsx, &options).unwrap();
     assert_eq!(fixed.output, source);

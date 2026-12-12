@@ -7,11 +7,7 @@ fn context_recovers_from_hook_analysis_limits_using_new_document_versions() {
     let context = LintContext::create(LintProjectOptions {
         root: root.path().into(),
         cache: true,
-        rules: [(
-            "react-hooks/rules-of-hooks".into(),
-            serde_json::json!("error"),
-        )]
-        .into(),
+        rules: [("aot-dom/rules-of-hooks".into(), serde_json::json!("error"))].into(),
         ..Default::default()
     })
     .unwrap();
@@ -33,7 +29,8 @@ fn context_recovers_from_hook_analysis_limits_using_new_document_versions() {
         .update_document(LintDocument {
             filename: "app.tsx".into(),
             version: 2,
-            text: "import {useState as h} from 'react'; function App() { h(0); }".into(),
+            text: "import {useState as h} from '@crab-dev/aot-dom'; function App() { h(0); }"
+                .into(),
         })
         .unwrap();
     let checked = context.check(CancellationToken::default()).unwrap();

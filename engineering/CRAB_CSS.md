@@ -27,7 +27,7 @@ v0.1 聚焦七个框架无关 API：`css`、`cx`、`keyframes`、`globalStyle`�
 
 下列能力不是 v0.1 已实现功能：
 
-- `styled.*`、React 组件工厂或 props 插值；
+- `styled.*`、组件工厂或 props 插值；
 - `ThemeProvider`、主题对象合并或主题类型生成；
 - atomic CSS 生成、atomic 冲突消解或原子类去重；
 - 执行任意 JavaScript/TypeScript、函数调用、getter、宏或构建期副作用；
@@ -46,7 +46,7 @@ v0.1 聚焦七个框架无关 API：`css`、`cx`、`keyframes`、`globalStyle`�
 
 | 层 | 当前职责 | 禁止承担的职责 |
 | --- | --- | --- |
-| `npm/css` | ESM/CJS 入口、TypeScript 品牌类型、未经编译保护、`cx`、`createVar` 的保守运行时后备、`assignVars`、`defineTokens` 的深冻结 | 解析 CSS、生成 `<style>`、访问 React |
+| `npm/css` | ESM/CJS 入口、TypeScript 品牌类型、未经编译保护、`cx`、`createVar` 的保守运行时后备、`assignVars`、`defineTokens` 的深冻结 | 解析 CSS、生成 `<style>`、调用组件运行时 |
 | `wake_css` | 共享 CSS CST、节点/声明/错误与源码 span；普通 CSS 的 import、URL、压缩和 Modules 变换 | CSS-in-JS 静态求值、编辑器协议、产品编排 |
 | `wake_css_in_js` | 按 import 来源和语义符号识别 API，安全静态求值；消费共享 CST 展开嵌套并产出 JS 替换、CSS 和诊断 | 启动 Node/VM、读取网络、执行被编译模块、维护另一套 CSS 扫描器 |
 | `wake_bundler` | 扫描依赖、传播静态导出、按模块调用转换、删除已完全消解的 marker import、聚合 CSS；按 parser dependency node 为旧组件选择内部解析目标 | 重复实现 API 语义、改写 loader 源码 |
@@ -183,8 +183,9 @@ function assignVars(
 ```
 
 `assignVars({ [accent]: value })` 校验 key 是 `var(--...)` 引用，剥掉外层 `var()`，返回
-`{ "--crab-...": value }`，可直接传给 React 的 `style` 或写入其他框架的 style 绑定。它只做
-数据转换，不触碰 DOM，不注入规则，也不持有全局主题状态。
+`{ "--crab-...": value }`，可以传给 AOT DOM 元素的 `style` 属性。组件使用动态值时，
+在对应的绑定中读取变量并重新生成样式对象。`assignVars` 只转换数据，不触碰 DOM，不注入规则，
+也不持有全局主题状态。
 
 ### 4.7 `defineTokens`
 
@@ -301,7 +302,7 @@ Linaria，而以下差异可以通过仓库测试复现：
 | 构建期执行面 | hybrid 可回退模块 evaluator；样式依赖模块需避免副作用 | 永不执行项目模块，只解释 allowlist AST | fixture 导入含 `throw`、文件写入或无限循环的值模块；构建应安全报错且 sentinel 不变化 |
 | 不确定插值 | 可交给 evaluator，行为依赖模块结构与配置 | 新入口 fail closed，错误指向准确插值 span | diagnostic snapshot + 构建退出码 |
 | Wake 集成 | 需要选择并配置对应 bundler adapter，重复处理可能出错 | Scan/Link/Emit 同一管线，无 Babel/loader 双重配置 | 干净 fixture 只安装 Wake 与本包即可 dev/build |
-| 动态值 | 主要由 React `styled` 通过 CSS 变量桥接 | 核心包用 `createVar` / `assignVars` 显式桥接，框架无关 | Node runtime、React SSR 与 DOM style 集成测试 |
+| 动态值 | 主要由 `styled` 通过 CSS 变量桥接 | 核心包用 `createVar` / `assignVars` 显式桥接，框架无关 | Node 中的 `assignVars` 校验与 AOT DOM 自定义属性写入、移除用例 |
 | 名称稳定性 | 不作为这里的否定比较 | 发布版本明确 schema 和输入集合，内容修改不改身份 | 重复构建、只改 CSS 值、并行调度和 Windows/Linux fixture 对拍 |
 | API 误配置 | 取决于所用集成 | 三个编译期 tag 到达运行时立即抛 `ERR_WAKE_CSS_NOT_COMPILED` | 直接 ESM/CJS 调用测试 |
 

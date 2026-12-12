@@ -39,6 +39,22 @@ test('manifest delegates highlighting exclusively to semantic analysis', async (
   assert.ok(!manifest.files.includes('syntaxes/**'))
 })
 
+test('editor activates and synchronizes only JavaScript and TypeScript language modes', async () => {
+  const manifest = await readJson('package.json')
+  assert.deepEqual(manifest.activationEvents.filter(event => event.startsWith('onLanguage:')), [
+    'onLanguage:javascript',
+    'onLanguage:typescript',
+  ])
+  const source = await readFile(new URL('src/extension.ts', root), 'utf8')
+  assert.deepEqual([...source.matchAll(/\{ language: '([^']+)', scheme: '([^']+)' \}/g)]
+    .map(([, language, scheme]) => [language, scheme]), [
+    ['javascript', 'file'],
+    ['typescript', 'file'],
+    ['javascript', 'untitled'],
+    ['typescript', 'untitled'],
+  ])
+})
+
 test('client and manifest use only @crab-dev/css', async () => {
   const source = await readFile(new URL('src/extension.ts', root), 'utf8')
   assert.ok(!source.includes('getText().includes'))
@@ -74,8 +90,8 @@ test('CSS syntax consumers contain no regular-expression fallback', async () => 
     '../../crates/wake_css_in_js/src/lib.rs',
     '../../crates/wake_css_in_js/src/nesting.rs',
     '../../crates/wake_css_language/src/lib.rs',
-    '../../npm/css/index.mjs',
-    '../../npm/css/index.cjs',
+    '../../npm/css/dist/index.mjs',
+    '../../npm/css/dist/index.cjs',
     'src/extension.ts',
     'scripts/build.mjs',
     'scripts/check-vsix.mjs',

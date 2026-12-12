@@ -3,7 +3,7 @@ use wake_lint_core::{LintOptions, RuleLevel, SourceType, lint_text};
 fn options() -> LintOptions {
     LintOptions {
         recommended: false,
-        rules: [("react-hooks/rules-of-hooks".into(), RuleLevel::Error.into())].into(),
+        rules: [("aot-dom/rules-of-hooks".into(), RuleLevel::Error.into())].into(),
         ..Default::default()
     }
 }
@@ -30,15 +30,13 @@ fn check(source: &str) -> Vec<(String, String)> {
 
 #[test]
 fn hooks_use_original_import_and_function_identities() {
-    let source = r#"import React, {useState as state, memo as wrap, forwardRef} from 'react';
-import * as R from 'react'; import {useStore as store} from 'state';
-function App() { state(0); R.useEffect(() => {}); store(); return <div/>; }
-const Other = () => React.useState(1);
-const Wrapped = wrap(() => { state(2); return null; });
-const Forwarded = forwardRef(function(props, ref) { state(3); return null; });
+    let source = r#"import {useState as state} from '@crab-dev/aot-dom';
+import * as DOM from '@crab-dev/aot-dom'; import {useStore as store} from './store';
+function App() { state(0); DOM.useEffect(() => {}); store(); return <div/>; }
+const Other = () => DOM.useState(1);
 export default () => { state(4); return null; };
 function useMine() { state(5); }
-function ordinary(state) { state(6); const React = {useState(){}}; React.useState(7); }
+function ordinary(state) { state(6); const local = {useState(){}}; local.useState(7); }
 function invalid() { state(8); }
 const wrong = function named() { state(9); };
 function callbackOwner() { wrap(() => state(10)); }
@@ -47,14 +45,15 @@ function callbackOwner() { wrap(() => state(10)); }
         check(source),
         [
             ("state(8)".into(), "context".into()),
-            ("state(9)".into(), "context".into())
+            ("state(9)".into(), "context".into()),
+            ("state(10)".into(), "context".into())
         ]
     );
 }
 
 #[test]
 fn hooks_report_paths_early_returns_short_circuit_and_optional_calls() {
-    let source = r#"import {useState as h} from 'react';
+    let source = r#"import {useState as h} from '@crab-dev/aot-dom';
 function A(x) { if (x) h(1); }
 function B(x) { if (x) return null; h(2); }
 function C(x) { x && h(3); x?.f(h(4)); }
@@ -79,7 +78,7 @@ function H(x) { (x?.f)(h(11)); }
 
 #[test]
 fn hooks_reject_callbacks_classes_parameters_async_and_exceptions() {
-    let source = r#"import {useState as h} from 'react';
+    let source = r#"import {useState as h} from '@crab-dev/aot-dom';
 h(0);
 function App(x = h(1)) { [1].map(() => h(2)); try { h(3); } catch { h(4); } finally { h(5); } }
 async function Async() { h(6); }
@@ -105,17 +104,19 @@ class Thing { App() { h(8); } value = h(9); static { h(10); } }
 }
 
 #[test]
-fn react_use_is_conditional_but_still_requires_a_react_function() {
-    let source = r#"import {use as read} from 'react';
-function App(x) { if (x) read(x); for (const p of x) read(p); try { read(x); } catch {} }
-function helper() { read(promise); }
-function use(x) { return x; } function plain() { use(1); }
+fn core_hook_identity_is_resolved_through_const_aliases_only() {
+    let source = r#"import {useState as init} from '@crab-dev/aot-dom';
+import * as UI from '@crab-dev/aot-dom';
+import {useState as unrelated} from './foreign';
+const state = init, alias = state, ref = UI.useRef;
+function App(x) { if (x) { alias(1); ref(2); unrelated(3); } }
+function ordinary(alias) { alias(4); }
 "#;
     assert_eq!(
         check(source),
         [
-            ("read(x)".into(), "exception".into()),
-            ("read(promise)".into(), "context".into())
+            ("alias(1)".into(), "conditional".into()),
+            ("ref(2)".into(), "conditional".into()),
         ]
     );
 }
@@ -159,13 +160,202 @@ fn call_analysis_budget_failure_is_typed_and_disabled_rules_do_not_build_graphs(
 }
 
 #[test]
-fn named_react_wrappers_and_assigned_or_for_bound_components_keep_context() {
-    let source = r#"import {useState as h, forwardRef, memo} from 'react';
-const First = forwardRef(function render(props, ref) { h(0); return null; });
-const Second = memo(function render() { h(1); return null; });
+fn wrappers_do_not_grant_hook_context_and_assigned_or_for_bound_components_keep_it() {
+    let source = r#"import {useState as h} from '@crab-dev/aot-dom';
+const First = wrap(function render(props, ref) { h(0); return null; });
+const Second = wrap(() => { h(1); return null; });
 let App; App = () => { h(2); };
 for (const Other = () => { h(3); }; false;) {}
 const Invalid = function plain() { h(4); };
 "#;
-    assert_eq!(check(source), [("h(4)".into(), "context".into())]);
+    assert_eq!(
+        check(source),
+        [
+            ("h(0)".into(), "context".into()),
+            ("h(1)".into(), "context".into()),
+            ("h(4)".into(), "context".into()),
+        ]
+    );
+}
+
+#[test]
+fn synchronous_null_write_invalidates_only_the_matched_state_guard() {
+    let source = r#"import {useState as state} from '@crab-dev/aot-dom';
+function App() {
+  const [user, clear] = state<User | null>(null);
+  const [other, reset] = state<User | null>(null);
+  function selected() {
+    if (user) { clear(null); consume(user.name) }
+    if (other) { reset(null); return other["title"] }
+  }
+  function avoidFalsePositives(clear) {
+    if (user) { clear(null); user.first }
+    if (user) { reset(null); user.second }
+    if (other) { const old = other; reset(null); consume(old.name) }
+    if (other) { reset(null); consume(other?.name) }
+    if (other) { reset(null); if (other) consume(other.name) }
+    if (other) { reset(null); reset(old); consume(other.name) }
+    if (other) { reset(null); queue(() => other.name) }
+    if (other) { reset(null); work(); consume(other.name) }
+  }
+}
+"#;
+    let opts = LintOptions {
+        recommended: false,
+        presets: vec!["aot-dom@1".into()],
+        ..Default::default()
+    };
+    let result = lint_text(source, SourceType::Tsx, &opts).unwrap();
+    assert!(
+        result.parse_diagnostics.is_empty(),
+        "{:?}",
+        result.parse_diagnostics
+    );
+    let found: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| {
+            assert_eq!(d.rule_id, "aot-dom/no-stale-narrowing");
+            assert!(d.fix.is_none());
+            &source[d.start as usize..d.end as usize]
+        })
+        .collect();
+    assert_eq!(found, ["user.name", r#"other["title"]"#]);
+}
+
+#[test]
+fn dynamic_hook_targets_are_diagnosed_but_plain_functions_remain_values() {
+    let source = r#"import {useState as state, useRef} from '@crab-dev/aot-dom';
+function useOwn() { return state(1); }
+function App(condition) {
+  const choose = condition ? state : useRef;
+  const alias = choose;
+  alias(0);
+  (condition ? useOwn : useRef)(0);
+  const ordinary = condition ? read : write;
+  ordinary();
+  if (false) choose(2);
+}"#;
+    assert_eq!(
+        check(source),
+        [
+            ("alias(0)".into(), "dynamic".into()),
+            ("(condition ? useOwn : useRef)(0)".into(), "dynamic".into()),
+        ]
+    );
+}
+
+#[test]
+fn mutation_checks_use_symbol_identity_and_only_follow_member_writes() {
+    let source = r#"import * as dom from '@crab-dev/aot-dom';
+function App() {
+  const [profile, update] = dom.useState({user: {name:'example'}, age: 0});
+  const [list] = dom.useState([]);
+  const ref = dom.useRef(null);
+  function onClick() {
+    profile.user.name = 'no';
+    profile.age++;
+    delete profile.user;
+    list[0] += 1;
+    update({...profile, age: 1});
+    ref.current = 1;
+    const snapshot = {...profile};
+    snapshot.age++;
+  }
+  function shadow(profile) { profile.user.name = 'ok'; }
+}"#;
+    let opts = LintOptions {
+        recommended: false,
+        presets: vec!["aot-dom".into()],
+        ..Default::default()
+    };
+    let result = lint_text(source, SourceType::Tsx, &opts).unwrap();
+    assert!(
+        result.parse_diagnostics.is_empty(),
+        "{:?}",
+        result.parse_diagnostics
+    );
+    let found: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| {
+            assert_eq!(d.rule_id, "aot-dom/no-state-mutation");
+            assert_eq!(d.message_id, "mutation");
+            &source[d.start as usize..d.end as usize]
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "profile.user.name",
+            "profile.age",
+            "profile.user",
+            "list[0]"
+        ]
+    );
+}
+
+#[test]
+fn explicit_null_guards_catch_invalidated_narrowing_and_keep_snapshots() {
+    let source = r#"import {useState} from '@crab-dev/aot-dom'
+    function View(){
+        const [name,set]=useState<string|null>('a')
+        function clear(){
+            if(name!==null){set(null);name.toUpperCase()}
+            if(null!=name){const old=name;set(null);old.toUpperCase()}
+            if(null!=name){set(null);return name.length}
+        }
+    }"#;
+    let opts = LintOptions {
+        recommended: false,
+        presets: vec!["aot-dom@1".into()],
+        ..Default::default()
+    };
+    let result = lint_text(source, SourceType::Tsx, &opts).unwrap();
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| d.rule_id == "aot-dom/no-stale-narrowing")
+            .count(),
+        2,
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn implicit_snapshot_warnings_distinguish_global_calls_from_imported_calculations() {
+    let source = r#"import {useState} from '@crab-dev/aot-dom'
+    import {format} from './utils'
+    function Page(){
+      const [n,set]=useState(1)
+      const double=n*2
+      const stale=register(double)
+      const ticket=service.register(n)
+      const subscribed=source.subscribe(n)
+      const live=format(n)
+      const previous=() => {const saved=format(n);set(n+1);return saved}
+      return <p>{stale}{live}</p>
+    }"#;
+    let opts = LintOptions {
+        recommended: false,
+        presets: vec!["aot-dom@1".into()],
+        ..Default::default()
+    };
+    let result = lint_text(source, SourceType::Tsx, &opts).unwrap();
+    let found: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.rule_id == "aot-dom/no-implicit-snapshot")
+        .map(|d| &source[d.start as usize..d.end as usize])
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "register(double)",
+            "service.register(n)",
+            "source.subscribe(n)"
+        ]
+    );
 }

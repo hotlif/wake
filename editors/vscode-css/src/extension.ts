@@ -12,13 +12,9 @@ import {
 
 const documentSelector = [
   { language: 'javascript', scheme: 'file' },
-  { language: 'javascriptreact', scheme: 'file' },
   { language: 'typescript', scheme: 'file' },
-  { language: 'typescriptreact', scheme: 'file' },
   { language: 'javascript', scheme: 'untitled' },
-  { language: 'javascriptreact', scheme: 'untitled' },
   { language: 'typescript', scheme: 'untitled' },
-  { language: 'typescriptreact', scheme: 'untitled' },
 ]
 
 let client: LanguageClient | undefined

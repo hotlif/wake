@@ -1,13 +1,16 @@
-//! React policy over original binding identities and semantic-owned execution paths.
-use crate::{LintDiagnostic, RuleLevel};
+//! AOT DOM policy over original binding identities and semantic-owned execution paths.
+use crate::{EffectiveRule, LintDiagnostic, LintError, RuleLevel};
+use std::collections::BTreeMap;
 use wake_common::{FxHashMap, FxHashSet, Interner, Span};
 use wake_ecma_ast::*;
 use wake_ecma_parser::SourceParseOutput;
 use wake_ecma_semantic::{CallExecutionFacts, SourceSemanticModel, SymbolId};
 
 pub(crate) mod dependencies;
+mod snapshots;
+pub(crate) mod state;
 
-pub(crate) const RULE: &str = "react-hooks/rules-of-hooks";
+pub(crate) const RULE: &str = "aot-dom/rules-of-hooks";
 
 fn hook_name(name: &str) -> bool {
     name.strip_prefix("use")
@@ -19,9 +22,27 @@ fn component_name(name: &str) -> bool {
     name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) || hook_name(name)
 }
 
+fn builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "useState"
+            | "useCell"
+            | "useRef"
+            | "useEffect"
+            | "useLayoutEffect"
+            | "useBeforeUpdate"
+            | "useImperativeHandle"
+            | "useEvent"
+            | "useSyncExternalStore"
+            | "useContext"
+            | "useId"
+    )
+}
+
 enum ImportOrigin {
-    ReactNamespace,
-    Named { name: String, react: bool },
+    DomNamespace,
+    Dynamic,
+    Named { name: String, aot: bool },
 }
 
 struct Identities<'s> {
@@ -35,6 +56,7 @@ struct Identities<'s> {
 
 impl<'s> Identities<'s> {
     fn new(
+        program: &Program<'_>,
         parsed: &SourceParseOutput,
         interner: &'s Interner,
         semantic: &'s SourceSemanticModel,
@@ -76,10 +98,10 @@ impl<'s> Identities<'s> {
             if import.type_only {
                 continue;
             }
-            let react = import
+            let aot = import
                 .source
                 .as_ref()
-                .is_some_and(|source| source.value == "react");
+                .is_some_and(|source| source.value == "@crab-dev/aot-dom");
             for binding in &import.bindings {
                 if binding.type_only {
                     continue;
@@ -88,28 +110,26 @@ impl<'s> Identities<'s> {
                     continue;
                 };
                 let origin = match binding.kind {
-                    SourceImportBindingKind::Default | SourceImportBindingKind::Namespace
-                        if react =>
-                    {
-                        ImportOrigin::ReactNamespace
-                    }
+                    SourceImportBindingKind::Namespace if aot => ImportOrigin::DomNamespace,
                     SourceImportBindingKind::Named => ImportOrigin::Named {
                         name: binding.imported.clone().unwrap_or_default(),
-                        react,
+                        aot,
                     },
                     _ => continue,
                 };
                 imports.insert(symbol, origin);
             }
         }
-        Self {
+        let mut result = Self {
             interner,
             semantic,
             references,
             bindings,
             ambient: semantic.ambient_value_symbols.clone(),
             imports,
-        }
+        };
+        Aliases(&mut result).visit_program(program);
+        result
     }
 
     /// A named binding is evidence; a same-spelled object property is not.
@@ -121,8 +141,8 @@ impl<'s> Identities<'s> {
                     return None;
                 }
                 match self.imports.get(&symbol) {
-                    Some(ImportOrigin::Named { name, react }) => Some((name.clone(), *react)),
-                    Some(ImportOrigin::ReactNamespace) => None,
+                    Some(ImportOrigin::Named { name, aot }) => Some((name.clone(), *aot)),
+                    Some(ImportOrigin::DomNamespace | ImportOrigin::Dynamic) => None,
                     None => Some((
                         self.interner
                             .resolve(self.semantic.model.symbols[symbol as usize].name)
@@ -136,7 +156,7 @@ impl<'s> Identities<'s> {
                     return None;
                 };
                 let symbol = self.references.get(&id.span)?;
-                if !matches!(self.imports.get(symbol), Some(ImportOrigin::ReactNamespace)) {
+                if !matches!(self.imports.get(symbol), Some(ImportOrigin::DomNamespace)) {
                     return None;
                 }
                 let name = match member.property {
@@ -155,8 +175,63 @@ impl<'s> Identities<'s> {
         }
     }
 
+    fn hook(&self, expression: Expression<'_>) -> Option<String> {
+        let (name, aot) = self.callee(expression)?;
+        let known = if builtin(&name) {
+            aot
+        } else {
+            hook_name(&name)
+        };
+        known.then_some(name)
+    }
+
+    fn dynamic(&self, expression: Expression<'_>) -> bool {
+        match expression {
+            Expression::Conditional(condition) => [condition.consequent, condition.alternate]
+                .into_iter()
+                .any(|branch| self.hook(branch).is_some() || self.dynamic(branch)),
+            Expression::Identifier(id) => self
+                .references
+                .get(&id.span)
+                .is_some_and(|id| matches!(self.imports.get(id), Some(ImportOrigin::Dynamic))),
+            Expression::Sequence(sequence) if sequence.expressions.len() == 1 => {
+                self.dynamic(sequence.expressions[0])
+            }
+            _ => false,
+        }
+    }
+
     fn owner(&self, id: Ident) -> bool {
         self.bindings.contains_key(&id.span) && self.interner.with_resolved(id.name, component_name)
+    }
+}
+
+// Follow only const aliases whose originating binding is known. A parameter or
+// a property on an unrelated object cannot introduce a framework primitive.
+struct Aliases<'f, 's>(&'f mut Identities<'s>);
+
+impl<'a> Visit<'a> for Aliases<'_, '_> {
+    fn visit_statement(&mut self, statement: &Statement<'a>) {
+        if let Statement::VariableDeclaration(declaration) = statement
+            && declaration.kind == VarKind::Const
+        {
+            for variable in &declaration.declarations {
+                if let (Pattern::Ident(id), Some(init)) = (variable.id, variable.init)
+                    && let Some(&symbol) = self.0.bindings.get(&id.span)
+                {
+                    if self.0.dynamic(init) {
+                        self.0.imports.insert(symbol, ImportOrigin::Dynamic);
+                    } else if let Some((name, aot)) = self.0.callee(init)
+                        && (aot || hook_name(&name))
+                    {
+                        self.0
+                            .imports
+                            .insert(symbol, ImportOrigin::Named { name, aot });
+                    }
+                }
+            }
+        }
+        walk_statement(self, statement);
     }
 }
 
@@ -167,14 +242,18 @@ struct FunctionInfo {
     generator: bool,
 }
 
+enum Target {
+    Static(String),
+    Dynamic,
+}
+
 struct Sites<'s> {
-    identities: Identities<'s>,
+    identities: &'s Identities<'s>,
     original_functions: FxHashSet<Span>,
     inferred: FxHashMap<Span, bool>,
-    wrapped: FxHashSet<Span>,
     class_methods: FxHashSet<Span>,
     functions: FxHashMap<Span, FunctionInfo>,
-    calls: FxHashMap<Span, (String, bool)>,
+    calls: FxHashMap<Span, Target>,
 }
 
 impl Sites<'_> {
@@ -216,11 +295,10 @@ impl<'a> Visit<'a> for Sites<'_> {
     }
 
     fn visit_function(&mut self, function: &Function<'a>) {
-        let allowed = self.wrapped.contains(&function.span)
-            || function
-                .id
-                .map(|id| self.identities.owner(id))
-                .unwrap_or_else(|| self.inferred.get(&function.span).copied().unwrap_or(false));
+        let allowed = function
+            .id
+            .map(|id| self.identities.owner(id))
+            .unwrap_or_else(|| self.inferred.get(&function.span).copied().unwrap_or(false));
         self.functions.insert(
             function.span,
             FunctionInfo {
@@ -272,16 +350,10 @@ impl<'a> Visit<'a> for Sites<'_> {
                 );
             }
             Expression::Call(call) => {
-                if let Some((name, react)) = self.identities.callee(call.callee) {
-                    if react && matches!(name.as_str(), "memo" | "forwardRef") {
-                        if let Some(argument) = call.arguments.first() {
-                            self.infer(*argument, true);
-                            self.wrapped.insert(argument.span());
-                        }
-                    } else if hook_name(&name) || react && name == "use" {
-                        self.calls
-                            .insert(call.span, (name.clone(), react && name == "use"));
-                    }
+                if let Some(name) = self.identities.hook(call.callee) {
+                    self.calls.insert(call.span, Target::Static(name));
+                } else if self.identities.dynamic(call.callee) {
+                    self.calls.insert(call.span, Target::Dynamic);
                 }
             }
             _ => {}
@@ -295,36 +367,89 @@ pub(crate) fn check(
     parsed: &SourceParseOutput,
     interner: &Interner,
     semantic: &SourceSemanticModel,
+    configuration: &BTreeMap<String, EffectiveRule>,
+    diagnostics: &mut Vec<LintDiagnostic>,
+) -> Result<(), LintError> {
+    let calls = configuration[RULE].configuration.level;
+    let guard = configuration[state::GUARD].configuration.level;
+    let mutation = configuration[state::MUTATION].configuration.level;
+    let deps = &configuration[dependencies::RULE];
+    let snapshots = configuration[snapshots::RULE].configuration.level;
+    let needs_state = guard != RuleLevel::Off || mutation != RuleLevel::Off;
+    if snapshots == RuleLevel::Off
+        && !needs_state
+        && calls == RuleLevel::Off
+        && deps.configuration.level == RuleLevel::Off
+    {
+        return Ok(());
+    }
+
+    // A preset can request multiple checks. Resolve aliases and index bindings just once.
+    let identities = Identities::new(program, parsed, interner, semantic);
+    if snapshots != RuleLevel::Off {
+        snapshots::check(program, &identities, snapshots, diagnostics);
+    }
+    if needs_state {
+        state::check(program, &identities, guard, mutation, diagnostics);
+    }
+    if calls != RuleLevel::Off {
+        let facts = wake_ecma_semantic::analyze_call_execution(program)
+            .map_err(|error| LintError::Analysis(error.to_string()))?;
+        check_calls(program, parsed, &identities, &facts, calls, diagnostics);
+    }
+    if deps.configuration.level != RuleLevel::Off {
+        dependencies::check(program, parsed, &identities, deps, diagnostics)?;
+    }
+    Ok(())
+}
+
+fn check_calls(
+    program: &Program<'_>,
+    parsed: &SourceParseOutput,
+    identities: &Identities<'_>,
     facts: &CallExecutionFacts,
     level: RuleLevel,
     diagnostics: &mut Vec<LintDiagnostic>,
 ) {
     let mut sites = Sites {
-        identities: Identities::new(parsed, interner, semantic),
+        identities,
         original_functions: parsed
             .functions
             .iter()
             .map(|function| function.span)
             .collect(),
         inferred: FxHashMap::default(),
-        wrapped: FxHashSet::default(),
         class_methods: FxHashSet::default(),
         functions: FxHashMap::default(),
         calls: FxHashMap::default(),
     };
     sites.visit_program(program);
     for call in &facts.calls {
-        let Some((name, special_use)) = sites.calls.get(&call.span) else {
+        let Some(target) = sites.calls.get(&call.span) else {
             continue;
         };
         if !call.reachable {
             continue;
         }
+        let Target::Static(name) = target else {
+            diagnostics.push(LintDiagnostic {
+                rule_id: RULE.into(),
+                level,
+                message_id: "dynamic".into(),
+                message:
+                    "Choose the Hook statically. Put conditional logic inside its implementation."
+                        .into(),
+                start: call.span.lo,
+                end: call.span.hi,
+                fix: None,
+            });
+            continue;
+        };
         let function = sites.functions.get(&call.region);
         let (id, reason) = if call.in_class || !function.is_some_and(|function| function.allowed) {
             (
                 "context",
-                "must be called in a React component or custom Hook",
+                "must be called in an AOT DOM component or custom Hook",
             )
         } else if function.is_some_and(|function| function.asynchronous) {
             ("async", "cannot be called in an async function")
@@ -340,9 +465,9 @@ pub(crate) fn check(
                 "exception",
                 "cannot be called inside try, catch, or finally",
             )
-        } else if !special_use && (call.inside_loop || call.may_repeat) {
+        } else if call.inside_loop || call.may_repeat {
             ("loop", "cannot be called in a loop")
-        } else if !special_use && call.on_normal_path && !call.unconditional {
+        } else if call.on_normal_path && !call.unconditional {
             (
                 "conditional",
                 "must be called on every normal path through the function",

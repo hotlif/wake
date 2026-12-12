@@ -4,7 +4,7 @@ use wake_css_in_js::value::Scope;
 use super::{CompletionKind, HostLanguage, LanguageDocument, LanguageSeverity, SemanticKind};
 
 fn analyze(source: &str) -> LanguageDocument {
-    LanguageDocument::analyze("src/component.tsx", source, HostLanguage::TypeScriptReact)
+    LanguageDocument::analyze("src/component.tsx", source, HostLanguage::Tsx)
 }
 
 #[test]

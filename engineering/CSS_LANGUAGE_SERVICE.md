@@ -20,6 +20,10 @@ diagnostics, but a diagnostic using a `CRAB_CSS_*` code must originate in `wake_
 
 ## Document model
 
+The VS Code extension and the server's open-document synchronization accept the `javascript`
+and `typescript` language IDs. Saved project dependencies are analyzed by file extension, including
+`.jsx` and `.tsx` modules.
+
 Every open document is identified by URI and monotonically increasing editor version. A parsed
 snapshot contains discovered templates, virtual CSS text, source segments and one shared CSS CST.
 The snapshot and tree are reused by all requests for that version.
@@ -93,7 +97,7 @@ From the repository root:
 cargo test -p wake_css_language -p wake_css_lsp
 cargo clippy -p wake_css_language -p wake_css_lsp --all-targets -- -D warnings
 corepack yarn install --immutable --check-cache
-WAKE_BIN=/absolute/path/to/target/release/wake corepack yarn vscode:css:check
+WAKE_BIN=/absolute/path/to/target/release/wake corepack yarn workspace crab-css check
 ```
 
 Follow the registry, Rusty V8 and locked/offline preparation recipe in

@@ -9,7 +9,7 @@
 
 ## 范围与完成定义
 
-目标是 Wake 原生 JS、TS、JSX、TSX 和 React lint 产品。允许配置和规则迁移；不承诺运行 ESLint
+目标是 Wake 原生 JS、TS、JSX、TSX 和 AOT DOM lint 产品。允许配置和规则迁移；不承诺运行 ESLint
 JavaScript 插件、兼容其内部 AST 或逐字复制诊断。完整交付必须同时完成下述 P0–P7 和规则清单，
 不能用少量规则、只有 CLI 或只有源码 token 的实现替代整个目标。
 
@@ -17,9 +17,9 @@ JavaScript 插件、兼容其内部 AST 或逐字复制诊断。完整交付必�
 | --- | --- | --- |
 | P0 | 契约、规则基线、ADR；源码保留与类型服务实验支持后续边界决策 | 已完成：契约/ADR、源码 wire 边界、Windows TypeScript 7.0.2 宿主协议、多项目、未保存文本、PnP、取消与失败关闭证据均已通过；更完整类型语义归入 P5 |
 | P1 | parser-owned 原始 JS/TS/JSX 结构、token、注释、语义事实；编译行为等价 | 部分完成：注释、token、JSX、TS 类型结构、局部类型符号/namespace 合并、enum member source scope、跨文件 global ambient 值投影、无损运行时字符串/导入属性和 tagged 模板转义；静态模块字符串及类型服务字符串边界仍待完成 |
-| P2 | 配置、文件发现、规则引擎、CLI/Node、抑制、首批规则，真实项目闭环 | 已实现基础闭环；真实 CLI 项目矩阵覆盖 JS/MJS/CJS/JSX/TS/MTS/CTS/TSX/Markdown、修复预览和配置解释，并通过 React/TypeScript、Docs、workspace、PnP fixture 及 Preact/p-map 外部快照 |
+| P2 | 配置、文件发现、规则引擎、CLI/Node、抑制、首批规则，真实项目闭环 | 已实现基础闭环；真实 CLI 项目矩阵覆盖 JS/MJS/CJS/JSX/TS/MTS/CTS/TSX/Markdown、修复预览和配置解释，并通过 TypeScript、Docs、workspace、PnP fixture 及 Preact/p-map 外部快照 |
 | P3 | 安全修复、缓存、并发、watch、配置解释、批量抑制 | 已实现修复、缓存、基线、上下文、watch 与有界文件并发；Windows/Linux/macOS lint-product CI 矩阵已接入，目标运行证据待验收 |
-| P4 | 本文规则基线逐项通过测试、文档和真实项目验证 | 规则基线与核心正反例已实现，真实 CLI 矩阵覆盖代表性 JS/TS/MTS/CTS/JSX/TSX/React 路径、React/Docs/PnP 仓库 fixture、三类项目根 fixture 及 Preact/p-map 外部快照；完整规则语义仍受 P1/P5 边界约束 |
+| P4 | 本文规则基线逐项通过测试、文档和真实项目验证 | 规则基线与核心正反例已实现，真实 CLI 矩阵覆盖代表性 JS/TS/MTS/CTS/JSX/TSX 路径、Docs/PnP 仓库 fixture、三类项目根 fixture 及 Preact/p-map 外部快照；完整规则语义仍受 P1/P5 边界约束 |
 | P5 | 类型服务、跨文件类型规则、未保存源码、项目与 PnP 失效 | 十条类型规则均已接入原生类型服务及项目流程；字面量联合（含 BigInt）、枚举成员、结构类型断言、同一泛型引用等价、具名/可选/索引属性、可调用属性返回值和泛型实参 any/error 递归证明已接入，剩余完整类型语义仍需后续扩展 |
 | P6 | LSP、VS Code、扩展 SDK、处理器、扩展安装/测试/升级 | 已接入 LSP、VS Code 客户端、quick-fix、Node SDK、独立扩展 SDK 和内建 Markdown 处理器；宿主自动启用第三方规则仍保持显式边界 |
 | P7 | ESLint 迁移报告、性能基线、支持平台及 tarball 消费验证 | 迁移报告、lint Criterion 基线、JS/SDK tarball 消费检查、Windows 原生包及 Linux x64/ARM64 原生包 manifest 已通过；发布前 5×3 tarball consumer 已接入 lint CLI/CommonJS/ESM 诊断及安装后的 Unix test-host 可执行位检查，目标 Linux/macOS runner 的实际通过证据仍待验收 |
@@ -30,7 +30,7 @@ JavaScript 插件、兼容其内部 AST 或逐字复制诊断。完整交付必�
 
 未定义名称规则使用原生源码值引用身份及显式全局配置。`js/no-undef` 检查普通值读取/写入，
 `typeof` 参数默认 false，仅豁免直接 typeof 标识符；`typeof missing.member` 的根仍检查。
-`react/jsx-no-undef` 独立检查开标签组件根；JS 规则排除该位置以避免重复诊断。类型名称、
+`aot-dom/jsx-no-undef` 独立检查开标签组件根；JS 规则排除该位置以避免重复诊断。类型名称、
 类型查询、导出 live binding 不作为运行时求值引用；原始值语义不完整的名称不能据此报未定义。
 项目图会把已解析声明文件中的 `declare global`、其中的 ambient namespace 根和 script 顶层
 ambient 值合并为外部源码值身份，供其他项目文件解析；namespace 成员不提升，ambient 函数签名
@@ -41,7 +41,7 @@ ambient 值合并为外部源码值身份，供其他项目文件解析；namesp
 namespace 根及成员作用域；点分名称的每一级也沿同一路径合并，声明顺序不能改变同一根的可见性。
 两条规则默认关闭、无自动修复，不改变既有版本化预设。
 
-未使用绑定规则 `js/no-unused-vars` 与 JSX 使用标记 `react/jsx-uses-vars` 默认关闭。使用由
+未使用绑定规则 `js/no-unused-vars` 与 JSX 使用标记 `aot-dom/jsx-uses-vars` 默认关闭。使用由
 原生符号身份决定，包含读取、显式导出及类型使用；写入、丢弃结果的自增与自身递归不使绑定
 变为已使用。类型参数、别名与接口使用独立类型身份并按原始声明位置关联双空间绑定，不能
 以同名类型消除值绑定的未使用诊断。ambient、不完整值绑定、隐式 arguments 与合成声明跳过。
@@ -136,55 +136,37 @@ import attributes 的字符串键和值采用无损码元身份，静态 import/
 
 ## 规则与分析契约（目标）
 
-### React Hooks
+### AOT DOM Hooks
 
-两条 `react-hooks/` 规则默认关闭、无自动修复。调用路径契约见
-[ADR 0062](decisions/0062-native-call-execution-paths.md)；两条规则均已接入原生规则引擎。
-`rules-of-hooks` 结合原始绑定与函数身份检查组件/自定义 Hook 的调用位置、提前返回、条件与循环。
-React 导入别名和命名空间由符号识别；普通对象同名成员不冒充 React。自定义 Hook 使用原始
-绑定的 use + 大写字母/数字命名约定；不完整或无法解析的绑定不猜测。普通 Hooks 不允许进入
-try/catch/finally；React `use` 可用于条件与循环，仍受 React 函数及异常捕获限制。
-`exhaustive-deps` 以回调捕获的真实符号和属性路径比较依赖列表，区分组件局部响应值、模块值、
-回调自身绑定与 React 明确定义的稳定输出；动态依赖和无法分析的回调必须报告能力缺口。
-缺失/多余/重复依赖不自动改写，避免改变 effect 执行频率或引入更新循环。详细参数与稳定集合
-由实现前的聚焦契约和测试冻结；不直接继承 ESLint JS 配置或执行其规则。
+规则由 `wake_lint_core` 使用 [ADR 0062](decisions/0062-native-call-execution-paths.md) 的调用路径和原始绑定提供，
+这些检查都不自动改写源码。预设 `aot-dom@1` 启用 `rules-of-hooks`、`no-state-mutation`、`no-stale-narrowing` 和警告级的 `no-implicit-snapshot`，
+聚合预设更新为 `all@2`。未选择预设时仍然默认关闭。旧规则与预设名作为未知配置报错。
 
-`rules-of-hooks` 的组合依赖在目录中记为 `scope-control-flow`。有效所有者为名称首字母大写的
-函数/变量、自定义 use + 大写字母/数字函数、匿名默认导出，以及真实 React `memo`/`forwardRef`
-的第一个函数参数（含具名 render 回调）；其他具名函数表达式优先使用自身名字。变量声明
-包含 for 初始化器，赋给已有原始标识符绑定的匿名函数继承绑定名称。类方法、初始化器、普通回调、模块、
-async/generator 和参数默认值不能调用 Hook。不可达调用不诊断；可达的普通 Hook 不能进入
-try/catch/finally 或循环，且在有正常返回路径时必须为每条正常路径必经。未捕获 throw 不构成
-提前正常返回。React `use` 仅豁免条件与循环限制；异常区域与函数所有者限制仍有效。
-React 来源须是静态 `react` 导入的原始符号；具名别名以及 default/namespace 成员受支持，
-其他库的具名自定义 Hook 按其原始导出名称识别。普通对象成员、动态 require、经赋值传递的
-匿名别名不进行 React 来源推测。每次调用仅报告一个最直接的位置原因，不提供修复。
+`rules-of-hooks` 只接受静态解析为 `@crab-dev/aot-dom` 具名、命名空间导入或不变别名的核心 Hook。
+自定义 Hook 依照原始函数、导出绑定的 use + 大写字母/数字约定识别。同名对象属性、类型导入和被遮蔽的
+局部变量不代替真实导入。大写函数、Hook 和匿名默认导出可用，普通回调无包装器豁免。
+类、参数默认值、async/generator、循环、异常区域和正常路径非必经调用均报告。不可达代码跳过。
+直接或通过 const 别名调用条件表达式选取的 Hook，按动态目标报告。
+
+`no-state-mutation` 通过原始 useState 解构绑定检测成员链的直接赋值、递增、递减、删除，
+不判断未知对象方法、可变别名的副作用。
+
+`no-implicit-snapshot` 提示组件与 Hook 顶层将动态值传给未解析全局函数时的初始化快照。导入的纯函数可直接派生，事件内的快照不参与检查。
+
+`no-stale-narrowing` 只根据未重赋值的 `const [value, set] = useState(...)` 确认读写配对。
+在 `if (value)`、`if (value !== null)` 或 `if (value != null)` 的相邻语句中，`set(null)` 之后对同一绑定的必经非可选属性访问会出错。
+重新判断、普通闭包、条件求值与未知调用中断推理。临时快照、遮蔽变量和其他实例不受影响。
 
 核心错误区分配置、无效数据、修复与分析失败；图预算超限通过 CLI/Node/上下文统一返回
 `WAKE_LINT_ANALYSIS`（CLI 退出码 2），包括修复重分析。失败不会缓存部分结果或发布源码。
 资源限制不作为用户可调开关；图默认单文件最多 100,000 节点、400,000 边及 10,000,000 工作步。
 
-`exhaustive-deps` 依赖 scope 事实，默认关闭且无自动修复。识别真实 React `useEffect`、
-`useLayoutEffect`、`useInsertionEffect`、`useMemo`、`useCallback` 的第一个回调/第二个数组，
-以及 `useImperativeHandle` 的第二个回调/第三个数组。`additional_effect_hooks` 为可选 Rust
-正则（默认空，最多 4096 字符），匹配原始已解析的自定义 Hook 名称，采用第一个回调/第二个数组。
-effect 可省略数组；memo/callback 缺少数组会诊断。数组须为字面量；spread、空位和复杂条目
-均报告动态依赖。回调可为内联函数或无后续写入的局部函数绑定；未知、重赋值或异步 effect
-回调必须报告，不能推测其捕获。
-
-响应值是所属函数内、回调之外的原始值绑定（含参数）；回调局部和模块绑定不需依赖。捕获
-按真实符号与静态属性路径比较；`props.user` 覆盖 `props.user.name`，动态属性捕获对象和键，
-成员方法调用依赖接收对象。嵌套回调中的捕获也计入。稳定集合冻结为无写入的原始 const
-字面量、真实 React useRef 返回对象及 useState/useReducer/useTransition 数组的第二个绑定。
-不捕获响应值的局部函数可稳定，递归函数集合只在整个集合没有不稳定外部捕获时成立。
-稳定集合不靠同名函数推断。缺失依赖逐条报告；重复条目、外部/可变 `.current` 依赖报告；
-memo/callback 另报告未使用依赖，effect 允许额外响应依赖触发重新同步。回调内对响应绑定
-直接赋值报告陈旧赋值；这不包括 ref.current 等对象属性写入。所有结论保留原始范围与符号，
-未表示的 TS 值环境报告分析不可用，不把无法解析的捕获当作依赖已齐全。
-可变 `.current` 仅由真实 useRef 输出身份确认，普通对象同名属性仍是响应路径。父路径捕获
-覆盖子路径，避免重复建议；局部回调绑定自身已在数组中时，它的身份覆盖内部捕获。无数组的
-effect 仍检查异步回调、陈旧赋值和不可用作用域。捕获与稳定性传播共享单文件 10,000,000
-工作步上限，超限返回同一分析错误，不返回中间诊断。
+`exhaustive-deps` 检查 `useEffect(fn)` 和 `useEffect(fn, [])` 的参数形式及异步回调。`useLayoutEffect` 和 `useBeforeUpdate` 的显式依赖按符号和静态属性路径比较，接受数组字面量、局部 const 数组和无参同步箭头函数直接返回的数组。
+`additional_effect_hooks` 接受最长 4096 字符的 Rust 正则，匹配原始自定义 Hook 名称。
+局部 const 字面量、`useRef` 对象、`useState` 和 `useCell` 的 setter 可稳定。已登记的回调自身、
+父路径能覆盖其捕获。报告缺失、重复、外部或可变依赖、异步 effect 和不确定回调。
+普通 let 的事件或 effect 写入不因后续更新丢失。useCell 的读取函数调用可作为显式依赖。
+捕获与稳定性传播共享单文件 10,000,000 步上限，超限返回分析错误。
 
 ### 风格规则
 
@@ -427,18 +409,18 @@ ARIA 名称和值校验使用固定的 [WAI-ARIA 1.3 2026-06-04 草案](https://
 
 两条规则均不插入处理器或 tabIndex；祖先隐藏判断同样用于链接内容和 label 检查。
 
-### React 列表与 key
+### AOT DOM 列表与 key
 
-列表规则参考 [React 列表与 key](https://react.dev/learn/rendering-lists)。parser 在 spread 降级前
+列表的 key 标识同一个 AOT DOM 实例。parser 在 spread 降级前
 保存原始数组范围、元素/空槽、spread 标志和元素表达式范围；普通编译不分配这个事实集合。
 数组 cover grammar 的记录须与最终表达式/绑定结构共同解释，不能把解构默认值当成列表元素。
 JSX lowering 注入的 children 数组不产生原始数组事实。
 
-- `react/jsx-key` 检查显式数组元素，以及 `.map` / `.flatMap` 的内联函数返回值中的直接 JSX。
+- `aot-dom/jsx-key` 检查显式数组元素，以及 `.map` / `.flatMap` 的内联函数返回值中的直接 JSX。
   条件/逻辑分支和最后一个序列表达式保留列表上下文；不穿透调用包装器、对象属性或嵌套函数。
   列表元素最外层需要 key，内部普通 JSX 子节点不要求额外 key；短 Fragment 无法传 key，须报告。
   显式 key 或不确定的展开属性可满足静态存在检查；确定为 void 的 key 视为缺失。
-- `react/no-array-index-key` 通过符号身份识别 map/flatMap 回调的第二个标识符参数；报告 key
+- `aot-dom/no-array-index-key` 通过符号身份识别 map/flatMap 回调的第二个标识符参数；报告 key
   表达式对该绑定的读取，包含模板和运算，排除同名遮蔽。只检查直接内联回调，不猜测任意函数
   的参数语义或追踪跨函数别名；key 的后续显式覆盖和 spread 按源码顺序解释。
 
@@ -552,8 +534,8 @@ boolean、null/undefined 和 any；`allow_number`、`allow_boolean`、`allow_nul
 | P2 / `js/` | `no-debugger`, `eqeqeq`, `no-empty`, `no-duplicate-case`, `no-dupe-keys`, `no-constant-condition` |
 | P4 / `js/` | `no-unused-vars`, `no-undef`, `no-redeclare`, `no-shadow`, `no-use-before-define`, `no-unreachable`, `consistent-return`, `no-fallthrough`, `no-unsafe-finally`, `no-cond-assign`, `no-constant-binary-expression`, `no-self-assign`, `no-self-compare`, `no-duplicate-imports`, `no-async-promise-executor`, `no-promise-executor-return`, `no-sparse-arrays`, `valid-typeof`, `use-isnan`, `prefer-const`, `no-var`, `no-console` |
 | P4 / `ts/` | `no-explicit-any`, `no-non-null-assertion`, `consistent-type-imports`, `consistent-type-exports`, `no-namespace`, `no-empty-interface`, `array-type`, `ban-ts-comment` |
-| P4 / `react/` | `jsx-key`, `jsx-no-duplicate-props`, `jsx-no-undef`, `jsx-uses-vars`, `no-danger`, `no-children-prop`, `no-array-index-key`, `self-closing-comp` |
-| P4 / `react-hooks/` | `rules-of-hooks`, `exhaustive-deps` |
+| P4 / `aot-dom/` | `jsx-key`, `jsx-no-duplicate-props`, `jsx-no-undef`, `jsx-uses-vars`, `no-danger`, `no-children-prop`, `no-array-index-key`, `self-closing-comp` |
+| P4 / `aot-dom/` | `rules-of-hooks`, `exhaustive-deps`, `no-implicit-snapshot`, `no-stale-narrowing`, `no-state-mutation` |
 | P4 / `a11y/` | `alt-text`, `anchor-has-content`, `anchor-is-valid`, `aria-props`, `aria-proptypes`, `aria-role`, `label-has-associated-control`, `click-events-have-key-events`, `interactive-supports-focus` |
 | P4 / `import/` | `no-unresolved`, `no-cycle`, `no-duplicates`, `no-restricted-paths`, `no-extraneous-dependencies`, `order` |
 | P4 / `style/` | `semi`, `quotes`, `indent`, `comma-dangle`, `no-trailing-spaces`, `eol-last` |

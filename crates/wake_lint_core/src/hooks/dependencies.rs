@@ -1,13 +1,13 @@
-//! Captures and dependency paths retain original symbols; React stability is a closed policy.
+//! Dependency entries retain original symbols, including explicit AOT DOM cell readers.
 use super::Identities;
 use crate::{EffectiveRule, LintDiagnostic, LintError, RuleLevel};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use wake_common::{Atom, FxHashMap, FxHashSet, Interner, Span};
+use wake_common::{Atom, FxHashMap, FxHashSet, Span};
 use wake_ecma_ast::*;
 use wake_ecma_parser::SourceParseOutput;
-use wake_ecma_semantic::{ReferenceAccess, SourceSemanticModel, SymbolId};
+use wake_ecma_semantic::{ReferenceAccess, SymbolId};
 
-pub(crate) const RULE: &str = "react-hooks/exhaustive-deps";
+pub(crate) const RULE: &str = "aot-dom/exhaustive-deps";
 const MAX_WORK: usize = 10_000_000;
 
 #[cfg(test)]
@@ -15,8 +15,8 @@ mod tests {
     use super::*;
     #[test]
     fn dependency_work_limits_return_analysis_errors_without_results() {
-        let source = "import {useEffect} from 'react'; function App(p) { useEffect(() => p, []); }";
-        let interner = Interner::new();
+        let source = "import {useEffect} from '@crab-dev/aot-dom'; function App(p) { useEffect(() => p, []); }";
+        let interner = wake_common::Interner::new();
         let parsed = wake_ecma_parser::parse_source(
             source,
             &interner,
@@ -49,8 +49,7 @@ mod tests {
             let error = check_with_work(
                 program,
                 &parsed,
-                &interner,
-                &semantic,
+                &Identities::new(program, &parsed, &interner, &semantic),
                 &configuration[RULE],
                 &mut diagnostics,
                 &mut work,
@@ -98,16 +97,13 @@ struct SourceReference {
     access: ReferenceAccess,
 }
 struct Facts<'s> {
-    identities: Identities<'s>,
+    identities: &'s Identities<'s>,
     references: FxHashMap<Span, SourceReference>,
     writes: FxHashSet<SymbolId>,
 }
 impl<'s> Facts<'s> {
-    fn new(
-        parsed: &SourceParseOutput,
-        interner: &'s Interner,
-        semantic: &'s SourceSemanticModel,
-    ) -> Self {
+    fn new(identities: &'s Identities<'s>) -> Self {
+        let semantic = identities.semantic;
         let references = semantic
             .references
             .iter()
@@ -136,7 +132,7 @@ impl<'s> Facts<'s> {
             })
             .collect();
         Self {
-            identities: Identities::new(parsed, interner, semantic),
+            identities,
             references,
             writes,
         }
@@ -220,11 +216,6 @@ struct Dependency {
     root: Root,
     path: Vec<String>,
 }
-impl Dependency {
-    fn covers(&self, other: &Self) -> bool {
-        self.root == other.root && other.path.starts_with(&self.path)
-    }
-}
 
 #[derive(Clone, Copy)]
 enum Callable<'a> {
@@ -265,16 +256,17 @@ struct FunctionValue<'a> {
 }
 struct EffectCall<'a> {
     call: &'a CallExpression<'a>,
-    callback_index: usize,
-    effect: bool,
+    automatic: bool,
     owner: Span,
 }
 #[derive(Default)]
 struct Collection<'a> {
+    arrays: FxHashMap<SymbolId, Expression<'a>>,
     functions: FxHashMap<SymbolId, FunctionValue<'a>>,
     ambiguous: FxHashSet<SymbolId>,
     stable: FxHashSet<SymbolId>,
     refs: FxHashSet<SymbolId>,
+    readers: FxHashSet<SymbolId>,
     calls: Vec<EffectCall<'a>>,
 }
 struct Collector<'a, 's, 'f> {
@@ -307,6 +299,13 @@ impl<'a> Collector<'a, '_, '_> {
                 continue;
             };
             if let Pattern::Ident(id) = variable.id {
+                if declaration.kind == VarKind::Const
+                    && matches!(init, Expression::Array(_))
+                    && let Some(symbol) = self.facts.binding(*id)
+                    && !self.facts.writes.contains(&symbol)
+                {
+                    self.data.arrays.insert(symbol, init);
+                }
                 if let Some(callback) = Callable::from(init) {
                     self.function_value(*id, callback);
                 }
@@ -326,7 +325,14 @@ impl<'a> Collector<'a, '_, '_> {
             };
             let id = match (name.as_str(), variable.id) {
                 ("useRef", Pattern::Ident(id)) => Some(*id),
-                ("useState" | "useReducer" | "useTransition", Pattern::Array(array)) => {
+                ("useState" | "useCell", Pattern::Array(array)) => {
+                    if name == "useCell"
+                        && let Some(Some(Pattern::Ident(reader))) = array.elements.first()
+                        && let Some(symbol) = self.facts.binding(**reader)
+                        && !self.facts.writes.contains(&symbol)
+                    {
+                        self.data.readers.insert(symbol);
+                    }
                     match array.elements.get(1) {
                         Some(Some(Pattern::Ident(id))) => Some(**id),
                         _ => None,
@@ -422,26 +428,24 @@ impl<'a> Visit<'a> for Collector<'a, '_, '_> {
             return;
         }
         if let Expression::Call(call) = expression
-            && let Some((name, react)) = self.facts.identities.callee(call.callee)
+            && let Some((name, aot)) = self.facts.identities.callee(call.callee)
         {
-            let kind = match (react, name.as_str()) {
-                (true, "useEffect" | "useLayoutEffect" | "useInsertionEffect") => Some((0, true)),
-                (true, "useMemo" | "useCallback") => Some((0, false)),
-                (true, "useImperativeHandle") => Some((1, true)),
+            let automatic = match (aot, name.as_str()) {
+                (true, "useEffect") => Some(true),
+                (true, "useLayoutEffect" | "useBeforeUpdate") => Some(false),
                 _ if self
                     .custom
                     .as_ref()
                     .is_some_and(|regex| regex.is_match(&name)) =>
                 {
-                    Some((0, true))
+                    Some(false)
                 }
                 _ => None,
             };
-            if let Some((callback_index, effect)) = kind {
+            if let Some(automatic) = automatic {
                 self.data.calls.push(EffectCall {
                     call,
-                    callback_index,
-                    effect,
+                    automatic,
                     owner: *self.owners.last().unwrap(),
                 });
             }
@@ -657,11 +661,10 @@ impl Reporter<'_> {
     }
 }
 
-pub(crate) fn check(
+pub(super) fn check(
     program: &Program<'_>,
     parsed: &SourceParseOutput,
-    interner: &Interner,
-    semantic: &SourceSemanticModel,
+    identities: &Identities<'_>,
     configuration: &EffectiveRule,
     diagnostics: &mut Vec<LintDiagnostic>,
 ) -> Result<(), LintError> {
@@ -672,8 +675,7 @@ pub(crate) fn check(
     check_with_work(
         program,
         parsed,
-        interner,
-        semantic,
+        identities,
         configuration,
         diagnostics,
         &mut work,
@@ -683,13 +685,12 @@ pub(crate) fn check(
 fn check_with_work(
     program: &Program<'_>,
     parsed: &SourceParseOutput,
-    interner: &Interner,
-    semantic: &SourceSemanticModel,
+    identities: &Identities<'_>,
     configuration: &EffectiveRule,
     diagnostics: &mut Vec<LintDiagnostic>,
     work: &mut Work,
 ) -> Result<(), LintError> {
-    let facts = Facts::new(parsed, interner, semantic);
+    let facts = Facts::new(identities);
     let pattern = configuration.configuration.options["additional_effect_hooks"]
         .as_str()
         .unwrap();
@@ -723,8 +724,19 @@ fn check_with_work(
         if !work.step() {
             break;
         }
-        let callback_expression = site.call.arguments.get(site.callback_index).copied();
-        let dependency_expression = site.call.arguments.get(site.callback_index + 1).copied();
+        let callback_expression = site.call.arguments.first().copied();
+        let dependency_expression = site.call.arguments.get(1).copied();
+        if site.automatic
+            && !matches!(site.call.arguments.as_slice(), [_])
+            && !matches!(site.call.arguments.as_slice(), [_, Expression::Array(a)] if a.elements.is_empty())
+        {
+            reporter.report(
+                dependency_expression.map_or(site.call.span, |e| e.span()),
+                "manual-deps",
+                "Use useEffect(fn) to track synchronous reads or useEffect(fn, []) to run once.",
+            );
+            continue;
+        }
         let callback = callback_expression.and_then(|expression| {
             Callable::from(expression).or_else(|| {
                 let Expression::Identifier(id) = expression else {
@@ -741,8 +753,11 @@ fn check_with_work(
             reporter.report(callback_expression.map_or(site.call.span, |value| value.span()), "unknown-callback", "Hook callback captures cannot be determined; use an inline or unchanged local function.");
             continue;
         };
-        if site.effect && callback.asynchronous() {
+        if callback.asynchronous() {
             reporter.report(callback.span(), "async", "Effect callbacks must be synchronous; start asynchronous work inside the callback.");
+            continue;
+        }
+        if site.automatic {
             continue;
         }
         let captures = capture(&facts, callback, site.owner, work);
@@ -750,31 +765,30 @@ fn check_with_work(
             reporter.report(callback.span(), "unavailable", "Hook captures are unavailable in an incomplete or dynamically resolved value scope.");
             continue;
         }
-        for (&symbol, &span) in &captures.writes {
-            if !work.step() {
-                break;
-            }
-            let name = facts
-                .identities
-                .interner
-                .resolve(facts.identities.semantic.model.symbols[symbol as usize].name);
-            reporter.report(span, "stale-write", format!("Assignment to reactive binding '{name}' inside the callback is lost on a later render."));
-        }
         let Some(dependency_expression) = dependency_expression else {
-            if !site.effect {
-                reporter.report(
-                    site.call.span,
-                    "missing-array",
-                    "Memo and callback Hooks require an explicit dependency array.",
-                );
-            }
             continue;
         };
-        let Expression::Array(array) = dependency_expression else {
+        let entries = match dependency_expression {
+            Expression::Identifier(id) => facts
+                .identities
+                .references
+                .get(&id.span)
+                .and_then(|s| data.arrays.get(s))
+                .copied()
+                .unwrap_or(dependency_expression),
+            Expression::Arrow(arrow) if arrow.params.is_empty() && !arrow.is_async => {
+                match arrow.body {
+                    ArrowBody::Expression(value) => value,
+                    ArrowBody::Block(_) => dependency_expression,
+                }
+            }
+            _ => dependency_expression,
+        };
+        let Expression::Array(array) = entries else {
             reporter.report(
                 dependency_expression.span(),
                 "dynamic",
-                "Hook dependencies must be an array literal.",
+                "Use an inline or dedicated const array, or a zero-argument arrow returning an array literal.",
             );
             continue;
         };
@@ -785,7 +799,18 @@ fn check_with_work(
             if !work.step() {
                 break;
             }
-            let Some(dependency) = element.and_then(|expression| facts.path(expression)) else {
+            let Some(dependency) = element.and_then(|expression| {
+                if let Expression::Call(call) = expression
+                    && call.arguments.is_empty()
+                    && !call.optional
+                    && let Expression::Identifier(id) = call.callee
+                    && let Some(symbol) = facts.identities.references.get(&id.span)
+                    && data.readers.contains(symbol)
+                {
+                    return facts.path(call.callee);
+                }
+                facts.path(expression)
+            }) else {
                 reporter.report(element.map_or(array.span, |value| value.span()), "dynamic", "Each dependency must be a static identifier or property path; holes and spreads are not analyzable.");
                 dynamic = true;
                 continue;
@@ -805,7 +830,7 @@ fn check_with_work(
                 reporter.report(
                     span,
                     "mutable",
-                    format!("Mutable dependency '{name}' does not schedule React updates."),
+                    format!("Mutable dependency '{name}' does not schedule DOM updates."),
                 );
                 continue;
             }
@@ -813,7 +838,7 @@ fn check_with_work(
                 reporter.report(
                     span,
                     "external",
-                    format!("External dependency '{name}' does not schedule React updates."),
+                    format!("External dependency '{name}' does not schedule DOM updates."),
                 );
                 continue;
             };
@@ -821,25 +846,9 @@ fn check_with_work(
                 reporter.report(
                     span,
                     "external",
-                    format!("External dependency '{name}' does not schedule React updates."),
+                    format!("External dependency '{name}' does not schedule DOM updates."),
                 );
                 continue;
-            }
-            if !site.effect
-                && callback_dependency.as_ref() != Some(&dependency)
-                && !stable.contains(&symbol)
-                && !captures
-                    .dependencies
-                    .keys()
-                    .any(|used| work.step() && dependency.covers(used))
-            {
-                reporter.report(
-                    span,
-                    "unnecessary",
-                    format!(
-                        "Unused dependency '{name}' is unnecessary for this memoized callback."
-                    ),
-                );
             }
         }
         if dynamic {

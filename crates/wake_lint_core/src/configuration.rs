@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::module_graph::parameters;
 use crate::{LintError, LintOptions, RULES, RuleLevel};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,11 +115,9 @@ impl Parameter {
             } => value
                 .as_u64()
                 .is_some_and(|value| (u64::from(minimum)..=u64::from(maximum)).contains(&value)),
-            ParameterKind::Regex(_) => value.as_str().is_some_and(|pattern| {
-                pattern.chars().count() <= 4096 && regex::Regex::new(pattern).is_ok()
-            }),
-            ParameterKind::RegexList => crate::module_graph::parameters::regex_list(value),
-            ParameterKind::PathZones => crate::module_graph::parameters::zones(value),
+            ParameterKind::Regex(_) => value.as_str().is_some_and(parameters::regex),
+            ParameterKind::RegexList => parameters::regex_list(value),
+            ParameterKind::PathZones => parameters::zones(value),
             ParameterKind::Permutation(values) => value.as_array().is_some_and(|list| {
                 list.len() == values.len()
                     && values.iter().all(|name| {
@@ -156,13 +155,17 @@ pub static PRESETS: &[Preset] = &[
         ],
     },
     Preset {
-        id: "react@1",
-        alias: "react",
+        id: "aot-dom@1",
+        alias: "aot-dom",
         rules: &[
-            ("react/jsx-no-duplicate-props", RuleLevel::Error),
-            ("react/no-danger", RuleLevel::Warn),
-            ("react/no-children-prop", RuleLevel::Error),
-            ("react/self-closing-comp", RuleLevel::Warn),
+            ("aot-dom/jsx-no-duplicate-props", RuleLevel::Error),
+            ("aot-dom/no-danger", RuleLevel::Warn),
+            ("aot-dom/no-children-prop", RuleLevel::Error),
+            ("aot-dom/self-closing-comp", RuleLevel::Warn),
+            ("aot-dom/rules-of-hooks", RuleLevel::Error),
+            ("aot-dom/no-implicit-snapshot", RuleLevel::Warn),
+            ("aot-dom/no-stale-narrowing", RuleLevel::Error),
+            ("aot-dom/no-state-mutation", RuleLevel::Error),
         ],
     },
     Preset {
@@ -171,7 +174,7 @@ pub static PRESETS: &[Preset] = &[
         rules: &[("style/eol-last", RuleLevel::Warn)],
     },
     Preset {
-        id: "all@1",
+        id: "all@2",
         alias: "all",
         rules: &[
             ("js/no-debugger", RuleLevel::Error),
@@ -180,10 +183,14 @@ pub static PRESETS: &[Preset] = &[
             ("js/no-duplicate-case", RuleLevel::Error),
             ("js/no-dupe-keys", RuleLevel::Error),
             ("js/no-constant-condition", RuleLevel::Warn),
-            ("react/jsx-no-duplicate-props", RuleLevel::Error),
-            ("react/no-danger", RuleLevel::Warn),
-            ("react/no-children-prop", RuleLevel::Error),
-            ("react/self-closing-comp", RuleLevel::Warn),
+            ("aot-dom/jsx-no-duplicate-props", RuleLevel::Error),
+            ("aot-dom/no-danger", RuleLevel::Warn),
+            ("aot-dom/no-children-prop", RuleLevel::Error),
+            ("aot-dom/self-closing-comp", RuleLevel::Warn),
+            ("aot-dom/rules-of-hooks", RuleLevel::Error),
+            ("aot-dom/no-implicit-snapshot", RuleLevel::Warn),
+            ("aot-dom/no-stale-narrowing", RuleLevel::Error),
+            ("aot-dom/no-state-mutation", RuleLevel::Error),
             ("style/eol-last", RuleLevel::Warn),
         ],
     },

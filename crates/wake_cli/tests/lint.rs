@@ -199,7 +199,7 @@ fn lint_hooks_emit_source_diagnostics_and_analysis_failure_exit_two() {
     let path = root.path().join("app.tsx");
     std::fs::write(
         &path,
-        "import {useState as h} from 'react'; function App(x) { if(x) h(0); }",
+        "import {useState as h} from '@crab-dev/aot-dom'; function App(x) { if(x) h(0); }",
     )
     .unwrap();
     let run = || {
@@ -208,7 +208,7 @@ fn lint_hooks_emit_source_diagnostics_and_analysis_failure_exit_two() {
             .arg(root.path())
             .args([
                 "--rule",
-                "react-hooks/rules-of-hooks=error",
+                "aot-dom/rules-of-hooks=error",
                 "--cache",
                 "--format",
                 "json",
@@ -436,7 +436,7 @@ fn lint_print_config_and_request_rules_share_parameter_validation() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("wake.config.toml"),
-        "[lint]\npresets=['react']",
+        "[lint]\npresets=['aot-dom']",
     )
     .unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_wake"))
@@ -464,7 +464,10 @@ fn lint_print_config_and_request_rules_share_parameter_validation() {
         value["config"]["rules"]["js/eqeqeq"]["options"]["allow_null"],
         true
     );
-    assert_eq!(value["config"]["rules"]["react/no-danger"]["level"], "warn");
+    assert_eq!(
+        value["config"]["rules"]["aot-dom/no-danger"]["level"],
+        "warn"
+    );
     assert!(!root.path().join("src").exists());
     for args in [
         vec!["--rule", "js/eqeqeq"],

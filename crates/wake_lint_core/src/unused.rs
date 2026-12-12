@@ -245,7 +245,7 @@ pub(crate) fn check(
         .collect();
     merge_regions(&mut ambient);
     let tags = jsx_tags(&parsed.syntax);
-    let jsx = configuration["react/jsx-uses-vars"].configuration.level != RuleLevel::Off;
+    let jsx = configuration["aot-dom/jsx-uses-vars"].configuration.level != RuleLevel::Off;
     let mut used = FxHashSet::default();
     for &index in &values.references {
         let reference = &values.model.references[index];

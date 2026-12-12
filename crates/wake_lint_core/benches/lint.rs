@@ -11,18 +11,18 @@ use wake_ecma_ast::SourceType;
 use wake_lint_core::{LintOptions, lint_text};
 
 const SNIPPET: &str = r#"
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "@crab-dev/aot-dom";
 
 export function useResource(id, options = {}) {
   const [state, setState] = useState({ loading: true, data: null });
-  const config = useMemo(() => ({ ...options, id }), [id, options]);
+  const config = { ...options, id };
   useEffect(() => {
     let cancelled = false;
     fetchData(config).then((data) => {
       if (!cancelled) setState({ loading: false, data });
     });
     return () => { cancelled = true; };
-  }, [config]);
+  });
   return { ...state, retry: () => setState((value) => ({ ...value, loading: true })) };
 }
 

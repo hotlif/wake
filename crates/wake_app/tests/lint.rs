@@ -9,7 +9,7 @@ fn hook_analysis_failures_preserve_sources_and_never_cache_partial_results() {
     fs::write(&path, &source).unwrap();
     fs::write(
         dir.path().join("wake.config.toml"),
-        "[lint]\nrecommended=false\n[lint.rules]\n'react-hooks/rules-of-hooks'='error'",
+        "[lint]\nrecommended=false\n[lint.rules]\n'aot-dom/rules-of-hooks'='error'",
     )
     .unwrap();
     let options = LintProjectOptions {
@@ -37,7 +37,7 @@ fn hook_analysis_failures_preserve_sources_and_never_cache_partial_results() {
     }
     fs::write(
         &path,
-        "import {useState as h} from 'react'; function App(x) { if(x) h(0); }",
+        "import {useState as h} from '@crab-dev/aot-dom'; function App(x) { if(x) h(0); }",
     )
     .unwrap();
     let cold = lint_project(options.clone(), &CancellationToken::default()).unwrap();
@@ -92,7 +92,7 @@ fn lint_explains_virtual_files_and_whole_rule_replacement_in_effective_order() {
         r#"
 [lint]
 recommended = false
-presets = ["react@1", "recommended"]
+presets = ["aot-dom@1", "recommended"]
 ignore = ["ignored/**"]
 [lint.rules]
 "js/eqeqeq" = { level = "warn", options = { allow_null = true } }
@@ -121,8 +121,8 @@ rules = { "js/no-debugger" = "off" }
     assert_eq!(config["rules"]["js/eqeqeq"]["source"], "override:0");
     assert_eq!(config["rules"]["js/no-debugger"]["source"], "override:1");
     assert_eq!(
-        config["rules"]["react/no-danger"]["source"],
-        "preset:react@1"
+        config["rules"]["aot-dom/no-danger"]["source"],
+        "preset:aot-dom@1"
     );
     assert_eq!(config["rules"]["style/eol-last"]["source"], "default");
     assert!(!dir.path().join("src").exists());
@@ -356,7 +356,7 @@ fn lint_fix_modes_share_final_diagnostics_but_only_write_mode_changes_files() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("wake.config.toml"),
-        "[lint.rules]\n'react/self-closing-comp'='error'\n'style/eol-last'='warn'",
+        "[lint.rules]\n'aot-dom/self-closing-comp'='error'\n'style/eol-last'='warn'",
     )
     .unwrap();
     let path = dir.path().join("input.tsx");

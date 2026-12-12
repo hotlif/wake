@@ -3,7 +3,7 @@ use wake_lint_core::{LintOptions, SourceType, lint_text};
 fn options(parameters: serde_json::Value, jsx: bool) -> LintOptions {
     serde_json::from_value(serde_json::json!({"recommended":false,"rules":{
         "js/no-unused-vars":{"level":"warn","options":parameters},
-        "react/jsx-uses-vars":if jsx {"warn"} else {"off"}
+        "aot-dom/jsx-uses-vars":if jsx {"warn"} else {"off"}
     }}))
     .unwrap()
 }
@@ -137,7 +137,7 @@ fn jsx_usage_marks_only_resolved_component_roots_without_own_diagnostics() {
         ["Other"]
     );
     let only: LintOptions = serde_json::from_value(
-        serde_json::json!({"recommended":false,"rules":{"react/jsx-uses-vars":"warn"}}),
+        serde_json::json!({"recommended":false,"rules":{"aot-dom/jsx-uses-vars":"warn"}}),
     )
     .unwrap();
     assert!(

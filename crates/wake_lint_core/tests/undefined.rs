@@ -5,7 +5,7 @@ use wake_lint_core::{LintOptions, ModuleFile, ModuleGraph, ModuleId, SourceType,
 fn options(typeof_check: bool) -> LintOptions {
     serde_json::from_value(serde_json::json!({"recommended":false,"rules":{
         "js/no-undef":{"level":"error","options":{"typeof":typeof_check}},
-        "react/jsx-no-undef":"warn"
+        "aot-dom/jsx-no-undef":"warn"
     }}))
     .unwrap()
 }
@@ -91,9 +91,9 @@ fn jsx_checks_component_roots_once_and_separates_runtime_expressions_from_tags()
     assert_eq!(
         names(source, SourceType::Tsx, &options(false)),
         [
-            ("react/jsx-no-undef".into(), "Missing".into()),
+            ("aot-dom/jsx-no-undef".into(), "Missing".into()),
             ("js/no-undef".into(), "value".into()),
-            ("react/jsx-no-undef".into(), "missing".into()),
+            ("aot-dom/jsx-no-undef".into(), "missing".into()),
         ]
     );
     let mut configured = options(false);

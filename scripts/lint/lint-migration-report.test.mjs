@@ -16,8 +16,8 @@ test('migration report maps native rules and retains unsupported rules', async (
     parserOptions: { ecmaVersion: 2024 },
     rules: {
       'no-debugger': 'error',
-      'react/jsx-key': 'warn',
-      'react/no-danger': 'error',
+      'aot-dom/jsx-key': 'warn',
+      'aot-dom/no-danger': 'error',
       '@typescript-eslint/no-explicit-any': 'error',
       'import/no-unresolved': 'warn',
       quotes: 'warn',
@@ -25,12 +25,12 @@ test('migration report maps native rules and retains unsupported rules', async (
       'no-unknown-rule': 'warn',
     },
   }))
-  const { stdout } = await run(process.execPath, ['scripts/lint-migration-report.mjs', config], { cwd: join(import.meta.dirname, '..') })
+  const { stdout } = await run(process.execPath, ['scripts/lint/lint-migration-report.mjs', config], { cwd: join(import.meta.dirname, '../..') })
   const report = JSON.parse(stdout)
   assert.equal(report.schema, 'wake.lint.migration.v1')
   assert.equal(report.migrated['js/no-debugger'], 'error')
-  assert.equal(report.migrated['react/jsx-key'], 'warn')
-  assert.equal(report.migrated['react/no-danger'], 'error')
+  assert.equal(report.migrated['aot-dom/jsx-key'], 'warn')
+  assert.equal(report.migrated['aot-dom/no-danger'], 'error')
   assert.equal(report.migrated['ts/no-explicit-any'], 'error')
   assert.equal(report.migrated['import/no-unresolved'], 'warn')
   assert.equal(report.migrated['style/quotes'], 'warn')
@@ -44,13 +44,14 @@ test('migration report maps native rules and retains unsupported rules', async (
 })
 
 test('migration report covers every registered native rule', async () => {
-  const root = join(import.meta.dirname, '..')
-  const source = await readFile(join(root, 'crates/wake_lint_core/src/lib.rs'), 'utf8')
+  const root = join(import.meta.dirname, '../..')
+  const source = await readFile(join(root, 'crates/wake_lint_core/src/registry.rs'), 'utf8')
   const ids = [...source.matchAll(/^\s+id: "([^"]+)"/gm)].map((match) => match[1]).sort()
+  assert.ok(ids.length > 0, 'expected native rule IDs in the registry')
   const fixture = await mkdtemp(join(tmpdir(), 'wake-lint-migration-catalog-'))
   const config = join(fixture, '.eslintrc.json')
   await writeFile(config, JSON.stringify({ rules: Object.fromEntries(ids.map((id) => [id, 'error'])) }))
-  const { stdout } = await run(process.execPath, ['scripts/lint-migration-report.mjs', config], { cwd: root })
+  const { stdout } = await run(process.execPath, ['scripts/lint/lint-migration-report.mjs', config], { cwd: root })
   const report = JSON.parse(stdout)
   assert.deepEqual(Object.keys(report.migrated).sort(), ids)
   assert.deepEqual(report.unsupported, [])

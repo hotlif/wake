@@ -2,10 +2,10 @@
   "name": "wake-lint",
   "displayName": "Wake Lint",
   "description": "Native Wake lint diagnostics for JavaScript and TypeScript.",
-  "version": "0.1.43",
+  "version": "0.1.58",
   "publisher": "wake",
   "private": true,
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/hotlif/wake.git",
@@ -21,14 +21,11 @@
   "files": [
     "dist/**",
     "README.md",
-    "LICENSE-MIT",
-    "LICENSE-APACHE"
+    "LICENSE"
   ],
   "activationEvents": [
     "onLanguage:javascript",
-    "onLanguage:javascriptreact",
-    "onLanguage:typescript",
-    "onLanguage:typescriptreact"
+    "onLanguage:typescript"
   ],
   "contributes": {
     "configuration": {
@@ -58,12 +55,12 @@
     "check": "yarn compile && node scripts/check-manifest.mjs"
   },
   "dependencies": {
-    "vscode-languageclient": "10.1.0"
+    "vscode-languageclient": "12.0.0"
   },
   "devDependencies": {
-    "@types/node": "24.10.1",
+    "@types/node": "26.6.12",
     "@types/vscode": "1.96.0",
-    "@yarnpkg/pnpify": "4.1.7",
-    "typescript": "6.0.2"
+    "@yarnpkg/pnpify": "4.1.8",
+    "typescript": "6.0.3"
   }
 }

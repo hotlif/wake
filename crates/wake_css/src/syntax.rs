@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use cssparser::{ParseError, Parser, ParserInput, Token, TokenSerializationType};
+use cssparser::{ParseError, Parser, Token, TokenSerializationType};
 use wake_common::Span;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,8 +149,7 @@ impl CssSyntaxTree {
         let Some(source) = virtual_css.get(body.lo as usize..body.hi as usize) else {
             return Self::default();
         };
-        let mut input = ParserInput::new(source);
-        let mut parser = Parser::new(&mut input);
+        let mut parser = Parser::new(source);
         let nodes = parse_nodes(&mut parser, source, body.lo);
         let mut declarations = Vec::new();
         let items = collect_items(&nodes, context, None, &mut declarations);
@@ -199,7 +198,7 @@ impl CssSyntaxTree {
     }
 }
 
-fn parse_nodes(parser: &mut Parser<'_, '_>, source: &str, base: u32) -> Vec<CssSyntaxNode> {
+fn parse_nodes(parser: &mut Parser<'_>, source: &str, base: u32) -> Vec<CssSyntaxNode> {
     let mut nodes = Vec::new();
     while !parser.is_exhausted() {
         let start = parser.position().byte_index();
@@ -312,9 +311,9 @@ fn token_value_span(
     }
 }
 
-fn nested_nodes(parser: &mut Parser<'_, '_>, source: &str, base: u32) -> Vec<CssSyntaxNode> {
+fn nested_nodes(parser: &mut Parser<'_>, source: &str, base: u32) -> Vec<CssSyntaxNode> {
     parser
-        .parse_nested_block(|nested| Ok::<_, ParseError<'_, ()>>(parse_nodes(nested, source, base)))
+        .parse_nested_block(|nested| Ok::<_, ParseError<()>>(parse_nodes(nested, source, base)))
         .unwrap_or_default()
 }
 

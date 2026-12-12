@@ -4,9 +4,9 @@
   "displayName": "Crab CSS",
   "description": "CSS language intelligence for @crab-dev/css tagged templates.",
   "version": "0.1.5",
-  "packageManager": "yarn@4.16.0",
+  "packageManager": "yarn@4.19.0",
   "publisher": "crab-dev",
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/hotlif/wake.git",
@@ -36,15 +36,11 @@
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
     "THIRD_PARTY_NOTICES.md"
   ],
   "activationEvents": [
     "onLanguage:javascript",
-    "onLanguage:javascriptreact",
     "onLanguage:typescript",
-    "onLanguage:typescriptreact",
     "onCommand:crabCss.restartLanguageServer",
     "onCommand:crabCss.showOutput"
   ],
@@ -119,15 +115,15 @@
     "update:css-data": "node scripts/update-css-data.mjs"
   },
   "dependencies": {
-    "vscode-languageclient": "10.1.0"
+    "vscode-languageclient": "12.0.0"
   },
   "devDependencies": {
-    "@types/node": "24.10.1",
+    "@types/node": "26.6.12",
     "@types/vscode": "1.96.0",
     "@vscode/test-electron": "3.1.0",
-    "@vscode/vsce": "3.9.2",
-    "@yarnpkg/pnpify": "4.1.7",
-    "typescript": "6.0.2",
+    "@vscode/vsce": "4.1.1",
+    "@yarnpkg/pnpify": "4.1.8",
+    "typescript": "6.0.3",
     "vscode-css-languageservice": "6.3.10"
   }
 }

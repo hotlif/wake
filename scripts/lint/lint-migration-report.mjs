@@ -16,10 +16,10 @@ const nativeRules = new Set([
   'ts/no-unsafe-member-access', 'ts/no-unsafe-return', 'ts/restrict-template-expressions',
   'ts/switch-exhaustiveness-check', 'import/no-unresolved', 'import/no-cycle',
   'import/no-duplicates', 'import/no-restricted-paths', 'import/no-extraneous-dependencies',
-  'import/order', 'react-hooks/exhaustive-deps', 'react-hooks/rules-of-hooks',
-  'react/jsx-uses-vars', 'react/jsx-no-undef', 'react/jsx-key', 'react/no-array-index-key',
-  'react/jsx-no-duplicate-props', 'react/no-danger', 'react/no-children-prop',
-  'react/self-closing-comp', 'a11y/click-events-have-key-events', 'a11y/interactive-supports-focus',
+  'import/order', 'aot-dom/exhaustive-deps', 'aot-dom/rules-of-hooks', 'aot-dom/no-implicit-snapshot', 'aot-dom/no-stale-narrowing', 'aot-dom/no-state-mutation',
+  'aot-dom/jsx-uses-vars', 'aot-dom/jsx-no-undef', 'aot-dom/jsx-key', 'aot-dom/no-array-index-key',
+  'aot-dom/jsx-no-duplicate-props', 'aot-dom/no-danger', 'aot-dom/no-children-prop',
+  'aot-dom/self-closing-comp', 'a11y/click-events-have-key-events', 'a11y/interactive-supports-focus',
   'a11y/aria-props', 'a11y/aria-proptypes', 'a11y/aria-role', 'a11y/alt-text',
   'a11y/anchor-has-content', 'a11y/anchor-is-valid', 'a11y/label-has-associated-control',
   'style/indent', 'style/comma-dangle', 'style/semi', 'style/no-trailing-spaces',
@@ -43,7 +43,6 @@ function nativeRuleId(id) {
 
 const presetAliases = new Map([
   ['eslint:recommended', 'recommended'],
-  ['plugin:react/recommended', 'react'],
   ['plugin:@typescript-eslint/recommended-type-checked', 'typescript'],
 ])
 const input = process.argv[2] ?? '.eslintrc.json'

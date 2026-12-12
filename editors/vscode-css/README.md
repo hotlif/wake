@@ -15,6 +15,7 @@ reused by highlighting, diagnostics, hover, colors, folding and formatting.
 
 - VS Code 1.96 or newer
 - `@crab-dev/css >=0.1.0 <0.2.0`
+- JavaScript and TypeScript language modes
 
 The extension never executes project JavaScript. TypeScript definition, reference and rename
 features remain owned by VS Code's built-in TypeScript service.

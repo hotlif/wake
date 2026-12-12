@@ -15,7 +15,7 @@ pub(crate) fn check(
     diagnostics: &mut Vec<LintDiagnostic>,
 ) {
     let js = &configuration["js/no-undef"].configuration;
-    let jsx = &configuration["react/jsx-no-undef"].configuration;
+    let jsx = &configuration["aot-dom/jsx-no-undef"].configuration;
     if js.level == RuleLevel::Off && jsx.level == RuleLevel::Off {
         return;
     }
@@ -43,7 +43,7 @@ pub(crate) fn check(
             .get(&reference.span.lo)
             .is_some_and(|&end| reference.span.hi <= end);
         let (id, level) = if component {
-            ("react/jsx-no-undef", jsx.level)
+            ("aot-dom/jsx-no-undef", jsx.level)
         } else {
             if exempt.0.contains(&reference.span) {
                 continue;

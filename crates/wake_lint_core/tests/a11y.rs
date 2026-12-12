@@ -53,6 +53,18 @@ fn anchors_need_accessible_content_and_real_destinations() {
 }
 
 #[test]
+fn a_non_dom_attribute_cannot_supply_accessible_content() {
+    assert_eq!(
+        check(
+            "const view = <a href='/docs' data-content={value} />;",
+            "a11y/anchor-has-content",
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
 fn labels_require_text_and_association_without_treating_hidden_inputs_as_controls() {
     let source = r#"const view=<><label>Name</label><label htmlFor="field"/><label htmlFor="field">Name</label><label>Name<input/></label><label>Name<input type="hidden"/></label><label>Name<Field/></label><label htmlFor={id}>Name</label><label hidden/><label>Outer<label>Inner<input/></label></label><label aria-label="Name"><input/></label></>;"#;
     let messages = check(source, "a11y/label-has-associated-control");

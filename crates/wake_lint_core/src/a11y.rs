@@ -359,12 +359,6 @@ impl<'a> Tree<'a> {
                 if tag == "object" {
                     content = content.max(self.attribute(opening, "title").text(false));
                 }
-                if matches!(
-                    self.attribute(opening, "dangerouslySetInnerHTML"),
-                    Attribute::Unknown | Attribute::Known(Value::Unknown)
-                ) {
-                    content = content.max(Proof::Maybe);
-                }
                 let controls = match tag {
                     "label" => Proof::No,
                     "button" | "meter" | "output" | "progress" | "select" | "textarea" => {

@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const unplugged = join(root, '.yarn', 'unplugged')
 const suffixes = {
   'win32-x64': 'typescript-win32-x64',
@@ -42,5 +42,5 @@ if (mode.length === 0 || mode[0] === '--print') {
   appendFileSync(process.env.GITHUB_ENV, `WAKE_LINT_TYPESCRIPT_EXE=${output}${String.fromCharCode(10)}`)
   console.log(`Selected native TypeScript compiler: ${output}`)
 } else {
-  throw new Error('Usage: node scripts/find-native-typescript.mjs [--print|--github-env]')
+  throw new Error('Usage: node scripts/lint/find-native-typescript.mjs [--print|--github-env]')
 }

@@ -10,10 +10,15 @@ pub(crate) fn check(
     levels: &BTreeMap<String, RuleLevel>,
     diagnostics: &mut Vec<LintDiagnostic>,
 ) {
-    if !levels
-        .iter()
-        .any(|(id, level)| id.starts_with("react/") && *level != RuleLevel::Off)
-    {
+    if !levels.iter().any(|(id, level)| {
+        matches!(
+            id.as_str(),
+            "aot-dom/jsx-no-duplicate-props"
+                | "aot-dom/no-danger"
+                | "aot-dom/no-children-prop"
+                | "aot-dom/self-closing-comp"
+        ) && *level != RuleLevel::Off
+    }) {
         return;
     }
     let mut children = vec![Vec::new(); nodes.len()];
@@ -56,25 +61,25 @@ pub(crate) fn check(
                     let text = &source[span.lo as usize..span.hi as usize];
                     if !names.insert(text) {
                         report(
-                            "react/jsx-no-duplicate-props",
+                            "aot-dom/jsx-no-duplicate-props",
                             span,
                             "duplicate",
                             format!("Duplicate JSX attribute '{text}'."),
                             None,
                         );
                     }
-                    if text == "dangerouslySetInnerHTML" {
+                    if text == "innerHTML" {
                         report(
-                            "react/no-danger",
+                            "aot-dom/no-danger",
                             span,
                             "dangerous",
-                            "Avoid dangerouslySetInnerHTML.".into(),
+                            format!("Avoid raw HTML insertion through '{text}'."),
                             None,
                         );
                     }
                     if text == "children" {
                         report(
-                            "react/no-children-prop",
+                            "aot-dom/no-children-prop",
                             span,
                             "children",
                             "Pass children between JSX tags.".into(),
@@ -96,7 +101,7 @@ pub(crate) fn check(
                     && nodes[opening].span.hi == nodes[closing].span.lo
                 {
                     report(
-                        "react/self-closing-comp",
+                        "aot-dom/self-closing-comp",
                         nodes[opening].span,
                         "empty",
                         "Use a self-closing JSX element.".into(),

@@ -20,7 +20,7 @@ async function runSuite(setPhase: (value: string) => void): Promise<void> {
 
   setPhase('automatic completion document setup')
   const automaticDocument = await vscode.workspace.openTextDocument({
-    language: 'typescriptreact',
+    language: 'typescript',
     content: "import { css } from '@crab-dev/css'\nconst automatic = css``\nconst ordinary = ''\n",
   })
   const automaticEditor = await vscode.window.showTextDocument(automaticDocument)
@@ -70,7 +70,7 @@ async function runSuite(setPhase: (value: string) => void): Promise<void> {
   }
 
   setPhase('fixture completion provider')
-  const uri = vscode.Uri.joinPath(vscode.workspace.workspaceFolders![0].uri, 'component.tsx')
+  const uri = vscode.Uri.joinPath(vscode.workspace.workspaceFolders![0].uri, 'component.ts')
   const document = await vscode.workspace.openTextDocument(uri)
   await vscode.window.showTextDocument(document)
   await waitFor(async () => {

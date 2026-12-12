@@ -1,5 +1,5 @@
 use wake_lint_core::{LintDiagnostic, LintOptions, RuleLevel, SourceType, lint_text};
-const RULE: &str = "react-hooks/exhaustive-deps";
+const RULE: &str = "aot-dom/exhaustive-deps";
 fn check_with(source: &str, custom: &str) -> Vec<LintDiagnostic> {
     let mut options = LintOptions {
         recommended: false,
@@ -30,7 +30,7 @@ fn messages(source: &str) -> Vec<String> {
 
 #[test]
 fn captures_use_original_symbols_static_paths_and_nested_callbacks() {
-    let source = r#"import {useEffect as effect} from 'react'; const external = 1;
+    let source = r#"import {useLayoutEffect as effect} from '@crab-dev/aot-dom'; const external = 1;
 function App(props, key) { const local = props.value;
  effect(() => { consume(props.user.name, local, external); const inside = 1; consume(inside); queue(() => consume(props.extra)); }, [props.user]);
  effect(() => { consume(props.user.name); }, [props]);
@@ -46,35 +46,34 @@ function App(props, key) { const local = props.value;
 #[test]
 fn string_ambient_names_do_not_hide_local_hook_captures() {
     let source = r#"declare module 'ambient' { const value:number; }
-import {useEffect} from 'react';
-function App() { const value = 1; useEffect(() => consume(value), [value]); }"#;
+import {useLayoutEffect} from '@crab-dev/aot-dom';
+function App() { const value = 1; useLayoutEffect(() => consume(value), [value]); }"#;
     assert!(check(source).is_empty());
 }
 
 #[test]
-fn stable_react_outputs_literals_and_capture_free_function_groups_are_exempt() {
-    let source = r#"import {useEffect as effect, useState as state, useReducer, useRef, useTransition} from 'react';
-function App(p) { const [value, set] = state(0); const [s, dispatch] = useReducer(reduce, 0);
- const ref = useRef(null); const [pending, start] = useTransition(); const literal = 1;
+fn stable_aot_dom_outputs_literals_and_capture_free_function_groups_are_exempt() {
+    let source = r#"import {useLayoutEffect as effect, useState as state, useCell, useRef} from '@crab-dev/aot-dom';
+function App(p) { const [value, set] = state(0); const [s, dispatch] = useCell(0);
+ const ref = useRef(null); const literal = 1;
  function first() { return second(); } function second() { return first(); }
  const helper = () => external();
- effect(() => { set(1); dispatch({}); start(() => {}); consume(ref.current, literal, first, helper); }, []);
- effect(() => consume(value, s, pending, p), []);
+ effect(() => { set(1); dispatch(1); consume(ref.current, literal, first, helper); }, []);
+ effect(() => consume(value, s, p), []);
 }"#;
     let diagnostics = messages(source);
-    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
-    for name in ["value", "s", "pending", "p"] {
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    for name in ["value", "s", "p"] {
         assert!(diagnostics.iter().any(|d| d.contains(&format!("'{name}'"))));
     }
 }
 
 #[test]
-fn dependency_entries_distinguish_effect_extras_duplicates_mutable_and_memo_extras() {
-    let source = r#"import {useEffect, useMemo, useRef} from 'react'; const moduleValue = 1;
+fn dependency_entries_distinguish_effect_extras_duplicates_mutable_and_external_values() {
+    let source = r#"import {useLayoutEffect, useRef} from '@crab-dev/aot-dom'; const moduleValue = 1;
 function App(p, extra) { const ref = useRef(null);
- useEffect(() => consume(p), [p, extra]);
- useMemo(() => p.value, [p, extra]);
- useEffect(() => consume(p), [p, p, moduleValue, ref.current]);
+ useLayoutEffect(() => consume(p), [p, extra]);
+ useLayoutEffect(() => consume(p), [p, p, moduleValue, ref.current]);
 }"#;
     let result = check(source);
     assert_eq!(
@@ -82,17 +81,17 @@ function App(p, extra) { const ref = useRef(null);
             .iter()
             .map(|d| d.message_id.as_str())
             .collect::<Vec<_>>(),
-        ["unnecessary", "duplicate", "external", "mutable"]
+        ["duplicate", "external", "mutable"]
     );
 }
 
 #[test]
-fn dynamic_arrays_unknown_callbacks_missing_memo_arrays_and_async_effects_report() {
-    let source = r#"import {useEffect, useMemo, useCallback} from 'react';
+fn dynamic_arrays_unknown_callbacks_and_async_effects_report() {
+    let source = r#"import {useLayoutEffect} from '@crab-dev/aot-dom';
 function App(p, callback, deps) {
- useEffect(() => consume(p)); useMemo(() => p); useCallback(() => p);
- useEffect(callback, []); useEffect(() => p, deps); useEffect(() => p, [...deps]);
- useEffect(async () => { await consume(p); }, [p]);
+ useLayoutEffect(() => consume(p)); const named=[p]; useLayoutEffect(()=>consume(p),named); useLayoutEffect(() => p, () => [p]);
+ useLayoutEffect(callback, []); useLayoutEffect(() => p, deps); useLayoutEffect(() => p, [...deps]);
+ useLayoutEffect(async () => { await consume(p); }, [p]);
 }"#;
     let result = check(source);
     assert_eq!(
@@ -100,25 +99,18 @@ function App(p, callback, deps) {
             .iter()
             .map(|d| d.message_id.as_str())
             .collect::<Vec<_>>(),
-        [
-            "missing-array",
-            "missing-array",
-            "unknown-callback",
-            "dynamic",
-            "dynamic",
-            "async"
-        ]
+        ["unknown-callback", "dynamic", "dynamic", "async"]
     );
 }
 
 #[test]
 fn local_callbacks_shadowing_and_custom_effect_aliases_keep_real_identities() {
-    let source = r#"import {useEffect as effect} from 'react'; import {useObserve as observe} from 'store';
+    let source = r#"import {useLayoutEffect as effect} from '@crab-dev/aot-dom'; import {useObserve as observe} from 'store';
 function App(props) {
  const callback = () => consume(props.name);
  effect(callback, []); observe(() => consume(props.age), []);
  function shadow(effect) { effect(() => consume(props), []); }
- const fake = {useEffect(){}}; fake.useEffect(() => consume(props), []);
+ const fake = {useLayoutEffect(){}}; fake.useLayoutEffect(() => consume(props), []);
 }"#;
     assert_eq!(check(source).len(), 1);
     let custom = check_with(source, "^useObserve$");
@@ -141,25 +133,18 @@ function App(props) {
 }
 
 #[test]
-fn reactive_function_captures_reassignments_and_stale_writes_are_not_stable() {
-    let source = r#"import {useEffect} from 'react';
+fn reactive_function_captures_reassignments_and_writes_keep_their_identity() {
+    let source = r#"import {useLayoutEffect} from '@crab-dev/aot-dom';
 function App(p) { let value = 0; const callback = () => consume(p);
  function first() { second(); } function second() { first(); consume(p); }
- useEffect(() => { callback(); first(); value = 1; }, []);
- let changed = () => consume(p); changed = external; useEffect(changed, []);
+ useLayoutEffect(() => { callback(); first(); value = 1; }, []);
+ let changed = () => consume(p); changed = external; useLayoutEffect(changed, []);
 }"#;
     let result = check(source);
-    assert_eq!(result.len(), 4, "{result:?}");
+    assert_eq!(result.len(), 3, "{result:?}");
     assert_eq!(
         result.iter().filter(|d| d.message_id == "missing").count(),
         2
-    );
-    assert_eq!(
-        result
-            .iter()
-            .filter(|d| d.message_id == "stale-write")
-            .count(),
-        1
     );
     assert_eq!(
         result
@@ -171,12 +156,12 @@ function App(p) { let value = 0; const callback = () => consume(p);
 }
 
 #[test]
-fn optional_paths_receiver_calls_imperative_handles_and_tsx_captures_are_original() {
-    let source = r#"import R, {useEffect, useImperativeHandle} from 'react';
+fn optional_paths_receiver_calls_readers_and_tsx_captures_are_original() {
+    let source = r#"import * as R from '@crab-dev/aot-dom'; import {useLayoutEffect} from '@crab-dev/aot-dom';
 function App<T>(props: T, ref) {
- useEffect(() => { props.service?.start(); consume(props.user?.name); }, [props.service, props.user]);
- useImperativeHandle(ref, () => ({focus() { consume(props.id); }}), []);
- R.useMemo(() => <span>{props.title}</span>, []);
+ useLayoutEffect(() => { props.service?.start(); consume(props.user?.name); }, [props.service, props.user]);
+ useLayoutEffect(() => consume(props.id), () => []);
+ R.useBeforeUpdate(() => <span>{props.title}</span>, []);
 }"#;
     let result = messages(source);
     assert_eq!(result.len(), 2, "{result:?}");
@@ -186,7 +171,7 @@ function App<T>(props: T, ref) {
 
 #[test]
 fn nested_ambient_value_captures_report_missing_when_scope_is_represented() {
-    let source = "import {useEffect} from 'react'; function App() { { declare const ambient: number; useEffect(() => consume(ambient), []); } }";
+    let source = "import {useLayoutEffect} from '@crab-dev/aot-dom'; function App() { { declare const ambient: number; useLayoutEffect(() => consume(ambient), []); } }";
     assert_eq!(
         check(source)
             .iter()
@@ -209,26 +194,53 @@ fn nested_ambient_value_captures_report_missing_when_scope_is_represented() {
 
 #[test]
 fn ordinary_current_properties_callback_identity_and_parent_captures_are_precise() {
-    let source = r#"import {useEffect, useMemo} from 'react';
+    let source = r#"import {useLayoutEffect} from '@crab-dev/aot-dom';
 function App(props) {
- useEffect(() => consume(props.current), [props.current]);
+ useLayoutEffect(() => consume(props.current), [props.current]);
  const callback = () => props.value;
- useEffect(callback, [callback]); useMemo(callback, [callback]);
- useEffect(() => consume(props, props.value), []);
+ useLayoutEffect(callback, [callback]);
+ useLayoutEffect(() => consume(props, props.value), []);
 }"#;
     let result = messages(source);
     assert_eq!(result, ["Missing dependency 'props'."]);
 }
 
 #[test]
-fn effects_without_arrays_still_check_lost_writes_and_incomplete_captures() {
-    let source = r#"import {useEffect} from 'react'; declare const ambient: number;
-function App() { let value = 0; useEffect(() => { value = 1; }); useEffect(() => consume(ambient)); }"#;
+fn ordinary_locals_remain_live_across_effects() {
+    let source = r#"import {useLayoutEffect} from '@crab-dev/aot-dom'; declare const ambient: number;
+function App() { let value = 0; useLayoutEffect(() => { value = 1; }); useLayoutEffect(() => consume(ambient)); }"#;
+    assert!(check(source).is_empty());
+}
+
+#[test]
+fn explicit_cell_reader_dependencies_match_the_actual_binding() {
+    let source = r#"import {useCell, useLayoutEffect} from '@crab-dev/aot-dom';
+function App() {
+ const [read, update] = useCell(0);
+ useLayoutEffect(() => consume(read()), () => [read()]);
+ useLayoutEffect(() => consume(read()), () => []);
+ useLayoutEffect(() => consume(read()), () => [other()]);
+}"#;
+    let diagnostics = check(source);
+    let ids: Vec<_> = diagnostics.iter().map(|d| d.message_id.as_str()).collect();
+    assert_eq!(ids, ["missing", "dynamic"]);
+}
+
+#[test]
+fn effect_tracks_automatically_or_captures_once() {
+    let result = check(
+        r#"import {useEffect as run} from '@crab-dev/aot-dom';
+    function App({price}) {
+        run(()=>show(price)); run(()=>show(price), []);
+        run(()=>show(price), [price]); run(()=>show(price), ()=>[price]);
+        run(async ()=>show(price));
+    }"#,
+    );
     assert_eq!(
-        check(source)
+        result
             .iter()
             .map(|d| d.message_id.as_str())
             .collect::<Vec<_>>(),
-        ["stale-write"]
+        ["manual-deps", "manual-deps", "async"]
     );
 }

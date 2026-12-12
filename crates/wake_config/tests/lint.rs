@@ -56,7 +56,7 @@ fn lint_accepts_parameter_objects_and_versioned_presets() {
     let config: Config = toml::from_str(
         r#"
 [lint]
-presets = ["react@1", "style"]
+presets = ["aot-dom@1", "style"]
 [lint.rules]
 "js/eqeqeq" = { level = "warn", options = { allow_null = true } }
 [[lint.overrides]]

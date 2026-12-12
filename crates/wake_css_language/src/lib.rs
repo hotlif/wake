@@ -23,18 +23,18 @@ pub const LANGUAGE_PROTOCOL_VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostLanguage {
     JavaScript,
-    JavaScriptReact,
+    Jsx,
     TypeScript,
-    TypeScriptReact,
+    Tsx,
 }
 
 impl HostLanguage {
     fn source_type(self) -> SourceType {
         match self {
             Self::JavaScript => SourceType::Module,
-            Self::JavaScriptReact => SourceType::Jsx,
+            Self::Jsx => SourceType::Jsx,
             Self::TypeScript => SourceType::TypeScript,
-            Self::TypeScriptReact => SourceType::Tsx,
+            Self::Tsx => SourceType::Tsx,
         }
     }
 }
