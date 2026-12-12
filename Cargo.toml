@@ -7,7 +7,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.58"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/hotlif/wake"
 rust-version = "1.95"
 
@@ -19,89 +19,91 @@ rust-version = "1.95"
 # ---------------------------------------------------------------------------
 [workspace.dependencies]
 # —— 编译核心白名单 ——
-bumpalo = { version = "3.20.3", features = ["collections"] }
-rustc-hash = "2.1.3"
-memchr = "2.8.3"
+bumpalo = { version = "3.20.4", features = ["collections"] }
+rustc-hash = "2.1.4"
+memchr = "2.8.4"
 simdutf8 = "0.1.5"
-xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
-cssparser = "0.37.0"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+cssparser = "0.38.0"
 
 # —— 引擎 / 并发 ——
 dashmap = "6.2.1"
-crossbeam-deque = "0.8.7"
-crossbeam-utils = "0.8.22"
+crossbeam-deque = "0.8.8"
+crossbeam-utils = "0.8.23"
 # 并发正确性模型检查（仅 cfg(loom) 下的测试用）。
-loom = "0.7"
+loom = "0.7.3"
 
 # —— 过程宏（wake_turbo_macros）——
-syn = { version = "3.0.3", features = ["full"] }
+syn = { version = "3.0.10", features = ["full"] }
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
 
 # —— 持久化 / 序列化 ——
-rkyv = "0.8.17"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+rkyv = "0.8.18"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 same-file = "1.0.6"
 # 声明式项目配置 wake.config.toml（仅 wake_config 使用，CLI 侧，非编译核心）。
-toml = "1.1.4"
+toml = "1.2.3"
 # 组件扫描 include/exclude 正则（仅 wake_scan 使用，CLI 侧，非编译核心）。
-regex = "1"
-fancy-regex = "0.19.0"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+regex = "1.13.2"
+fancy-regex = "0.21.0"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 # MDX syntax trees stay in the docs edge layer; Wake still compiles JavaScript/TSX.
 markdown = "1.0.0"
 # Browserslist 查询只在配置边缘层使用；编译核心只接收已规范化目标。
-browserslist-rs = "0.20.0"
-# Wake Test embeds the exact engine crates shipped with Deno v2.9.5. Third-party Rust sources are
+browserslist-rs = "0.23.0"
+# Wake Test embeds the exact engine crates shipped with Deno v2.9.9. Third-party Rust sources are
 # never copied into this repository: crates.io plus Cargo.lock source/checksum fields are the only
 # dependency authority. Release jobs may prefetch the locked crates, but formal builds stay offline.
-deno_core = { version = "=0.410.0", default-features = false, features = ["v8", "reactor-tokio", "v8_use_custom_libcxx"] }
+deno_core = { version = "=0.414.0", default-features = false, features = ["v8", "reactor-tokio", "v8_use_custom_libcxx"] }
 deno_error = "=0.7.1"
-futures = "0.3.31"
+futures = "0.3.34"
 # Authentication tokens for the loopback test-host protocol come directly from the OS RNG.
-getrandom = "0.3.4"
+getrandom = "0.4.4"
 
 # —— dev server / 网络（仅 wake_dev_server）——
 # 仅直接启用 broadcast/select 所需能力；运行时、网络与计时能力由 Actix 依赖统一提供。
-tokio = { version = "1.53.1", default-features = false, features = ["sync", "macros"] }
+tokio = { version = "1.54.2", default-features = false, features = ["sync", "macros"] }
 tower-lsp-server = "0.23.0"
 # 开发服务器不使用响应压缩、Cookie、HTTP/2 或路由宏，关闭默认功能避免编译其 C/过程宏依赖。
-actix-web = { version = "4.14.0", default-features = false }
-actix-ws = "0.4.0"
+actix-web = { version = "4.22.0", default-features = false }
+actix-ws = "0.4.1"
 # dev server 代理转发（forward 到后端 target），与 actix-web 4.x 配套。
-awc = { version = "3", default-features = false }
-notify = "8.2.0"
-futures-util = "0.3"
+awc = { version = "3.11.2", default-features = false }
+notify = "9.0.0"
+futures-util = "0.3.34"
 
 # —— Node-API（仅 wake_node 边缘层）——
-napi = { version = "3", default-features = false, features = ["napi8"] }
-napi-derive = "3"
-napi-build = "2"
+napi = { version = "3.17.0", default-features = false, features = ["napi8"] }
+napi-derive = "3.8.0"
+napi-build = "2.7.0"
 
 # —— CLI / 分配器 ——
 # CLI 已有自己的颜色策略；Clap 只保留解析、帮助和错误提示功能。
-clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
-mimalloc = "0.1"
-ctrlc = "3.5.1"
-signal-hook = "0.4.4"
+clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
+mimalloc = "0.1.52"
+ctrlc = "3.5.4"
+signal-hook = "0.4.6"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 crossterm = "0.29.0"
-arboard = { version = "=3.6.1", default-features = false, features = ["wayland-data-control"] }
-base64 = "=0.22.1"
-sha2 = "=0.10.9"
+arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
+base64 = "=0.23.1"
+sha2 = "=0.11.3"
 ring = "=0.17.14"
-tungstenite = { version = "=0.28.0", default-features = false, features = ["handshake"] }
-# Embedded DOM fetch transport. Keep TLS in pure Rust and bound every call in wake_js_runtime;
-# test policy remains owned by wake_test.
-ureq = { version = "=3.4.0", default-features = false, features = ["rustls"] }
-open = "=5.4.0"
-unicode-segmentation = "=1.12.0"
-unicode-id-start = "=1.4.0"
-unicode-width = "=0.2.1"
+tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+# Embedded DOM fetch uses Rustls with WebPKI roots and an agent-local ring provider.
+# wake_js_runtime bounds every call; test policy remains owned by wake_test.
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring"] }
+open = "=5.4.5"
+unicode-segmentation = "=1.14.0"
+unicode-id-start = "=1.5.0"
+unicode-width = "=0.2.3"
 
 # —— 内部 crate（路径依赖）——
+wake_aot_dom = { path = "crates/wake_aot_dom" }
 wake_common = { path = "crates/wake_common" }
 wake_compiler_core = { path = "crates/wake_compiler_core" }
 wake_compiler = { path = "crates/wake_compiler" }
@@ -139,7 +141,7 @@ wake_federation_contract = { path = "crates/wake_federation_contract" }
 wake_federation_build = { path = "crates/wake_federation_build" }
 
 # —— 测试 / 基准（dev-dependencies 复用）——
-insta = "1.48.0"
+insta = "1.49.0"
 criterion = "0.8.2"
 
 [workspace.lints.rust]

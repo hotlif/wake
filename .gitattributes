@@ -1,0 +1,2 @@
+# Compared byte-for-byte with the generated npm runtime on all CI platforms.
+crates/wake_app/assets/federation-runtime.mjs text eol=lf

@@ -1,48 +1,48 @@
+# Rust 构建产物
 /target
 **/*.rs.bk
 *.pdb
-node_modules
-.pnp.*
-.yarn/cache
-.yarn/install-state.gz
-.wake
-.yarn
-# criterion / bench 输出
-/target/criterion
 
-# cargo-fuzz
+# cargo-fuzz 独立工作区
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts
 
-# 本地缓存 / 产物
-/.wake
+# 本地依赖、缓存与日志
+node_modules
+.pnp.*
+.yarn
+.wake
 *.log
 
-# fixture 打包产物（由 wake build / webpack 生成）
+# 按任务隔离的本地临时产物；不忽略源码或 fixture 内同名目录
+/.tmp/
+
+# 构建与打包输出
+/dist/
+/docs-dist/
+/artifacts/*.tgz
+/artifacts/*.vsix
+/editors/vscode-lint/dist/
+
+# fixture 打包产物
 fixtures/*/dist/
 fixtures/*/dist-*/
 fixtures/*/docs-dist/
-/dist/
-/docs-dist/
 
-# 合成模块 fixture 生成源文件（由 generate.mjs 生成，不入库）
-fixtures/*/input/src/
+# 只有 2k-modules 由 generate.mjs 生成输入源码
+/fixtures/2k-modules/input/src/
+
+# npm:build、native:build、browser:build 和平台发布流程的输出
+npm/*/dist
+/npm/*/*.node
+/npm/*/test-host/
+/npm/wake-*/native-manifest.json
+/npm/wake-*/sbom.spdx.json
+/npm/wake-*/THIRD_PARTY_LICENSES.txt
 
 # 编辑器
 .idea/
 .vscode/*
 !.vscode/extensions.json
 .DS_Store
-
-# 按任务隔离的本地临时产物；不忽略源码或 fixture 内同名目录
-/.tmp/
-# Local Node-API build outputs; release jobs copy only the matching binary into
-# a platform package staging directory.
-/npm/*/*.node
-/npm/wake/native.d.ts
-/npm/wake/browser/*.wasm
-/npm/*/test-host/
-/npm/wake-*/native-manifest.json
-/npm/wake-*/sbom.spdx.json
-/npm/wake-*/THIRD_PARTY_LICENSES.txt
