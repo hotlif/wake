@@ -28,7 +28,7 @@ Windows x64 在实验性门禁中加入主版本 157。macOS Intel 的 CI、发�
 
 ## Validation
 
-`corepack yarn browser:conformance:test`、`corepack yarn release:check`、`corepack yarn architecture:test`、`corepack yarn architecture:check`。在 Windows x64 和 macOS Intel 托管运行器复核 CDP 身份及功能门禁。
+`node scripts/conformance/check-system-browser-conformance.test.mjs`、`corepack yarn release:check`、`corepack yarn architecture:test`、`corepack yarn architecture:check`。在 Windows x64 和 macOS Intel 托管运行器复核 CDP 身份及功能门禁。
 
 ## Supersedes
 

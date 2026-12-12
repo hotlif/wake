@@ -52,7 +52,7 @@ line 用 generated-only segment 终止。Source Map 的 `file` 和 `sources` 取
 
 - `crates/wake_docs/src/lib.rs` 中的 `PageIdentity`、`RoutePath`、`HeadingPlan`、typed ESM rewrite 与
   `ModuleWriter`。
-- `crates/wake_docs/runtime/routes.mjs` 被生成 runtime 与 `scripts/check-docs.mjs` 共同消费。
+- `crates/wake_docs/runtime/routes.mjs` 被生成 runtime 与 `scripts/architecture/check-docs.mjs` 共同消费。
 - `crates/wake_docs/runtime/app.tsx` 只通过共享 route codec 生成 href、解析 pathname 和查找页面。
 - `crates/wake_docs/src/lib.rs` 的 multiline ESM、同值诱饵、重复 heading、Unicode/space/hash/percent、
   non-UTF-8 与跨 checkout Source Map 回归测试。

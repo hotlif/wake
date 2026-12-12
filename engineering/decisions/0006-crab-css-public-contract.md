@@ -40,8 +40,8 @@ Yarn PnP 则会将其暴露。
 - `crates/wake_bundler/src/incremental.rs`
 - `crates/wake_resolver/src/lib.rs`
 - `crates/wake_app/src/lib.rs`
-- `scripts/check-versions.mjs`
-- `scripts/check-components-pnp.mjs`
+- `scripts/release/check-versions.mjs`
+- `scripts/conformance/check-components-pnp.mjs`
 - `docs/styles/`
 
 ## Consequences

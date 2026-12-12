@@ -49,6 +49,11 @@
 - [ADR 0067: 顶层 ambient 值绑定投影](0067-top-level-ambient-value-projection.md) — `accepted`
 - [ADR 0068: 无损 ECMAScript 字符串值](0068-lossless-ecmascript-string-values.md) — `proposed`
 - [ADR 0072: 显式授权的 lint 第三方规则宿主](0072-lint-third-party-rule-host.md) — `proposed`
+- [ADR 0095: AOT DOM 客户端编译与原生组件契约](0095-aot-dom.md) — `accepted`
+- [ADR 0096: AOT DOM 更新依赖](0096-aot-dom-update-dependencies.md) — `proposed`
+- [ADR 0097: AOT DOM 自动派生与副作用订阅](0097-aot-dom-automatic-derivations.md) — `accepted`
+- [ADR 0098: AOT DOM 生产入口按需引入宿主模板](0098-aot-dom-factory-selection.md) — `proposed`
+- [ADR 0100: AOT DOM 组件值语义与安全重构](0100-aot-dom-authoring.md) — `proposed`
 
 ### build
 
@@ -74,6 +79,10 @@
 - [ADR 0084: 浏览器内存构建与预览发布](0084-browser-preview-builds.md) — `accepted`
 - [ADR 0089: 开发会话复用已验证的 Worker 产物](0089-validated-worker-artifacts.md) — `accepted`
 - [ADR 0090: 开发服务的可选 Worker 磁盘缓存](0090-dev-worker-disk-cache.md) — `accepted`
+- [ADR 0093: Crab CSS 模块的持久缓存复用边界](0093-module-cache-with-crab-css.md) — `accepted`
+- [ADR 0094: 面向浏览器跨版本缓存的生产分包](0094-browser-cache-stable-chunks.md) — `proposed`
+- [ADR 0099: npm 包的单份 TypeScript 模块构建](0099-typescript-library-modules.md) — `proposed`
+- [ADR 0101: 按构建阶段限制模块缓存记录数](0101-module-cache-stage-budgets.md) — `accepted`
 
 ### css-editor
 
@@ -106,6 +115,7 @@
 - [ADR 0032: Federation 开发快照使用浏览器租约与有界竞态窗口](0032-federation-development-snapshot-leases.md) — `accepted`
 - [ADR 0040: Parser-owned frozen declaration graph](0040-parser-owned-frozen-declaration-graph.md) — `accepted`
 - [ADR 0087: Federation 生产资源预检策略与启动队列](0087-federation-production-preflight.md) — `accepted`
+- [ADR 0092: 独立发布 Federation 容器](0092-standalone-federation-build.md) — `accepted`
 
 ### testing
 

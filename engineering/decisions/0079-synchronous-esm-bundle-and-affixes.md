@@ -47,7 +47,7 @@
 ESM 产物，source map consumer 校验 LF/CRLF/CR/Unicode banner 后原始异常行。
 构建当前 wake_node 后以 `WAKE_NATIVE_PATH` 指向该 addon，执行
 `node --test --test-name-pattern "bundle ESM and affixes" npm/wake/test/api.test.mjs`，覆盖 API
-与 npm CLI（PnP 工作区使用其 loader）。`corepack yarn npm:typecheck:wake`、
+与 npm CLI（PnP 工作区使用其 loader）。`corepack yarn workspace @crab-dev/wake typecheck`、
 `corepack yarn architecture:test`、`corepack yarn architecture:check`。
 
 ## Supersedes

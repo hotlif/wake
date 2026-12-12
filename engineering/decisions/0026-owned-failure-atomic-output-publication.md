@@ -98,7 +98,7 @@ legacy manifest and provides no force bypass.
 - `crates/wake_app/src/output.rs`: process mutex, Windows named mutex, fixed Unix advisory lock,
   bounded wait, pre-staging exact acquisition, exact-set/lock identity revalidation, and exact
   rollback tests including rejection of lock-path replacement.
-- `scripts/check-architecture.test.mjs`: static ordering gate for global lock acquisition,
+- `scripts/architecture/check-architecture.test.mjs`: static ordering gate for global lock acquisition,
   pre-staging exact exclusion, project-root directory staging, post-lock revalidation, rollback, and
   cancellation fencing.
 

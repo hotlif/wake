@@ -22,7 +22,7 @@ Wake 有两个独立的公共包系列。七个 npm 注册表包由 `.github/wor
 - `.github/workflows/vscode-css.yml` 拥有五个特定目标的 Crab CSS 扩展包，并根据
   `vscode-css-v<extension-version>` 标签将其发布为 GitHub Release 资源；
 - npm 清单和 `editors/vscode-css/package.json` 分别是各自版本的事实来源，发布标签必须与其完全一致；
-- `scripts/check-release-coverage.mjs` 从清单发现 npm 发布候选项，并验证两个工作流仍保留其构建、
+- `scripts/release/check-release-coverage.mjs` 从清单发现 npm 发布候选项，并验证两个工作流仍保留其构建、
   审计、目标、凭据和发布契约。
 
 VS Code 工作流将已审计的 VSIX 产物附加到 GitHub Release；发布任务不会重新构建，也不发布到扩展市场。
@@ -43,7 +43,7 @@ VS Code 工作流将已审计的 VSIX 产物附加到 GitHub Release；发布任
 - `.github/workflows/release-npm.yml`：原生/JavaScript tarball 构建、不可变审计、有序发布及干净注册表冒烟测试。
 - `.github/workflows/vscode-css.yml`：五个目标矩阵、VSIX 检查、来源证明及 GitHub Release 附加。
 - `editors/vscode-css/scripts/package-vsix.mjs`：从扩展清单派生归档版本。
-- `scripts/check-release-coverage.mjs`：由清单驱动的发布覆盖门禁。
+- `scripts/release/check-release-coverage.mjs`：由清单驱动的发布覆盖门禁。
 
 ## Consequences
 
@@ -55,7 +55,7 @@ Marketplace 不属于本契约。
 
 - `npm run release:check`
 - `npm run versions:check`
-- `npm run vscode:css:check`
+- `corepack yarn workspace crab-css check`
 - 解析每个工作流的 YAML
 - 在本地运行特定目标的 `npm run package:vsix` 冒烟测试
 - `npm run architecture:check`

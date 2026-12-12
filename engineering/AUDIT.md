@@ -85,7 +85,7 @@ CI 的 benchmark job 使用 `cargo bench --workspace --no-run`，只能发现编
   并验证 TypeScript、CLI 和 `build()`；发布门禁静态锁定 22.14.0/24/26 矩阵。
 - A4 仍为 P2 维护风险：历史 Phase/Gate/M 编号由 PLAN/COMPATIBILITY 提供稳定索引，但新增注释仍须
   引用当前契约或 ADR，不能借历史阶段暗示完成度。
-- A5 已缓解但未关闭：CI 和发布前/后已有五目标 system-browser evidence、React/screenshot 与
+- A5 已缓解但未关闭：CI 和发布前/后已有五目标 system-browser evidence、AOT DOM／截图与
   Federation Chromium E2E；共享 exact-major stable readiness 仍被显式标记为 blocked，Docs/Live Reload
   的完整浏览器行为矩阵继续由路线图 R4 跟踪。
 

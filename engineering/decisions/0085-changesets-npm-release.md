@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-11-18
+- Amended by: [ADR 0095](0095-aot-dom.md)
 
 ## Context
 

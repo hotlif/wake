@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseSyml } from '@yarnpkg/parsers'
 
 const scriptPath = fileURLToPath(import.meta.url)
-const defaultRepoRoot = resolve(dirname(scriptPath), '..')
+const defaultRepoRoot = resolve(dirname(scriptPath), '../..')
 const validAdrStatuses = new Set(['proposed', 'accepted', 'superseded', 'rejected'])
 const requiredAdrSections = [
   'Context',
@@ -894,8 +894,8 @@ export function validatePolicy({ policy, packages, adrRecords, policyPath = 'eng
     if (provenance.yarn?.workspaceLocators !== 'declared-workspaces-only') {
       errors.push(`${policyPath}: dependencyProvenance.yarn.workspaceLocators must be declared-workspaces-only`)
     }
-    if (provenance.yarn?.packageManager !== 'yarn@4.16.0') {
-      errors.push(`${policyPath}: dependencyProvenance.yarn.packageManager must be yarn@4.16.0`)
+    if (provenance.yarn?.packageManager !== 'yarn@4.19.0') {
+      errors.push(`${policyPath}: dependencyProvenance.yarn.packageManager must be yarn@4.19.0`)
     }
     if (typeof provenance.yarn?.decision === 'string') decisionPaths.add(provenance.yarn.decision)
     else errors.push(`${policyPath}: dependencyProvenance.yarn.decision must reference an ADR`)

@@ -17,7 +17,8 @@
 - 从项目起点向上发现 `wake.config.toml` 或 `package.json`；
 - `root_dir` 改变项目根；
 - 内置 `@` 指向 `src`、`@@` 指向根，自定义 alias 叠加；
-- Browserslist、TypeScript、React 和 define 使用声明字段。
+- Browserslist、TypeScript 和 define 使用声明字段。JSX 转换由 `[aot_dom]` 配置。
+  默认启用，`jsx_import_source` 默认为 `@crab-dev/aot-dom`。未知的顶层配置键按常规忽略。
 
 ## M2 — 扫描、入口与 HTML
 
@@ -35,7 +36,9 @@
 
 ## M4 — 转换与 Source Map
 
-- TypeScript 类型擦除与 React automatic runtime 为默认能力；
+- 默认擦除 TypeScript 类型，并将 JSX 编译到 AOT DOM。生产入口为 `jsx-runtime`，开发入口为
+  `jsx-dev-runtime`，只导入使用到的辅助函数。组件声明中的 JSX 元素类型来自 `@crab-dev/aot-dom`。
+  迁移范围见 [ADR 0095](decisions/0095-aot-dom.md)。
 - `.cjs` 文件按非严格 Script 起始上下文解析，显式 `"use strict"` 仍生效；`.js`/`.mjs`
   使用 Module。构建加载器与保留模块的库入口采用相同扩展名语义，避免改变 CommonJS 的块级函数行为。
 - 浏览器目标从显式配置、Browserslist 文件、package.json 或固定现代基线解析；
@@ -51,7 +54,7 @@ origin 提供源位置，改名 occurrence 通过 V3 `names` 保留原标识符�
 
 ### M4e — 压缩语义边界
 
-`minify` 进入唯一的 Closure 风格显式 pass/固定点管线（当前 `wake-closure-minifier-v22`），不要求第二个
+`minify` 进入唯一的 Closure 风格显式 pass/固定点管线（当前 `wake-closure-minifier-v25`），不要求第二个
 名字优化开关，也不因模块源码长度改变行为。这里的“Closure 风格”只表示 Wake 对 pass 排序、变更跟踪和收敛模型的架构选择；
 不兼容 Closure `ADVANCED`、Closure modules、externs、类型优化、全局属性 flattening 或逐字输出。
 普通 ESM/CommonJS、公开成员和宿主协议按 Wake 的局部可证明安全边界保留。实现只使用 workspace

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-08-14
 - Amended by: [ADR 0047](0047-docs-rendering-interfaces.md)
+- Amended by: [ADR 0095](0095-aot-dom.md)
 
 ## Context
 
@@ -16,7 +17,7 @@ Wake Docs 通过同一个生成器提供两个产品：公共文档站点和组�
 
 将当前导航分区视为路由派生状态。只持久化用户明确切换过的分区。分组概览页直接位于其导航分组下，不再重复作为子分区的第一页。
 
-在 `scripts/check-docs.mjs` 中把页面 `kind` 变为可执行的内容契约。教程必须包含目标结果、可运行代码、验证、常见错误和下一步；指南必须包含验证或测量章节以及下一步；概览必须包含主要任务入口和多个面向任务的章节。
+在 `scripts/architecture/check-docs.mjs` 中把页面 `kind` 变为可执行的内容契约。教程必须包含目标结果、可运行代码、验证、常见错误和下一步；指南必须包含验证或测量章节以及下一步；概览必须包含主要任务入口和多个面向任务的章节。
 
 以公共 Rust 配置结构体作为参考文档覆盖范围的事实来源。文档检查从 `wake_config` 中提取公共字段；若指定的参考页遗漏任何字段，检查即失败。
 
@@ -36,7 +37,7 @@ Wake Docs 通过同一个生成器提供两个产品：公共文档站点和组�
 - `crates/wake_docs/runtime/components-entry.tsx`
 - `crates/wake_docs/src/lib.rs`
 - `crates/wake_docs/runtime/app.tsx`
-- `scripts/check-docs.mjs`
+- `scripts/architecture/check-docs.mjs`
 - `docs/reference/configuration/`
 - 实现任务中记录的生产构建输出和浏览器检查。
 

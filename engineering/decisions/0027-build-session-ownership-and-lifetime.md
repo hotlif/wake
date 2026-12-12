@@ -58,7 +58,7 @@ risk when `css_in_js` was absent from its outer variant identity.
   cold build.
 - `crates/wake_bundler/tests/one_shot.rs` compares retained and one-shot output fields while using
   only the public session surface.
-- `scripts/check-architecture.test.mjs` rejects product imports of `IncrementalBundler` and
+- `scripts/architecture/check-architecture.test.mjs` rejects product imports of `IncrementalBundler` and
   `BuildSession::from_incremental`.
 
 ## Consequences

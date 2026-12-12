@@ -1,0 +1,7 @@
+interface:
+  display_name: "Wake 打包与增量构建"
+  short_description: "追踪模块请求和分块归属，对照冷构建、热重建与持久化缓存结果"
+  default_prompt: "用 $bundler-wake 查明删除动态导入后只有热重建仍加载旧分块的原因。"
+
+policy:
+  allow_implicit_invocation: true

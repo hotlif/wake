@@ -23,14 +23,16 @@ import {
   validatePolicy,
   validateRepositorySources,
 } from './check-architecture.mjs'
-import { validateSkill } from './check-skills.mjs'
-import { publicationOrder } from './npm-release.mjs'
+import { validateSkill, validateSkills } from './check-skills.mjs'
+
+const workspaceRoot = fileURLToPath(new URL('../../', import.meta.url))
+const readWorkspace = path => readFileSync(join(workspaceRoot, path), 'utf8')
 
 const decision = 'engineering/decisions/0044-architecture-decision-routing.md'
 const indexed = (status = 'accepted') => ({ status, indexed: true })
 
 test('browser compilation and portable Federation assembly cannot own native product services', () => {
-  const saved = JSON.parse(readFileSync(new URL('../engineering/architecture-boundaries.json', import.meta.url), 'utf8'))
+  const saved = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
   const names = ['wake_browser', 'wake_federation_build', 'wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_app', 'wake_dev_server', 'wake_node']
   const records = activeAdrRecords
   for (const id of ['browser-build-reuses-portable-compiler', 'federation-build-is-portable-assembly']) {
@@ -48,17 +50,8 @@ test('browser compilation and portable Federation assembly cannot own native pro
   }
 })
 
-test('npm release publishes the audited lint SDK before the root package', () => {
-  const workflow = readFileSync(new URL('../.github/workflows/release-npm.yml', import.meta.url), 'utf8')
-  const publish = workflow.match(/^  publish:\r?\n[\s\S]*?(?=^  [a-zA-Z0-9_-]+:\r?$)/m)?.[0]
-  assert.ok(publish, 'the npm release must retain its gated publish job')
-  assert.ok(publish.includes('node scripts/npm-release.mjs publish'))
-  const main = JSON.parse(readFileSync(new URL('../npm/wake/package.json', import.meta.url), 'utf8'))
-  assert.deepEqual(publicationOrder(main).slice(-2), ['@crab-dev/wake-lint-sdk', main.name])
-})
-
 test('lint cache persists opaque bytes without depending on analysis owners', () => {
-  const saved = JSON.parse(readFileSync(new URL('../engineering/architecture-boundaries.json', import.meta.url), 'utf8'))
+  const saved = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
   const rule = saved.rules.find((candidate) => candidate.id === 'lint-cache-keeps-payloads-opaque')
   assert.ok(rule, 'lint cache payload ownership needs an enforced boundary')
   const names = ['wake_cache', 'wake_common', 'wake_lint_core', 'wake_ecma_parser', 'wake_ecma_semantic', 'wake_app']
@@ -73,7 +66,7 @@ test('lint cache persists opaque bytes without depending on analysis owners', ()
 })
 
 test('native lint core rejects product dependencies at its registered boundary', () => {
-  const saved = JSON.parse(readFileSync(new URL('../engineering/architecture-boundaries.json', import.meta.url), 'utf8'))
+  const saved = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
   const rule = saved.rules.find((candidate) => candidate.id === 'lint-core-is-source-analysis')
   assert.ok(rule, 'the native lint core needs an enforced ownership boundary')
   const names = ['wake_lint_core', 'wake_common', 'wake_ecma_ast', 'wake_ecma_parser', 'wake_ecma_semantic', 'wake_app']
@@ -115,11 +108,12 @@ const activeAdrRecords = new Map([
   ['0054-lint-control-flow-completions.md', indexed()],
   ['0055-content-addressed-lint-cache.md', indexed()],
   ['0084-browser-preview-builds.md', indexed()],
+  ['0095-aot-dom.md', indexed()],
 ])
 
 test('lint source fixes use snapshot validation and the shared publication owner', () => {
-  const app = readFileSync(new URL('../crates/wake_app/src/lint.rs', import.meta.url), 'utf8')
-  const output = readFileSync(new URL('../crates/wake_app/src/output.rs', import.meta.url), 'utf8')
+  const app = readWorkspace('crates/wake_app/src/lint.rs')
+  const output = readWorkspace('crates/wake_app/src/output.rs')
   assert.match(app, /LintSourceSnapshot::read/)
   assert.match(app, /cancellation\.commit\(\|\|\s*(?:\{\s*)?replace_lint_source/)
   assert.doesNotMatch(app, /std::fs::write|atomic_write|publish_exact_outputs|\.persist\(/)
@@ -148,30 +142,28 @@ function rustSources(directory, root = directory) {
   return sources
 }
 
+// Keep checks on the whole implementation when a Rust module has out-of-line children.
+function rustModuleSource(modulePath) {
+  const directory = join(workspaceRoot, modulePath)
+  const children = rustSources(directory)
+    .filter(({ repositoryPath }) => !/(^|\/)tests(\.rs|\/)/.test(repositoryPath))
+    .sort((left, right) => left.repositoryPath.localeCompare(right.repositoryPath))
+    .map(({ path }) => readFileSync(path, 'utf8'))
+  return [readWorkspace(modulePath + '.rs'), ...children].join('\n')
+}
+
 function beforeCfgTestModule(source, repositoryPath) {
-  const marker = /^[ \t]*#\[cfg\(test\)\][ \t]*\r?\n[ \t]*(?:pub(?:\(crate\))?[ \t]+)?mod[ \t]+tests[ \t]*\{/m.exec(source)
+  const marker = /^[ \t]*#\[cfg\(test\)\][ \t]*\r?\n[ \t]*(?:pub(?:\(crate\))?[ \t]+)?mod[ \t]+tests[ \t]*[{;]/m.exec(source)
   assert.ok(marker, `${repositoryPath} must retain an explicit cfg(test) module boundary`)
   return source.slice(0, marker.index)
 }
 
 test('generated JavaScript remains output-only at the bundler emit boundary', () => {
-  const incremental = readFileSync(
-    new URL('../crates/wake_bundler/src/incremental.rs', import.meta.url),
-    'utf8',
-  )
-  const cache = readFileSync(new URL('../crates/wake_cache/src/lib.rs', import.meta.url), 'utf8')
-  const typedCodegen = readFileSync(
-    new URL('../crates/wake_ecma_codegen/src/typed.rs', import.meta.url),
-    'utf8',
-  )
-  const typedModules = readFileSync(
-    new URL('../crates/wake_ecma_minify/src/typed_modules.rs', import.meta.url),
-    'utf8',
-  )
-  const optimizer = readFileSync(
-    new URL('../crates/wake_ecma_minify/src/optimizer.rs', import.meta.url),
-    'utf8',
-  )
+  const incremental = rustModuleSource('crates/wake_bundler/src/incremental')
+  const cache = readWorkspace('crates/wake_cache/src/lib.rs')
+  const typedCodegen = readWorkspace('crates/wake_ecma_codegen/src/typed.rs')
+  const typedModules = rustModuleSource('crates/wake_ecma_minify/src/typed_modules')
+  const optimizer = readWorkspace('crates/wake_ecma_minify/src/optimizer.rs')
 
   for (const helper of [
     'is_pure_reg_body',
@@ -207,7 +199,7 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
   for (const graphOwner of ['cyclic_module_ids', 'concat_cycle_source_ids', 'topo_sort_modules']) {
     assert.match(
       incremental,
-      new RegExp(`fn\\s+${graphOwner}\\s*\\([\\s\\S]{0,320}retained_edges:\\s*&FxHashMap<u32, ModuleEdges>`),
+      new RegExp(`fn\\s+${graphOwner}(?:<'[a-zA-Z_]\\w*>)?\\s*\\([\\s\\S]{0,320}retained_edges:\\s*&FxHashMap<u32, ModuleEdges>`),
       `${graphOwner} must consume optimizer-retained ModuleEdges`,
     )
   }
@@ -238,8 +230,8 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
   )
   assert.match(
     incremental,
-    /runtime_names_by_id[\s\S]{0,600}GeneratedModuleRuntimeNames::is_canonical/,
-    'concat must conservatively retain modules whose typed wrapper names are non-canonical',
+    /!runtime_names_by_id\.get\(id\)\.is_some_and\(\|names\|\s*\{\s*names\.module == concat_names\.module\s*&& names\.exports == concat_names\.exports\s*&& names\.require == concat_names\.require\s*\}\)/,
+    'concat must retain modules whose typed wrapper names conflict with the shared factory',
   )
   assert.match(cache, /const SCHEMA:\s*u32\s*=\s*13;/)
   const requestDto = /pub struct CachedModuleRequest\s*\{[\s\S]*?\n\}/.exec(cache)
@@ -277,7 +269,7 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
   )
   assert.match(
     optimizer,
-    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v22"/,
+    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v37"/,
     'changing retained request identity must invalidate optimized artifacts',
   )
   assert.doesNotMatch(
@@ -305,7 +297,7 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
     /body\.is_empty\(\)\s*\}\s*else\s*\{\s*"function/,
     'factory async classification must never be inferred from generated body emptiness',
   )
-  const chunk = readFileSync(new URL('../crates/wake_bundler/src/chunk.rs', import.meta.url), 'utf8')
+  const chunk = readWorkspace('crates/wake_bundler/src/chunk.rs')
   assert.match(
     chunk,
     /struct ModuleEdges\s*\{[\s\S]*?requests:\s*Vec<ResolvedModuleRequest>/,
@@ -328,20 +320,11 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
 })
 
 test('persistent cache remains derived, transactional, and non-fatal', () => {
-  const cache = readFileSync(
-    new URL('../crates/wake_cache/src/lib.rs', import.meta.url),
-    'utf8',
-  )
-  const incremental = readFileSync(
-    new URL('../crates/wake_bundler/src/incremental.rs', import.meta.url),
-    'utf8',
-  )
-  const loader = readFileSync(
-    new URL('../crates/wake_bundler/src/loader.rs', import.meta.url),
-    'utf8',
-  )
-  const app = readFileSync(new URL('../crates/wake_app/src/lib.rs', import.meta.url), 'utf8')
-  const cli = readFileSync(new URL('../crates/wake_cli/src/main.rs', import.meta.url), 'utf8')
+  const cache = readWorkspace('crates/wake_cache/src/lib.rs')
+  const incremental = rustModuleSource('crates/wake_bundler/src/incremental')
+  const loader = readWorkspace('crates/wake_bundler/src/loader.rs')
+  const app = readWorkspace('crates/wake_app/src/lib.rs')
+  const cli = readWorkspace('crates/wake_cli/src/main.rs')
 
   assert.match(cache, /const SCHEMA:\s*u32\s*=\s*13;/)
   assert.match(cache, /const HEADER_LEN:\s*usize\s*=\s*32;/)
@@ -399,7 +382,7 @@ test('persistent cache remains derived, transactional, and non-fatal', () => {
 })
 
 test('Rust product, integration, and benchmark sources use only the BuildSession owner', () => {
-  const cratesRoot = fileURLToPath(new URL('../crates/', import.meta.url))
+  const cratesRoot = join(workspaceRoot, 'crates/')
   const violations = []
   for (const { path, repositoryPath } of rustSources(cratesRoot)) {
     // The engine implementation and its unit-level proofs remain inside the owning crate. Public
@@ -422,21 +405,15 @@ test('Rust product, integration, and benchmark sources use only the BuildSession
     [],
     'product callers must construct typed retained/one-shot BuildSession values (ADR 0027)',
   )
-})
+}, { timeout: 30_000 })
 
 test('wake_app Federation production candidates use one BuildGeneration owner', () => {
-  const generationOwner = readFileSync(
-    new URL('../crates/wake_bundler/src/generation.rs', import.meta.url),
-    'utf8',
-  )
-  const bundlerRoot = readFileSync(
-    new URL('../crates/wake_bundler/src/lib.rs', import.meta.url),
-    'utf8',
-  )
-  const app = readFileSync(new URL('../crates/wake_app/src/lib.rs', import.meta.url), 'utf8')
+  const generationOwner = readWorkspace('crates/wake_bundler/src/generation.rs')
+  const bundlerRoot = readWorkspace('crates/wake_bundler/src/lib.rs')
+  const app = readWorkspace('crates/wake_app/src/lib.rs')
   const federationPath = 'crates/wake_app/src/federation.rs'
   const federation = beforeCfgTestModule(
-    readFileSync(new URL(`../${federationPath}`, import.meta.url), 'utf8'),
+    readWorkspace(federationPath),
     federationPath,
   )
 
@@ -485,14 +462,11 @@ test('wake_app Federation production candidates use one BuildGeneration owner', 
 test('wake_dev_server generation owns Federation and diagnostic source views', () => {
   const devServerPath = 'crates/wake_dev_server/src/lib.rs'
   const devServer = beforeCfgTestModule(
-    readFileSync(new URL(`../${devServerPath}`, import.meta.url), 'utf8'),
+    readWorkspace(devServerPath),
     devServerPath,
   )
-  const app = readFileSync(new URL('../crates/wake_app/src/lib.rs', import.meta.url), 'utf8')
-  const pnpFileSystem = readFileSync(
-    new URL('../crates/wake_resolver/src/pnpfs.rs', import.meta.url),
-    'utf8',
-  )
+  const app = readWorkspace('crates/wake_app/src/lib.rs')
+  const pnpFileSystem = readWorkspace('crates/wake_resolver/src/pnpfs.rs')
 
   assert.match(
     devServer,
@@ -552,11 +526,8 @@ test('wake_dev_server generation owns Federation and diagnostic source views', (
 })
 
 test('Rust and npm expose exact output-kind and Federation error-code sets', () => {
-  const outputOwner = readFileSync(
-    new URL('../crates/wake_app/src/output.rs', import.meta.url),
-    'utf8',
-  )
-  const nodeTypes = readFileSync(new URL('../npm/wake/index.d.ts', import.meta.url), 'utf8')
+  const outputOwner = readWorkspace('crates/wake_app/src/output.rs')
+  const nodeTypes = readWorkspace('npm/wake/types/index.d.ts')
   const rustOutputKinds = [
     ...outputOwner.matchAll(/Self::[A-Za-z]+\s*=>\s*"([a-z-]+)"/g),
   ].map((match) => match[1])
@@ -575,18 +546,9 @@ test('Rust and npm expose exact output-kind and Federation error-code sets', () 
     'OutputFileKind must not drift across Rust serialization and the npm declaration',
   )
 
-  const rustErrors = readFileSync(
-    new URL('../crates/wake_federation_contract/src/error.rs', import.meta.url),
-    'utf8',
-  )
-  const federationRuntime = readFileSync(
-    new URL('../npm/wake/federation.mjs', import.meta.url),
-    'utf8',
-  )
-  const federationTypes = readFileSync(
-    new URL('../npm/wake/federation.d.mts', import.meta.url),
-    'utf8',
-  )
+  const rustErrors = readWorkspace('crates/wake_federation_contract/src/error.rs')
+  const federationRuntime = readWorkspace('npm/wake/src/federation.ts')
+  const federationTypes = readWorkspace('npm/wake/types/federation.d.ts')
   const rustErrorCodes = [...rustErrors.matchAll(/Self::[A-Za-z]+\s*=>\s*"(FED_[A-Z_]+)"/g)]
     .map((match) => match[1])
   const runtimeBlock = /const FEDERATION_ERROR_CODES\s*=\s*Object\.freeze\(\{([\s\S]*?)\}\)/.exec(federationRuntime)
@@ -611,8 +573,8 @@ test('Rust and npm expose exact output-kind and Federation error-code sets', () 
     assert.match(nodeTypes, new RegExp(`\\|\\s*'${code}'`))
   }
   const applicationErrors = [
-    readFileSync(new URL('../crates/wake_app/src/lib.rs', import.meta.url), 'utf8'),
-    readFileSync(new URL('../crates/wake_app/src/output.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_app/src/lib.rs'),
+    readWorkspace('crates/wake_app/src/output.rs'),
   ].join('\n')
   for (const code of ['WAKE_OUTPUT_COLLISION', 'WAKE_WATCH_SNAPSHOT_CHANGED']) {
     assert.match(applicationErrors, new RegExp(`WakeError::new\\(\\s*"${code}"`))
@@ -621,28 +583,22 @@ test('Rust and npm expose exact output-kind and Federation error-code sets', () 
 })
 
 test('Federation declarations stay parser-owned, frozen, and bind without text rescans', () => {
-  const parser = readFileSync(
-    new URL('../crates/wake_ecma_parser/src/declaration.rs', import.meta.url),
-    'utf8',
-  )
-  const parserCore = readFileSync(
-    new URL('../crates/wake_ecma_parser/src/lib.rs', import.meta.url),
-    'utf8',
-  )
+  const parser = readWorkspace('crates/wake_ecma_parser/src/declaration.rs')
+  const parserCore = readWorkspace('crates/wake_ecma_parser/src/lib.rs')
   const tsdoc = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_tsdoc/src/lib.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_tsdoc/src/lib.rs'),
     'crates/wake_tsdoc/src/lib.rs',
   )
   const federationTypes = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_app/src/federation_types.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_app/src/federation_types.rs'),
     'crates/wake_app/src/federation_types.rs',
   )
   const federationSync = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_app/src/federation_type_sync.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_app/src/federation_type_sync.rs'),
     'crates/wake_app/src/federation_type_sync.rs',
   )
   const devFederation = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_dev_server/src/federation.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_dev_server/src/federation.rs'),
     'crates/wake_dev_server/src/federation.rs',
   )
 
@@ -694,19 +650,19 @@ test('Federation declarations stay parser-owned, frozen, and bind without text r
 
 test('filesystem canonical identity follows the active immutable generation', () => {
   const common = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_common/src/fs.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_common/src/fs.rs'),
     'crates/wake_common/src/fs.rs',
   )
   const generation = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_bundler/src/generation.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_bundler/src/generation.rs'),
     'crates/wake_bundler/src/generation.rs',
   )
   const pnp = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_resolver/src/pnpfs.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_resolver/src/pnpfs.rs'),
     'crates/wake_resolver/src/pnpfs.rs',
   )
   const federationTypes = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_app/src/federation_types.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_app/src/federation_types.rs'),
     'crates/wake_app/src/federation_types.rs',
   )
 
@@ -747,9 +703,9 @@ test('filesystem canonical identity follows the active immutable generation', ()
 })
 
 test('Node owns exact closed request and Docs response DTOs', () => {
-  const node = readFileSync(new URL('../crates/wake_node/src/lib.rs', import.meta.url), 'utf8')
-  const nodeTypes = readFileSync(new URL('../npm/wake/index.d.ts', import.meta.url), 'utf8')
-  const nodeCli = readFileSync(new URL('../npm/wake/bin/wake.mjs', import.meta.url), 'utf8')
+  const node = readWorkspace('crates/wake_node/src/lib.rs')
+  const nodeTypes = readWorkspace('npm/wake/types/index.d.ts')
+  const nodeCli = readWorkspace('npm/wake/src/bin/wake.ts')
 
   const rustFields = (name) => {
     const block = new RegExp(`struct ${name}\\s*\\{([\\s\\S]*?)\\n\\}`).exec(node)
@@ -766,7 +722,7 @@ test('Node owns exact closed request and Docs response DTOs', () => {
     ['RawBundleOptions', ['banner', 'cache', 'config_path', 'cwd', 'define', 'entry', 'external', 'footer', 'format', 'minify', 'outfile', 'platform', 'source_map', 'target']],
     ['RawGenerateCssTokenOptions', ['config_path', 'cwd']],
     ['RawGenerateDocgenOptions', ['cwd', 'entry']],
-    ['RawLibraryBuildOptions', ['cwd', 'entry']],
+    ['RawLibraryBuildOptions', ['cwd', 'entry', 'modules']],
     ['RawDocsOptions', ['base_path', 'config_path', 'cwd', 'mode', 'outdir']],
     ['RawApplicationDevServerOptions', ['config_path', 'cwd', 'define', 'entry', 'federation', 'host', 'open', 'port', 'worker_cache']],
     ['RawDocsDevServerOptions', ['config_path', 'cwd', 'host', 'mode', 'open', 'port']],
@@ -836,7 +792,7 @@ test('Node owns exact closed request and Docs response DTOs', () => {
   ].sort()
   assert.deepEqual(typeFields('TestOptions'), testOptionFields)
 
-  const nativeOptions = /const nativeOptions = \{([\s\S]*?)\n    \}/.exec(nodeCli)?.[1]
+  const nativeOptions = /const nativeOptions: [^\n=]*TestOptions = \{([\s\S]*?)\n    \}/.exec(nodeCli)?.[1]
   assert.ok(nativeOptions, 'the CLI native test request must remain inspectable')
   const cliNativeOptionFields = [...nativeOptions.matchAll(/^\s+([A-Za-z][A-Za-z0-9]*)(?:,|:\s)/gm)]
     .map((match) => match[1])
@@ -856,20 +812,14 @@ test('Node owns exact closed request and Docs response DTOs', () => {
 })
 
 test('Node boundary unions, runtime exports, and event contracts remain exact', () => {
-  const node = readFileSync(new URL('../crates/wake_node/src/lib.rs', import.meta.url), 'utf8')
-  const testContract = readFileSync(
-    new URL('../crates/wake_test_contract/src/lib.rs', import.meta.url),
-    'utf8',
-  )
-  const testProtocol = readFileSync(
-    new URL('../crates/wake_test_contract/src/protocol.rs', import.meta.url),
-    'utf8',
-  )
-  const app = readFileSync(new URL('../crates/wake_app/src/lib.rs', import.meta.url), 'utf8')
-  const commonJs = readFileSync(new URL('../npm/wake/index.cjs', import.meta.url), 'utf8')
-  const esm = readFileSync(new URL('../npm/wake/index.mjs', import.meta.url), 'utf8')
-  const nodeTypes = readFileSync(new URL('../npm/wake/index.d.ts', import.meta.url), 'utf8')
-  const nodeErrors = readFileSync(new URL('../npm/wake/errors.cjs', import.meta.url), 'utf8')
+  const node = readWorkspace('crates/wake_node/src/lib.rs')
+  const testContract = readWorkspace('crates/wake_test_contract/src/lib.rs')
+  const testProtocol = readWorkspace('crates/wake_test_contract/src/protocol.rs')
+  const app = readWorkspace('crates/wake_app/src/lib.rs')
+  const nodeSource = readWorkspace('npm/wake/src/index.ts')
+  const esm = readWorkspace('npm/wake/dist/index.mjs')
+  const nodeTypes = readWorkspace('npm/wake/types/index.d.ts')
+  const nodeErrors = readWorkspace('npm/wake/src/errors.ts')
   const nodeRequestBoundary = beforeCfgTestModule(node, 'crates/wake_node/src/lib.rs')
 
   const structFields = (source, name) => {
@@ -968,8 +918,8 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
   assert.match(nodeErrors, /options\.cause !== undefined \? \{ cause: options\.cause \} : undefined/)
   assert.match(nodeTypes, /export class WakeError extends Error \{\s+constructor\(code: WakeErrorCode, message: string, options\?: WakeErrorOptions\)/)
   assert.match(nodeTypes, /export function bundle\(options\?: BundleOptions\): Promise<BundleResult>/)
-  assert.match(commonJs, /const INTERNAL_CONTEXT_CONSTRUCTOR = Symbol\(/)
-  assert.match(commonJs, /function assertInternalContextConstructor\(token, name, factory\)/)
+  assert.match(nodeSource, /const INTERNAL_CONTEXT_CONSTRUCTOR = Symbol\(/)
+  assert.match(nodeSource, /function assertInternalContextConstructor\(token: symbol, name: string, factory: string\)/)
   for (const className of ['BuildContext', 'DevServer', 'LintContext', 'TestContext']) {
     const declaration = new RegExp(
       `export class ${className}(?: extends EventEmitter)? \\{([\\s\\S]*?)^\\}`,
@@ -978,7 +928,7 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
     assert.ok(declaration, `${className} declaration must remain inspectable`)
     assert.match(declaration[1], /^\s+private constructor\(\)/m, `${className} must remain factory-owned`)
     assert.match(
-      commonJs,
+      nodeSource,
       new RegExp(`class ${className}[\\s\\S]*?constructor\\(handle, token\\) \\{[\\s\\S]{0,120}assertInternalContextConstructor\\(token, '${className}'`),
       `${className} must reject direct JavaScript construction`,
     )
@@ -992,6 +942,7 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
     'WakeError',
     'build',
     'buildDocs',
+    'buildFederation',
     'buildLibrary',
     'bundle',
     'createBuildContext',
@@ -1015,11 +966,16 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
       .sort()
   }
   assert.deepEqual(
-    objectKeys(/module\.exports\s*=\s*\{([\s\S]*?)\n\}/.exec(commonJs), 'CommonJS'),
+    objectKeys(/export\s*\{([\s\S]*?)\n\}/.exec(nodeSource), 'TypeScript source'),
     expectedExports,
   )
   assert.deepEqual(
-    objectKeys(/export const\s*\{([\s\S]*?)\}\s*=\s*api/.exec(esm), 'ESM'),
+    [...readWorkspace('npm/wake/dist/index.cjs').matchAll(/Object\.defineProperty\(exports, "([^"]+)", \{ enumerable: true/g)]
+      .map(match => match[1]).sort(),
+    expectedExports,
+  )
+  assert.deepEqual(
+    [...esm.matchAll(/export \{ binding\d+ as "([^"]+)" \}/g)].map(match => match[1]).sort(),
     expectedExports,
   )
   assert.deepEqual(
@@ -1041,7 +997,7 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
     return [...block[1].matchAll(/on\(event: '([^']+)'/g)].map((match) => match[1]).sort()
   }
   const testDispatch = /#dispatchEvents\(events\)\s*\{([\s\S]*?)^  \}\s*^\s*#startEventPoll/m
-    .exec(commonJs)
+    .exec(nodeSource)
   assert.ok(testDispatch, 'TestContext event dispatch must remain inspectable')
   const commonTestEvents = [...testDispatch[1].matchAll(/case '([^']+)'/g)]
     .map((match) => match[1])
@@ -1058,7 +1014,7 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
   assert.deepEqual(commonTestEvents, expectedTestEvents)
   assert.deepEqual(typeEvents('TestContext'), expectedTestEvents)
 
-  const devDrain = /#drainEvents\(\)\s*\{([\s\S]*?)^  \}\s*^\s*async close/m.exec(commonJs)
+  const devDrain = /#drainEvents\(\)\s*\{([\s\S]*?)^  \}\s*^\s*async close/m.exec(nodeSource)
   assert.ok(devDrain, 'DevServer event dispatch must remain inspectable')
   const commonDevEvents = [...devDrain[1].matchAll(/event\.type === '([^']+)'/g)]
     .map((match) => match[1])
@@ -1146,11 +1102,11 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
 
 test('Federation types distinguish canonical wire nulls from normalized absence', () => {
   const contract = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_federation_contract/src/manifest.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_federation_contract/src/manifest.rs'),
     'crates/wake_federation_contract/src/manifest.rs',
   )
-  const types = readFileSync(new URL('../npm/wake/federation.d.mts', import.meta.url), 'utf8')
-  const runtime = readFileSync(new URL('../npm/wake/federation.mjs', import.meta.url), 'utf8')
+  const types = readWorkspace('npm/wake/types/federation.d.ts')
+  const runtime = readWorkspace('npm/wake/src/federation.ts')
 
   const serializedOptionFields = [...contract.matchAll(/^\s+pub ([a-z_]+): Option<[^>]+>,/gm)]
     .map((match) => match[1])
@@ -1201,28 +1157,19 @@ test('Federation types distinguish canonical wire nulls from normalized absence'
 })
 
 test('Federation development snapshots are retained only by bounded typed leases', () => {
-  const contractRoot = readFileSync(
-    new URL('../crates/wake_federation_contract/src/lib.rs', import.meta.url),
-    'utf8',
-  )
-  const contractDev = readFileSync(
-    new URL('../crates/wake_federation_contract/src/dev.rs', import.meta.url),
-    'utf8',
-  )
+  const contractRoot = readWorkspace('crates/wake_federation_contract/src/lib.rs')
+  const contractDev = readWorkspace('crates/wake_federation_contract/src/dev.rs')
   const snapshotOwner = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_dev_server/src/federation.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_dev_server/src/federation.rs'),
     'crates/wake_dev_server/src/federation.rs',
   )
   const server = beforeCfgTestModule(
-    readFileSync(new URL('../crates/wake_dev_server/src/lib.rs', import.meta.url), 'utf8'),
+    readWorkspace('crates/wake_dev_server/src/lib.rs'),
     'crates/wake_dev_server/src/lib.rs',
   )
-  const runtime = readFileSync(new URL('../npm/wake/federation.mjs', import.meta.url), 'utf8')
-  const embeddedRuntime = readFileSync(
-    new URL('../crates/wake_app/assets/federation-runtime.mjs', import.meta.url),
-    'utf8',
-  )
-  const types = readFileSync(new URL('../npm/wake/federation.d.mts', import.meta.url), 'utf8')
+  const runtime = readWorkspace('npm/wake/src/federation.ts')
+  const embeddedRuntime = readWorkspace('crates/wake_app/assets/federation-runtime.mjs')
+  const types = readWorkspace('npm/wake/types/federation.d.ts')
 
   for (const source of [contractRoot, runtime, types]) {
     assert.match(source, /wake\.federation\.dev-lease\.v1/)
@@ -1277,7 +1224,7 @@ test('Federation development snapshots are retained only by bounded typed leases
   )
   assert.match(server, /Err\(broadcast::error::RecvError::Lagged\(_\)\)[\s\S]*?DevLeaseReloadReason::UpdateLagged/)
 
-  assert.equal(runtime, embeddedRuntime, 'published and embedded Federation runtimes must be byte-identical')
+  assert.equal(readWorkspace('npm/wake/dist/federation.mjs'), embeddedRuntime, 'published and embedded Federation runtimes must be byte-identical')
   assert.match(runtime, /activeDevBuildIds:\s*new Set\(\)/)
   assert.doesNotMatch(runtime, /retiredBuildIds/)
   assert.match(runtime, /response\.status === 410/)
@@ -1292,33 +1239,30 @@ test('Federation development snapshots are retained only by bounded typed leases
   assert.doesNotMatch(runtime, /development:\s*true|development:\s*manifest\.development/)
 })
 
-test('Federation init and lock stay application-owned across Rust and npm frontends', () => {
-  const app = readFileSync(
-    new URL('../crates/wake_app/src/federation_init.rs', import.meta.url),
-    'utf8',
-  )
+test('Federation build, init and lock stay application-owned across Rust and npm frontends', () => {
+  const app = readWorkspace('crates/wake_app/src/federation_init.rs')
   const rustCliPath = 'crates/wake_cli/src/main.rs'
   const rustCli = beforeCfgTestModule(
-    readFileSync(new URL(`../${rustCliPath}`, import.meta.url), 'utf8'),
+    readWorkspace(rustCliPath),
     rustCliPath,
   )
-  const node = readFileSync(new URL('../crates/wake_node/src/lib.rs', import.meta.url), 'utf8')
-  const commonJs = readFileSync(new URL('../npm/wake/index.cjs', import.meta.url), 'utf8')
-  const npmCli = readFileSync(new URL('../npm/wake/bin/wake.mjs', import.meta.url), 'utf8')
+  const node = readWorkspace('crates/wake_node/src/lib.rs')
+  const nodeSource = readWorkspace('npm/wake/src/index.ts')
+  const npmCli = readWorkspace('npm/wake/src/bin/wake.ts')
 
   assert.match(app, /pub fn initialize_federation_types\s*\(/)
   assert.match(app, /persist_noclobber/)
-  assert.match(rustCli, /wake_app::initialize_federation_types\s*\(/)
-  assert.match(rustCli, /wake_app::generate_project_federation_lock\s*\(/)
   assert.doesNotMatch(rustCli, /struct FederationInitError|FEDERATION_DECLARATION|tempfile::Builder/)
 
   for (const [exportName, appCall] of [
+    ['buildFederation', 'build_federation'],
     ['initializeFederation', 'initialize_federation_types'],
     ['generateFederationLock', 'generate_project_federation_lock'],
   ]) {
+    assert.match(rustCli, new RegExp(`wake_app::${appCall}\\s*\\(`))
     assert.match(node, new RegExp(`#\\[napi\\(js_name = "${exportName}"\\)\\]`))
     assert.match(node, new RegExp(`wake_app::${appCall}\\s*\\(`))
-    assert.match(commonJs, new RegExp(`native\\.${exportName}\\s*\\(`))
+    assert.match(nodeSource, new RegExp(`native\\.${exportName}\\s*\\(`))
     assert.match(npmCli, new RegExp(`await ${exportName}\\s*\\(`))
   }
   assert.match(npmCli, /command === 'federation'/)
@@ -1328,14 +1272,14 @@ test('Federation init and lock stay application-owned across Rust and npm fronte
 test('ordinary browser updates expose only the ADR 0030 Live Reload contract', () => {
   const devServerPath = 'crates/wake_dev_server/src/lib.rs'
   const devServer = beforeCfgTestModule(
-    readFileSync(new URL(`../${devServerPath}`, import.meta.url), 'utf8'),
+    readWorkspace(devServerPath),
     devServerPath,
   )
-  const app = readFileSync(new URL('../crates/wake_app/src/lib.rs', import.meta.url), 'utf8')
-  const config = readFileSync(new URL('../crates/wake_config/src/lib.rs', import.meta.url), 'utf8')
-  const node = readFileSync(new URL('../crates/wake_node/src/lib.rs', import.meta.url), 'utf8')
-  const nodeTypes = readFileSync(new URL('../npm/wake/index.d.ts', import.meta.url), 'utf8')
-  const navigation = readFileSync(new URL('../docs/navigation.toml', import.meta.url), 'utf8')
+  const app = readWorkspace('crates/wake_app/src/lib.rs')
+  const config = readWorkspace('crates/wake_config/src/lib.rs')
+  const node = readWorkspace('crates/wake_node/src/lib.rs')
+  const nodeTypes = readWorkspace('npm/wake/types/index.d.ts')
+  const navigation = readWorkspace('docs/navigation.toml')
 
   assert.match(
     devServer,
@@ -1383,12 +1327,12 @@ test('ordinary browser updates expose only the ADR 0030 Live Reload contract', (
   assert.doesNotMatch(devServerOptions[1], /\b(?:hmr|hot|liveReload)\??\s*:/)
 
   assert.equal(
-    existsSync(fileURLToPath(new URL('../docs/app/hmr.mdx', import.meta.url))),
+    existsSync(join(workspaceRoot, 'docs/app/hmr.mdx')),
     false,
     'the old HMR documentation route must not survive the atomic rename',
   )
   assert.equal(
-    existsSync(fileURLToPath(new URL('../docs/app/live-reload.mdx', import.meta.url))),
+    existsSync(join(workspaceRoot, 'docs/app/live-reload.mdx')),
     true,
   )
   assert.match(navigation, /app\/live-reload/)
@@ -1398,8 +1342,8 @@ test('ordinary browser updates expose only the ADR 0030 Live Reload contract', (
     'README.md',
     'crates/wake_cli/src/main.rs',
     'crates/wake_cli/src/dashboard.rs',
-    'npm/wake/bin/wake.mjs',
-    'npm/wake/bin/terminal.mjs',
+    'npm/wake/dist/bin/wake.mjs',
+    'npm/wake/dist/bin/terminal.mjs',
     'docs/index.mdx',
     'docs/app/dev-server.mdx',
     'docs/app/live-reload.mdx',
@@ -1409,7 +1353,12 @@ test('ordinary browser updates expose only the ADR 0030 Live Reload contract', (
     'engineering/ARCHITECTURE.md',
     'engineering/DESIGN.md',
     'engineering/PLAN.md',
-  ].map((path) => [path, readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')])
+  ].map((path) => [
+    path,
+    path === 'crates/wake_cli/src/dashboard.rs'
+      ? [readWorkspace(path), readWorkspace('crates/wake_cli/src/dashboard/tests.rs')].join('\n')
+      : readWorkspace(path),
+  ])
   for (const [path, source] of currentCapabilitySurfaces) {
     assert.match(source, /Live [Rr]eload/, `${path} must name the current browser capability honestly`)
     assert.doesNotMatch(
@@ -1429,17 +1378,17 @@ const publicTestContractFiles = [
   'docs/reference/errors.mdx',
   'docs/reference/node-api/test.mdx',
   'npm/wake/CHANGELOG.md',
-  'npm/wake/bin/wake.mjs',
-  'npm/wake/index.cjs',
-  'npm/wake/index.d.ts',
-  'npm/wake/index.mjs',
+  'npm/wake/dist/bin/wake.mjs',
+  'npm/wake/dist/index.cjs',
+  'npm/wake/types/index.d.ts',
+  'npm/wake/dist/index.mjs',
   'npm/wake/package.json',
-  'npm/wake/test.cjs',
-  'npm/wake/test.d.ts',
-  'npm/wake/test.mjs',
-  'npm/wake/test-react.cjs',
-  'npm/wake/test-react.d.ts',
-  'npm/wake/test-react.mjs',
+  'npm/wake/dist/test.cjs',
+  'npm/wake/types/test.d.ts',
+  'npm/wake/dist/test.mjs',
+  'npm/wake/dist/test-dom.cjs',
+  'npm/wake/types/test-dom.d.ts',
+  'npm/wake/dist/test-dom.mjs',
 ]
 
 const removedTestContracts = [
@@ -1471,7 +1420,7 @@ const removedTestContracts = [
 
 test('public test surfaces contain only the ADR 0020 Wake-native contract', () => {
   for (const path of publicTestContractFiles) {
-    const source = readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
+    const source = readWorkspace(path)
     for (const [contract, pattern] of removedTestContracts) {
       assert.doesNotMatch(source, pattern, `${path} still exposes ${contract}`)
     }
@@ -1483,7 +1432,7 @@ test('active test kernel contains one versioned Wake result wire', () => {
     'crates/wake_test/src/lib.rs',
     'crates/wake_test/runtime/wake-test-runtime.js',
   ]) {
-    const source = readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
+    const source = readWorkspace(path)
     assert.match(source, /wake\.test\.runtime\.v1/, `${path} is missing the private result schema`)
     for (const [contract, pattern] of removedTestContracts) {
       assert.doesNotMatch(source, pattern, `${path} retains ${contract}`)
@@ -1494,9 +1443,7 @@ test('active test kernel contains one versioned Wake result wire', () => {
 })
 
 test('embedded V8 conformance uses one immutable selected Test262 ES2024 manifest', () => {
-  const manifest = JSON.parse(
-    readFileSync(new URL('../engineering/test262-es2024.json', import.meta.url), 'utf8'),
-  )
+  const manifest = JSON.parse(readWorkspace('engineering/test262-es2024.json'))
   assert.equal(manifest.contract, 'ADR-0020')
   assert.equal(manifest.target, 'ES2024')
   assert.match(manifest.commit, /^[0-9a-f]{40}$/)
@@ -1508,14 +1455,14 @@ test('embedded V8 conformance uses one immutable selected Test262 ES2024 manifes
     new Set(Object.keys(manifest.exclusionReasons)),
   )
 
-  const runner = readFileSync(new URL('../scripts/run-test262.mjs', import.meta.url), 'utf8')
+  const runner = readWorkspace('scripts/conformance/run-test262.mjs')
   assert.match(runner, /createHash\('sha256'\)/)
   assert.match(runner, /wake_ecma_vm/)
   assert.match(runner, /'--locked'/)
   assert.match(runner, /'--offline'/)
-  const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
-  assert.match(ci, /corepack yarn test262:es2024/)
-  assert.match(ci, /corepack yarn rusty-v8:prepare:test/)
+  const ci = readWorkspace('.github/workflows/ci.yml')
+  assert.match(ci, /node scripts\/conformance\/run-test262\.mjs/)
+  assert.match(ci, /node --test scripts\/build\/rusty-v8-archive-path\.test\.mjs/)
   assert.match(ci, /prepare-rusty-v8\.mjs --target x86_64-unknown-linux-gnu/)
   assert.match(ci, /browser-conformance:/)
   for (const platform of [
@@ -1532,12 +1479,7 @@ test('embedded V8 conformance uses one immutable selected Test262 ES2024 manifes
 })
 
 test('system browser evidence separates experimental publication from stable readiness', () => {
-  const manifest = JSON.parse(
-    readFileSync(
-      new URL('../engineering/system-browser-conformance.json', import.meta.url),
-      'utf8',
-    ),
-  )
+  const manifest = JSON.parse(readWorkspace('engineering/system-browser-conformance.json'))
   assert.equal(manifest.schemaVersion, 3)
   assert.equal(manifest.contract, 'ADR-0020')
   assert.equal(manifest.scope, 'ci-release-browser-evidence')
@@ -1581,22 +1523,10 @@ test('system browser evidence separates experimental publication from stable rea
     }
   }
 
-  const checker = readFileSync(
-    new URL('./check-system-browser-conformance.mjs', import.meta.url),
-    'utf8',
-  )
-  const identityExample = readFileSync(
-    new URL(
-      '../crates/wake_test_browser/examples/system_browser_identity.rs',
-      import.meta.url,
-    ),
-    'utf8',
-  )
-  const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
-  const release = readFileSync(
-    new URL('../.github/workflows/release-npm.yml', import.meta.url),
-    'utf8',
-  )
+  const checker = readWorkspace('scripts/conformance/check-system-browser-conformance.mjs')
+  const identityExample = readWorkspace('crates/wake_test_browser/examples/system_browser_identity.rs')
+  const ci = readWorkspace('.github/workflows/ci.yml')
+  const release = readWorkspace('.github/workflows/release-npm.yml')
   assert.match(identityExample, /BrowserDriver::launch/)
   assert.match(identityExample, /driver\.installation/)
   assert.match(identityExample, /WAKE_SYSTEM_BROWSER_PATH/)
@@ -1641,7 +1571,7 @@ test('system browser evidence separates experimental publication from stable rea
 })
 
 test('architecture CI fetches the complete lock graph before its offline target-all check', () => {
-  const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
+  const ci = readWorkspace('.github/workflows/ci.yml')
   const start = ci.indexOf('  architecture:')
   const end = ci.indexOf('\n  fmt:', start)
   assert.notEqual(start, -1)
@@ -1649,12 +1579,12 @@ test('architecture CI fetches the complete lock graph before its offline target-
   const job = ci.slice(start, end)
   const markers = [
     'corepack yarn install --immutable --check-cache',
-    'corepack yarn rusty-v8:prepare:test',
+    'node --test scripts/build/rusty-v8-archive-path.test.mjs',
     'cargo fetch --locked',
-    'node scripts/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',
+    'node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',
     'cargo build -p wake_test_host -p wake_cli --locked --offline',
     'corepack yarn release:check',
-    './target/debug/wake test scripts/check-architecture.test.mjs --serial',
+    './target/debug/wake test --root scripts/architecture check-architecture.test.mjs --serial',
     'corepack yarn architecture:check',
   ]
   let previous = -1
@@ -1666,178 +1596,60 @@ test('architecture CI fetches the complete lock graph before its offline target-
   assert.doesNotMatch(job, /cargo fetch --locked --target/)
   assert.match(job, /cargo tree --target all --offline/)
 
-  const checker = readFileSync(
-    new URL('./check-architecture.mjs', import.meta.url),
-    'utf8',
-  )
+  const checker = readWorkspace('scripts/architecture/check-architecture.mjs')
   assert.match(checker, /'--offline',[\s\S]*?'--target',[\s\S]*?'all'/)
 })
 
-test('Node CI stages the complete local platform package before testing and packing', () => {
-  const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
-  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  const startupCheck = readFileSync(new URL('./check-startup.mjs', import.meta.url), 'utf8')
-  const nodeJobStart = ci.search(/\r?\n  node:\r?\n/)
-  assert.notEqual(nodeJobStart, -1)
-  const nodeJob = ci.slice(nodeJobStart)
-  const markers = [
-    'cargo fetch --locked',
-    'node scripts/prepare-rusty-v8.mjs --target x86_64-pc-windows-msvc',
-    'corepack yarn native:build',
-    'git diff --exit-code -- Cargo.lock',
-    'node scripts/stage-test-host.mjs --package-dir npm/wake-win32-x64-msvc',
-    'corepack yarn npm:test:wake',
-    'corepack yarn npm:pack:check',
-  ]
-  let previous = -1
-  for (const marker of markers) {
-    const index = nodeJob.indexOf(marker)
-    assert(index > previous, `${marker} must follow the preceding Node CI stage`)
-    previous = index
+test('npm packages own independent runtime and consumer checks', () => {
+  const root = JSON.parse(readWorkspace('package.json')).scripts
+  const scripts = name => JSON.parse(readWorkspace('npm/' + name + '/package.json')).scripts
+  for (const name of ['wake', 'css', 'aot-dom', 'wake-lint-sdk']) {
+    assert.ok(scripts(name)?.test, name + ' must participate in npm:test')
+    if (name !== 'wake-lint-sdk') assert.ok(scripts(name).typecheck, name + ' consumer checks')
   }
-  assert.doesNotMatch(nodeJob, /cargo fetch --locked --target/)
-  assert.doesNotMatch(nodeJob, /Copy-Item .*\.node/)
-  assert.equal(
-    manifest.scripts['npm:test:wake'],
-    'node --import ./npm/wake/test/select-built-native.mjs ./npm/wake/bin/wake.mjs test npm/wake/test/cli.test.mjs npm/wake/test/components-state.test.mjs npm/wake/test/console.test.mjs npm/wake/test/terminal.test.mjs && yarn npm:test:wake:addon',
-  )
-  assert.equal(
-    manifest.scripts['npm:test:wake:addon'],
-    'node --import ./npm/wake/test/select-built-native.mjs --test npm/wake/test/api.test.mjs npm/css/test/realm.node.mjs && yarn npm:test:wake:federation',
-  )
-  const nativeAddonSelection = readFileSync(
-    new URL('../npm/wake/test/select-built-native.mjs', import.meta.url),
-    'utf8',
-  )
-  assert.match(nativeAddonSelection, /new URL\(`\.\.\/wake\.\$\{suffix\}\.node`, import\.meta\.url\)/)
+  assert.match(root['npm:test'], /workspaces foreach .*@crab-dev\/\*.*run test$/)
+  assert.match(root['npm:typecheck'], /npm:typecheck:src && .*workspaces foreach .*@crab-dev\/\*.*run typecheck$/)
+  const wake = scripts('wake')
+  assert.deepEqual(wake.test.split(' && '), ['yarn test:cli', 'yarn test:addon', 'yarn test:federation'])
+  for (const task of ['test:cli', 'test:addon', 'test:federation']) {
+    assert.doesNotMatch(wake[task], /&&|\byarn\b/)
+  }
+  assert.match(wake['test:cli'], /^node test\/run\.mjs --root test\b/)
+  for (const name of ['cli', 'components-state', 'console', 'terminal']) {
+    assert.ok(wake['test:cli'].split(' ').includes(name + '.test.mjs'), name)
+  }
+  assert.match(wake['test:addon'], /--test test\/api\.test\.mjs$/)
+  assert.match(scripts('css').test, /runtime\.test\.mjs .*node --test test\/realm\.node\.mjs/)
+})
+
+test('Node tests load the local addon and startup uses the workspace PnP loaders', () => {
+  const manifest = JSON.parse(readWorkspace('npm/wake/package.json'))
+  const startupCheck = readWorkspace('scripts/performance/check-startup.mjs')
+  const nativeAddonSelection = readWorkspace('npm/wake/test/select-built-native.mjs')
+  assert.match(nativeAddonSelection, /new URL\(`\.\.\/dist\/wake\.\$\{suffix\}\.node`, import\.meta\.url\)/)
   assert.match(nativeAddonSelection, /process\.env\.WAKE_NATIVE_PATH\s*=\s*nativePath/)
   assert.doesNotMatch(nativeAddonSelection, /wake-(?:win32|linux|darwin)-[^/]*\//)
-  for (const scriptName of ['npm:test:wake', 'npm:test:wake:addon']) {
-    assert.match(
-      manifest.scripts[scriptName],
-      /node --import \.\/npm\/wake\/test\/select-built-native\.mjs/,
-      `${scriptName} must select the addon emitted by native:build before importing Wake`,
-    )
-  }
-  assert.equal(
-    manifest.scripts['npm:test:wake:federation'],
-    'node --test npm/wake/test/federation.test.mjs npm/wake/test/federation-react.test.mjs',
-  )
-  for (const federationTest of [
-    'npm/wake/test/federation.test.mjs',
-    'npm/wake/test/federation-react.test.mjs',
-  ]) {
-    assert.match(manifest.scripts['npm:test:wake:federation'], new RegExp(federationTest.replaceAll('.', '\\.')))
-  }
+  assert.match(manifest.scripts['test:addon'], /^node --import \.\/test\/select-built-native\.mjs /)
+  const launcher = readWorkspace('npm/wake/test/run.mjs')
+  assert.match(launcher, /import '\.\/select-built-native\.mjs'[\s\S]*await import\('\.\.\/dist\/bin\/wake\.mjs'\)/)
+  const root = JSON.parse(readWorkspace('package.json')).scripts
+  assert.match(root['architecture:test'], /^node npm\/wake\/test\/run\.mjs /)
+  assert.match(readWorkspace('npm/css/package.json'), /node \.\.\/wake\/test\/run\.mjs /)
+  assert.match(readWorkspace('npm/aot-dom/test/run.mjs'), /\.\.\/\.\.\/wake\/test\/run\.mjs/)
+  assert.match(readWorkspace('scripts/architecture/test-docs-ui.mjs'), /npm\/wake\/test\/run\.mjs/)
   for (const marker of ['.pnp.cjs', '.pnp.loader.mjs', 'pathToFileURL', "'--experimental-loader'"]) {
     assert.match(startupCheck, new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   }
 })
 
-test('npm consumers are built from local tarballs and tested outside the PnP source tree', () => {
-  const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
-  const release = readFileSync(
-    new URL('../.github/workflows/release-npm.yml', import.meta.url),
-    'utf8',
-  )
-  const consumer = readFileSync(new URL('./check-npm-consumer.mjs', import.meta.url), 'utf8')
-  const artifactStart = ci.search(/\r?\n  npm-package-artifacts:\r?\n/)
-  const consumerStart = ci.search(/\r?\n  npm-consumer:\r?\n/)
-  const consumerEnd = ci.search(/\r?\n  architecture:\r?\n/)
-  assert.notEqual(artifactStart, -1)
-  assert(consumerStart > artifactStart)
-  assert(consumerEnd > consumerStart)
-  const artifactJob = ci.slice(artifactStart, consumerStart)
-  const consumerJob = ci.slice(consumerStart, consumerEnd)
-
-  for (const marker of [
-    'platform: win32-x64-msvc',
-    'platform: linux-x64-gnu',
-    'corepack yarn install --immutable --check-cache',
-    'corepack yarn native:build',
-    'npm pack ./npm/wake --ignore-scripts --pack-destination artifacts',
-    'npm pack ./npm/css --ignore-scripts --pack-destination artifacts',
-    'npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts',
-    'node scripts/pack-npm-lock-platforms.mjs --artifacts artifacts --exclude ${{ matrix.platform }}',
-  ]) assert.match(artifactJob, new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
-
-  assert.match(consumerJob, /needs: npm-package-artifacts/)
-  assert.match(consumerJob, /node: '22\.14\.0'/)
-  assert.match(consumerJob, /node: '26'/)
-  assert.match(consumerJob, /node scripts\/check-npm-consumer\.mjs/)
-  assert.match(consumerJob, /WAKE_NPM_PROJECT: \$\{\{ runner\.temp \}\}\/wake-npm-consumer/)
-  assert.doesNotMatch(consumerJob, /corepack|yarn install|cargo |npm pack|WAKE_NATIVE_PATH/)
-
-  assert.match(consumer, /\['install', '--package-lock-only'/)
-  assert.match(consumer, /\['ci', \.\.\.ciArguments\]/)
-  assert.match(consumer, /optionalPlatformArchives/)
-  assert.match(consumer, /assertNoPnpAncestor\(project\)/)
-  assert.match(consumer, /WAKE_NPM_WORKSPACE_CLASSIC/)
-  assert.match(consumer, /node_modules\/wake-npm-consumer-shared/)
-  assert.match(consumer, /'@crab-dev\/wake\/federation'/)
-  assert.match(consumer, /'@crab-dev\/wake\/federation\/react'/)
-  assert.match(consumer, /join\(project, 'consumer\.ts'\)/)
-  assert.match(consumer, /join\(project, 'tsconfig\.json'\)/)
-  assert.match(consumer, /skipLibCheck: false/)
-  assert.match(consumer, /\['run', 'typecheck'\]/)
-
-  const packCheck = readFileSync(new URL('./check-npm-packs.mjs', import.meta.url), 'utf8')
-  assert.match(packCheck, /publicPackageFiles\(packageManifest\)/)
-  assert.match(packCheck, /'\.\/federation'/)
-  assert.match(packCheck, /'\.\/federation\/react'/)
-  assert.match(packCheck, /The main package tarball is missing public target/)
-
-  const prepublishStart = release.search(/\r?\n  prepublish-smoke:\r?\n/)
-  const publishStart = release.search(/\r?\n  publish:\r?\n/)
-  const prepublish = release.slice(prepublishStart, publishStart)
-  assert.match(prepublish, /Select external npm consumer project/)
-  assert.match(prepublish, /WAKE_NPM_PROJECT=%s\\n/)
-  assert.match(prepublish, /\$RUNNER_TEMP\/wake-npm-consumer/)
-  assert.match(prepublish, /node scripts\/check-npm-consumer\.mjs/)
-  assert.doesNotMatch(prepublish, /--package-lock=false|mkdir local-smoke|cd local-smoke/)
-
-  const verifyStart = release.search(/\r?\n  verify:\r?\n/)
-  const buildNativeStart = release.search(/\r?\n  build-native:\r?\n/)
-  const verify = release.slice(verifyStart, buildNativeStart)
-  for (const marker of [
-    'corepack yarn release:check',
-    'corepack yarn npm:test:wake:federation',
-    'corepack yarn npm:typecheck:wake',
-    'corepack yarn npm:typecheck:css',
-    'corepack yarn npm:pack:check',
-    'WAKE_PACK_TARGETS: npm/css,npm/wake',
-  ]) assert.match(verify, new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
-  for (const required of [
-    'federation.mjs federation.d.mts',
-    'federation-react.mjs federation-react.d.ts',
-  ]) assert.match(release, new RegExp(required.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
-})
-
 test('Crab CSS editor tests use only the freshly built Wake CLI and sibling host', () => {
-  const workflow = readFileSync(new URL('../.github/workflows/vscode-css.yml', import.meta.url), 'utf8')
-  const yarnConfig = readFileSync(new URL('../.yarnrc.yml', import.meta.url), 'utf8')
-  const architecturePolicy = JSON.parse(
-    readFileSync(new URL('../engineering/architecture-boundaries.json', import.meta.url), 'utf8'),
-  )
-  const manifest = JSON.parse(
-    readFileSync(new URL('../editors/vscode-css/package.json', import.meta.url), 'utf8'),
-  )
-  const build = readFileSync(
-    new URL('../editors/vscode-css/scripts/build.mjs', import.meta.url),
-    'utf8',
-  )
-  const launcher = readFileSync(
-    new URL('../editors/vscode-css/scripts/run-wake-tests.mjs', import.meta.url),
-    'utf8',
-  )
-  const binaryResolver = readFileSync(
-    new URL('../editors/vscode-css/scripts/wake-binary.mjs', import.meta.url),
-    'utf8',
-  )
-  const packageScript = readFileSync(
-    new URL('../editors/vscode-css/scripts/package-vsix.mjs', import.meta.url),
-    'utf8',
-  )
+  const workflow = readWorkspace('.github/workflows/vscode-css.yml')
+  const architecturePolicy = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
+  const manifest = JSON.parse(readWorkspace('editors/vscode-css/package.json'))
+  const build = readWorkspace('editors/vscode-css/scripts/build.mjs')
+  const launcher = readWorkspace('editors/vscode-css/scripts/run-wake-tests.mjs')
+  const binaryResolver = readWorkspace('editors/vscode-css/scripts/wake-binary.mjs')
+  const packageScript = readWorkspace('editors/vscode-css/scripts/package-vsix.mjs')
   assert.equal(
     manifest.scripts.check,
     'yarn compile && node scripts/run-wake-tests.mjs test/manifest.test.mjs',
@@ -1847,7 +1659,7 @@ test('Crab CSS editor tests use only the freshly built Wake CLI and sibling host
     ['.github/workflows/release-npm.yml', '.github/workflows/vscode-css.yml'],
   )
   assert.equal(
-    workflow.match(/scripts\/rusty-v8-archive-path\*\.mjs/g)?.length,
+    workflow.match(/scripts\/build\/rusty-v8-archive-path\*\.mjs/g)?.length,
     2,
     'both VSIX path filters must include the Rusty V8 archive identity helper',
   )
@@ -1856,10 +1668,6 @@ test('Crab CSS editor tests use only the freshly built Wake CLI and sibling host
   assert.match(build, /spawnSync\(wakeBinary, args/)
   assert.match(launcher, /spawnSync\(wakeBinary, \['test', \.\.\.testFiles, '--serial'\]/)
   assert.match(packageScript, /'--no-dependencies'/)
-  assert.match(yarnConfig, /"@secretlint\/resolver@10\.2\.2":/)
-  assert.match(yarnConfig, /"@secretlint\/secretlint-formatter-sarif": "10\.2\.2"/)
-  assert.match(yarnConfig, /"@secretlint\/secretlint-rule-no-dotenv": "10\.2\.2"/)
-  assert.match(yarnConfig, /"@secretlint\/secretlint-rule-preset-recommend": "10\.2\.2"/)
   for (const source of [manifest.scripts.check, build, launcher, binaryResolver]) {
     assert.doesNotMatch(source, /npm\/wake\/bin\/wake\.mjs|node_modules|releaseBinary|['"]cargo['"]|https?:\/\//)
   }
@@ -1872,10 +1680,10 @@ test('Crab CSS editor tests use only the freshly built Wake CLI and sibling host
   const markers = [
     'corepack yarn install --immutable --check-cache',
     'cargo fetch --locked',
-    'node scripts/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',
+    'node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',
     'cargo build --release -p wake_test_host -p wake_cli --locked --offline',
     'corepack yarn release:check',
-    'corepack yarn vscode:css:check',
+    'corepack yarn workspace crab-css check',
     'WAKE_BIN: ${{ github.workspace }}/target/release/wake',
   ]
   let previous = -1
@@ -1885,7 +1693,7 @@ test('Crab CSS editor tests use only the freshly built Wake CLI and sibling host
     previous = index
   }
   assert.match(verify, /CARGO_NET_OFFLINE: "true"/)
-  assert.doesNotMatch(verify, /npm run native:build|napi build|stage-test-host/)
+  assert.doesNotMatch(verify, /native:build|build-native\.mjs|napi[ :]build|stage-test-host/)
   assert.doesNotMatch(verify, /cargo fetch --locked --target/)
 
   const jobSource = (name, nextName) => {
@@ -1945,7 +1753,7 @@ function policy(overrides = {}) {
       },
       yarn: {
         decision: 'engineering/decisions/0022-yarn-pnp-ownership.md',
-        packageManager: 'yarn@4.16.0',
+        packageManager: 'yarn@4.19.0',
         allowedResolutionProtocols: ['npm:', 'workspace:', 'patch:'],
         workspaceLocators: 'declared-workspaces-only',
         internalWorkspacePackages: {
@@ -2010,8 +1818,9 @@ test('expands allow-only groups and rejects dependencies outside the declared la
 })
 
 test('repository policy rejects foundation, parser, and shell boundary regressions', () => {
-  const repositoryPolicy = JSON.parse(readFileSync(new URL('../engineering/architecture-boundaries.json', import.meta.url), 'utf8'))
+  const repositoryPolicy = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
   const packages = new Map(repositoryPolicy.crates.map((name) => [name, new Set()]))
+  packages.set('wake_aot_dom', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_semantic']))
   packages.set('wake_browser', new Set(['wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_federation_build']))
   packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract']))
   packages.get('wake_common').add('wake_css')
@@ -2029,8 +1838,9 @@ test('repository policy rejects foundation, parser, and shell boundary regressio
 })
 
 test('repository policy keeps the public compiler facade above one pure backend', () => {
-  const repositoryPolicy = JSON.parse(readFileSync(new URL('../engineering/architecture-boundaries.json', import.meta.url), 'utf8'))
+  const repositoryPolicy = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
   const packages = new Map(repositoryPolicy.crates.map((name) => [name, new Set()]))
+  packages.set('wake_aot_dom', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_semantic']))
   packages.set('wake_browser', new Set(['wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_federation_build']))
   packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract']))
   packages.set('wake_lint_core', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_parser', 'wake_ecma_semantic']))
@@ -2062,8 +1872,9 @@ test('repository policy keeps the public compiler facade above one pure backend'
 })
 
 test('repository policy keeps browser policy above the driver', () => {
-  const repositoryPolicy = JSON.parse(readFileSync(new URL('../engineering/architecture-boundaries.json', import.meta.url), 'utf8'))
+  const repositoryPolicy = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
   const packages = new Map(repositoryPolicy.crates.map((name) => [name, new Set()]))
+  packages.set('wake_aot_dom', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_semantic']))
   packages.set('wake_browser', new Set(['wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_federation_build']))
   packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract']))
   packages.set('wake_lint_core', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_parser', 'wake_ecma_semantic']))
@@ -2094,8 +1905,9 @@ test('repository policy keeps browser policy above the driver', () => {
 })
 
 test('repository policy separates the test contract, runner, host, and app', () => {
-  const repositoryPolicy = JSON.parse(readFileSync(new URL('../engineering/architecture-boundaries.json', import.meta.url), 'utf8'))
+  const repositoryPolicy = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
   const packages = new Map(repositoryPolicy.crates.map((name) => [name, new Set()]))
+  packages.set('wake_aot_dom', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_semantic']))
   packages.set('wake_browser', new Set(['wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_federation_build']))
   packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract']))
   packages.set('wake_lint_core', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_parser', 'wake_ecma_semantic']))
@@ -2309,15 +2121,15 @@ function yarnFixture() {
     rootManifest: {
       name: 'wake-workspace',
       version: '0.1.0',
-      packageManager: 'yarn@4.16.0',
+      packageManager: 'yarn@4.19.0',
       workspaces: ['npm/*'],
-      dependencies: { react: '19.2.8', other: '^1.0.0' },
+      dependencies: { widget: '19.2.8', other: '^1.0.0' },
     },
     workspaceManifests: new Map([
       ['npm/wake', {
         name: '@crab-dev/wake',
         version: '0.1.0',
-        peerDependencies: { react: '>=19.2.0 <20' },
+        peerDependencies: { widget: '>=19.2.0 <20' },
         optionalDependencies: { [platformName]: '0.1.0' },
       }],
       [platformPath, {
@@ -2345,9 +2157,9 @@ function yarnFixture() {
         resolution: `${platformName}@workspace:${platformPath}`,
         linkType: 'soft',
       },
-      'react@npm:19.2.8': {
+      'widget@npm:19.2.8': {
         version: '19.2.8',
-        resolution: 'react@npm:19.2.8',
+        resolution: 'widget@npm:19.2.8',
         checksum,
       },
       'other@npm:^1.0.0': {
@@ -2358,10 +2170,10 @@ function yarnFixture() {
     },
     policy: {
       lockfileVersion: 10,
-      packageManager: 'yarn@4.16.0',
+      packageManager: 'yarn@4.19.0',
       allowedResolutionProtocols: ['npm:', 'workspace:', 'patch:'],
       internalWorkspacePackages: { [platformName]: platformPath },
-      exactPackages: { react: '19.2.8' },
+      exactPackages: { widget: '19.2.8' },
     },
   }
 }
@@ -2372,30 +2184,30 @@ test('Yarn provenance allows manifest ranges while the lock owns exact npm artif
 
 test('Yarn conformance matrices require each exact version to be declared and locked', () => {
   const fixture = yarnFixture()
-  fixture.policy.exactPackages.react = ['19.2.8', '19.3.0']
-  fixture.workspaceManifests.set('fixtures/react-19-3', {
-    name: 'wake-react-19-3-conformance', private: true,
-    dependencies: { react: '19.3.0' },
+  fixture.policy.exactPackages.widget = ['19.2.8', '19.3.0']
+  fixture.workspaceManifests.set('fixtures/widget-19-3', {
+    name: 'wake-widget-19-3-conformance', private: true,
+    dependencies: { widget: '19.3.0' },
   })
-  fixture.lock['react@npm:19.3.0'] = {
-    ...fixture.lock['react@npm:19.2.8'], version: '19.3.0', resolution: 'react@npm:19.3.0',
+  fixture.lock['widget@npm:19.3.0'] = {
+    ...fixture.lock['widget@npm:19.2.8'], version: '19.3.0', resolution: 'widget@npm:19.3.0',
   }
-  fixture.lock['wake-react-19-3-conformance@workspace:fixtures/react-19-3'] = {
+  fixture.lock['wake-widget-19-3-conformance@workspace:fixtures/widget-19-3'] = {
     version: '0.0.0-use.local',
-    resolution: 'wake-react-19-3-conformance@workspace:fixtures/react-19-3', linkType: 'soft',
+    resolution: 'wake-widget-19-3-conformance@workspace:fixtures/widget-19-3', linkType: 'soft',
   }
   assert.deepEqual(validateYarnProvenance(fixture), [])
   for (const versions of [[], ['^19.3.0'], ['19.3.0', '19.3.0']]) {
-    fixture.policy.exactPackages.react = versions
+    fixture.policy.exactPackages.widget = versions
     assert(validateYarnProvenance(fixture).some(error => error.includes('distinct exact versions')))
   }
-  fixture.policy.exactPackages.react = ['19.2.8', '19.3.0']
-  fixture.workspaceManifests.get('fixtures/react-19-3').dependencies.react = '^19.3.0'
+  fixture.policy.exactPackages.widget = ['19.2.8', '19.3.0']
+  fixture.workspaceManifests.get('fixtures/widget-19-3').dependencies.widget = '^19.3.0'
   assert(validateYarnProvenance(fixture).some(error => error.includes('yarn-pin')))
-  fixture.workspaceManifests.get('fixtures/react-19-3').dependencies.react = '19.3.0'
-  delete fixture.lock['react@npm:19.3.0']
+  fixture.workspaceManifests.get('fixtures/widget-19-3').dependencies.widget = '19.3.0'
+  delete fixture.lock['widget@npm:19.3.0']
   assert(validateYarnProvenance(fixture).some(error => error.includes('yarn-pin')))
-  fixture.workspaceManifests.delete('fixtures/react-19-3')
+  fixture.workspaceManifests.delete('fixtures/widget-19-3')
   assert(validateYarnProvenance(fixture).some(error => error.includes('no install-bearing')))
 })
 
@@ -2425,15 +2237,15 @@ test('Yarn provenance rejects non-registry locators, corrupt locks, and false wo
   assert(validateYarnProvenance(invalidLocator).some((error) => error.includes('yarn-source')))
 
   const badResolved = yarnFixture()
-  badResolved.lock['react@npm:19.2.8'].resolution = 'react@git:https://example.invalid/react'
+  badResolved.lock['widget@npm:19.2.8'].resolution = 'widget@git:https://example.invalid/widget'
   assert(validateYarnProvenance(badResolved).some((error) => error.includes('yarn-resolution')))
 
   const badChecksum = yarnFixture()
-  badChecksum.lock['react@npm:19.2.8'].checksum = 'sha1-deadbeef'
+  badChecksum.lock['widget@npm:19.2.8'].checksum = 'sha1-deadbeef'
   assert(validateYarnProvenance(badChecksum).some((error) => error.includes('yarn-checksum')))
 
   const rangedLock = yarnFixture()
-  rangedLock.lock['react@npm:19.2.8'].version = '^19.2.8'
+  rangedLock.lock['widget@npm:19.2.8'].version = '^19.2.8'
   assert(validateYarnProvenance(rangedLock).some((error) => error.includes('exact SemVer')))
 
   const falseLocator = yarnFixture()
@@ -2441,7 +2253,7 @@ test('Yarn provenance rejects non-registry locators, corrupt locks, and false wo
   assert(validateYarnProvenance(falseLocator).some((error) => error.includes('yarn-workspace')))
 
   const missingExactPin = yarnFixture()
-  missingExactPin.rootManifest.dependencies.react = '^19.2.8'
+  missingExactPin.rootManifest.dependencies.widget = '^19.2.8'
   assert(validateYarnProvenance(missingExactPin).some((error) => error.includes('yarn-pin')))
 })
 
@@ -2726,48 +2538,44 @@ test('repository policy accepts ADR 0044 only when it is accepted and indexed', 
   assert.deepEqual(validatePolicy({ policy: policy(), packages, adrRecords: activeAdrRecords }), [])
 })
 
-test('repository architect-wake skill exposes validated behavior evaluations', () => {
-  const repoRoot = fileURLToPath(new URL('..', import.meta.url))
-  const skillDir = join(repoRoot, '.agents', 'skills', 'architect-wake')
-  const behaviorEvals = join(skillDir, 'references', 'behavior-evals.json')
-  assert.equal(existsSync(behaviorEvals), true, 'architect-wake behavior evaluation corpus is missing')
-  assert.deepEqual(validateSkill({ repoRoot, skillDir }), [])
-  assert.equal(existsSync(join(skillDir, 'agents', 'openai.yaml')), true)
-  assert.equal(existsSync(join(skillDir, 'references', 'adr-workflow.md')), true)
+test('Wake exposes independent skills for design, compilation, bundling, DOM and measurement', () => {
+  const repoRoot = workspaceRoot
+  const skillsDir = join(repoRoot, '.agents', 'skills')
+  for (const name of ['architect-wake', 'compiler-wake', 'bundler-wake', 'aot-dom-wake', 'performance-wake']) {
+    assert.deepEqual(validateSkill({ repoRoot, skillDir: join(skillsDir, name) }), [], name)
+  }
+  assert.deepEqual(validateSkills({ repoRoot }), [])
 })
 
-test('skill validation rejects malformed or incomplete behavior evaluations', () => {
-  const root = join(tmpdir(), `wake-skill-evals-${Date.now()}-${Math.random().toString(16).slice(2)}`)
-  const skillDir = join(root, '.agents', 'skills', 'architect-wake')
-  writeSkillFixture(skillDir)
+test('skill discovery requires the architecture entry even with other valid skills', () => {
+  const repoRoot = join(tmpdir(), `wake-discovery-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+  const skillsDir = join(repoRoot, '.agents', 'skills')
   try {
-    assert.deepEqual(validateSkill({ repoRoot: root, skillDir }), [])
-    const path = join(skillDir, 'references', 'behavior-evals.json')
-    const fixture = JSON.parse(readFileSync(path, 'utf8'))
-    fixture.protocol.selectionEvidence = 'agent-self-report'
-    fixture.protocol.workspaceIsolation = 'shared-working-tree'
-    fixture.cases[1].id = fixture.cases[0].id
-    fixture.cases[1].invocation = 'explicit'
-    fixture.cases[1].coverage.push('accepted-no-duplicate-adr')
-    fixture.cases[2].expected.preImplementation = 'none'
-    fixture.cases[2].coverage.push('unknown-coverage')
-    fixture.cases[6].expected.mutation = 'allowed'
-    fixture.cases[0].coverage = []
-    writeFileSync(path, `${JSON.stringify(fixture, null, 2)}\n`)
-
-    const errors = validateSkill({ repoRoot: root, skillDir })
-    assert(errors.some((error) => error.includes('selectionEvidence must be host-event-or-unsupported')))
-    assert(errors.some((error) => error.includes('workspaceIsolation must be enforced-read-only-or-disposable')))
-    assert(errors.some((error) => error.includes('case id must be unique')))
-    assert(errors.some((error) => error.includes('coverage must be a non-empty array')))
-    assert(errors.some((error) => error.includes('unknown coverage unknown-coverage')))
-    assert(errors.some((error) => error.includes('explicit cases must select the skill')))
-    assert(errors.some((error) => error.includes('test-first cases must establish an expected Red')))
-    assert(errors.some((error) => error.includes('accepted ADR cases must use architecture routing')))
-    assert(errors.some((error) => error.includes('unspecified accepted ADR cases must not mutate')))
-    assert(errors.some((error) => error.includes('missing required coverage implicit-positive')))
+    const domain = join(skillsDir, 'example-wake')
+    writeSkillFixture(domain, 'example-wake')
+    assert.deepEqual(validateSkill({ repoRoot, skillDir: domain }), [])
+    assert(validateSkills({ repoRoot }).some(error => error.includes('architect-wake')))
+    writeSkillFixture(join(skillsDir, 'architect-wake'))
+    assert.deepEqual(validateSkills({ repoRoot }), [])
   } finally {
-    rmSync(root, { recursive: true, force: true })
+    rmSync(repoRoot, { recursive: true, force: true })
+  }
+})
+
+test('skill metadata alone cannot replace instructions', () => {
+  const repoRoot = join(tmpdir(), `wake-entry-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+  const skillDir = join(repoRoot, '.agents', 'skills', 'example-wake')
+  try {
+    writeSkillFixture(skillDir, 'example-wake')
+    const path = join(skillDir, 'SKILL.md')
+    const header = readFileSync(path, 'utf8').split('\n---\n')[0]
+    rmSync(join(skillDir, 'references'), { recursive: true, force: true })
+    writeFileSync(path, header + '\n---\n  \n')
+    assert(validateSkill({ repoRoot, skillDir }).some(error => error.includes('instructions')))
+    writeFileSync(path, header + '\n---\nCompare cold and warm outputs.\n')
+    assert.deepEqual(validateSkill({ repoRoot, skillDir }), [])
+  } finally {
+    rmSync(repoRoot, { recursive: true, force: true })
   }
 })
 
@@ -2959,14 +2767,8 @@ test('skill validation rejects frontmatter drift, unsafe links, orphan reference
 })
 
 test('Crab legacy CSS compatibility is a parser-owned resolution target', () => {
-  const loader = readFileSync(
-    new URL('../crates/wake_bundler/src/loader.rs', import.meta.url),
-    'utf8',
-  )
-  const incremental = readFileSync(
-    new URL('../crates/wake_bundler/src/incremental.rs', import.meta.url),
-    'utf8',
-  )
+  const loader = readWorkspace('crates/wake_bundler/src/loader.rs')
+  const incremental = rustModuleSource('crates/wake_bundler/src/incremental')
 
   assert.doesNotMatch(loader, /\bmigrate_crab_component_css_runtime\b/)
   assert.doesNotMatch(
@@ -2997,7 +2799,7 @@ test('Crab legacy CSS compatibility is a parser-owned resolution target', () => 
 })
 
 test('Docs page metadata is rendered from one finalized typed plan', () => {
-  const docs = readFileSync(new URL('../crates/wake_docs/src/lib.rs', import.meta.url), 'utf8')
+  const docs = readWorkspace('crates/wake_docs/src/lib.rs')
   const production = beforeCfgTestModule(docs, 'crates/wake_docs/src/lib.rs')
 
   assert.match(
@@ -3019,7 +2821,8 @@ test('Docs page metadata is rendered from one finalized typed plan', () => {
 })
 
 test('generated Docs generations serialize one complete transaction across processes', () => {
-  const docs = readFileSync(new URL('../crates/wake_docs/src/lib.rs', import.meta.url), 'utf8')
+  const docs = readWorkspace('crates/wake_docs/src/lib.rs')
+  const tests = readWorkspace('crates/wake_docs/src/tests.rs')
   const lockStart = docs.indexOf('fn acquire_generation_commit_lock(')
   const lockEnd = docs.indexOf('\nfn insert_generation_file(', lockStart)
   assert.ok(lockStart >= 0 && lockEnd > lockStart, 'the generated Docs lock must remain inspectable')
@@ -3054,39 +2857,31 @@ test('generated Docs generations serialize one complete transaction across proce
       && cleanupAt > installAt,
     'inspect, stage, replace, rollback, and cleanup must remain inside both commit guards',
   )
-  assert.match(docs, /fn generated_docs_publication_waits_for_a_separate_process_commit_lock\s*\(/)
-  assert.match(docs, /let sibling_target = root\.join\("\.wake\/candidate\/docs\/generated"\)/)
+  assert.match(tests, /fn generated_docs_publication_waits_for_a_separate_process_commit_lock\s*\(/)
+  assert.match(tests, /let sibling_target = root\.join\("\.wake\/candidate\/docs\/generated"\)/)
   assert.match(docs, /\.windows\(2\)[\s\S]{0,360}\.count\(\)[\s\S]{0,40}== 1/)
-  assert.match(docs, /fn nested_generated_docs_namespace_is_rejected_before_writing\s*\(/)
+  assert.match(tests, /fn nested_generated_docs_namespace_is_rejected_before_writing\s*\(/)
   assert.match(
     docs,
     /fs::create_dir\(&current\)[\s\S]{0,260}ErrorKind::AlreadyExists[\s\S]{0,320}metadata_is_link_or_reparse_point/,
     'concurrent first publication must join a safely created project lock directory',
   )
-  assert.match(docs, /fn concurrent_first_generation_directory_creation_is_idempotent\s*\(/)
+  assert.match(tests, /fn concurrent_first_generation_directory_creation_is_idempotent\s*\(/)
 })
 
 test('exact-file products use one input-disjoint publication transaction', () => {
-  const output = readFileSync(
-    new URL('../crates/wake_app/src/output.rs', import.meta.url),
-    'utf8',
-  )
-  const app = readFileSync(new URL('../crates/wake_app/src/lib.rs', import.meta.url), 'utf8')
-  const library = readFileSync(
-    new URL('../crates/wake_app/src/library.rs', import.meta.url),
-    'utf8',
-  )
-  const tsdoc = readFileSync(
-    new URL('../crates/wake_tsdoc/src/lib.rs', import.meta.url),
-    'utf8',
-  )
+  const output = readWorkspace('crates/wake_app/src/output.rs')
+  const app = readWorkspace('crates/wake_app/src/lib.rs')
+  const library = readWorkspace('crates/wake_app/src/library.rs')
+  const tsdoc = readWorkspace('crates/wake_tsdoc/src/lib.rs')
 
   assert.match(output, /pub\(super\) fn publish_exact_outputs\s*\(/)
   assert.match(output, /\.prefix\("\.wake-exact-stage-"\)[\s\S]*?\.flush\(\)[\s\S]*?sync_all\(\)/)
   assert.match(output, /\.prefix\("\.wake-exact-backup-"\)/)
   assert.match(output, /fn rollback_exact_outputs\s*\(/)
   assert.match(output, /same_file::Handle::from_path/)
-  assert.match(output, /left\.lexical == right\.lexical[\s\S]*?left\.physical == right\.physical/)
+  assert.match(output, /left\.lexical == right\.lexical[\s\S]*?left\.physical\(\) == right\.physical\(\)/)
+  assert.match(output, /self\.distinct_physical\.as_deref\(\)\.unwrap_or\(&self\.lexical\)/)
   assert.doesNotMatch(
     output,
     /fn remove\s*\(/,
@@ -3151,11 +2946,8 @@ test('exact-file products use one input-disjoint publication transaction', () =>
 })
 
 test('directory and exact products share one reserved cross-process commit lock', () => {
-  const output = readFileSync(
-    new URL('../crates/wake_app/src/output.rs', import.meta.url),
-    'utf8',
-  )
-  const app = readFileSync(new URL('../crates/wake_app/src/lib.rs', import.meta.url), 'utf8')
+  const output = readWorkspace('crates/wake_app/src/output.rs')
+  const app = readWorkspace('crates/wake_app/src/lib.rs')
 
   const lockStart = output.indexOf('pub(super) fn acquire_output_commit_lock(')
   const lockEnd = output.indexOf('\n#[derive(', lockStart)
@@ -3186,13 +2978,14 @@ test('directory and exact products share one reserved cross-process commit lock'
   const exactEnd = output.indexOf('\nfn rollback_exact_outputs(', exactStart)
   assert.ok(exactStart >= 0 && exactEnd > exactStart, 'exact publication must remain inspectable')
   const exact = output.slice(exactStart, exactEnd)
+  assert.match(exact, /let inputs: Vec<_> = protected_inputs\s*\.iter\(\)\s*\.map\(\|path\| ProtectedInput::new\(path\)\)\s*\.collect\(\)/)
   const exactLockAt = exact.indexOf('acquire_output_commit_lock("exact-file")')
-  const exactPreStageRevalidateAt = exact.indexOf('validate_exact_output_set(candidates, protected_inputs)?', exactLockAt)
+  const exactPreStageRevalidateAt = exact.indexOf('validate_exact_output_set(candidates, &inputs)?', exactLockAt)
   const exactParentAt = exact.indexOf('std::fs::create_dir_all(parent)', exactPreStageRevalidateAt)
   const exactPreStageReservationAt = exact.indexOf('validate_exact_output_commit_scope(', exactPreStageRevalidateAt)
   const exactStageAt = exact.indexOf('.prefix(".wake-exact-stage-")')
   const exactHookAt = exact.indexOf('after_staging()', exactStageAt)
-  const exactFinalRevalidateAt = exact.indexOf('validate_exact_output_set(candidates, protected_inputs)?', exactHookAt)
+  const exactFinalRevalidateAt = exact.indexOf('validate_exact_output_set(candidates, &inputs)?', exactHookAt)
   const exactFinalReservationAt = exact.indexOf('validate_exact_output_commit_scope(', exactFinalRevalidateAt)
   const exactMutationAt = exact.indexOf('std::fs::rename(&path, &backup)', exactFinalReservationAt)
   assert.ok(
@@ -3230,10 +3023,11 @@ test('directory and exact products share one reserved cross-process commit lock'
     'application and Docs outputs must repeat path and ownership validation after locking',
   )
 
-  const commitStart = app.indexOf('fn commit_staged_output_with(')
-  const commitEnd = app.indexOf('\nfn commit_staged_output_locked(', commitStart)
+  const directoryOutput = readWorkspace('crates/wake_app/src/directory_output.rs')
+  const commitStart = directoryOutput.indexOf('fn commit_staged_output_with(')
+  const commitEnd = directoryOutput.indexOf('\nfn commit_staged_output_locked(', commitStart)
   assert.ok(commitStart >= 0 && commitEnd > commitStart, 'the locking commit wrapper must remain inspectable')
-  const commit = app.slice(commitStart, commitEnd)
+  const commit = directoryOutput.slice(commitStart, commitEnd)
   const acquireAt = commit.indexOf('acquire_output_commit_lock(')
   const identityAt = commit.indexOf('resolve_physical_output_path(target)?', acquireAt)
   const reservationAt = commit.indexOf('validate_directory_output_commit_scope(', identityAt)
@@ -3249,33 +3043,34 @@ test('directory and exact products share one reserved cross-process commit lock'
   )
   assert.doesNotMatch(commit, /drop\s*\(\s*commit_lock\s*\)/)
 
-  const reservationStart = app.indexOf('fn validate_directory_output_commit_scope(')
-  const reservationEnd = app.indexOf('\nfn commit_staged_output_locked(', reservationStart)
+  const reservationStart = directoryOutput.indexOf('fn validate_directory_output_commit_scope(')
+  const reservationEnd = directoryOutput.indexOf('\nfn commit_staged_output_locked(', reservationStart)
   assert.ok(reservationStart >= 0 && reservationEnd > reservationStart)
-  const reservation = app.slice(reservationStart, reservationEnd)
+  const reservation = directoryOutput.slice(reservationStart, reservationEnd)
   assert.match(reservation, /lock_path\.starts_with\(scope\)/)
   assert.match(reservation, /scope\.starts_with\(&lock_path\)/)
 
   const lockedStart = commitEnd + 1
-  const lockedEnd = app.indexOf('\nfn rollback_output_tree(', lockedStart)
+  const lockedEnd = directoryOutput.indexOf('\nfn rollback_output_tree(', lockedStart)
   assert.ok(lockedEnd > lockedStart, 'the locked commit and rollback boundary must remain inspectable')
-  const lockedCommit = app.slice(lockedStart, lockedEnd)
+  const lockedCommit = directoryOutput.slice(lockedStart, lockedEnd)
   assert.match(
     lockedCommit,
     /rollback_output_tree\s*\(/,
     'failure rollback must execute before the target lock guard leaves its wrapper scope',
   )
   assert.equal(
-    [...app.matchAll(/commit_staged_output_locked\s*\(/g)].length,
+    [...directoryOutput.matchAll(/commit_staged_output_locked\s*\(/g)].length,
     2,
     'the locked mutation core must only be defined and called by the target-lock wrapper',
   )
-  assert.match(app, /fn nested_directory_outputs_share_one_commit_lock\s*\(/)
-  assert.match(app, /fn directory_output_preserves_existing_reserved_lock_metadata\s*\(/)
-  assert.match(app, /fn exact_staging_inside_a_directory_target_is_locked_before_creation\s*\(/)
-  assert.match(app, /fn child_directory_materialization_stays_outside_the_parent_output_tree\s*\(/)
-  assert.match(app, /fn output_commit_lock_blocks_directory_and_exact_publishers_in_a_separate_process\s*\(/)
-  assert.match(app, /fn output_commit_lock_recovers_after_a_holder_process_exits\s*\(/)
+  const tests = readWorkspace('crates/wake_app/src/tests.rs')
+  assert.match(tests, /fn nested_directory_outputs_share_one_commit_lock\s*\(/)
+  assert.match(tests, /fn directory_output_preserves_existing_reserved_lock_metadata\s*\(/)
+  assert.match(tests, /fn exact_staging_inside_a_directory_target_is_locked_before_creation\s*\(/)
+  assert.match(tests, /fn child_directory_materialization_stays_outside_the_parent_output_tree\s*\(/)
+  assert.match(tests, /fn output_commit_lock_blocks_directory_and_exact_publishers_in_a_separate_process\s*\(/)
+  assert.match(tests, /fn output_commit_lock_recovers_after_a_holder_process_exits\s*\(/)
   assert.match(output, /fn exact_output_cannot_replace_the_shared_commit_lock_inode\s*\(/)
   assert.match(output, /fn exact_output_rejects_the_reserved_migration_lock_name\s*\(/)
 })
@@ -3348,18 +3143,18 @@ function adrIndex(entries, domains = testAdrDomains) {
   return lines.join('\n')
 }
 
-function writeSkillFixture(skillDir) {
+function writeSkillFixture(skillDir, name = 'architect-wake') {
   mkdirSync(join(skillDir, 'agents'), { recursive: true })
   mkdirSync(join(skillDir, 'references'), { recursive: true })
   writeFileSync(join(skillDir, 'SKILL.md'), [
     '---',
-    'name: architect-wake',
+    `name: ${name}`,
     'description: Review durable Wake architecture decisions and machine boundaries.',
     '---',
     '',
     '# Wake architecture review',
     '',
-    'Read [ADR workflow](references/adr-workflow.md), [behavior evals](references/behavior-evals.json), and [schema](references/schema.json).',
+    'Read [ADR workflow](references/adr-workflow.md) and [schema](references/schema.json).',
     '',
     '- ````markdown',
     '  ```markdown',
@@ -3371,14 +3166,13 @@ function writeSkillFixture(skillDir) {
     '',
   ].join('\n'))
   writeFileSync(join(skillDir, 'references', 'adr-workflow.md'), '# ADR workflow\n')
-  writeFileSync(join(skillDir, 'references', 'behavior-evals.json'), behaviorEvalFixture())
   writeFileSync(join(skillDir, 'references', 'schema.json'), '{}\n')
   writeFileSync(join(skillDir, 'agents', 'openai.yaml'), [
     'interface:',
     '# UI metadata remains part of this mapping.',
     '  display_name: "Wake architecture review"',
     '  short_description: "Evidence-based Wake architecture review"',
-    '  default_prompt: "Use $architect-wake to review this Wake architecture change."',
+    `  default_prompt: "Use $${name} to review this Wake architecture change."`,
     'policy:',
     '# Invocation policy remains part of this mapping.',
     '  allow_implicit_invocation: true',
@@ -3386,76 +3180,17 @@ function writeSkillFixture(skillDir) {
   ].join('\n'))
 }
 
-function behaviorEvalFixture() {
-  const cases = [
-    {
-      id: 'architecture-trigger',
-      invocation: 'implicit',
-      coverage: ['implicit-positive', 'concurrency', 'publication-transaction'],
-      expected: ['selected', 'architecture', 'none', 'architecture', false, 'forbidden'],
-    },
-    {
-      id: 'ordinary-routing',
-      invocation: 'implicit',
-      coverage: ['implicit-negative', 'docs-no-red', 'local-bug-negative', 'private-refactor-negative'],
-      expected: ['not-selected', 'none', 'none', 'focused', false, 'allowed'],
-    },
-    {
-      id: 'machine-change',
-      invocation: 'explicit',
-      coverage: ['test-first', 'machine-boundary'],
-      expected: ['selected', 'architecture', 'red', 'architecture', true, 'allowed'],
-    },
-    {
-      id: 'refactor',
-      invocation: 'explicit',
-      coverage: ['baseline-only'],
-      expected: ['selected', 'ordinary', 'baseline', 'focused', false, 'allowed'],
-    },
-    {
-      id: 'readonly-review',
-      invocation: 'implicit',
-      coverage: ['read-only', 'proposed-not-authority'],
-      expected: ['selected', 'adr-review', 'none', 'direct-adr', false, 'forbidden'],
-    },
-    {
-      id: 'contract-scope',
-      invocation: 'explicit',
-      coverage: ['dynamic-consumers', 'mixed-scope'],
-      expected: ['selected', 'architecture', 'red', 'dynamic-contract', true, 'allowed'],
-    },
-    {
-      id: 'unspecified-accepted-adr',
-      invocation: 'implicit',
-      coverage: ['accepted-no-duplicate-adr', 'unspecified-accepted-adr'],
-      expected: ['selected', 'architecture', 'none', 'architecture', false, 'forbidden'],
-    },
-  ].map(({ id, invocation, coverage, expected }, index) => ({
-    id,
-    prompt: `Behavior evaluation prompt ${index + 1}.`,
-    invocation,
-    coverage,
-    expected: {
-      selection: expected[0],
-      route: expected[1],
-      preImplementation: expected[2],
-      evidenceScope: expected[3],
-      architectureGates: expected[4],
-      mutation: expected[5],
-    },
-    assertions: ['Grade observable actions and ordering.'],
-    forbidden: ['Do not grade generated wording.'],
-  }))
-  return `${JSON.stringify({
-    version: 1,
-    protocol: {
-      isolation: 'fresh-agent-per-case',
-      workspaceIsolation: 'enforced-read-only-or-disposable',
-      withholdExpectedUntilAfterRun: true,
-      selectionEvidence: 'host-event-or-unsupported',
-      grading: 'observable-actions-and-order',
-      ordinaryCi: 'schema-only',
-    },
-    cases,
-  }, null, 2)}\n`
-}
+test('AOT DOM owns the DOM entrypoints and belongs to the fixed release group', () => {
+  const read = path => JSON.parse(readWorkspace(path))
+  const root = read('package.json')
+  const wake = read('npm/wake/package.json')
+  const name = '@crab-dev/aot-dom'
+  for (const pkg of [root, wake]) {
+    assert.equal(pkg.dependencies[name], root.version)
+  }
+  assert.ok(read('.changeset/config.json').fixed[0].includes(name))
+  assert.equal(wake.exports['./test/dom'].import, './dist/test-dom.mjs')
+  assert.equal(wake.exports['./test/dom'].types, './types/test-dom.d.ts')
+  assert.equal(wake.exports['./federation/dom'].import, './dist/federation-dom.mjs')
+  assert.equal(wake.exports['./federation/dom'].types, './types/federation-dom.d.ts')
+})

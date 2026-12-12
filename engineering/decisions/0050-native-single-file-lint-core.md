@@ -35,7 +35,7 @@ owned 结果；每次分析创建自己的 Interner，不把 Atom/arena/节点�
 - `crates/wake_ecma_parser/src/source.rs`：源注释、JSX 和 TS 范围采集。
 - `crates/wake_lint_core/src/lib.rs`、`tests/rules.rs`、`tests/jsx.rs`：六条首批 JS 规则与四条可选
   JSX 规则、等级、owned 结果和抑制测试。
-- `scripts/check-architecture.test.mjs`、`engineering/architecture-boundaries.json`：允许边界和越界负例。
+- `scripts/architecture/check-architecture.test.mjs`、`engineering/architecture-boundaries.json`：允许边界和越界负例。
 
 ## Consequences
 

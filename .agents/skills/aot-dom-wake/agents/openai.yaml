@@ -1,0 +1,7 @@
+interface:
+  display_name: "Wake AOT DOM"
+  short_description: "定位 JSX 绑定、响应式更新、提交时序和列表节点身份问题"
+  default_prompt: "用 $aot-dom-wake 检查列表重排后输入状态丢失的问题，区分编译计划、订阅与 DOM 提交。"
+
+policy:
+  allow_implicit_invocation: true

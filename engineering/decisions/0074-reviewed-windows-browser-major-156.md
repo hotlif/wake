@@ -34,7 +34,7 @@ Windows CI、发布前消费验证和发布后浏览器冒烟同步使用这一�
   镜像 20261021.278.1，Chrome 156.0.8078.48、Edge 155.0.4283.62；对应官方 tag 为
   `win25-vs2026/20261021.278`。
 - [Windows CI](https://github.com/hotlif/wake/actions/runs/40278776396/job/121427504853) 记录同一镜像与 Chrome CDP 版本。
-- `scripts/check-system-browser-conformance.test.mjs` 使用实际 CDP 版本复现旧清单拒绝，
+- `scripts/conformance/check-system-browser-conformance.test.mjs` 使用实际 CDP 版本复现旧清单拒绝，
   并覆盖 Windows 156 准入、Linux 156 拒绝及两个平台的未知主版本拒绝。
 
 ## Consequences
@@ -45,10 +45,10 @@ Windows 新镜像可以进入完整实验性浏览器门禁，其通过结果仍
 
 ## Validation
 
-- `corepack yarn browser:conformance:test`、`corepack yarn release:check`。
+- `node scripts/conformance/check-system-browser-conformance.test.mjs`、`corepack yarn release:check`。
 - `corepack yarn architecture:test`、`corepack yarn architecture:check`。
 - Windows 云端完整 browser-conformance 与干净 npm 消费项目的发布前后浏览器冒烟。
-- `node scripts/check-system-browser-conformance.mjs --stable-readiness blocked`。
+- `node scripts/conformance/check-system-browser-conformance.mjs --stable-readiness blocked`。
 
 ## Supersedes
 

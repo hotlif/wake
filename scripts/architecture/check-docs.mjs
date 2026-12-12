@@ -2,9 +2,9 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { canonicalRoutePath, routePathFromDecoded } from '../crates/wake_docs/runtime/routes.mjs'
+import { canonicalRoutePath, routePathFromDecoded } from '../../crates/wake_docs/runtime/routes.mjs'
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const docsRoot = join(repoRoot, 'docs')
 const errors = []
 
@@ -234,7 +234,7 @@ function publicRustFields(source, structName) {
 function validateConfigReference() {
   const configSource = readFileSync(join(repoRoot, 'crates', 'wake_config', 'src', 'lib.rs'), 'utf8')
   const coverage = [
-    { page: 'project.mdx', structs: ['Config', 'BrowserslistOptions', 'TransformControl', 'TypeScript', 'React', 'ComponentScan', 'Html', 'Hooks'] },
+    { page: 'project.mdx', structs: ['Config', 'BrowserslistOptions', 'TransformControl', 'TypeScript', 'AotDom', 'ComponentScan', 'Html', 'Hooks'] },
     { page: 'dev-server.mdx', structs: ['DevServer', 'Proxy'] },
     { page: 'docs.mdx', structs: ['Docs'] },
   ]
@@ -370,7 +370,7 @@ function validateFixtureDocs() {
     }
   }
 
-  const siteDocsRoot = join(fixturesRoot, 'react-docs', 'docs')
+  const siteDocsRoot = join(fixturesRoot, 'aot-dom-docs', 'docs')
   const sitePages = new Map(
     walk(siteDocsRoot, (path) => extname(path) === '.mdx')
       .map((file) => [

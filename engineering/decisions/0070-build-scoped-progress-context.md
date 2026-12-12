@@ -48,7 +48,7 @@ ADR 0069 的共享活动会话不能区分交错构建，也不能解释大量�
 - `cargo test -p wake_cli --test cli_output`；用 `corepack yarn native:build` 重新构建绑定后执行
   `npm/wake/test/cli.test.mjs`。
 - 受影响 crate 的完整测试、Clippy；`cargo fmt --all --check`、`corepack yarn architecture:test`、
-  `corepack yarn architecture:check`、`node scripts/check-docs.mjs`。
+  `corepack yarn architecture:check`、`node scripts/architecture/check-docs.mjs`。
 
 ## Supersedes
 

@@ -70,7 +70,7 @@ WASM 随主 npm 包发布并由宿主部署；首个 release 产物约 6.8 MB（
   `npm/wake/browser/wake_browser.wasm`，执行
   `cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1`。
 - `cargo test --locked --offline -p wake_app --lib federation::tests`、
-  `corepack yarn npm:test:wake:federation`、`corepack yarn npm:typecheck:wake`。
+  `corepack yarn workspace @crab-dev/wake test:federation`、`corepack yarn workspace @crab-dev/wake typecheck`。
 - `corepack yarn architecture:test`、`corepack yarn architecture:check`、`corepack yarn release:check`，
   以及 `WAKE_PACK_TARGETS=npm/wake corepack yarn npm:pack:check`。
 

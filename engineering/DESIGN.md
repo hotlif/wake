@@ -8,7 +8,7 @@ Crate 归属与依赖方向见 [ARCHITECTURE.md](ARCHITECTURE.md)，架构决策
 
 ## 1. 目标与原则
 
-Wake 将 JavaScript/TypeScript 编译、生产打包、开发服务器和 React 组件文档放在同一套 Rust 工具链中。设计优先级依次是正确性、可诊断性、跨平台一致性、增量工作规避和吞吐。
+Wake 将 JavaScript/TypeScript 编译、生产打包、开发服务器和 AOT DOM 组件文档放在同一套 Rust 工具链中。设计优先级依次是正确性、可诊断性、跨平台一致性、增量工作规避和吞吐。
 
 非目标包括执行任意 JavaScript 配置、公开稳定 Rust 插件 ABI，以及在 0.x 冻结实验编译器数据结构。
 
@@ -105,7 +105,15 @@ Lexer 按字节扫描，token 只保存类型、Span 和 ASI 换行状态。pars
 
 ### 4.5 Transform
 
-TypeScript 擦除、JSX automatic runtime 和浏览器目标转换在明确上下文中运行。`wake_ecma_transform` 不依赖 parser，只提供稳定的 lowering 规则与 AST helper；React runtime plan 统一决定 `jsx-runtime`/`jsx-dev-runtime` 路径、固定 helper import 集合和 runtime call ABI。parser 在仍掌握 cover grammar、作用域、collision-free 本地名、import 插入位置和依赖记录时调用这些 helper。转换复用原 Span，避免丢失诊断与 Source Map 来源。
+TypeScript 擦除、JSX automatic runtime 和浏览器目标转换在明确上下文中运行。`wake_ecma_transform`
+提供 lowering 规则与 AST helper。JSX 默认目标为 `@crab-dev/aot-dom`，按构建模式选择
+`jsx-runtime` 或 `jsx-dev-runtime`。parser 负责作用域、本地名冲突、import 插入位置和依赖记录，
+仅导入实际使用的辅助函数，并保留原始 Span 供诊断和 Source Map 使用。
+
+`wake_aot_dom` 使用已有 AST 和符号解析结果规划读取与更新，`wake_ecma_minify` 在首次 typed lowering
+时执行计划。组件实例初始化一次，状态写入同步可见，事件内显式保存的局部值保持快照语义。
+运行包将 DOM 更新合并到微任务，在卸载时撤销待提交的更新。成本比较只在语义等价的候选间进行，
+首屏请求与字节各自受限。跨分块放置仍由 bundler 决定。详见 [ADR 0095](decisions/0095-aot-dom.md)。
 
 #### 4.5.1 Compiler core 与公开 façade
 
@@ -115,12 +123,12 @@ TypeScript 擦除、JSX automatic runtime 和浏览器目标转换在明确上�
 Bundler 复用 backend，但继续拥有 retained/one-shot task、persistent/body cache、sealed-trivial fast
 path、依赖图、Chunk、CSS/runtime 组装与最终 map 合并。
 
-`wake_compiler::transpile_module` 是借用源码、返回 owned 结果的 React-only 单模块入口。首版支持
-JavaScript/TypeScript Module、可选 React-compatible automatic JSX、Preserve ESM/CommonJS 与 detached
+`wake_compiler::transpile_module` 是借用源码、返回 owned 结果的单模块入口。支持
+JavaScript/TypeScript Module、可选的 AOT DOM automatic JSX、Preserve ESM/CommonJS 与 detached
 V3 Source Map，并固定不压缩。它不暴露 AST、Atom、Interner 或 typed IR。依赖 graph/runtime 才能可靠
 转换的 CommonJS 构造必须 fail closed，错误结果不同时携带 code/map。Vue 和 AngularJS 未来通过独立
 需求、ADR 与前端接入，不在当前 API 中预留 trait、枚举或字段。见
-[ADR 0043](decisions/0043-react-module-compiler-boundary.md)。
+[ADR 0043](decisions/0043-react-module-compiler-boundary.md) 和 [ADR 0095](decisions/0095-aot-dom.md)。
 
 ### 4.6 Closure 风格优化管线
 
@@ -152,7 +160,7 @@ parser AST、旧 revision snapshot 或活跃 Span 集合。`LatePeephole` 只有
 规范化与调用方显式请求的可信编辑不依赖收益判定。源码长度退让和旧运行时 fallback 不属于该架构。
 
 属性改名只处理类私有名和可证明封闭的局部对象字面量数据属性。动态访问、逃逸、反射、枚举、
-spread/rest、Proxy、delete、方法/accessor 或未知别名会使整个形状退出；公共类成员、DOM/React/Node
+spread/rest、Proxy、delete、方法/accessor 或未知别名会使整个形状退出；公共类成员、DOM 和 Node
 宿主属性、`__proto__` 和协议名保留。该模型不采用 Closure `ADVANCED` 的 whole-world、externs 或
 类型假设，只对普通 ESM/CommonJS 做 Wake 自有的语义保持优化。
 
@@ -272,18 +280,18 @@ manifest、bootstrap、types 和 hidden maps 完成后，整个候选才进入�
 
 每个 Window 的 broker 以 single-flight 加载 container，按冻结 singleton/coherence group、宿主 provider、
 已加载兼容 remote、当前 remote lazy fallback 的顺序求解显式 shared 白名单。相同 package version 只有
-resolver 的 package/peer context 与 build variant 一致时才是同一 provider。React coherence group 同时
-覆盖 `react`、JSX runtimes 与 `react-dom` entry；host-rendered 复用宿主 scope 且不创建 ShadowRoot，
+resolver 的 package/peer context 与 build variant 一致时才是同一 provider。AOT DOM 的 `host-rendered` 组件
+复用宿主 scope，不创建 ShadowRoot。`@crab-dev/aot-dom`、`@crab-dev/aot-dom/jsx-runtime` 和
+`@crab-dev/aot-dom/jsx-dev-runtime` 须属于同一 singleton 组，owner 保持一致。
 isolated 使用非 default scope、自己的 root 与 open ShadowRoot，并只跨边界传递结构化 props/events/DOM
 slots。长期所有权、失败语义和删除计划见
-[ADR 0025](decisions/0025-wake-native-federation-contract.md)。
+[ADR 0025](decisions/0025-wake-native-federation-contract.md) 和 [ADR 0095](decisions/0095-aot-dom.md)。
 
 ## 7. Dev Server 与 Live Reload
 
 开发服务器采用增量打包模式：监听变化、失效会话并重建受影响模块；普通应用完整候选成功发布后，
 通过 `/__wake_live_reload` 发送 typed `reload` frame，浏览器调用 `location.reload()`。服务端的增量复用
-不构成浏览器模块热替换：`import.meta.hot` 恒为 `false`，没有 accept/dispose、React Fast Refresh 或
-状态保留契约。
+不构成浏览器模块热替换：`import.meta.hot` 恒为 `false`，没有 accept/dispose 或组件状态保留契约。
 
 Federation dev 把 synthetic container、application、exposes 与 shared fallback 放进一个 retained
 session 的 combined graph，不按生产形态创建 container/provider 子 session；只有完整 build 成功才安装
@@ -380,7 +388,8 @@ chunk 后，final-layout key 才标识 JavaScript body。body 发射始终记录
 collision-free runtime 参数名和真实的 `metaUrl` runtime capability；default/star interop 已结构化
 内联，不进入 compact runtime 注入；最终布局只能修改经整组校验的 typed
 range，任一界外、重叠、非规范字面量或当代 target 不匹配都使整模块 no-op。它参与 body hash 并随
-mapping facts 持久化。当前 `wake-closure-minifier-v22` 与 schema 13 使旧路径产物自然 miss，不做格式迁移；当前
+mapping facts 持久化。优化器版本和编译选项参与缓存身份。文件按
+[阶段预算](decisions/0101-module-cache-stage-budgets.md)选择 schema 13 或 14，不兼容版本按未命中处理。当前
 AST 的 `SymbolId`/`NodeId` 只可进入本次 optimize/codegen 内部，不进入指纹或持久 key。缓存命中必须与
 冷构建产物等价。SCC/拓扑/concat 只消费 retained `ModuleEdges`，wrapper 名称和 Federation expose 在 typed
 codegen/body identity 中决定；非 canonical runtime 名称的 concat 候选保守保留独立 factory，禁止从生成
@@ -409,7 +418,7 @@ body 重建这些语义或通过 helper/metaUrl token 扫描决定 runtime 注�
 
 ## 12. 发布
 
-主包与五个平台包使用同一版本。发布先验证源码和许可证，再在目标平台构建、审计不可变 tarball，Windows 原生构建还用 Yarn 4.16 PnP fixture 验证 Components 样式；之后先发平台包、最后发主包，并执行注册表干净安装。版本与 tarball 名从清单和 tag 动态取得。
+主包与五个平台包使用同一版本。发布先验证源码和许可证，再在目标平台构建、审计不可变 tarball，Windows 原生构建还用 Yarn 4.19 PnP fixture 验证 Components 样式；之后先发平台包、最后发主包，并执行注册表干净安装。版本与 tarball 名从清单和 tag 动态取得。
 
 ## 13. 风险与降级
 

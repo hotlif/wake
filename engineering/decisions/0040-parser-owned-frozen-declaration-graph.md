@@ -90,7 +90,7 @@ sufficient executable-syntax boundary.
   syntax before staging editor files.
 - `crates/wake_dev_server/src/federation.rs` prepares one opaque `FederationTypeGeneration`, hashes
   its canonical identity, and invokes its pure binder once.
-- `scripts/check-architecture.test.mjs` rejects the retired declaration scanners and whole-body
+- `scripts/architecture/check-architecture.test.mjs` rejects the retired declaration scanners and whole-body
   Federation identity replacement.
 
 ## Consequences

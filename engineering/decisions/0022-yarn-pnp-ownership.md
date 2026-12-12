@@ -11,12 +11,12 @@ Wake 同时维护产品解析器、根 npm lock、编辑器独立 npm lock，以
 `.pnp.cjs` 曾静默命中 `node_modules`，而 Components fallback 和裸包 alias 又能覆盖 Yarn 的拒绝。
 源码构建脚本还直接读取根 `node_modules`，因此仓库自身没有持续验证无物理安装树的产品契约。
 
-Yarn PnP specification 和 Yarn 4.16 `pnpapi.resolveToUnqualified` 已定义 locator、依赖可见性、fallback、
+Yarn PnP specification 和 Yarn 4.19 `pnpapi.resolveToUnqualified` 已定义 locator、依赖可见性、fallback、
 ignore pattern、virtual package 与 zip 路径语义。Wake 不应在这些边界建立第二套选择规则。
 
 ## Decision
 
-Wake 源码仓库以 Yarn 4.16 PnP 作为唯一 JavaScript 安装图；Wake 产品则同时支持 Yarn PnP 与
+Wake 源码仓库以 Yarn 4.19 PnP 作为唯一 JavaScript 安装图；Wake 产品则同时支持 Yarn PnP 与
 npm/经典 `node_modules` 用户项目。产品侧由 `wake_resolver::ResolutionEnvironment` 统一拥有基础
 文件系统、PnP/zip 文件系统、按 issuer 发现的 registry、Resolver 和失效缓存，不提供需要用户选择的
 解析模式开关。
@@ -33,14 +33,14 @@ Wake alias 与 `node_modules` 行为。`@/`、`@@/`、`@@@/`、`@@wake/docs` 等
 Components 不再拥有 resolver fallback；旧发布包缺失的 CSS/Lucide 元数据由根 `.yarnrc.yml` 的
 `packageExtensions` 显式声明。
 
-源码仓库固定 `packageManager: yarn@4.16.0` 与 Corepack 0.34.6，根 `yarn.lock`、`.yarnrc.yml` 和 PnP
+源码仓库固定 `packageManager: yarn@4.19.0` 与 Corepack 0.37.0，根 `yarn.lock`、`.yarnrc.yml` 和 PnP
 registry 是唯一安装图。所有 npm 包与 VS Code 编辑器均为根 workspace；不保留根 `file:` 平台包桥或
 编辑器独立 lock。源码构建只读取现有 PnP 安装并通过 `pnpapi` 定位依赖，绝不联网。
 
 源码树的 Node addon 门禁不得依赖 PnP optional platform package 中可能滞后的发布产物。`native:build`
 之后，Wake CLI 测试进程和独立 `node --test` addon 进程都必须在首次导入公开 API 前预加载
 `npm/wake/test/select-built-native.mjs`；selector 只按当前 host 选择同目录的
-`npm/wake/wake.<target>.node`，并通过 `WAKE_NATIVE_PATH` 交给正式 loader。两个进程分别预加载，因为父
+`npm/wake/dist/wake.<target>.node`，并通过 `WAKE_NATIVE_PATH` 交给正式 loader。两个进程分别预加载，因为父
 进程的环境修改不会回传调用它的 shell；门禁不复制二进制，也不把 workspace platform package 当作
 刚构建产物的替身。发布 tarball consumer 门禁仍独立验证 optional platform package 路径。
 
@@ -68,12 +68,12 @@ registry 是唯一安装图。所有 npm 包与 VS Code 编辑器均为根 works
 
 - `crates/wake_resolver/src/environment.rs` 与 `crates/wake_resolver/src/lib.rs`
 - `crates/wake_common/src/zip.rs` 与 `crates/wake_resolver/src/pnpfs.rs`
-- `scripts/check-yarn-lock.mjs`、`scripts/check-pnp-conformance.mjs`
+- `scripts/conformance/check-yarn-lock.mjs`、`scripts/conformance/check-pnp-conformance.mjs`
 - `.yarnrc.yml`、`yarn.lock` 与根 workspaces
-- `crates/wake_js_runtime/build.rs`、`scripts/resolve-embedded-packages.mjs`
-- `npm/wake/test/select-built-native.mjs`、根 `npm:test:wake`/`npm:test:wake:addon` 脚本及架构门禁
+- `crates/wake_js_runtime/build.rs`、`scripts/build/resolve-embedded-packages.mjs`
+- `npm/wake/test/select-built-native.mjs`、`@crab-dev/wake` 的 `test:cli`/`test:addon` 脚本及架构门禁
 - Bundler、Library/Token、Wake Test、CSS LSP 的 PnP 回归测试
-- `scripts/check-npm-consumer.mjs` 与 CI 的 npm artifact/consumer 矩阵
+- `scripts/release/check-npm-consumer.mjs` 与 CI 的 npm artifact/consumer 矩阵
 
 ## Consequences
 
@@ -91,7 +91,7 @@ PnP 项目的未声明依赖会稳定显示 Yarn/PnP 诊断，损坏安装不会
 ## Validation
 
 - `yarn install --immutable --check-cache`
-- `yarn yarn:lock:check`、`yarn pnp:conformance:check`、`yarn pnp:components:check`
+- `yarn lock:check`、`yarn pnp:conformance:check`、`yarn pnp:components:check`
 - `cargo test -p wake_resolver -p wake_common` 及 Bundler、Library/Token、Wake Test、CSS LSP 聚焦测试
 - `yarn architecture:test`、`yarn architecture:check`、`yarn release:check`
 - `yarn npm:typecheck`、Docs、VSIX、npm pack 和独立 npm/Yarn PnP 消费测试

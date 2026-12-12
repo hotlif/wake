@@ -83,8 +83,8 @@ These are boundary ownership failures rather than isolated presentation bugs.
   and development events; context construction is guarded in both JavaScript and TypeScript.
 - `npm/wake/federation.mjs` and `federation.d.mts` mirror the Rust Federation errors and distinguish
   canonical wire Manifests from normalized runtime Manifests.
-- `scripts/check-architecture.test.mjs`, `check-npm-packs.mjs`,
-  `check-npm-consumer.mjs`, and `check-release-coverage.mjs` enforce the export, event-payload,
+- `scripts/architecture/check-architecture.test.mjs`, `scripts/release/check-npm-packs.mjs`,
+  `scripts/release/check-npm-consumer.mjs`, and `scripts/release/check-release-coverage.mjs` enforce the export, event-payload,
   constructor, and Manifest lifecycle boundaries.
 
 ## Consequences
@@ -103,10 +103,10 @@ does not permit a second JavaScript lock implementation.
 - `cargo test -p wake_app --lib`
 - `cargo test -p wake_node --lib`
 - `cargo test -p wake_cli --test cli_output federation_init`
-- `corepack yarn npm:test:wake`
-- `corepack yarn npm:typecheck:wake`
+- `corepack yarn workspace @crab-dev/wake test`
+- `corepack yarn workspace @crab-dev/wake typecheck`
 - `corepack yarn npm:pack:check`
-- `corepack yarn npm:consumer:check`
+- `node scripts/release/check-npm-consumer.mjs`
 - `corepack yarn release:check`
 - `corepack yarn architecture:test`
 - `corepack yarn architecture:check`

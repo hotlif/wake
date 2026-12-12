@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-09-02
 - Amended by: [ADR 0090](0090-dev-worker-disk-cache.md)
+- Amended by: [ADR 0101](0101-module-cache-stage-budgets.md)
 
 ## Context
 

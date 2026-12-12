@@ -50,7 +50,7 @@ Federation 更新继续使用 `wake.federation.dev-update.v1` 的专用类型和
 - `npm/wake/test/api.test.mjs` 读取真实 WebSocket 帧，并执行服务端提供的客户端来证明
   `location.reload()` 行为。
 - `docs/app/live-reload.mdx`、README、CLI/npm 终端和工程文档公开同一能力边界。
-- `scripts/check-architecture.test.mjs` 静态锁定所有权、端点、保留 define 和公开表述。
+- `scripts/architecture/check-architecture.test.mjs` 静态锁定所有权、端点、保留 define 和公开表述。
 
 ## Consequences
 

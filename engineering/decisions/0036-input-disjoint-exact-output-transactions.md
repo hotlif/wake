@@ -87,7 +87,7 @@ input/output separation.
 - `crates/wake_app/src/library.rs`: token resolver provenance, Docgen entry-resolution provenance,
   and collision tests for recursive token/type inputs, PnP metadata and symlink aliases.
 - `crates/wake_tsdoc/src/lib.rs`: authoritative recursive component-extraction read provenance.
-- `scripts/check-architecture.test.mjs`: prevents exact products from returning to independent
+- `scripts/architecture/check-architecture.test.mjs`: prevents exact products from returning to independent
   `atomic_write` calls or guessed token/Docgen input lists, and locks the order of cancellation
   fence, OS lock, staging, final revalidation, mutation, and rollback.
 

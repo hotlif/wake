@@ -8,6 +8,7 @@
 - Amended by: [ADR 0073](0073-reviewed-browser-major-155.md)
 - Amended by: [ADR 0080](0080-reviewed-linux-156-macos-arm64-157.md)
 - Amended by: [ADR 0086](0086-windows-157-and-macos-intel-browser.md)
+- Amended by: [ADR 0095](0095-aot-dom.md)
 
 ## Context
 
@@ -127,7 +128,7 @@ Git 或根目录不在工作树中时返回 `WAKE_TEST_DISCOVERY`；Wake 不猜�
 ## Evidence
 
 - `engineering/ARCHITECTURE.md` 和可执行边界策略确定 `wake_app` 为共享 CLI/Node 应用边界。
-- `wake_ecma_vm` 使用 crates.io 中校验和锁定的 `deno_core` 0.410.0，并暴露自有 Wake 值和诊断，
+- `wake_ecma_vm` 使用 crates.io 中校验和锁定的 `deno_core` 0.414.0，并暴露自有 Wake 值和诊断，
   而非 V8 句柄。
 - `wake_test_browser` 具有独立的浏览器发现、CDP、BrowserContext、资源源、输入、截图和精确覆盖率
   接口，且不依赖任何 Wake 工作区 crate。
@@ -163,7 +164,7 @@ Wake Test 发布仍被阻塞，直到五个目标都通过共享精确主版本�
 
 ## Validation
 
-- 运行 `npm run architecture:test` 和 `npm run architecture:check`；拒绝 `wake_ecma_vm` 之外直接
+- 运行 `corepack yarn architecture:test` 和 `corepack yarn architecture:check`；拒绝 `wake_ecma_vm` 之外直接
   使用 `deno_core`、`wake_test_browser` 到 `wake_test` 的反向依赖、`wake_test_contract`、
   `wake_app`、`wake_cli` 或 `wake_node` 的全 feature/全目标 normal/build 依赖闭包中出现任何运行器、
   运行时或 V8 包，以及宿主闭包缺少权威契约与运行器。同时拒绝仓库本地第三方源码/二进制树、非注册表

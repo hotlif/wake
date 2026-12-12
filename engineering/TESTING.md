@@ -19,20 +19,91 @@ Node 绑定或 JavaScript 测试 host 时，先确认产物与当前相关源码
 
 行为保持重构先运行现有聚焦测试建立基线，仅在存在覆盖缺口时补测试。纯文档、纯测试、只读审查、格式或版本同步不要求制造失败测试。行为缺陷无法稳定复现时先构造最小复现；仍不能复现则在修改实现前报告阻塞。
 
+## 工程命令的范围
+
+以下命令从仓库根执行。根命令用 `corepack yarn <命令>`，单包任务用
+`corepack yarn workspace <包名> <命令>`。先选要验证的结果，再准备它需要的产物。
+
+| 任务 | 入口 | 范围和前置条件 |
+| --- | --- | --- |
+| 生成 npm 模块 | `npm:build` | 构建 CSS、AOT DOM 和 Wake，同时同步内嵌的 Federation 运行时 |
+| 生成原生产物 | `native:build` | 离线构建当前平台的 CLI、测试主机和 Node 绑定，组装本地测试主机 |
+| 生成浏览器产物 | `browser:build` | 构建 npm 包中的 WASM，需要 wasm32 目标 |
+| 检查生成文件 | `npm:build:check` | 在临时目录重建并比对现有模块，运行库构建测试 |
+| 检查类型 | `npm:typecheck:src`、`npm:typecheck` | 前者只检查实现和 Worker，后者还运行各包的消费端类型检查 |
+| 运行 npm 包测试 | `npm:test` | 运行声明了 test 的 @crab-dev 包，包含 Wake、CSS、AOT DOM、Lint SDK。需要模块和原生产物 |
+| 开发文档 | `docs:dev`、`docs:build`、`docs:check`、`docs:ui:test` | 分别启动预览、生成站点、检查内容与搜索、测试 UI |
+| 验证依赖 | `lock:check`、`pnp:conformance:check`、`pnp:components:check` | 分别检查已有 Yarn 锁文件、跨解析器行为、使用本地产物的组件项目 |
+| 验证工程约束 | `architecture:check`、`architecture:test` | 前者检查技能和仓库边界，后者测试检查器 |
+| 验证发布输入 | `versions:check`、`npm:pack:check`、`release:check` | 分别验证版本、tarball 内容、发布工具与工作流。均不升版或发布 |
+| 准备版本 PR | `changeset:version` | 消费 changeset 并写入清单、变更日志、源码版本和两份锁文件，再做不可变安装及校验。只在升版时运行 |
+
+单包的 `test` 和 `typecheck` 可独立执行。Wake 的 `test` 汇总 `test:cli`、`test:addon` 和
+`test:federation`，三组互不调用。只验证 Federation 时不需要编译本机绑定。CSS 的 `test` 包含
+Wake 运行时和 Node 跨 realm 用例。CI 在已有 Rust CLI 时可直接用它运行对应测试。
+分平台的 CI 作业按包选取类型检查，发布前的完整验证只运行一次 `npm:typecheck`，覆盖源码和全部消费端。
+
+专项工具直接调用实现，保留原有参数和运行环境。只校验清单不会启动浏览器。
+
+| 任务 | 命令 |
+| --- | --- |
+| 浏览器清单 / 校验器测试 | `node scripts/conformance/check-system-browser-conformance.mjs --manifest-only true` / `node scripts/conformance/check-system-browser-conformance.test.mjs` |
+| 2k 模块样例 | `node fixtures/2k-modules/verify-project.mjs` |
+| Rusty V8 归档准备测试 | `node --test scripts/build/rusty-v8-archive-path.test.mjs` |
+| 性能报告测试 | `node --test scripts/performance/performance-report.test.mjs scripts/performance/performance-history.test.mjs` |
+| 关键性能对比 | `node scripts/performance/run-performance.mjs --mode key` |
+| Lint 迁移报告 | `node scripts/lint/lint-migration-report.mjs <配置文件>` |
+
 ## 浏览器构建预览
 
 浏览器构建产品的聚焦入口是 `cargo test --locked --offline -p wake_browser --test project`。
 `corepack yarn browser:build` 生成版本匹配的 release WASM 后，设置 `WAKE_BROWSER_WASM_PATH`
-为 `npm/wake/browser/wake_browser.wasm` 的绝对路径，运行
+为 `npm/wake/dist/browser/wake_browser.wasm` 的绝对路径，运行
 `cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1`。
-此门禁覆盖真实 Worker/Service Worker、原生与 WASM 产物字节对照、React 共享、CSS、图片、延迟分块、
+此门禁覆盖真实 Worker/Service Worker、原生与 WASM 产物字节对照、AOT DOM 共享、CSS、图片、延迟分块、
 取消与预览释放，并沿用已审查的系统浏览器矩阵。主 npm 包必须包含该 WASM，packed 上限为 4 MiB，
-独立 WASM 上限为 10 MiB；平台原生包预算不变。公共声明同时运行 `npm:typecheck:wake` 和
+独立 WASM 上限为 10 MiB；平台原生包预算不变。公共声明同时运行 `corepack yarn workspace @crab-dev/wake typecheck` 和
 `pnp:conformance:check`。PnP 声明投影覆盖浏览器 SDK 与 Service Worker handler 的类型消费；
 仅按精确子路径和目标排除 Worker、独立 Service Worker 与 WASM 三个部署资源入口，其实际文件
 由 tarball 审计和真实浏览器消费验证，其他 API 入口仍必须声明 `types`。
 浏览器 fixture 的 HTTP 服务必须显式配置已接受连接的阻塞模式，并完整发送大型 WASM 和依赖响应；
 默认测试通过强制非阻塞连接及延迟读取验证该传输约束，不依赖 runner 的 socket 继承行为。
+
+## npm 包的 TypeScript 源码
+
+`npm/css`、`npm/aot-dom` 和 `npm/wake` 的实现只改各自的 `src/**/*.ts`。同一模块的
+ESM 和 CommonJS 入口共用一个源文件。构建格式见[多入口库构建](../docs/reference/cli/library.mdx)。
+三个包在 `wake.library.json` 中配置 `outDir`，构建结果统一放入 `dist/`。CSS 声明随构建生成。
+AOT DOM 和 Wake 的手写声明放在各自的 `types/`，其中还包括编译器及原生接口。对外通过包名和公开子路径导入。
+
+首次检出后，从仓库根运行 `corepack yarn install --immutable` 和 `corepack yarn npm:build`，
+再运行依赖 npm 包的 Rust 测试、Clippy、文档站或工作区命令。构建脚本先构建 Rust CLI，再依次调用
+`wake library build <包目录> --modules`，并同步内嵌的 Federation 运行时。
+已有与源码匹配的 CLI 时可用环境变量 `WAKE_CLI` 指向该可执行文件。
+只改一个包时可运行 `corepack yarn workspace @crab-dev/css build` 等单包命令。
+
+使用 VS Code 时，用仓库根目录打开工作区。安装依赖后运行一次 `corepack yarn dlx @yarnpkg/sdks@3.3.2 vscode`，
+打开 `npm/wake/src/index.ts`，在命令面板执行 `TypeScript: Select TypeScript Version`，
+选择 `Use Workspace Version`。这样语言服务才能通过 Yarn PnP 读取 `@types/node`。
+源码类型检查直接使用工作区的 TypeScript，引用 Node 类型的包应自行声明 `@types/node` 开发依赖。
+
+Git 忽略三个包的 `dist/`。CI 和发布验证先构建这些模块，再将生成的文件传给依赖它们的作业。
+Wake 的本地原生绑定、测试主机和 WASM 也放在 `dist/` 下，分别通过 `native:build` 和 `browser:build` 生成。
+本地和发布构建共用 `scripts/build/build-native.mjs`。发布作业单独构建目标测试主机后，通过
+`corepack yarn node scripts/build/build-native.mjs --addon-only --target <目标三元组>` 只生成指定目标的绑定。
+两条路径均向 Cargo 传递 `--locked --offline`。Yarn 4.19 的 PnP 文件句柄尚未实现
+`sync()`，仅在该 CLI 进程内用 Node 的 `fsync` 同步同一文件描述符。同步失败必须中断构建。
+Windows 构建前会核对同一文件通过路径和句柄读取的设备号与文件编号。两者不一致时，
+NAPI 无法确认锁文件归属，构建会在调用 Cargo 前退出。该环境下可使用发布作业的 Node 24 重试。
+这项检查只影响从源码构建原生绑定，已发布包的 Node 支持范围不变。
+
+运行 `corepack yarn npm:build:check` 在临时目录重建比对，
+再用 `corepack yarn npm:typecheck` 检查源码和消费端类型。
+CLI 测试以 `npm/wake/test` 为发现根，避免把 `.tmp/` 下历史构建的同名测试一起执行。
+通过 npm CLI 运行源码树中的包测试、`architecture:test` 和 `docs:ui:test` 时，统一选择
+`native:build` 写入 `npm/wake/dist` 的本机绑定。无需暂存平台发布包，继承的旧绑定路径也会被替换。
+独立 tarball 消费测试仍走已安装的平台包。Windows 上已加载的 `.node` 文件可能被锁定，
+先等构建完成再启动测试，重建前先退出加载该绑定的测试进程。
 
 ## 本地临时产物
 
@@ -120,29 +191,34 @@ lifecycle 下载被禁止，依赖和 Rusty V8 归档只能在独立、校验 ch
 
 | 变更内容 | 额外验证入口 |
 | --- | --- |
-| 依赖声明、锁文件或 PnP 安装 | `install --immutable --check-cache`、`yarn:lock:check`；PnP 解析变化加 `pnp:conformance:check`、`pnp:components:check` |
+| 依赖声明、锁文件或 PnP 安装 | `install --immutable --check-cache`、`lock:check`；PnP 解析变化加 `pnp:conformance:check`、`pnp:components:check` |
 | 包版本或发布元数据 | `versions:check`、`release:check`；打包内容变化加 `npm:pack:check` |
 | Node 绑定或测试 host | `native:build` 与相应 npm 集成测试 |
-| 公开 JavaScript API 或类型声明 | 对应 `npm:test:*`、`npm:typecheck:*`；TypeScript 兼容变化加 `typescript:7:check` |
+| 公开 JavaScript API 或类型声明 | 对应包的 `test` 和 `typecheck`，TypeScript 兼容变化加下方 TypeScript 7 检查 |
 | 跨包解析、打包或发布消费 | 对应 PnP、tarball 和下述独立 npm 消费门禁 |
 
 下列为跨包安装、解析和发布验证的完整命令集合；局部修改按上表选用，不默认整组运行：
 
 ```bash
 corepack yarn install --immutable --check-cache
-corepack yarn yarn:lock:check
+corepack yarn lock:check
+corepack yarn npm:build
 corepack yarn pnp:conformance:check
 corepack yarn versions:check
+corepack yarn npm:build:check
 corepack yarn native:build
 corepack yarn npm:test
 corepack yarn npm:typecheck
-corepack yarn typescript:7:check
+corepack yarn exec pnpify node scripts/conformance/check-typescript-7.mjs
 corepack yarn npm:pack:check
 corepack yarn pnp:components:check
 ```
 
-npm 经典解析或发布消费修改还必须运行聚焦 resolver/watch 测试，并用本轮主包、CSS 包和 matching
-平台包 tarball 调用 `scripts/check-npm-consumer.mjs`。该脚本强制在源码仓库外创建 npm workspace，
+CI 的 Node 作业和 npm 发布前的验证作业都执行 AOT DOM 的运行时测试和 TSX 类型检查。严格 PnP
+消费项目须从本地 ZIP 解析 AOT DOM 的根入口和两个 JSX 子入口，Wake 与应用须使用同一份类型。npm tarball 消费检查还覆盖纯静态挂载的 static 子入口。
+
+npm 经典解析或发布消费修改还必须运行聚焦 resolver/watch 测试，并用本轮主包、AOT DOM 包、CSS 包和 matching
+平台包 tarball 调用 `scripts/release/check-npm-consumer.mjs`。该脚本强制在源码仓库外创建 npm workspace，
 先执行 `npm install --package-lock-only`，确认尚无安装树，再执行 `npm ci --ignore-scripts`，最后验证
 CLI、CommonJS/ESM Node API、lint 诊断、build、workspace link、CSS、Wake Test 与 Unix test-host 可执行位；项目任一祖先存在 `.pnp.cjs`
 都会失败，防止把 npm 门禁误测成 PnP。
@@ -151,8 +227,8 @@ CLI、CommonJS/ESM Node API、lint 诊断、build、workspace link、CSS、Wake 
 `git+https://github.com/hotlif/wake.git`，避免缺失或错误的 `repository` 使 npm 来源证明
 在有序发布中途被拒绝。该检查覆盖新增加的公共包，包括 Lint SDK。
 
-消费验证包含 `@crab-dev/wake/docs` 的 React 组件类型。独立项目须显式安装工作区声明的
-`@types/react`、`@types/node` 和 TypeScript，并保持 `skipLibCheck: false`，避免依赖仓库类型泄漏。
+消费验证包含 `@crab-dev/wake/docs` 的 AOT DOM 组件类型。独立项目须显式安装工作区声明的
+`@crab-dev/aot-dom`、`@types/node` 和 TypeScript，并保持 `skipLibCheck: false`，避免依赖仓库类型泄漏。
 
 Windows 发布前浏览器检查失败且日志缺少结果时，可手动运行 `Release browser diagnostics`，
 填写产生已审计 tarball 的运行 ID 和版本。它在 Windows / Node 24 上复用同一仓库的产物，
@@ -166,24 +242,21 @@ JavaScript 测试统一显式导入 `@crab-dev/wake/test`，由 `wake test` 执�
 
 ```bash
 cargo test -p wake_ecma_vm -p wake_js_runtime -p wake_test_browser -p wake_test -p wake_test_host
-corepack yarn test262:es2024
-wake test scripts/check-architecture.test.mjs
+node scripts/conformance/run-test262.mjs
+corepack yarn architecture:test
 wake test npm/wake/test
 ```
 
-唯一保留的 Node runner 边界是 `corepack yarn npm:test:wake:addon`。它加载真实 `.node` 绑定、验证
-Node `vm` 跨 realm 的公开包值语义，并覆盖
-Node Worker、socket 与 cleanup-hook 生命周期，不能由 Wake 自身的测试 realm 证明；它不执行
-Wake Test 语义，也不是产品运行时的回退路径。普通 JavaScript、CLI 和包测试不得加入该例外。
+需要 Node 宿主语义的用例单独运行。`corepack yarn workspace @crab-dev/wake test:addon` 加载真实
+`.node` 绑定，覆盖 Node Worker、socket 与 cleanup-hook 生命周期。`node --test npm/css/test/realm.node.mjs`
+验证 Node `vm` 跨 realm 的公开包值语义。这些用例不能由 Wake 自身的测试 realm 证明。
+普通 JavaScript 和 CLI 测试仍使用 Wake Test。
 
-React 版本升级保留根工作区的 19.2.8 基线，并分别在 `fixtures/react-19-3` 和
-`fixtures/react-19-3-1` 两个 PnP workspace 固定 19.3.0 和 19.3.1。
-`cargo test -p wake_test --test react19_conformance` 执行三个版本的 DOM 契约；加上
-`-- --ignored --nocapture` 执行同一 fixture 的真实浏览器契约。来源策略允许每个包列出多个
-精确版本，但每个声明仍须精确 pin，所有列出的版本都须存在声明与校验和锁记录。
-版本门禁须同时验证匹配版本、上下界、预发布与不匹配负例，不能仅凭伪 manifest 宣称适配成功。
+`cargo test -p wake_test --test aot_dom_conformance` 使用工作区的 `@crab-dev/aot-dom` 验证
+原生 DOM 挂载、实例隔离、交互、包装组件、Hook 和清理。追加 `-- --ignored --nocapture`
+在系统 Chromium 中执行同一套断言。
 
-V8/handle、fast DOM、Chromium/CDP、协议并发与 React 差分 fixture 分别进入普通单元测试、
+V8/handle、fast DOM、Chromium/CDP、协议并发与 AOT DOM 差分 fixture 分别进入普通单元测试、
 固定版本 conformance、真实浏览器 smoke 和 Loom 模型。系统浏览器测试必须记录可执行文件与
 CDP 完整版本。`engineering/system-browser-conformance.json` schema v3 区分当前 experimental
 发布证据和 stable readiness：Windows x64 对 reviewed major 151、152、155、156 或 157 运行 blocking conformance，Linux x64 另外准入 158；
@@ -200,8 +273,9 @@ exact major 上运行 conformance。
 选择目录。runner 对每个脚本分别执行非严格与严格变体并创建新 V8 realm；选中测试若要求尚未
 实现的 module/agent/host 合同会直接失败，禁止以 skip 或更新 expected failure 掩盖。
 
-PnP 门禁通过根工作区精确锁定的 `corepack@0.34.6` 启动 Yarn，避免依赖或覆盖 CI
-镜像中的全局 `yarn` shim。
+PnP 门禁通过根工作区精确锁定的 `corepack@0.37.0` 启动 Yarn，避免依赖或覆盖 CI
+镜像中的全局 `yarn` shim。Corepack 0.37.0 要求 Node.js `^22.22.2 || ^24.15.0 || >=26.0.0`，
+开发和 CI 建议使用最新的 Node.js 24 补丁版本。
 
 Crab 已发布组件的 runtime compatibility/resolver 修改至少运行：
 
@@ -221,14 +295,14 @@ Lint 局部修改按生产者和消费者选择验证入口；只改一条内部
 | --- | --- |
 | 核心规则、诊断或 fix | 对应规则测试与 `wake_lint_core`；影响应用配置、诊断传递或写回时增加 `wake_app` 对应 lint 测试 |
 | 原生 TypeScript 查询或 host 选择 | 对应类型服务测试（含 `--ignored`）、host 选择脚本测试与消费查询的规则测试 |
-| LSP 或编辑器 | `wake_lint_lsp`、`lint:lsp:smoke`、`vscode:lint:check` |
-| 扩展 SDK 或迁移报告 | 对应 `lint:extension:test` 或 `lint:migration:test`；契约变化补消费端测试 |
-| 文件发现、项目根、模块图或 PnP | 对应 `wake_app` lint 集成测试与 `lint:real-project:test` |
+| LSP 或编辑器 | `wake_lint_lsp`、下方 LSP 冒烟与清单检查。完整扩展检查运行 `corepack yarn workspace wake-lint check` |
+| 扩展 SDK 或迁移报告 | 对应 SDK 测试或下方迁移报告测试，契约变化补消费端测试 |
+| 文件发现、项目根、模块图或 PnP | 对应 `wake_app` lint 集成测试与下方真实项目冒烟测试 |
 | 性能敏感的规则执行路径 | 对应行为回归及 `wake_lint_core` benchmark 编译；性能结论按第 5 节测量 |
 
 下列为 Lint 跨层产品验收的完整入口集合，发布或变更覆盖整个产品链路时运行；局部修改按上表选用。
 
-在运行被 `--ignored` 标记的原生类型服务测试前，执行 `node scripts/find-native-typescript.mjs
+在运行被 `--ignored` 标记的原生类型服务测试前，执行 `node scripts/lint/find-native-typescript.mjs
 --github-env`，由仓库 PnP 安装选择当前 runner 的 `@typescript/typescript-*` 原生编译器并设置
 `WAKE_LINT_TYPESCRIPT_EXE`。
 
@@ -237,15 +311,16 @@ cargo test -p wake_lint_core
 cargo test -p wake_app --test lint
 cargo test -p wake_app --lib lint::type_service -- --ignored
 cargo test -p wake_lint_lsp
-node --test scripts/lint-migration-report.test.mjs
-node --test npm/wake-lint-sdk/test/index.test.mjs
-node --test scripts/find-native-typescript.test.mjs
-# after building target/debug/wake; covers JS/MJS/CJS/JSX/TS/MTS/CTS/TSX/Markdown, module rules, and npm/package/workspace/PnP project-root plus repository React/Docs/PnP fixtures
-node scripts/lint-real-project-smoke.mjs
+node --test scripts/lint/lint-migration-report.test.mjs
+corepack yarn workspace @crab-dev/wake-lint-sdk test
+node --test scripts/lint/find-native-typescript.test.mjs
+# after building target/debug/wake; covers JS/MJS/CJS/JSX/TS/MTS/CTS/TSX/Markdown, module rules, and npm/package/workspace/PnP project-root plus repository AOT DOM/Docs/PnP fixtures
+corepack yarn --cwd fixtures/aot-dom-ts-app-yarn-pnp install --immutable
+node scripts/lint/lint-real-project-smoke.mjs
 node editors/vscode-lint/scripts/check-manifest.mjs
 cargo bench -p wake_lint_core --bench lint --no-run --locked --offline
 # after building wake-lint-language-server in target/debug
-node scripts/lint-lsp-smoke.mjs
+node scripts/lint/lint-lsp-smoke.mjs
 ```
 
 涉及 Crab 组件解析或模块请求身份的修改，测试必须同时覆盖 parser-owned `Import`、`ExportFrom`、
@@ -258,7 +333,7 @@ loader 输入字节及字符串、模板、注释、正则诱饵；应用、其�
 ### 1.5 文档
 
 只修改 `AGENTS.md`、`engineering/`、README 或 Skill 说明时，运行 `corepack yarn docs:check`；
-修改 `.agents/skills` 时还运行 `corepack yarn skill:check` 并按该 Skill 的验证约定处理。纯文字与链接
+修改 `.agents/skills` 时还运行 `node scripts/architecture/check-skills.mjs` 并按[项目技能的验收](#项目技能的验收)复核。纯文字与链接
 变更不要求 `docs:build` 或 `cargo test -p wake_docs`。
 
 修改产品站点 `docs/` 的 MDX、导航、Demo、主题或其他实际构建输入时，增加 `corepack yarn docs:build`。
@@ -273,7 +348,7 @@ cargo test -p wake_docs
 
 `docs:check` 校验 Frontmatter、canonical encoded route、站内路由和仓库文档链接，并执行 runtime route
 codec/search 测试；checker 与浏览器必须直接共享 `runtime/routes.mjs`，不能复制 slug 规则。`docs:build`
-验证真实 MDX/React 打包，而不只检查 Markdown 文本。
+验证 MDX 和 AOT DOM 的实际打包结果。
 
 ADR 0071 的 Docs Demo 视觉回归在 CI `browser-conformance` 的 Linux x64 目标上运行：先确认受审系统
 Chrome 的 CDP 身份，再构建当前 `wake_test_host` 与 CLI，显式执行
@@ -283,6 +358,28 @@ Chrome 的 CDP 身份，再构建当前 `wake_test_host` 与 CLI，显式执行
 产品站点应将其基线随 Demo 源码提交，日常 CI 使用不带
 `--update-snapshots` 的 `wake docs test` 比较。
 
+#### 项目技能的验收
+
+`AGENTS.md` 负责通用工作约定。每个 Skill 用自己的 `description` 描述适用任务，正文给出领域判断和
+可复核的证据入口。`check-skills.mjs` 发现所有技能，检查非空正文、元数据和引用，并确保
+[ADR 0044](decisions/0044-architecture-decision-routing.md) 要求的架构入口存在且支持自动调用。
+架构测试同时检查仓库提供的领域入口。技能可独立使用，无需携带专属的评估协议。
+
+改变技能的职责或触发条件时，从下表选受影响的任务和一个容易误判的邻近任务复核。
+只给评估者任务和必要的原始材料，用实际定位、证据和结论判断。自动选择需宿主记录才能确认；
+手动指定技能只验证指导内容。涉及写入的试验使用独立可丢弃的副本。
+
+| 示例任务 | 预期入口 | 能区分对错的证据 |
+| --- | --- | --- |
+| 修正 README 错字或抽取私有函数 | 通用约定 | 前者检查文档，后者先建立测试基线 |
+| 复核跨进程提交改为并行写入的风险 | `architect-wake` | 指明谁能提交、失败后读者见到哪个版本，以及如何证伪 |
+| 判断一项提案能否约束当前依赖 | `architect-wake` | 核对决策状态和机器规则，区分提案与已采纳约束 |
+| 检查跨层 DTO 字段能否删除 | `architect-wake` | 搜索零命中时核对生成代码、注册入口、旧格式和外部使用风险 |
+| 单文件转译后 emoji 后面的列号偏移 | `compiler-wake` | 比较 UTF-16 列和字节位置，检查开关映射时的代码 |
+| 只有二次构建保留已删除的动态依赖 | `bundler-wake` | 同一终态比较冷构建、会话复用和持久化恢复 |
+| 重排带 key 的行后，编辑框状态落到另一行 | `aot-dom-wake` | 跟踪节点、组件状态和销毁回调的身份 |
+| 评估列表重排优化的耗时和首屏体积能否领先 React | `aot-dom-wake`、`performance-wake` | 同等功能下分开验证行身份、交错计时和生产体积，标出未测项 |
+
 ### 1.6 Crab CSS 编辑器
 
 Crab CSS 编辑器修改：
@@ -291,11 +388,11 @@ Crab CSS 编辑器修改：
 corepack yarn install --immutable --check-cache
 HOST_TARGET=x86_64-unknown-linux-gnu # 替换为本机受支持的 Rust target
 cargo fetch --locked
-node scripts/prepare-rusty-v8.mjs --target "$HOST_TARGET"
-# 将上一条命令打印的已校验归档绝对路径传入正式离线构建。
+node scripts/build/prepare-rusty-v8.mjs --target "$HOST_TARGET"
+# 本地按归档 SHA-256 隔离同名版本。将上一步打印的已校验路径传入正式离线构建。
 RUSTY_V8_ARCHIVE=/absolute/path/to/verified/archive \
   cargo build --release -p wake_test_host -p wake_cli --locked --offline
-WAKE_BIN="$PWD/target/release/wake" corepack yarn vscode:css:check
+WAKE_BIN="$PWD/target/release/wake" corepack yarn workspace crab-css check
 cargo test -p wake_css_language -p wake_css_lsp --locked --offline
 ```
 
@@ -332,8 +429,8 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `loom` | Ubuntu / Rust 1.95 | single-flight 线程交错 |
 | `bench-smoke` | Ubuntu / Rust 1.95 + Node 24 | 验证确定性 Northstar 2k 语料与 committed oracle、增量工作量门禁，并编译全部 benchmark |
 | `css` | Ubuntu / Rust 1.95 + Node 24 | 用本轮构建的 Wake CLI/host 跑 CSS runtime，并单独跑 Node realm 门禁 |
-| `node` | Windows / Node 24、26 | 原生绑定、API、类型、启动与 npm pack；Node 24 另跑 Yarn 4.16 PnP Components 门禁 |
-| `npm-package-artifacts` | Windows、Linux x64 / Node 24 | 从 Yarn PnP 源码安装构建 matching 主包、CSS 与平台 tarball |
+| `node` | Windows / Node 24、26 | 原生绑定、API、类型、启动与 npm pack；Node 24 另跑 Yarn 4.19 PnP Components 门禁 |
+| `npm-package-artifacts` | Windows、Linux x64 / Node 24 | 从 Yarn PnP 源码安装构建 matching 主包、AOT DOM、CSS 与平台 tarball |
 | `npm-consumer` | Windows、Linux x64 / Node 22.14、26 | 在仓库外生成 npm lock、执行全新 `npm ci` 并验证经典解析与发布包运行 |
 | `docs` | Ubuntu / Rust 1.95 + Node 24 | 文档链接检查和生产构建 |
 | `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | 语言核心、Extension Host、五个平台 VSIX 和归档白名单 |
@@ -417,7 +514,7 @@ mapped fixture 都不能替代运行时差分、重解析和完整 source-map �
   asset bytes/CSS flag/owner metadata；不能只比较入口字符串；
 - consuming `build_once(self, request)` 用 compile-fail 证明不能调用第二次，并验证 one-shot 不启用
   retained load cache、不提交输出；retained 则覆盖 generation、强制构建和 current-output 的原子 commit；
-- `scripts/check-architecture.test.mjs` 扫描 `crates/` 下全部 Rust 产品、integration、example 与 benchmark
+- `scripts/architecture/check-architecture.test.mjs` 扫描 `crates/` 下全部 Rust 产品、integration、example 与 benchmark
   源码，仅豁免 `crates/wake_bundler/src/` 内部实现/unit test；边界外不得引用底层 engine 类型或
   `BuildSession::from_incremental`。长期契约见
   [ADR 0027](decisions/0027-build-session-ownership-and-lifetime.md)。
@@ -438,7 +535,7 @@ mapped fixture 都不能替代运行时差分、重解析和完整 source-map �
   snapshot，成功候选只跨一次 publication boundary；
 - dev Federation fixture 必须证明 synthetic container、application、exposes 与 shared fallback 共用一个
   retained session/combined graph，失败 rebuild 不安装部分 snapshot；
-- `scripts/check-architecture.test.mjs` 只扫描 `wake_app` federation 的生产区段，拒绝直接
+- `scripts/architecture/check-architecture.test.mjs` 只扫描 `wake_app` federation 的生产区段，拒绝直接
   `BuildSession::new*` 与 `Arc::new(OsFileSystem)`，同时要求公开 `BuildGeneration` owner、build-context
   retained pair 和至少两个 generation-owned transient builds。`#[cfg(test)] mod tests` 内的隔离 fixture
   明确允许直接构造。长期契约见
@@ -454,7 +551,7 @@ mapped fixture 都不能替代运行时差分、重解析和完整 source-map �
   `sourceMap: false` 保留无 ownership 证据的相邻旧 map；返回 inventory 只列本轮实际安装文件；
 - token 的记录型 `ResolutionEnvironment` 必须覆盖根/递归 token 配置及 PnP manifest/archive 读取；
   Docgen 必须由 `wake_tsdoc` 返回递归类型读取 provenance，不得在产品层猜测固定文件列表；
-- `scripts/check-architecture.test.mjs` 固定统一 publisher、记录型 filesystem、Docgen provenance API、
+- `scripts/architecture/check-architecture.test.mjs` 固定统一 publisher、记录型 filesystem、Docgen provenance API、
   bundle 单次候选提交，并拒绝 token/Docgen 恢复直接 `atomic_write`。长期契约见
   [ADR 0036](decisions/0036-input-disjoint-exact-output-transactions.md)。
 - Node 公共契约必须静态比较 Rust `OutputFileKind`、TypeScript union，以及 Rust/浏览器/声明三方
@@ -472,19 +569,21 @@ mapped fixture 都不能替代运行时差分、重解析和完整 source-map �
 `fixtures/` 覆盖：
 
 - `hello-esm`：最小 ESM；
-- `react-ts-app`：React 19 + TypeScript；
-- `react-ts-app-yarn-pnp`：Yarn PnP/zip 包；
+- `aot-dom-ts-app`：AOT DOM + TypeScript；
+- `aot-dom-ts-app-yarn-pnp`：Yarn PnP/zip 包；
 - `monaco-worker-yarn-pnp`：真实 Monaco 静态 Worker URL 位于项目根外 Yarn 缓存的构建与资源发布回归；在该目录运行 `yarn reproduce`；
-- `react-components-yarn-pnp`：只声明 Wake、React 和 React DOM 的 Components PnP 发布包门禁；
-- `react-docs`：MDX、Demo、Props、主题和组件工作台；
-- `react-docs-workspaces`：一个主站与两个隔离工作台的聚合生产构建；
+- `aot-dom-components-yarn-pnp`：只声明 Wake 和 AOT DOM 的 Components PnP 发布包门禁；
+- `aot-dom-docs`：MDX、Demo、Props、主题和组件工作台；
+- `aot-dom-docs-workspaces`：一个主站与两个隔离工作台的聚合生产构建；
 - `2k-modules`：确定性 Northstar 商务控制台，验证 2000 个应用模块全部可达、生成摘要和精确运行时 oracle，再对比 Wake、Vite 与 webpack 的无缓存生产构建。
 
 关键语义必须执行产物或在真实服务器中验证。仅检查 bundle 字符串适合局部形态断言，不能替代运行时回归。
 `browser-conformance` CI 的 Linux x64 目标在确认受审系统 Chrome 身份后，显式执行
 `cargo test --locked --offline -p wake_test --test app_browser_conformance -- --ignored --nocapture --test-threads=1`。
-该浏览器证据覆盖 React 应用的一次 Live Reload 与状态重置，以及根路径/子路径的资源、导航和 404。
-其中 `component_scan` 用例无需 React/Yarn fixture，覆盖开发与生产中仅读取扫描元数据不加载页面、
+该浏览器证据使用工作区的 `@crab-dev/aot-dom` 和编译后的 JSX，覆盖一次 Live Reload 与状态重置、
+根路径及子路径的资源、导航和 404。连续 512 次同步点击必须合并成一次文本写入，并保留原有节点与
+挂载实例；重复卸载必须只清理一次，且丢弃待提交的更新。
+其中 `component_scan` 用例无需 UI 包或 Yarn fixture，覆盖开发与生产中仅读取扫描元数据不加载页面、
 按调用加载页面及独占 JS/CSS、重复调用不重复执行、`generate_source` 开关及元数据保持，
 并验证开发模式修改 frontmatter、新增和删除页面后的 Live Reload；可按 `component_scan` 过滤执行。
 失败时上传 `target/browser-artifacts/app-conformance/` 下的截图、控制台/网络记录及页面状态。
@@ -495,7 +594,7 @@ mapped fixture 都不能替代运行时差分、重解析和完整 source-map �
 `target/browser-artifacts/components-conformance/` 中的截图、控制台/网络记录和页面状态，并保留 fixture。
 生产 Docs 静态路由由同一目标显式执行
 `cargo test --locked --offline -p wake_test --test static_docs_browser_conformance -- --ignored --nocapture --test-threads=1`：
-以 `fixtures/react-docs` 构建 `/handbook/` 站点，在目录 index 与生成的 404 shell 静态托管下检查首页、
+以 `fixtures/aot-dom-docs` 构建 `/handbook/` 站点，在目录 index 与生成的 404 shell 静态托管下检查首页、
 站内导航、深层页面直达和刷新、Demo iframe 与脚本/样式的 base 前缀、public SVG 和缺失资源的 404。
 同一测试入口还在该生产站点的独立 Demo 中点击按钮并确认 iframe 内容与父页面高度同步变化；切换移动视口、
 展开源码和明暗主题时检查文档 URL、Demo 内部状态及父子 frame 的主题状态。
@@ -542,7 +641,7 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
   cursor 推进仍要发 lease。多 mount 重名 container 必须失败，一个 remote 的 65+ 帧不得 lag sibling
   socket。HTTP 410 请求不得向其他 socket 广播；production Manifest development metadata 不得把 asset
   context 切到开发模式，production accepted Manifest cache 保持原契约；
-  Chromium E2E 覆盖 host-rendered React 同实例/Context、React 17/18 isolated roots、Shadow CSS/portal，
+  Chromium E2E 覆盖 host-rendered AOT DOM 与两个 JSX 入口的共享、Context 传递、并行隔离实例和 Shadow CSS/portal，
   以及 remote entry、async chunk 和生产压缩 lazy chunk 的 Source Map。
 - `browser-conformance` CI 在存在受审系统浏览器的目标上显式运行
   `cargo test --locked --offline -p wake_test --test federation_chromium -- --ignored --nocapture --test-threads=1`；
@@ -554,7 +653,7 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
 ### 3.5 Docs
 
 可覆盖展示接口使用 `corepack yarn docs:ui:test` 验证注册、默认回退、Context、异常和导航操作；
-`npm:typecheck:wake` 验证公共 props。`fixtures/docs-ui` 的默认、局部和完整覆盖配置都须完成开发与
+`corepack yarn workspace @crab-dev/wake typecheck` 验证公共 props。`fixtures/docs-ui` 的默认、局部和完整覆盖配置都须完成开发与
 生产构建。在真实浏览器检查子路径、搜索快捷键与焦点、前进后退、明暗主题、移动导航、Demo iframe
 与源码操作，并比较 inline/Portal 探针的计算样式。自定义 UI 的刷新失败须保留旧产物并能修复重试。
 
@@ -580,22 +679,21 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
 - experimental 句柄 dispose、字符串便捷入口和 TypeScript 声明；
 - 主包与五个平台包的版本、文件清单和可选依赖一致。
 
-### 3.7 React 优先测试系统
+### 3.7 AOT DOM 测试系统
 
 - `wake_ecma_vm` 的 V8 realm、Promise job、异常位置、终止和 handle 生命周期；除该 crate 外
   任意 workspace crate 直接依赖 `deno_core` 都必须被架构门禁拒绝；
-- fast DOM 在 React/React DOM 求值前完成 same-realm 安装，满足
-  `globalThis === window === self`、`document.defaultView === globalThis` 和
-  `IS_REACT_ACT_ENVIRONMENT`，并在每个 suite 后清除 root、DOM、timer、storage 与网络状态；
-- React 19 的 createRoot、hooks/effects、portal、controlled form、Suspense、lazy、error
-  boundary、async `act`、SSR 解析与 hydration 诊断；
+- fast DOM 在应用模块求值前完成 same-realm 安装，满足
+  `globalThis === window === self` 和 `document.defaultView === globalThis`，每个 suite 后
+  清除挂载、DOM、timer、storage 与网络状态；
+- `@crab-dev/wake/test/dom` 通过项目解析出的 AOT DOM 实例挂载，覆盖原生交互、
+  重挂载、手工与自动清理，以及清理超时后的隔离；
 - Chromium BrowserContext/page 隔离、真实 keyboard/pointer/default action、focus/selection、
-  CSS/layout、导航、accessibility、hydration、截图、network interception 与 V8 coverage；
+  CSS/layout、导航、accessibility、截图、network interception 与 V8 coverage；
 - 浏览器网络拦截先于模块图求值启用；桥接函数安装前到达的请求必须保持暂停并在现有请求
   超时预算内等待就绪。用可观察 getter 强制先发生一次缺失读取，再安装桥接函数，验证请求
   恰好交付一次；桥接函数始终缺失时须有界失败，不能放行请求或无限等待；
-- fast DOM 与 Chromium 对 Wake conformance manifest 的差分结果；layout、原生输入、截图和
-  browser-sensitive hydration 只接受真实 Chromium 证据；
+- fast DOM 与 Chromium 对 Wake conformance manifest 的差分结果；layout、原生输入与截图 只接受真实 Chromium 证据；
 - 显式测试 API、hooks、focus/skip/todo/each、assertion count、function mock/spy、网络 mock、
   现代 async clock、外部 value/DOM/accessibility/visual snapshot；不得把 Jest automock、mock
   hoisting、legacy timer、inline snapshot 或 Babel coverage 当作 Wake 能力；
@@ -608,7 +706,7 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
 - 无限循环、host/browser panic 或 crash、协议损坏、资源 origin 伪造、取消和关闭不泄漏调用
   进程、端口、profile、page 或 V8 handle；
 - CLI、Node `runTests()` 和 `TestContext` 经过唯一持久 host session，返回同一稳定结果与事件模型；
-- Windows 和 Linux x64 对 reviewed major 151、152、155、156 或 157（Linux 另含 158）执行显式 browser path、CDP lifecycle、React、
+- Windows 和 Linux x64 对 reviewed major 151、152、155、156 或 157（Linux 另含 158）执行显式 browser path、CDP lifecycle、AOT DOM、
   screenshot 和 coverage conformance；macOS x64 在具备不可变 runner 清单证据的 reviewed major
   150 或 151、macOS arm64 在 reviewed major 150、152、157 或 158 执行同类功能 smoke，
   但不计入 stable conformance；Linux ARM64 执行完整非 browser 合同并保存 `unavailable` 证据。
@@ -636,7 +734,7 @@ cargo bench --workspace --no-run
 ```
 
 Lint 的专用基线为 `cargo bench -p wake_lint_core --bench lint`，覆盖 16 KiB 与 128 KiB
-源码的冷解析/规则执行吞吐；`scripts/run-performance.mjs --mode key` 会把该基线纳入
+源码的冷解析/规则执行吞吐；`scripts/performance/run-performance.mjs --mode key` 会把该基线纳入
 跨 revision 的 Criterion 报告，并与 parser/compiler 等关键路径共同执行回归判定。
   独立 Performance 工作流的完整 `canary` 运行另外从既有 artifact 汇总最多 12 份相同记录环境与
   benchmark 定义的历史样本，报告中位数/MAD。该历史汇总只报告；它尚无可验证的固定物理
@@ -656,7 +754,7 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
 ## 6. 发布门禁
 
 在变更分支运行 `corepack yarn changeset`，选择受影响的公共包，提交生成的 Markdown。
-八个公共包按本批最高升幅一起发布。成功的 `canary` push CI 会创建或刷新 Changesets Release PR，
+九个公共包按本批最高升幅一起发布。成功的 `canary` push CI 会创建或刷新 Changesets Release PR，
 其中包含 Cargo 和 npm 版本、精确内部依赖、锁文件与变更日志。合并后的提交须再次通过 CI。
 仓库 Actions 需允许创建 PR，`npm-release` 环境需允许默认分支 `canary` 部署并提供原有 npm 发布凭据。
 手动运行 `Release npm packages` 可以演练至发布前消费矩阵。VSIX 沿用 `vscode-css-v<version>` 标签。
@@ -666,21 +764,21 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
 
 1. 运行 workspace test、clippy 和许可证检查；
 2. 在 Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 构建；
-3. 审计八个不可变 tarball 的版本、许可证、文件和体积；五个平台包必须包含唯一 Node binding、
+3. 审计九个不可变 tarball 的版本、许可证、文件和体积；五个平台包必须包含唯一 Node binding、
    `test-host/wake-test-host[.exe]`、可复算 checksum/build ID 的 native manifest、SPDX SBOM 与第三方
    许可证清单；独立准备步骤中的 Rusty V8 target 归档必须先匹配固定 SHA-256，再以本地 archive
    输入 locked/offline Cargo build；仓库和平台包不得包含第三方源码、浏览器、下载器、install
    script 或该归档；
-4. 在 Windows 原生发布 leg 中把主包和五个平台包打成本地 tarball，以 Yarn 4.16 PnP 构建 Components fixture，并检查 internal runtime、Lucide 运行时导出、hashed CSS link 和 18 个组件前缀；
-5. 发布前在五个目标平台和 Node 22.14/24/26 的 15 个组合中，以本次构建的主包、CSS 包和 matching
+4. 在 Windows 原生发布 leg 中把主包、AOT DOM、CSS 和五个平台包打成本地 tarball，以 Yarn 4.19 PnP 构建 Components fixture，并检查工作台控件与图标导出、带哈希的 CSS 链接和工作台样式；
+5. 发布前在五个目标平台和 Node 22.14/24/26 的 15 个组合中，以本次构建的主包、AOT DOM 包、CSS 包和 matching
    platform package 本地 tarball 先生成 lock、再执行 `npm ci --ignore-scripts`；外部已发布依赖可以来自 registry，
-   但三个待发布包必须保持可验证的 `file:` 来源，消费项目必须位于源码 PnP 根之外。每个组合检查
+   但四个待发布包必须保持可验证的 `file:` 来源，消费项目必须位于源码 PnP 根之外。每个组合检查
    `wake lint` 与 CommonJS/ESM Node `lint()` 对同一错误源码的诊断、退出状态，并执行 `wake test`、
    `runTests()` 和长期 `TestContext` lifecycle；Unix 目标还需核实安装后的 `wake-test-host` 可执行位。
    Node 24 在 Windows/Linux x64 上以系统 Chrome、Edge 或 Chromium，分别针对
    Windows 与 Linux x64 对 reviewed major 151、152、155、156 或 157（Linux 另含 158）执行 blocking conformance；在 macOS x64 上以 reviewed major 150 或 151、macOS arm64
    上以 reviewed major 150、152、157 或 158 执行
-   blocking React/browser/screenshot 功能 smoke；两者都从 `wake.test.v1` 结果校验 family/major 并
+   blocking AOT DOM/browser/screenshot 功能 smoke；两者都从 `wake.test.v1` 结果校验 family/major 并
    上传证据。Linux ARM64 不伪造或 skip 浏览器测试，而是依据 immutable hosted-runner inventory
    生成 blocking、machine-readable `unavailable` 证据；其 clean install 与全部非 browser smoke
    仍必须成功。任何可用目标找不到浏览器或版本不匹配都阻止发布，不得放宽范围或下载自愈；
@@ -695,7 +793,7 @@ Release PR 统一升版。主包成功后由 CI 记录版本标签。
 
 Wake Test 仍是 experimental。除上述通用发布门禁外，转为 stable 前还必须同时满足：从 registry
 lock 记录固定并审计 Deno/V8 与私有 DOM adapter 的来源、checksum、许可证和 SBOM；在五个平台执行 fast DOM
-与同一 exact-major Chromium React conformance matrix；`stable-readiness` 必须从当前明确的
+与同一 exact-major Chromium AOT DOM conformance matrix；`stable-readiness` 必须从当前明确的
 `ready: false` 变为五目标 `ready: true`，macOS experimental smoke 和 Linux ARM64 unavailable 都不能
 算作替代证据；验证 browser/host crash 与取消；证明 source-mapped coverage、snapshot
 和 watch 冷热等价；确认平台包没有浏览器制品且仍满足 GLIBC 2.28、白名单和体积上限；删除活动

@@ -101,8 +101,9 @@ Node API。当前浏览器能力是成功重建后的整页刷新，不是模块
 ### 7.1 持久化缓存
 
 缓存不保存源码、路径或文件 stamp；新进程先读取并哈希真实 loader 输出，再按内容身份复用
-依赖/活跃性/concat 摘要、优化事实和原子 body/mapping 组。配置指纹防止跨选项错误复用，schema 13
-事务边界与诊断契约见 [ADR 0034](decisions/0034-transactional-persistent-cache-boundary.md)。
+依赖/活跃性/concat 摘要、优化事实和原子 body/mapping 组。配置指纹防止跨选项错误复用。
+事务边界与诊断契约见 [ADR 0034](decisions/0034-transactional-persistent-cache-boundary.md)，
+大项目的分阶段记录数限制见 [ADR 0101](decisions/0101-module-cache-stage-budgets.md)。
 
 ### 7.2 输出发布
 

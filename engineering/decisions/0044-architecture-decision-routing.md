@@ -44,9 +44,9 @@ Wake 的 ADR 已覆盖编译器、构建、CSS 编辑器、Docs、Federation、�
 - `.agents/skills/architect-wake/SKILL.md`
 - `engineering/decisions/README.md`
 - `engineering/decisions/0000-template.md`
-- `scripts/check-skills.mjs`
-- `scripts/check-architecture.mjs`
-- `scripts/check-architecture.test.mjs`
+- `scripts/architecture/check-skills.mjs`
+- `scripts/architecture/check-architecture.mjs`
+- `scripts/architecture/check-architecture.test.mjs`
 - `engineering/architecture-boundaries.json`
 
 ## Consequences

@@ -115,10 +115,10 @@ entry/expose/style asset context 都固定 `development=false`、generation 0。
 - `cargo test -p wake_dev_server --lib`
 - `cargo test -p wake_app federation_runtime_asset_matches_the_published_runtime`
 - `node --test npm/wake/test/federation.test.mjs npm/wake/test/federation-react.test.mjs`
-- `corepack yarn npm:typecheck:wake`
+- `corepack yarn workspace @crab-dev/wake typecheck`
 - `cargo clippy -p wake_federation_contract -p wake_dev_server -p wake_app --all-targets -- -D warnings`
 - `cargo fmt --all -- --check`
-- `corepack yarn architecture:check && node --test scripts/check-architecture.test.mjs`
+- `corepack yarn architecture:check && corepack yarn architecture:test`
 
 ## Supersedes
 

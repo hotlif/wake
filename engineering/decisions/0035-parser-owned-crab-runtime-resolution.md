@@ -53,7 +53,7 @@ PnP 进一步要求兼容目标不能变成隐式依赖供给。目标包必须�
   矩阵。
 - `crates/wake_resolver/src/lib.rs`：exact internal package API、alias 隔离及 PnP declared/undeclared
   测试。
-- `scripts/check-architecture.test.mjs`：禁止旧 helper/loader `.replace`，并固定原始 request identity。
+- `scripts/architecture/check-architecture.test.mjs`：禁止旧 helper/loader `.replace`，并固定原始 request identity。
 
 ## Consequences
 

@@ -25,7 +25,7 @@ GitHub 镜像 `20261118.0550.1` 的软件清单记录 Google Chrome 158.0.8127.3
 
 ## Validation
 
-运行 `browser:conformance:test`、`release:check`、`architecture:test`、`architecture:check` 和 `--stable-readiness blocked` 检查。由 macOS arm64 托管运行器验证浏览器功能及发布前后的消费用例。
+运行 `node scripts/conformance/check-system-browser-conformance.test.mjs`、`release:check`、`architecture:test`、`architecture:check` 和 `--stable-readiness blocked` 检查。由 macOS arm64 托管运行器验证浏览器功能及发布前后的消费用例。
 
 ## Supersedes
 

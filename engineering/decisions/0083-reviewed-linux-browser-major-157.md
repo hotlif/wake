@@ -38,9 +38,9 @@ CDP 版本，不将旧主版本的完整回归声明为新主版本的完整回�
 
 ## Validation
 
-- `corepack yarn browser:conformance:test`、`corepack yarn release:check`。
+- `node scripts/conformance/check-system-browser-conformance.test.mjs`、`corepack yarn release:check`。
 - `corepack yarn architecture:test`、`corepack yarn architecture:check`。
-- `node scripts/check-system-browser-conformance.mjs --stable-readiness blocked`。
+- `node scripts/conformance/check-system-browser-conformance.mjs --stable-readiness blocked`。
 - Linux 云端完整 browser-conformance，以及发布前后干净 npm 消费验证；各任务校验并记录实际浏览器版本。
 
 ## Supersedes

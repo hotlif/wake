@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-09-01
 - Amended by: [ADR 0032](0032-federation-development-snapshot-leases.md)
+- Amended by: [ADR 0095](0095-aot-dom.md)
 
 ## Context
 
@@ -165,7 +166,7 @@ domain owners. Wake Federation v1 is Wake-native and does not claim Webpack/Rspa
 - Affected Rust crates pass `cargo +1.95.0 test --locked --offline` and all-target Clippy with
   warnings denied; the workspace passes `cargo +1.95.0 fmt --all -- --check`.
 - Federation and React browser-runtime suites pass 54 Node tests; Wake's TypeScript declarations
-  pass `npm:typecheck:wake`.
+  pass `corepack yarn workspace @crab-dev/wake typecheck`.
 - The ignored real-browser suite passes three Chromium scenarios: development remote/async maps,
   a production minified lazy chunk with a public map, and real React 18 host rendering alongside
   isolated React 17/18 ShadowRoots.

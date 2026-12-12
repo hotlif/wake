@@ -6,7 +6,7 @@
 
 ## 1. 系统定位
 
-Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应用开发服务器、React 组件文档系统和实验性的 React 优先测试系统。工作区当前包含 36 个第一方 workspace crate；`deno_core`、`deno_v8` 等第三方 Rust 包来自 crates.io，JavaScript 包来自 npm registry。npm 主包通过五个平台包加载预编译 Node-API 模块和内部 test host，系统 Chromium 不进入这些平台包。
+Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应用开发服务器、AOT DOM 组件文档系统和实验性的测试系统。工作区当前包含 41 个第一方 workspace crate。`deno_core`、`deno_v8` 等第三方 Rust 包来自 crates.io，JavaScript 包来自 npm registry。npm 主包通过五个平台包加载预编译 Node-API 模块和内部 test host，系统 Chromium 不进入这些平台包。
 
 稳定入口不是各编译 crate 的任意组合，而是：
 
@@ -26,6 +26,8 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
 - `wake_ecma_lexer`、`wake_ecma_parser`：词法、语法、依赖提取，以及必须借助 cover grammar/作用域上下文完成的 lowering 编排。
 - `wake_ecma_semantic`：独立的符号、作用域与引用分析；不通过 parser façade 暴露。
 - `wake_ecma_transform`：可复用 lowering 规则与 AST helper。
+- `wake_aot_dom` 根据原始 AST 与语义绑定规划状态读取、派生值和 DOM 绑定，比较内联与共享辅助代码的成本。
+  不读取文件、解析模块或决定分块位置。
 - `wake_ecma_minify`：拥有 `TypedProgram` 可变语法树、稳定节点/列表/名字/符号身份、当前树分析、
   可信编辑、显式 pass 固定点、typed module plan 和属性/标识符改名。Parser AST 只在入口降低一次。
 - `wake_ecma_codegen`：从最终 `TypedProgram` 直接发射合法 token、最短字面量与 Source Map；生产压缩
@@ -33,7 +35,7 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
 - `wake_compiler_core`：共享 `Interner` 上的纯 `parse_module`/`optimize_module`/`emit_module` 编排；
   finalize 只在 emit 内瞬时存在，
   不拥有文件系统、任务、缓存、配置、Bundle、Chunk、CSS 或运行时组装。
-- `wake_compiler`：React-compatible JSX 的 Babel-like 单模块 façade；输入借用，JavaScript、detached
+- `wake_compiler`：支持 AOT DOM JSX 的单模块 Rust 入口；输入借用，JavaScript、detached
   Source Map、模块请求与诊断全部 owned，且不暴露 AST/Atom/进程内 ID。
 
 编译核心只依赖 workspace 白名单中的少量通用库，不依赖网络、CLI 或 Node-API。
@@ -54,8 +56,8 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
 - `wake_js_runtime`：Wake 模块预处理、ESM/CommonJS/JSON 图、宿主操作和 fast DOM realm 生命周期；DOM 内核是固定版本的私有适配，不是 jsdom/Happy DOM/浏览器兼容承诺。
 - `wake_test_browser`：系统 Chrome、Edge 或 Chromium 的发现与版本记录、CDP、BrowserContext、真实输入、网络拦截、截图、V8 coverage 和本机资源 origin；不拥有测试语义。
 - `wake_test_contract`：唯一可序列化测试 options、result、diagnostic 与 test-host protocol v3 的 owner；不拥有发现、调度、VM、DOM、浏览器或进程生命周期。
-- `wake_test`：Wake 原生的发现、调度、显式测试 API、React adapter、mock、异步 clock、snapshot、coverage 规范化、watch 与结果构造；消费 `wake_test_contract`，仅保留 Jest 风格的熟悉书写形式，不兼容 Jest。
-- `wake_test_host`：唯一持久测试 session、IPC transport、取消、进程/浏览器崩溃隔离和关闭 owner；消费 `wake_test_contract` 并调用 `wake_test`，不拥有断言或 React 语义。
+- `wake_test`：Wake 原生的发现、调度、显式测试 API、`@crab-dev/wake/test/dom` 适配、mock、异步 clock、snapshot、coverage 规范化、watch 与结果构造；消费 `wake_test_contract`，仅保留 Jest 风格的熟悉书写形式，不兼容 Jest。
+- `wake_test_host`：唯一持久测试 session、IPC transport、取消、进程/浏览器崩溃隔离和关闭 owner；消费 `wake_test_contract` 并调用 `wake_test`，不拥有断言或组件挂载语义。
 - `wake_turbo`、`wake_turbo_macros`：红绿失效、single-flight、任务宏和工作窃取执行器。
 - `wake_cache`：稳定派生 DTO 的有界、校验、事务式持久化；不保存源码快照、路径元数据、进程内
   `Atom` 或 AST 指针。
@@ -87,6 +89,7 @@ common ─ ecma_ast
    ├─ semantic
    └─ transform ─ parser（消费 lexer + lowering helpers）
 
+ecma_ast + semantic ─ aot_dom ─┐
 parser + semantic + transform ─ minify ─ codegen
               \___________________________/
                            └─ compiler_core ─ compiler
@@ -128,7 +131,7 @@ wake_test_contract → wake_app → cli / node binding
 11. 每个测试 suite 独占 V8 realm/module registry/Window/Document，或独占 Chromium BrowserContext/page。测试在同一 DOM 内顺序执行，suite 才能跨隔离环境并行。
 12. CLI 和 Node 请求经 `wake_app` 进入唯一持久 `wake_test_host` session；protocol v3 schema 与 frame codec 由 `wake_test_contract` 拥有，host 拥有 transport。协议必须带随机令牌，并在完成、失败、取消或崩溃后关闭 VM、页面、端口和子进程。
 13. 仓库不保存第三方源码、原生二进制或归档副本。Rust 第三方依赖只由 crates.io 与
-    `Cargo.lock` 固定；JavaScript 第三方依赖只由 Yarn 4.16 `yarn.lock` locator/checksum 与 PnP
+    `Cargo.lock` 固定；JavaScript 第三方依赖只由 Yarn 4.19 `yarn.lock` locator/checksum 与 PnP
     registry 固定。源码安装使用 `yarn install --immutable --check-cache`，不生成 `node_modules`；
     正式 Cargo build 使用 locked/offline 输入，`build.rs` 与依赖 lifecycle 不下载。
 14. `.pnp.cjs` 是 PnP 唯一激活标志。受管理的有效裸包由 Yarn 成功或拒绝最终裁决，Wake alias 与
@@ -173,11 +176,12 @@ wake_test_contract → wake_app → cli / node binding
     name 必须唯一，lease ack 必须与浏览器已接受的 build/generation cursor 相等。Production 页面缓存不受
     该裁剪影响，是否启用开发恢复只由 registration mode 决定。
     长期生命周期见 [ADR 0032](decisions/0032-federation-development-snapshot-leases.md)。
-23. React 单模块编译只有 `wake_compiler → wake_compiler_core → ecma phases` 一条向下依赖路径。
+23. AOT DOM 单模块编译只有 `wake_compiler → wake_compiler_core → ecma phases` 一条向下依赖路径。
     core 不拥有文件系统、配置、任务、缓存或产品对象；Bundler、`LibraryGraph` 与 `wake_js_runtime`
     可以消费 core，但 compiler 不得反向依赖它们。公开 CommonJS 对需要 graph/runtime 语义的构造必须
     fail closed，错误时不返回 code/map。当前不建立 Vue/AngularJS 占位前端或统一 framework 抽象，
-    长期边界见 [ADR 0043](decisions/0043-react-module-compiler-boundary.md)。
+    长期边界见 [ADR 0043](decisions/0043-react-module-compiler-boundary.md) 和
+    [ADR 0095](decisions/0095-aot-dom.md)。
 
 上述依赖方向与来源规则的唯一机器事实来源是
 [architecture-boundaries.json](architecture-boundaries.json)；叙述文档不维护第二份 allowlist。
@@ -212,8 +216,9 @@ canonical identity material 选择 build hash；contract 自身不读取文件�
 页面内唯一 Federation Broker 持有 ContainerRegistry、ShareRegistry、TypeRegistry 和
 DevCoordinator。共享求解固定采用已冻结 singleton/coherence group、宿主兼容 provider、已加载兼容
 remote、当前 remote lazy fallback 的优先级；不在 import 热路径请求中央依赖服务。生产 lock 固定
-manifest/build/type/asset closure，失败不会静默执行旧缓存。React host-rendered 边界使用宿主 scope 且
-无 ShadowRoot；不同 React major 通过 isolated、非 default scope 与 open ShadowRoot 共存。
+manifest/build/type/asset closure，失败不会静默执行旧缓存。AOT DOM 的 `host-rendered` 组件复用宿主 scope，
+在同一 singleton 组共享 `@crab-dev/aot-dom` 及其 `jsx-runtime`、`jsx-dev-runtime` 子入口，不创建
+ShadowRoot。`isolated` 组件使用非默认 scope，在独立的 open ShadowRoot 内挂载。
 
 Development DevCoordinator 通过 `wake.federation.dev-lease.v1` 为每个 remote socket 原子替换完整
 active build 集合。服务端只完整持有 current snapshot，retired build 只保留 build-scoped routes；
@@ -243,8 +248,8 @@ Generation filesystem 仅对每个精确路径拼写的 `read_to_string`、`read
 [ADR 0028](decisions/0028-build-generation-ownership-and-observation-cache.md)。
 压缩器版本、defines/drop flags、链接活跃性、可信编辑和包装器保留名参与优化身份；图、优化器指纹与持久任务
 都用稳定的声明保留名、公开观察名、star specifier/ordinal、精确转发名和 opaque 排除名作为身份，解析得到的 `SymbolId` 只在当前 optimizer 调用内有效。optimizer key 不含最终
-chunk 编号，retained edges 收敛后才形成 final-layout body key；map 开关不进入二者。当前
-`wake-closure-minifier-v22` 与缓存 schema 13 使旧压缩缓存自然失效。持久层除 JavaScript 与 mapping
+chunk 编号，retained edges 收敛后才形成 final-layout body key；map 开关不进入二者。
+优化器版本参与生成代码的缓存身份。持久层除 JavaScript 与 mapping
 facts 外，只保存 codegen 生成的目标字面量字节区间、稳定 request specifier/role，以及与 body 配对的
 collision-free runtime 参数名和真实的 `metaUrl` runtime capability；default/star interop 已由 typed
 finalizer 内联，不存在 compact helper capability；optimizer
@@ -262,9 +267,10 @@ finalizer 内联，不存在 compact helper capability；optimizer
 成员保守保留独立 factory。结构化
 emit 所有权、cache DTO 和文本路径删除见
 [ADR 0033](decisions/0033-structured-module-emit-provenance.md)。
-缓存文件只保存真实源码内容身份的派生值；schema 13 envelope、严格预算、原子 body/mapping 组、
-有界文件锁和 authored-key 并发合并见
-[ADR 0034](decisions/0034-transactional-persistent-cache-boundary.md)。
+缓存文件只保存真实源码内容身份的派生值。校验、原子 body/mapping 组、有界文件锁和 authored-key
+并发合并见 [ADR 0034](decisions/0034-transactional-persistent-cache-boundary.md)。
+schema 13 的总记录数限制和 schema 14 的分阶段记录数限制见
+[ADR 0101](decisions/0101-module-cache-stage-budgets.md)。
 
 ### 4.1 压缩器所有权状态
 
@@ -323,11 +329,12 @@ wake test / runTests() / TestContext
   → wake_test_contract 的可序列化 TestRunResult 返回 CLI 或 Node
 ```
 
-测试代码必须显式导入 `@crab-dev/wake/test`。普通 Node/Wake 运行上下文加载该入口会以
+测试代码从 `@crab-dev/wake/test` 显式导入测试 API，从 `@crab-dev/wake/test/dom` 导入组件测试 API。
+组件在项目的 AOT DOM 实例中挂载、提交并清理。普通 Node/Wake 运行上下文加载测试入口会以
 `WAKE_TEST_CONTEXT` 失败。公开测试语义只由 Wake 拥有；产品路径不调用 Node、Jest、Deno CLI
-或 `deno test`。fast DOM 只承诺 Wake React conformance manifest，layout、原生输入、导航、截图
-与浏览器敏感 hydration 以 Chromium 结果为权威。长期决策与稳定门禁见
-[ADR 0020](decisions/0020-react-browser-test-runtime.md)。
+或 `deno test`。fast DOM 的范围以 Wake DOM 一致性用例为准。布局、原生输入、导航和截图
+以 Chromium 结果为权威。长期决策与稳定门禁见
+[ADR 0020](decisions/0020-react-browser-test-runtime.md) 和 [ADR 0095](decisions/0095-aot-dom.md)。
 
 ## 5. 文档构建数据流
 
@@ -338,7 +345,7 @@ docs source_dir
   → Wake ECMA parser dependencies select only real module specifier tokens
   → Demo 扫描与 Props/JSDoc 提取
   → provenance-aware writer 生成相对、诚实的页面 Source Map
-  → 生成 .wake/docs 虚拟 React 项目与 typed route registry
+  → 生成 .wake/docs 虚拟 AOT DOM 项目与 typed route registry
   → 与 Wake Docs runtime、Preview、主题一起打包
   → site routes 或 components hash workbench
   → docs-dist 静态产物
@@ -347,7 +354,7 @@ docs source_dir
 Site 模式生成页面、导航、搜索索引和静态子路由外壳。Components 模式只要求 `.demo.tsx`，以 hash 保存 Demo、非默认 Args、显式 unset 字段和视口状态，因此不要求托管端重写深链接。
 
 页面身份只从 `PageIdentity` 派生。文件系统 shell 使用 decoded route，registry、history 和 pathname
-lookup 使用逐段 RFC 3986 canonical encoded route；共享 runtime codec 同时供 `scripts/check-docs.mjs`
+lookup 使用逐段 RFC 3986 canonical encoded route；共享 runtime codec 同时供 `scripts/architecture/check-docs.mjs`
 消费，禁止各层再实现一套 slug 规则。非 UTF-8 页面段或 normal component 内反斜杠直接诊断，不能
 lossy 转成分隔符。Heading metadata 与 renderer 只消费
 同一个 `HeadingPlan`。ESM 只由 markdown `MdxjsEsm` node 和 Wake ECMA dependency/token span 重写，
@@ -373,7 +380,7 @@ lossy 转成分隔符。Heading metadata 与 renderer 只消费
 `wake_test_host` 并处理 session lifecycle；它不链接 `wake_test`、`wake_js_runtime`、
 `wake_ecma_vm` 或 V8。
 
-JavaScript 类型以 `npm/wake/index.d.ts` 和 `experimental.d.ts` 为公开事实来源。
+JavaScript 类型以 `npm/wake/types/index.d.ts` 和 `experimental.d.ts` 为公开事实来源。
 
 ## 7. 构建 generation 与会话所有权
 
@@ -395,9 +402,10 @@ fixture，也不把 lazy observation cache 描述成全局快照。跨编译所�
 npm registry 包与 Crab CSS VS Code 扩展是两个独立产品边缘：前者只由
 `release-npm.yml` 发布，后者只由 `vscode-css.yml` 发布。Changesets Release PR 同步 npm 和
 Cargo 版本，成功的 `canary` CI 驱动发布。扩展标签必须与扩展 manifest 精确一致。
-发布 job 只消费已经构建和审计的不可变制品。npm 版本事务见
-[ADR 0085](decisions/0085-changesets-npm-release.md)。可执行的
-覆盖规则由 `scripts/check-release-coverage.mjs` 持有，长期决策见
+发布 job 只消费已经构建和审计的不可变制品。`@crab-dev/aot-dom`、Wake 主包、CSS、Lint SDK
+和五个平台包属于同一个 Changesets 固定版本组。npm 版本事务见
+[ADR 0085](decisions/0085-changesets-npm-release.md) 和 [ADR 0095](decisions/0095-aot-dom.md)。可执行的
+覆盖规则由 `scripts/release/check-release-coverage.mjs` 持有，长期决策见
 [ADR 0011](decisions/0011-release-automation.md)。
 
 五个平台包各自只携带一个 Node binding、`test-host/wake-test-host[.exe]`、原生 manifest、SPDX

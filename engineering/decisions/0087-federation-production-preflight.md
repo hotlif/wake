@@ -36,7 +36,7 @@
 
 ## Validation
 
-- `corepack yarn npm:test:wake:federation`
+- `corepack yarn workspace @crab-dev/wake test:federation`
 - `cargo test --locked --offline -p wake_test --test federation_chromium -- --ignored --nocapture --test-threads=1`
 - `corepack yarn architecture:test` 和 `corepack yarn architecture:check`
 

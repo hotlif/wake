@@ -1,0 +1,7 @@
+interface:
+  display_name: "Wake 编译器"
+  short_description: "用最小源码定位解析、绑定、转换、压缩和源码映射中的语义偏差"
+  default_prompt: "用 $compiler-wake 定位 TSX 转译后非 BMP 字符附近的映射偏移，并给出能捕获回归的样例。"
+
+policy:
+  allow_implicit_invocation: true

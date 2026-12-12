@@ -36,7 +36,7 @@ Windows 新镜像同时包含 Edge 154，但本次 CI 固定使用 Chrome。新 
 - [Linux 官方清单](https://github.com/actions/runner-images/blob/7e7dc1bcc0ef464e5e315a2b4c33609590c6cffe/images/ubuntu/Ubuntu2404-Readme.md)：
   镜像 20261012.334.1，Chrome 155.0.8059.39、Chromium 155.0.8059.0、Edge 155.0.4283.45；
   该次 [Linux CI](https://github.com/hotlif/wake/actions/runs/39772116516/job/119802465158) 记录同一 Chrome 版本。
-- `scripts/check-system-browser-conformance.test.mjs` 使用上述两份实际 CDP 版本，验证准入与未知主版本拒绝。
+- `scripts/conformance/check-system-browser-conformance.test.mjs` 使用上述两份实际 CDP 版本，验证准入与未知主版本拒绝。
 
 ## Consequences
 
@@ -45,10 +45,10 @@ Windows 新镜像同时包含 Edge 154，但本次 CI 固定使用 Chrome。新 
 
 ## Validation
 
-- `corepack yarn browser:conformance:test`、`corepack yarn release:check`。
+- `node scripts/conformance/check-system-browser-conformance.test.mjs`、`corepack yarn release:check`。
 - `corepack yarn architecture:test`、`corepack yarn architecture:check`。
 - Windows/Linux 云端完整 browser-conformance 与干净 npm 消费项目的发布前后浏览器冒烟。
-- `node scripts/check-system-browser-conformance.mjs --stable-readiness blocked`。
+- `node scripts/conformance/check-system-browser-conformance.mjs --stable-readiness blocked`。
 
 ## Supersedes
 

@@ -24,8 +24,8 @@ npm 11 因而曾在 `package-lock.json` 中为它们写入只有 `optional: true
 清单的精确名称、版本和 optional 状态。无版本的嵌套预发布占位项不再是合法锁形状。根清单中的这五个
 受策略拥有的 `file:` optional 定位符是 registry-only 来源规则的唯一例外。
 
-`scripts/check-architecture.mjs` 拥有锁图和来源不变量，并由 `scripts/check-npm-lock.mjs` 在 clean install
-之前复用；`scripts/check-versions.mjs` 拥有版本与目录定位符同步。机器策略通过
+`scripts/architecture/check-architecture.mjs` 拥有锁图和来源不变量，并由 `scripts/check-npm-lock.mjs` 在 clean install
+之前复用；`scripts/release/check-versions.mjs` 拥有版本与目录定位符同步。机器策略通过
 `internalOptionalPackages` 列出唯一允许的名称到目录映射。CI 的 npm 作业依赖单一 lock preflight，
 发布与 VS Code 验证也在各自首次 `npm ci` 前运行同一门禁。
 
@@ -58,10 +58,10 @@ npm 11 因而曾在 `package-lock.json` 中为它们写入只有 `optional: true
 
 ## Validation
 
-- `npm run architecture:test`
-- `npm run architecture:check`
+- `corepack yarn architecture:test`
+- `corepack yarn architecture:check`
 - `npm run npm:lock:check`
-- `npm run versions:check`
+- `corepack yarn versions:check`
 - npm 11.17.0 对五个目标执行 `npm ci --ignore-scripts --dry-run`
 - Node 测试、TypeScript 检查和 `git diff --check`
 

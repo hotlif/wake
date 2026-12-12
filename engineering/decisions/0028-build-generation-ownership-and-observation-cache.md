@@ -86,7 +86,7 @@ for paths or query families that have not yet been observed.
   through that mount's generation filesystem.
 - `crates/wake_app/src/lib.rs` converts development diagnostics from captured source bytes without
   reopening their paths.
-- `scripts/check-architecture.test.mjs` rejects production Federation filesystem/session bypasses and
+- `scripts/architecture/check-architecture.test.mjs` rejects production Federation filesystem/session bypasses and
   requires the generation owner boundary.
 
 ## Consequences

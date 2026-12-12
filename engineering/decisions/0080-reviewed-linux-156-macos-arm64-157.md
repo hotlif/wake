@@ -29,7 +29,7 @@ Linux x64 的 reviewed-major-conformance 增加 156，macOS arm64 的 reviewed-m
 - [Linux 官方镜像清单](https://github.com/actions/runner-images/blob/add4380b0d6685806e9192c33c37359ee0aa4023/images/ubuntu/Ubuntu2404-Readme.md)：20261101.360.1，Chrome 156.0.8078.79。
 - [macOS arm64 官方镜像清单](https://github.com/actions/runner-images/blob/4a3efbb98bd2d06646222d4cbab17be441c0863b/images/macos/macos-15-arm64-Readme.md)：20261104.0514.1，Chrome 157.0.8103.39。
 - [Linux CI 身份门禁](https://github.com/hotlif/wake/actions/runs/42942008588/job/130266202778)与 [macOS arm64 CI 身份门禁](https://github.com/hotlif/wake/actions/runs/42942008588/job/130266202843)记录相同镜像和 CDP 版本。
-- `scripts/check-system-browser-conformance.test.mjs` 覆盖实际版本准入、缺失审查证据和未知主版本拒绝。
+- `scripts/conformance/check-system-browser-conformance.test.mjs` 覆盖实际版本准入、缺失审查证据和未知主版本拒绝。
 
 ## Consequences
 
@@ -38,9 +38,9 @@ Linux x64 的 reviewed-major-conformance 增加 156，macOS arm64 的 reviewed-m
 
 ## Validation
 
-- `corepack yarn browser:conformance:test`、`corepack yarn release:check`。
+- `node scripts/conformance/check-system-browser-conformance.test.mjs`、`corepack yarn release:check`。
 - `corepack yarn architecture:test`、`corepack yarn architecture:check`。
-- `node scripts/check-system-browser-conformance.mjs --stable-readiness blocked`。
+- `node scripts/conformance/check-system-browser-conformance.mjs --stable-readiness blocked`。
 - Linux 云端完整 browser-conformance、macOS arm64 功能 smoke，以及干净 npm 消费项目的发布前后浏览器检查。
 
 ## Supersedes

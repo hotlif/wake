@@ -25,7 +25,7 @@ Ubuntu 24.04 镜像 `20261122.23.1` 的官方软件清单记录 Google Chrome 15
 
 ## Validation
 
-运行 `browser:conformance:test`、`release:check`、`architecture:test`、`architecture:check` 和 `--stable-readiness blocked`。Linux 托管运行器执行浏览器完整功能检查及发布前后的消费用例。
+运行 `node scripts/conformance/check-system-browser-conformance.test.mjs`、`release:check`、`architecture:test`、`architecture:check` 和 `--stable-readiness blocked`。Linux 托管运行器执行浏览器完整功能检查及发布前后的消费用例。
 
 ## Supersedes
 

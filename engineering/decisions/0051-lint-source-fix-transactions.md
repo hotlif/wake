@@ -50,7 +50,7 @@ open-file identity、原始字节、普通文件和可写权限，拒绝多硬�
 ## Validation
 
 - `cargo test -p wake_lint_core`、`cargo test -p wake_app lint`、`cargo test -p wake_cli --test lint`。
-- Node addon 修复请求/结果测试、npm CLI 测试和 `corepack yarn npm:typecheck:wake`。
+- Node addon 修复请求/结果测试、npm CLI 测试和 `corepack yarn workspace @crab-dev/wake typecheck`。
 - `corepack yarn architecture:test`、`corepack yarn architecture:check`。
 - 对应 crate 的 fmt 和 clippy；失败测试先于实现。
 

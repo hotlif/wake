@@ -40,8 +40,9 @@ canary 完整运行现按 benchmark 定义、锁文件、工具链与机器身�
 Docs 大依赖的局部 `require` 候选过滤已完成，避免把内置加载器调用当作外部 CommonJS 依赖提前
 解析/编译；局部绑定、真实未绑定调用、缓存摘要、增量编辑和缺失依赖诊断进入回归测试。
 2026-09-09 已为独立 Docs Site 接入按访问编译依赖，并处理 PnP 下的 React 共享；范围与测量见
-[PERFORMANCE](PERFORMANCE.md) 第 13 节。后续重点是图标 barrel 裁剪、跨页非共享依赖复用、元数据
-重复扫描与最终产物组装；聚合站、Components、自定义 Preview/JSX runtime 尚未接入按需路径。
+[PERFORMANCE](PERFORMANCE.md) 第 13 节。当前外壳共享 AOT DOM 及其两个 JSX 入口。应使用新产物
+重新测量首屏请求与字节、首次挂载、交互和按需分块成本，并继续跟踪跨页非共享依赖复用、元数据
+重复扫描与最终产物组装。聚合站、Components、自定义 Preview/JSX runtime 尚未接入按需路径。
 
 ### R4 — 浏览器运行时端到端矩阵（P1）
 
@@ -49,7 +50,7 @@ Docs 大依赖的局部 `require` 候选过滤已完成，避免把内置加载�
 
 验收条件：
 
-- 在至少一个主流浏览器启动 React fixture 和 docs fixture；
+- 在至少一个主流浏览器启动 AOT DOM 应用与 Docs fixture；
 - 验证应用源码变化只触发一次整页刷新且页面状态重置、文档 Demo resize/theme、Components
   Controls/URL round-trip；
 - 验证 `/` 与非根 `base_path` 的直达、刷新、404 外壳和资源加载；
@@ -59,9 +60,10 @@ Docs 大依赖的局部 `require` 候选过滤已完成，避免把内置加载�
 以及根路径与 `/portal/` 的直达、刷新、404 和资源；Docs Demo 的主题/视口截图矩阵也已通过。
 Components Controls/URL 编辑、刷新、深链、unset/reset、移动视口往返，以及 Demo 抛错后通过 Controls
 编辑恢复，已在本机 Chrome 通过。
-基于 `fixtures/react-docs` 的生产构建还验证 `/handbook/` 首页、深层页面直达/刷新、
+当时的 Docs 生产构建（fixture 现位于 `fixtures/aot-dom-docs`）还验证 `/handbook/` 首页、深层页面直达/刷新、
 Demo iframe、public 资源和页面/资源 404。同一生产站点的交互 Demo 已在本机 Chrome 验证点击后随内容增高、
 反复交互不持续增高、移动视口内容可见、源码展开保持 Demo 状态，以及明暗主题同步到 iframe 和预览根。
+上述记录保留当时的运行时和输入。迁移后的 AOT DOM 站点需单独保留浏览器复核证据。
 这些用例已配置在 CI 的 Linux x64 受审浏览器 leg，目标 runner 成功证据仍待取得。
 其他受审浏览器平台的产品矩阵仍待验收。
 
@@ -127,7 +129,7 @@ bundler 冷热缓存和普通 Unicode 请求有回归，PnP 的非 ASCII 文件�
 - 已修复（2026-09-15）：`parse_declaration_facts` 在 ADR 0040 的 parser-owned 模型中处理普通函数、
   arrow、方法、构造器及嵌套解构参数的默认值，保留类型注解并从实现声明模板删除可执行初始化器；
   重载签名同样去除默认值，避免生成触发 TS2371 的 `.d.ts`。对应 parser 回归已覆盖。
-- TS7 / PnP：已修复并验证 TS7.0.2 compatibility fixture（`scripts/check-typescript-7.mjs`）通过；
+- TS7 / PnP：已修复并验证 TS7.0.2 compatibility fixture（`scripts/conformance/check-typescript-7.mjs`）通过；
   Yarn lock/provenance 检查也通过。2026-10-22 在本机用缓存的 Yarn 4.16.0 运行
   `check-pnp-conformance.mjs`，原有任意 zip 包、压缩级别、peer/virtual、fallback 等差分矩阵通过。
   新增独立类型 fixture 的 `--local-entries-only` 离线模式通过：共享 tsconfig、Wake 声明投影包及
@@ -140,7 +142,7 @@ bundler 冷热缓存和普通 Unicode 请求有回归，PnP 的非 ASCII 文件�
 
 ### R8 — Wake 原生 lint（实施中）
 
-目标是 Wake 原生完整 JS/TS/JSX/TSX/React lint 能力，允许 ESLint 规则与配置迁移，不要求运行原有
+目标是 Wake 原生完整 JS/TS/JSX/TSX 与 AOT DOM lint 能力，允许 ESLint 规则与配置迁移，不要求运行原有
 JavaScript 插件。P0–P7 阶段状态、规则基线和详细验收统一维护在 [LINT.md](LINT.md#范围与完成定义)；
 候选架构见 [ADR 0049](decisions/0049-native-lint-product.md)，尚未成为机器边界。
 

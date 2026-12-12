@@ -37,10 +37,10 @@ Windows 官方清单路径仅允许 Windows2025 与 Windows2025-VS2026 两种已
 
 ## Validation
 
-- `corepack yarn browser:conformance:test`、`corepack yarn release:check`。
+- `node scripts/conformance/check-system-browser-conformance.test.mjs`、`corepack yarn release:check`。
 - `corepack yarn architecture:test`、`corepack yarn architecture:check`。
 - Windows 云端完整 browser-conformance 与干净 npm 消费项目的发布前后浏览器冒烟。
-- `node scripts/check-system-browser-conformance.mjs --stable-readiness blocked`。
+- `node scripts/conformance/check-system-browser-conformance.mjs --stable-readiness blocked`。
 
 ## Supersedes
 

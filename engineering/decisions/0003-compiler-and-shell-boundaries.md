@@ -40,7 +40,7 @@ transform crate 拥有可复用的降级规则和 AST 构造辅助函数。
 - `crates/wake_bundler/src/incremental.rs`
 - `crates/wake_cli/src/main.rs`
 - `engineering/architecture-boundaries.json`
-- `scripts/check-architecture.test.mjs`
+- `scripts/architecture/check-architecture.test.mjs`
 
 ## Consequences
 
@@ -50,7 +50,7 @@ transform crate 拥有可复用的降级规则和 AST 构造辅助函数。
 
 ## Validation
 
-- 运行 `npm run architecture:test` 和 `npm run architecture:check`。
+- 运行 `corepack yarn architecture:test` 和 `corepack yarn architecture:check`。
 - 运行 Parser、Semantic、Bundler、CLI 和 Node 的检查/测试。
 - 验证夹具会拒绝 `wake_common -> wake_css`、`wake_ecma_parser -> wake_ecma_semantic` 和
   `wake_cli -> wake_bundler`。

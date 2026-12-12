@@ -1,7 +1,7 @@
 interface:
-  display_name: "Wake 架构审查"
-  short_description: "基于证据审查 Wake 的所有权、依赖、并发、发布事务与契约"
-  default_prompt: "使用 $architect-wake 审查这个 Wake 架构变更，明确所有权、并发或发布事务、契约和验证方案。"
+  display_name: "Wake 架构设计"
+  short_description: "从失败路径和数据归属推导边界，比较方案并核对有效架构决策"
+  default_prompt: "用 $architect-wake 评估增量构建改为并行提交后，谁能发布结果、怎样隔离失败，以及如何验证。"
 
 policy:
   allow_implicit_invocation: true

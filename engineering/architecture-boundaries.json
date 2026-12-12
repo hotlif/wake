@@ -30,7 +30,7 @@
       "registryChecksum": "sha256",
       "pathDependencies": "workspace-members-only",
       "exactPackages": {
-        "deno_core": "0.410.0"
+        "deno_core": "0.414.0"
       },
       "exclusiveOwners": {
         "deno_core": ["wake_ecma_vm"]
@@ -41,7 +41,7 @@
       "manifest": "package.json",
       "lockfile": "yarn.lock",
       "lockfileVersion": 10,
-      "packageManager": "yarn@4.16.0",
+      "packageManager": "yarn@4.19.0",
       "allowedResolutionProtocols": [
         "npm:",
         "workspace:",
@@ -57,17 +57,11 @@
         "@crab-dev/wake-win32-x64-msvc": "npm/wake-win32-x64-msvc"
       },
       "exactPackages": {
-        "happy-dom": "20.11.6",
+        "happy-dom": "21.0.4",
         "entities": "7.0.1",
         "whatwg-mimetype": "3.0.0",
         "buffer-image-size": "0.6.4",
-        "ws": "8.21.3",
-        "react": ["19.2.8", "19.3.0", "19.3.1"],
-        "react-dom": ["19.2.8", "19.3.0", "19.3.1"],
-        "@testing-library/react": "16.3.2",
-        "@testing-library/dom": "10.4.1",
-        "@testing-library/user-event": "14.6.6",
-        "@testing-library/jest-dom": "7.0.0"
+        "ws": "8.23.2"
       }
     },
     "networkFreeBuild": {
@@ -94,6 +88,7 @@
     }
   },
   "crates": [
+    "wake_aot_dom",
     "wake_app",
     "wake_browser",
     "wake_bundler",
@@ -136,6 +131,7 @@
   ],
   "groups": {
     "compilerCore": [
+      "wake_aot_dom",
       "wake_common",
       "wake_compiler",
       "wake_compiler_core",
@@ -151,6 +147,7 @@
     "productEdges": ["wake_browser", "wake_federation_build", "wake_dev_server", "wake_docs", "wake_test", "wake_test_browser", "wake_test_contract", "wake_test_host", "wake_app", "wake_cli", "wake_node", "wake_css_lsp", "wake_lint_lsp"],
     "shells": ["wake_cli", "wake_node"],
     "nonShells": [
+      "wake_aot_dom",
       "wake_app", "wake_browser", "wake_federation_build", "wake_bundler", "wake_cache", "wake_common", "wake_compiler", "wake_compiler_core", "wake_config",
       "wake_css", "wake_css_in_js", "wake_css_language", "wake_css_lsp", "wake_dev_server", "wake_docs", "wake_ecma_ast",
       "wake_ecma_codegen", "wake_ecma_lexer", "wake_ecma_minify", "wake_ecma_parser",
@@ -177,6 +174,15 @@
     }
   ],
   "rules": [
+    {
+      "id": "aot-dom-analysis-is-pure",
+      "description": "AOT DOM plans depend only on syntax, bindings and common data",
+      "from": ["wake_aot_dom"],
+      "allowOnly": ["wake_common", "wake_ecma_ast", "wake_ecma_semantic"],
+      "require": ["wake_ecma_ast", "wake_ecma_semantic"],
+      "decision": "engineering/decisions/0095-aot-dom.md",
+      "suggestion": "Keep graphs, IO, code generation and runtime assembly in their existing owners."
+    },
     {
       "id": "browser-build-reuses-portable-compiler",
       "description": "browser compilation owns snapshots and Worker lifecycle above the existing compiler",

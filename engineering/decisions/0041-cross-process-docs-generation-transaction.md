@@ -61,7 +61,7 @@ joins the OS lock; an `AlreadyExists` result is never accepted without that vali
   ownership is rejected before creating either tree.
 - `concurrent_first_generation_directory_creation_is_idempotent` covers the missing-`.wake`
   initialization race, while the architecture gate requires the `AlreadyExists` revalidation path.
-- `scripts/check-architecture.test.mjs` fixes the lock location and the ordering of inspect, stage,
+- `scripts/architecture/check-architecture.test.mjs` fixes the lock location and the ordering of inspect, stage,
   replacement, and cleanup as an architecture gate.
 
 ## Consequences
