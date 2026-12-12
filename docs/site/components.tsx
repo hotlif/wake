@@ -1,4 +1,4 @@
-import React from "react";
+import type { DOMChild } from "@crab-dev/aot-dom";
 
 export type VisualName = "home" | "live-reload" | "build" | "dynamic-css";
 export type FeatureIconName =
@@ -19,14 +19,7 @@ export type FeatureIconName =
   | "global"
   | "boundary";
 
-type Children = { children: React.ReactNode };
-
-function unwrapMdxParagraphs(children: React.ReactNode) {
-  return React.Children.toArray(children).flatMap((child) => {
-    if (!React.isValidElement<{ children?: React.ReactNode }>(child) || child.type !== "p") return [child];
-    return React.Children.toArray(child.props.children);
-  });
-}
+type Children = { children: DOMChild };
 
 function Arrow({ d }: { d: string }) {
   return <path className="diagram-arrow" d={d} />;
@@ -35,18 +28,18 @@ function Arrow({ d }: { d: string }) {
 function Node({ x, y, width, label, accent = false }: { x: number; y: number; width: number; label: string; accent?: boolean }) {
   return <g className={accent ? "diagram-node diagram-node-accent" : "diagram-node"}>
     <rect x={x} y={y} width={width} height="38" rx="4" />
-    <text x={x + width / 2} y={y + 24} textAnchor="middle">{label}</text>
+    <text x={x + width / 2} y={y + 24} text-anchor="middle">{label}</text>
   </g>;
 }
 
 function TechnicalVisual({ name, alt, decorative = false }: { name: VisualName; alt?: string; decorative?: boolean }) {
-  let content: React.ReactNode;
+  let content: DOMChild;
 
   switch (name) {
     case "home":
       content = <>
         <Arrow d="M138 57H236" /><Arrow d="M138 143H236" /><Arrow d="M404 57H502" /><Arrow d="M404 143H502" />
-        <Node x={34} y={38} width={104} label="React" />
+        <Node x={34} y={38} width={104} label="AOT DOM" />
         <Node x={34} y={124} width={104} label="TypeScript" />
         <Node x={236} y={76} width={168} label="Wake" accent />
         <Node x={502} y={38} width={104} label="CSS" />
@@ -74,7 +67,7 @@ function TechnicalVisual({ name, alt, decorative = false }: { name: VisualName; 
       break;
     case "dynamic-css":
       content = <>
-        <Node x={24} y={76} width={136} label="React value" />
+        <Node x={24} y={76} width={136} label="DOM value" />
         <Node x={252} y={76} width={136} label="CSS variable" accent />
         <Node x={480} y={76} width={136} label="Static rule" />
         <Arrow d="M160 95H252" /><Arrow d="M388 95H480" />
@@ -107,7 +100,7 @@ function Actions({ primaryHref, primaryLabel, secondaryHref, secondaryLabel }: {
 }
 
 function FeatureIcon({ name }: { name: FeatureIconName }) {
-  let paths: React.ReactNode;
+  let paths: DOMChild;
   switch (name) {
     case "app": paths = <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M8 9v11" /></>; break;
     case "style": paths = <><path d="M12 3c4 4 7 7 7 11a7 7 0 0 1-14 0c0-4 3-7 7-11Z" /><path d="M9 17c1.4.8 3.3.8 5 0" /></>; break;
@@ -139,7 +132,7 @@ export function PageActions(props: {
 }
 
 export function FeatureGrid({ children }: Children) {
-  return <div className="wake-feature-grid">{unwrapMdxParagraphs(children)}</div>;
+  return <div className="wake-feature-grid">{children}</div>;
 }
 
 export function FeatureCard({ icon, href, title, description, label }: {
@@ -209,7 +202,7 @@ export function OverviewLead({
 }
 
 export function TaskGrid({ children }: Children) {
-  return <div className="wake-task-grid">{unwrapMdxParagraphs(children)}</div>;
+  return <div className="wake-task-grid">{children}</div>;
 }
 
 export function TaskCard({ href, title, description, kicker }: { href: string; title: string; description: string; kicker?: string }) {
@@ -220,7 +213,7 @@ export function TaskCard({ href, title, description, kicker }: { href: string; t
 }
 
 export function StepFlow({ children }: Children) {
-  return <ol className="wake-step-flow">{unwrapMdxParagraphs(children)}</ol>;
+  return <ol className="wake-step-flow">{children}</ol>;
 }
 
 export function Step({ number, title, children }: Children & { number: string; title: string }) {
@@ -239,7 +232,7 @@ export function VisualFigure({ visual, alt, caption }: { visual: Exclude<VisualN
 }
 
 export function CompareCards({ children }: Children) {
-  return <div className="wake-compare-cards">{unwrapMdxParagraphs(children)}</div>;
+  return <div className="wake-compare-cards">{children}</div>;
 }
 
 export function CompareCard({ title, tone = "neutral", children }: Children & { title: string; tone?: "neutral" | "positive" | "warning" }) {
@@ -247,7 +240,7 @@ export function CompareCard({ title, tone = "neutral", children }: Children & { 
 }
 
 export function NextActions({ children }: Children) {
-  return <nav className="wake-next-actions" aria-label="下一步">{unwrapMdxParagraphs(children)}</nav>;
+  return <nav className="wake-next-actions" aria-label="下一步">{children}</nav>;
 }
 
 export function NextLink({ href, title, description }: { href: string; title: string; description: string }) {
@@ -255,7 +248,7 @@ export function NextLink({ href, title, description }: { href: string; title: st
 }
 
 export function MetricStrip({ children }: Children) {
-  return <dl className="wake-metric-strip">{unwrapMdxParagraphs(children)}</dl>;
+  return <dl className="wake-metric-strip">{children}</dl>;
 }
 
 export function Metric({ value, label }: { value: string; label: string }) {

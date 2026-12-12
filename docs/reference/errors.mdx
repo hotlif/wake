@@ -29,7 +29,7 @@ status = "stable"
 | `WAKE_TEST_HOST` | test host、IPC 或握手失败 | 平台包、协议版本、取消与崩溃日志 |
 | `WAKE_TEST_UNSUPPORTED` | 请求了范围外宿主、DOM 或插件行为 | 兼容性说明与内置值 |
 | `WAKE_TEST_CONTEXT` | 在测试 realm 外调用测试入口 | 使用 `wake test` 或 `runTests()` |
-| `WAKE_TEST_DOM` | fast DOM 创建、同 realm 身份或清理失败 | environment、React 版本与 suite teardown |
+| `WAKE_TEST_DOM` | fast DOM 创建、同 realm 身份或清理失败 | environment、DOM 初始化与 suite teardown |
 | `WAKE_TEST_BROWSER` | Chromium 发现、CDP 或 BrowserContext 失败 | browser_path、浏览器版本与 sandbox |
 | `WAKE_TEST_NETWORK` | 网络策略、拦截或 allow_hosts 校验失败 | network.mode、allow_hosts 与 route mock |
 | `WAKE_TEST_LEAK` | suite 结束时仍有资源存活 | leaks 策略与返回的 leak 记录 |

@@ -1,0 +1,8 @@
+{
+  "name": "@fixture/rc-alpha",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@crab-dev/aot-dom": "0.1.58"
+  }
+}

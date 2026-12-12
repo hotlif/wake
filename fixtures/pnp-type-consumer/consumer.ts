@@ -1,5 +1,8 @@
 import { build, type BuildOptions, type WakeErrorCode } from '@crab-dev/wake'
 import { expect, test, type TestApi } from '@crab-dev/wake/test'
+import { render } from '@crab-dev/wake/test/dom'
+import { mount, type Child } from '@crab-dev/aot-dom'
+import { jsx } from '@crab-dev/aot-dom/jsx-runtime'
 import { css, type ClassName } from '@crab-dev/css'
 import { createBrowserBuildContext, type BrowserBuildOptions } from '@crab-dev/wake/browser'
 import { handleBrowserPreviewFetch } from '@crab-dev/wake/browser/service-worker-handler'
@@ -9,6 +12,13 @@ void build(options)
 
 const className: ClassName = css`color: red;`
 void className
+
+const button: Child = jsx('button', { children: 'Save' })
+const dispose: () => void = mount(document.body, button)
+dispose()
+void render(button)
+// @ts-expect-error A plain object is not a mountable child.
+void render({})
 
 declare const browserOptions: BrowserBuildOptions
 void createBrowserBuildContext(browserOptions)

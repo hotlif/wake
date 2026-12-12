@@ -1,9 +1,9 @@
-import React, { useState } from "react";
+import { useState } from "@crab-dev/aot-dom";
 import { assignVars, createVar, css } from "@crab-dev/css";
 
 export const meta = {
   title: "动态变量",
-  description: "React 只更新 CSS 自定义属性，类名和样式表保持稳定。",
+  description: "AOT DOM 只更新 CSS 自定义属性，类名和样式表保持稳定。",
   order: 30,
   viewport: "responsive",
   background: "surface",
@@ -56,8 +56,8 @@ export default function DynamicValuesDemo() {
       <div className={track} aria-label={`进度 ${value}%`} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={value} />
       <div className={controls}>
         <label htmlFor="demo-progress">进度：{value}%</label>
-        <input id="demo-color" type="color" aria-label="进度颜色" value={color} onChange={(event) => setColor(event.target.value)} />
-        <input id="demo-progress" type="range" min="0" max="100" value={value} onChange={(event) => setValue(Number(event.target.value))} />
+        <input id="demo-color" type="color" aria-label="进度颜色" value={color} onInput={(event) => setColor(event.currentTarget.value)} />
+        <input id="demo-progress" type="range" min="0" max="100" value={value} onInput={(event) => setValue(Number(event.currentTarget.value))} />
       </div>
     </div>
   );

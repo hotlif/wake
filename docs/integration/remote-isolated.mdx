@@ -1,6 +1,6 @@
 +++
 title = "挂载隔离的远程组件"
-description = "让组件管理自己的 React root，用数据和 DOM 事件与应用交互。"
+description = "让组件管理自己的 挂载作用域，用数据和 DOM 事件与应用交互。"
 kind = "tutorial"
 status = "stable"
 +++
@@ -10,21 +10,20 @@ import { ResultPanel, Callout, NextActions, NextLink } from "../site/components.
 # 挂载隔离的远程组件
 
 <ResultPanel title="可以更新、发出事件和卸载的远程卡片" label="完成效果">
-host 传入标题，remote 在自己的 React root 中展示卡片。点击卡片发出 selected 事件，host 还可以更新标题或卸载整个组件。
+host 传入标题，remote 在自己的 挂载作用域 中展示卡片。点击卡片发出 selected 事件，host 还可以更新标题或卸载整个组件。
 </ResultPanel>
 
 ## 开始之前
 
-沿用[最小远程模块](/integration/federation)的两个项目、端口和 remotes 配置。本页是独立方案，不需要上一页的 host-rendered expose 和五项 React shared 设置。
+沿用[最小远程模块](/integration/federation)的两个项目、端口和 remotes 配置。本页是独立方案，不需要上一页的 host-rendered expose 和三项 AOT DOM shared 设置。
 
-在 remote 安装 React 和类型包：
+在 remote 安装包含类型声明的 AOT DOM 包：
 
 ```bash title="remote 项目根"
-npm install react@19.2.8 react-dom@19.2.8
-npm install -D @types/react@19 @types/react-dom@19
+npm install @crab-dev/aot-dom@0.1.58
 ```
 
-在 remote 的 `tsconfig.json` 中增加 `compilerOptions.jsx = "react-jsx"`。host 只操作 DOM，不需要 React。
+在 remote 的 `tsconfig.json` 中设置 `compilerOptions.jsx = "preserve"` 和 `compilerOptions.jsxImportSource = "@crab-dev/aot-dom"`。host 只操作 DOM，不需要 AOT DOM。
 
 ## 1. 声明隔离入口
 
@@ -34,7 +33,7 @@ npm install -D @types/react@19 @types/react-dom@19
 [federation.exposes."./Card"]
 entry = "src/Card.tsx"
 mode = "isolated"
-scope = "catalog-react19"
+scope = "catalog-aot-dom"
 shadow = "open"
 ```
 
@@ -44,34 +43,33 @@ shadow = "open"
 
 | 方法 | 什么时候调用 | 本例做什么 |
 | --- | --- | --- |
-| mount | host 首次挂载时 | 创建 React root，返回实例 |
+| mount | host 首次挂载时 | 创建 挂载作用域，返回实例 |
 | update | host 传入新 props 时 | 用新标题再次渲染 |
-| unmount | host 移除组件时 | 清理 React root |
+| unmount | host 移除组件时 | 清理 挂载作用域 |
 
 ```tsx title="remote/src/Card.tsx"
-import { createRoot, type Root } from "react-dom/client";
-import type { ReactElement } from "react";
-import type { IsolatedLifecycle, IsolatedLifecycleContext } from "@crab-dev/wake/federation/react";
+import { mount, type Child } from "@crab-dev/aot-dom";
+import type { IsolatedLifecycle, IsolatedLifecycleContext } from "@crab-dev/wake/federation/dom";
 
 type Props = { title: string };
 
-function view(context: IsolatedLifecycleContext<Props>): ReactElement {
+function view(context: IsolatedLifecycleContext<Props>): Child {
   return <button onClick={() => context.emit("selected", { title: context.props.title })}>
     {context.props.title}
   </button>;
 }
 
-const lifecycle: IsolatedLifecycle<Props, Root> = {
+type View = { dispose: () => void };
+const lifecycle: IsolatedLifecycle<Props, View> = {
   mount(context) {
-    const root = createRoot(context.mountRoot);
-    root.render(view(context));
-    return root;
+    return { dispose: mount(context.mountRoot, view(context)) };
   },
   update(root, context) {
-    root.render(view(context));
+    root.dispose();
+    root.dispose = mount(context.mountRoot, view(context));
   },
   unmount(root) {
-    root.unmount();
+    root.dispose();
   },
 };
 
@@ -86,7 +84,7 @@ export default lifecycle;
 
 ```ts title="host/src/entry.ts"
 import { getFederationRuntime } from "@crab-dev/wake/federation";
-import { createFederatedIsolatedBridge } from "@crab-dev/wake/federation/react";
+import { createFederatedIsolatedBridge } from "@crab-dev/wake/federation/dom";
 
 async function start() {
   const host = document.createElement("div");
@@ -133,13 +131,13 @@ remote 运行 `npx wake dev . --port 4174`。host 先运行 `npx wake federation
 
 props 与事件 detail 支持有限数字、字符串、布尔值、null、稠密数组和普通数据对象。回调通过 DOM 事件表达；需要插入宿主内容时，使用 `bridge.mount(host, props, { slots })` 传入真实 DOM Node，remote 从 `context.slots` 取用。
 
-React element、ref、函数、循环对象和 getter 不能作为结构化数据跨过这条边界。ShadowRoot 用于组织样式与界面，remote JavaScript 仍在当前页面执行。
+AOT DOM element、ref、函数、循环对象和 getter 不能作为结构化数据跨过这条边界。ShadowRoot 用于组织样式与界面，remote JavaScript 仍在当前页面执行。
 
 ## 常见错误
 
 | 错误 | 调整方式 |
 | --- | --- |
-| `FED_BRIDGE_PROPS` | 检查是否传入函数、React 值或非普通数据对象；改用事件或 DOM slots |
+| `FED_BRIDGE_PROPS` | 检查是否传入函数、AOT DOM 值或非普通数据对象；改用事件或 DOM slots |
 | `FED_BRIDGE_LIFECYCLE` | 确认 expose 为 isolated，且模块提供 mount、update、unmount |
 | 弹层没有组件样式 | 使用 portalRoot，检查弹层是否离开 ShadowRoot |
 | 卸载后仍有副作用 | 在 unmount 中释放组件自行创建的资源，并等待桥接器完成清理 |
@@ -148,5 +146,5 @@ React element、ref、函数、循环对象和 getter 不能作为结构化数�
 
 <NextActions>
   <NextLink href="/integration/remote-delivery" title="开发更新与发布" description="理解重挂载和生产版本锁定。" />
-  <NextLink href="/integration/remote-react" title="使用宿主 React 树" description="需要共享 Context 和回调时选择这条路径。" />
+  <NextLink href="/integration/remote-aot-dom" title="使用宿主 AOT DOM 树" description="需要共享 Context 和回调时选择这条路径。" />
 </NextActions>

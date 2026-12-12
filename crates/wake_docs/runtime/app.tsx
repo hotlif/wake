@@ -3,7 +3,7 @@ import './content.css';
 import type * as UI from "@crab-dev/wake/docs";
 import { Slot, UIProvider, UIErrorBoundary, useCommon } from "./ui.tsx";
 import { navigationGroups, pageInfo, pageLink } from "./state.mjs";
-import React, { Suspense, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { bind, ErrorBoundary, useCell, useEffect, useRef, type DOMChild, type CSSProperties } from "@crab-dev/aot-dom";
 import { apiDocs, demos, pages, developmentDemand } from "@@wake/docs/registry.ts";
 import { Preview, siteConfig, resolveUI } from "@@wake/docs/config.tsx";
 import { docsRouteHref, findPageForPath, routePathFromLocation } from "./routes.mjs";
@@ -18,26 +18,32 @@ type ViewportPreset = "responsive" | "tablet" | "mobile";
 const isChinese = siteConfig.locale.toLowerCase().startsWith("zh");
 const text = (english: string, chinese: string) => isChinese ? chinese : english;
 const pageLoads = new Map<string, Promise<any>>();
-const lazyPages = new Map<string, React.LazyExoticComponent<React.ComponentType>>();
 
 function loadPage(page: PageRecord): Promise<any> {
   const cached = pageLoads.get(page.slug);
   if (cached) return cached;
   const pending = page.load().catch((reason) => {
     pageLoads.delete(page.slug);
-    lazyPages.delete(page.slug);
     throw reason;
   });
   pageLoads.set(page.slug, pending);
   return pending;
 }
 
-function lazyPage(page: PageRecord) {
-  const cached = lazyPages.get(page.slug);
-  if (cached) return cached;
-  const component = React.lazy(() => loadPage(page));
-  lazyPages.set(page.slug, component);
-  return component;
+function PageLoader({ page }: { page: PageRecord }) {
+  const [loaded, setLoaded] = useCell<any>(null);
+  const [error, setError] = useCell("");
+  useEffect(() => {
+    let active = true;
+    loadPage(page).then(module => { if (active) setLoaded(module); })
+      .catch(reason => { if (active) setError(String(reason)); });
+    return () => { active = false; };
+  }, []);
+  return <>{bind(() => {
+    if (error()) return <Slot name="PageError" fallback={DefaultPageError} error={error()} retry={() => location.reload()} />;
+    const Page = loaded()?.default;
+    return Page ? <Page /> : <Slot name="PageLoading" fallback={DefaultPageLoading} />;
+  }, () => [loaded(), error()])}</>;
 }
 
 function docsHref(slug: string): string {
@@ -57,8 +63,6 @@ function internalPageLink(anchor: HTMLAnchorElement): { page: PageRecord; slug: 
   const page = pageForPath(routePath.encoded);
   return page ? { page, slug: page.slug + url.hash } : null;
 }
-
-
 
 const defaultMeta = {
   title: text("Demo", "演示"),
@@ -96,7 +100,7 @@ function resolvedTheme(theme: Theme): ResolvedTheme {
 }
 
 function useTheme() {
-  const [theme, setTheme] = useState<Theme>(() => {
+  const [theme, setTheme] = useCell<Theme>(() => {
     try {
       const saved = localStorage.getItem("wake-docs-theme");
       if (saved === "light" || saved === "dark" || saved === "system") return saved;
@@ -105,23 +109,23 @@ function useTheme() {
     }
     return siteConfig.defaultTheme as Theme;
   });
-  const [resolved, setResolved] = useState<ResolvedTheme>(() => resolvedTheme(theme));
+  const [resolved, setResolved] = useCell<ResolvedTheme>(() => resolvedTheme(theme()));
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const update = () => setResolved(resolvedTheme(theme));
+    const update = () => setResolved(resolvedTheme(theme()));
     update();
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
-  }, [theme]);
+  });
   useEffect(() => {
-    try { localStorage.setItem("wake-docs-theme", theme); } catch { /* Keep theme changes session-local. */ }
+    try { localStorage.setItem("wake-docs-theme", theme()); } catch { /* Keep theme changes session-local. */ }
     document.documentElement.lang = siteConfig.locale;
-    document.documentElement.dataset.theme = resolved;
+    document.documentElement.dataset.theme = resolved();
 
     document.querySelectorAll("iframe[data-wake-demo]").forEach((frame) => {
-      (frame as HTMLIFrameElement).contentWindow?.postMessage({ type: "wake:theme", theme: resolved }, "*");
+      (frame as HTMLIFrameElement).contentWindow?.postMessage({ type: "wake:theme", theme: resolved() }, "*");
     });
-  }, [theme, resolved]);
+  });
   return { theme, resolved, setTheme };
 }
 
@@ -129,8 +133,6 @@ function appPath(): string {
   const routePath = routePathFromLocation(siteConfig.basePath, window.location.pathname);
   return (routePath?.encoded || "/__wake-invalid-route__") + window.location.hash;
 }
-
-
 
 function pageTitle(title: string): string {
   return !title || title === siteConfig.title ? siteConfig.title : title + " · " + siteConfig.title;
@@ -165,10 +167,8 @@ function copyText(value: string): Promise<void> {
   }
 }
 
-
-
-export function CodeBlock({ language, code, title, children }: { language: string; code: string; title?: string; children: React.ReactNode }) {
-  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "error">("idle");
+export function CodeBlock({ language, code, title, children }: { language: string; code: string; title?: string; children: DOMChild }) {
+  const [copyStatus, setCopyStatus] = useCell<"idle" | "copied" | "error">("idle");
   const copy = () => copyText(code).then(() => {
     setCopyStatus("copied");
     window.setTimeout(() => setCopyStatus("idle"), 1600);
@@ -176,19 +176,17 @@ export function CodeBlock({ language, code, title, children }: { language: strin
     setCopyStatus("error");
     window.setTimeout(() => setCopyStatus("idle"), 1600);
   });
-  return <Slot name="CodeBlock" fallback={DefaultCodeBlock} {...{ language, code, title, children, copyStatus, copy }} />;
+  return <>{bind(() => <Slot name="CodeBlock" fallback={DefaultCodeBlock} {...{ language, code, title, children, copyStatus: copyStatus(), copy }} />, () => [copyStatus()])}</>;
 }
 
-
-
-export function MdxPage({ meta, children }: { meta: PageRecord; children: React.ReactNode }) {
+export function MdxPage({ meta, children }: { meta: PageRecord; children: DOMChild }) {
   useEffect(() => {
     updateDocumentMetadata(pageTitle(meta.title), meta.description || siteConfig.description);
     const ready = () => window.dispatchEvent(new CustomEvent("wake:page-ready", { detail: { slug: meta.slug, title: meta.title } }));
     ready();
     const frame = requestAnimationFrame(ready);
     return () => cancelAnimationFrame(frame);
-  }, [meta.slug, meta.title, meta.description]);
+  });
   const crumbs = [meta.group, meta.section, meta.title]
     .filter(Boolean)
     .filter((crumb, index, values) => values.indexOf(crumb) === index);
@@ -201,9 +199,10 @@ export function MdxPage({ meta, children }: { meta: PageRecord; children: React.
 
 function useVisible<T extends HTMLElement>() {
   const ref = useRef<T>(null);
-  const [visible, setVisible] = useState(false);
+  const [visible, setVisible] = useCell(false);
   useEffect(() => {
-    if (!ref.current || visible) return;
+    if (!ref.current || visible()) return;
+    if (typeof IntersectionObserver === "undefined") { setVisible(true); return; }
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {
         setVisible(true);
@@ -212,37 +211,36 @@ function useVisible<T extends HTMLElement>() {
     }, { rootMargin: "300px" });
     observer.observe(ref.current);
     return () => observer.disconnect();
-  }, [visible]);
+  });
   return { ref, visible };
 }
 
-
-
 function DemoCard({ demo }: { demo: DemoRecord }) {
   const { ref, visible } = useVisible<HTMLDivElement>();
-  const [codeOpen, setCodeOpen] = useState(false);
-  const [height, setHeight] = useState(220);
-  const [viewport, setViewport] = useState<ViewportPreset>("responsive");
-  const [error, setError] = useState("");
-  const [meta, setMeta] = useState(defaultMeta);
-  const [source, setSource] = useState("");
-  const [highlightedSource, setHighlightedSource] = useState<React.ReactNode>(null);
-  const [sourceLanguage, setSourceLanguage] = useState("tsx");
-  const [fullscreen, setFullscreen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [codeOpen, setCodeOpen] = useCell(false);
+  const [height, setHeight] = useCell(220);
+  const [viewport, setViewport] = useCell<ViewportPreset>("responsive");
+  const [error, setError] = useCell("");
+  const [meta, setMeta] = useCell(defaultMeta);
+  const [source, setSource] = useCell("");
+  const [highlightedSource, setHighlightedSource] = useCell<DOMChild>(null);
+  const [sourceLanguage, setSourceLanguage] = useCell("tsx");
+  const [fullscreen, setFullscreen] = useCell(false);
+  const [copied, setCopied] = useCell(false);
   const frameRef = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible()) return;
     Promise.all([demo.load(), demo.loadSource()]).then(([module, sourceModule]) => {
       const nextMeta = { ...defaultMeta, ...(module.meta || {}) };
       setMeta(nextMeta);
       setViewport(nextMeta.viewport === "mobile" || nextMeta.viewport === "tablet" ? nextMeta.viewport : "responsive");
       setSource(sourceModule.default || "");
-      setHighlightedSource(sourceModule.highlighted || null);
+      // Wrap the callable JSX node so the setter stores it without invoking it.
+      setHighlightedSource(() => sourceModule.highlighted || null);
       setSourceLanguage(sourceModule.language || "tsx");
     }).catch((reason) => setError(String(reason)));
-  }, [visible, demo]);
+  });
   useEffect(() => {
     const receive = (event: MessageEvent) => {
       if (event.source !== frameRef.current?.contentWindow || !event.data) return;
@@ -257,18 +255,22 @@ function DemoCard({ demo }: { demo: DemoRecord }) {
     return () => window.removeEventListener("message", receive);
   }, []);
   const iframeUrl = siteConfig.basePath + "?__wake_demo=" + encodeURIComponent(demo.id);
-  const copy = () => copyText(source).then(() => {
+  const copy = () => copyText(source()).then(() => {
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1400);
   }).catch((reason) => setError(text("Copy failed", "复制失败") + ": " + String(reason)));
 
-  const preview = visible ? <iframe ref={frameRef} data-wake-demo title={meta.title || demo.title}
-    src={iframeUrl} style={{ height, width: '100%', border: 0 }} sandbox="allow-scripts allow-same-origin" /> : null;
+  const preview = bind(() => visible() ? <iframe ref={frameRef} data-wake-demo
+    title={bind(() => meta().title || demo.title)} src={iframeUrl}
+    style={bind(() => ({ height: height() + "px", width: '100%', border: 0 }))}
+    sandbox="allow-scripts allow-same-origin" /> : null, () => [visible()]);
   return <div ref={ref} data-wake-demo><Slot name="Demo" fallback={DefaultDemo}
-    id={demo.id} title={meta.title || demo.title} description={meta.description || ''}
-    background={meta.background} padding={meta.padding} loading={!visible || !source} error={error || null}
-    {...{ source, highlightedSource, sourceLanguage, codeOpen, setCodeOpen, fullscreen, setFullscreen,
-      viewport, setViewport, copied, copy, preview }} /></div>;
+    id={demo.id} live={{
+      title: () => meta().title || demo.title, description: () => meta().description || "",
+      background: () => meta().background, padding: () => meta().padding,
+      loading: () => !visible() || !source(), error: () => error() || null,
+      source, highlightedSource, sourceLanguage, codeOpen, fullscreen, viewport, copied,
+    }} {...{ setCodeOpen, setFullscreen, setViewport, copy }} preview={<>{preview}</>} /></div>;
 }
 
 export function Demo({ src, __wakePage }: { src: string; __wakePage: string }) {
@@ -280,7 +282,7 @@ export function Demo({ src, __wakePage }: { src: string; __wakePage: string }) {
 export function Demos({ glob, columns = 1, __wakePage }: { glob: string; columns?: number; __wakePage: string }) {
   const pattern = resolveFromPage(__wakePage, glob);
   const matches = demos.filter((item) => wildcardMatch(normalizePath(item.id), pattern));
-  return <div className="demos-grid wake-docs-demos-grid" style={{ "--demo-columns": Math.max(1, Number(columns) || 1) } as React.CSSProperties}>
+  return <div className="demos-grid wake-docs-demos-grid" style={{ "--demo-columns": Math.max(1, Number(columns) || 1) } as CSSProperties}>
     {matches.map((demo) => <DemoCard key={demo.id} demo={demo} />)}
     {!matches.length && <div className="callout error">{text("No demos match", "没有匹配的演示")} {glob}</div>}
   </div>;
@@ -289,25 +291,25 @@ export function Demos({ glob, columns = 1, __wakePage }: { glob: string; columns
 export function API({ source, symbol, __wakePage }: { source: string; symbol: string; component?: string; __wakePage: string }) {
   const key = __wakePage + "|" + source + "|" + symbol;
   const doc = (apiDocs as Record<string, any>)[key];
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useCell("");
 
-  const props = (doc?.props || []).filter((prop: any) => (prop.name + " " + prop.description + " " + prop.type_text).toLowerCase().includes(filter.toLowerCase()));
+  const props = () => (doc?.props || []).filter((prop: any) => (prop.name + " " + prop.description + " " + prop.type_text).toLowerCase().includes(filter().toLowerCase()));
   return <Slot name="ApiTable" fallback={DefaultApiTable} symbol={symbol} description={doc?.description || ''}
-    properties={props} total={doc?.props.length || 0} filter={filter} setFilter={setFilter}
+    live={{ properties: props, filter }} total={doc?.props.length || 0} setFilter={setFilter}
     inherited={doc?.inherited || []} warnings={doc?.warnings || []}
     error={doc ? null : text('API data not found', '找不到 API 数据') + ': ' + symbol} />;
 }
 
-function useSearch(open: boolean, setOpen: (open: boolean) => void, go: (slug: string) => void): UI.SearchState {
-  const [query, updateQuery] = useState('');
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [corpus, setCorpus] = useState<Record<string, string>>({});
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+function useSearch(open: () => boolean, setOpen: (open: boolean) => void, go: (slug: string) => void): UI.SearchState {
+  const [query, updateQuery] = useCell('');
+  const [activeIndex, setActiveIndex] = useCell(0);
+  const [corpus, setCorpus] = useCell<Record<string, string>>({});
+  const [loading, setLoading] = useCell(false);
+  const [error, setError] = useCell<string | null>(null);
   const loaded = useRef(false);
-  useEffect(() => { if (open) { updateQuery(''); setActiveIndex(0); } }, [open]);
+  useEffect(() => { if (open()) { updateQuery(''); setActiveIndex(0); } });
   useEffect(() => {
-    if (!open || loaded.current) return;
+    if (!open() || loaded.current) return;
     let cancelled = false;
     setLoading(true); setError(null);
     import('@@wake/docs/search-corpus.ts').then(module => {
@@ -315,28 +317,29 @@ function useSearch(open: boolean, setOpen: (open: boolean) => void, go: (slug: s
     }).catch(reason => { if (!cancelled) setError(String(reason)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [open]);
-  const index = useMemo(() => createSearchIndex(pages, apiDocs, { section: text('Section', '章节'), prop: text('Prop', '属性') }, corpus), [corpus]);
-  const results = useMemo(() => searchDocs(index, query, query.trim() ? 12 : 8).map((item: any) => ({ ...item, href: docsHref(item.slug) })), [index, query]);
-  return { open, query, results, activeIndex, loading, error, setOpen, setActiveIndex,
+  });
+  const index = createSearchIndex(pages, apiDocs, { section: text('Section', '章节'), prop: text('Prop', '属性') }, corpus());
+  const results = searchDocs(index, query(), query().trim() ? 12 : 8).map((item: any) => ({ ...item, href: docsHref(item.slug) }));
+  return {
+    get open() { return open(); }, get query() { return query(); }, get results() { return results; },
+    get activeIndex() { return activeIndex(); }, get loading() { return loading(); }, get error() { return error(); },
+    setOpen, setActiveIndex,
     shortcut: /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K',
     setQuery(value) { updateQuery(value); setActiveIndex(0); },
     select(slug) { go(slug); setOpen(false); },
   };
 }
 
-
-
-function useNavigation(current: string) {
-  const [expandedByUser, setExpanded] = useState<Set<string>>(() => {
+function useNavigation(current: () => string) {
+  const [expandedByUser, setExpanded] = useCell<Set<string>>(() => {
     try { const saved = JSON.parse(sessionStorage.getItem('wake-docs-user-expanded-sections') || '[]');
       return new Set(Array.isArray(saved) ? saved.filter(value => typeof value === 'string') : []);
     } catch { return new Set(); }
   });
   useEffect(() => {
-    try { sessionStorage.setItem('wake-docs-user-expanded-sections', JSON.stringify([...expandedByUser])); } catch {}
-  }, [expandedByUser]);
-  return { groups: navigationGroups(pages, expandedByUser, current, docsHref), current,
+    try { sessionStorage.setItem('wake-docs-user-expanded-sections', JSON.stringify([...expandedByUser()])); } catch {}
+  });
+  return { expandedByUser, groups: () => navigationGroups(pages, expandedByUser(), current(), docsHref), current,
     toggleSection(id: string) { setExpanded(current => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; }); },
   };
 }
@@ -344,7 +347,7 @@ function useNavigation(current: string) {
 function TableOfContents({ page, variant = "desktop" }: { page: PageRecord; variant?: "desktop" | "mobile" }) {
   const common = useCommon();
   const headings = page.headings.filter((heading) => heading.depth > 1 && heading.depth < 4);
-  const [active, setActive] = useState(headings[0]?.id || "");
+  const [active, setActive] = useCell(headings[0]?.id || "");
   useEffect(() => {
     let frame = 0;
     const update = () => {
@@ -361,63 +364,38 @@ function TableOfContents({ page, variant = "desktop" }: { page: PageRecord; vari
       cancelAnimationFrame(frame);
       window.removeEventListener("scroll", schedule);
     };
-  }, [page.file]);
-  return <Slot name="TableOfContents" fallback={DefaultTableOfContents} variant={variant}
-    headings={pageInfo(page, docsHref)!.headings.filter((heading: UI.Heading) => heading.depth > 1 && heading.depth < 4)} activeId={active}
-    navigate={(id: string) => common.route.navigate(page.slug + '#' + encodeURIComponent(id))} />;
+  });
+  return <>{bind(() => <Slot name="TableOfContents" fallback={DefaultTableOfContents} variant={variant}
+    headings={pageInfo(page, docsHref)!.headings.filter((heading: UI.Heading) => heading.depth > 1 && heading.depth < 4)} activeId={active()}
+    navigate={(id: string) => common.route.navigate(page.slug + '#' + encodeURIComponent(id))} />, () => [active()])}</>;
 }
-
-
-
-
 
 type DemoErrorBoundaryProps = {
   resetKey: number;
   onError: (reason: unknown) => void;
-  children: React.ReactNode;
+  children: DOMChild;
 };
 
-class PageErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: string }> {
-  state = { error: "" };
-  static getDerivedStateFromError(reason: unknown) {
-    return { error: String((reason as any)?.message || reason) };
-  }
-  render() {
-    return this.state.error ? <Slot name="PageError" fallback={DefaultPageError} error={this.state.error} retry={() => location.reload()} /> : this.props.children;
-  }
+function PageErrorBoundary({ children }: { children: DOMChild }) {
+  return <ErrorBoundary fallback={(reason: unknown) =>
+    <Slot name="PageError" fallback={DefaultPageError} error={String(reason)} retry={() => location.reload()} />
+  }>{children}</ErrorBoundary>;
 }
 
-class DemoErrorBoundary extends React.Component<DemoErrorBoundaryProps, { error: string }> {
-  state = { error: "" };
-
-  static getDerivedStateFromError(reason: unknown) {
-    return { error: String((reason as any)?.stack || reason) };
-  }
-
-  componentDidCatch(reason: unknown) {
-    this.props.onError(reason);
-  }
-
-  componentDidUpdate(previous: Readonly<DemoErrorBoundaryProps>) {
-    if (previous.resetKey !== this.props.resetKey && this.state.error) {
-      this.setState({ error: "" });
-    }
-  }
-
-  render() {
-    return this.state.error
-      ? <div className="frame-error">{this.state.error}</div>
-      : this.props.children;
-  }
+function DemoErrorBoundary({ onError, children }: DemoErrorBoundaryProps) {
+  return <ErrorBoundary fallback={(reason: unknown) => {
+    onError(reason);
+    return <div className="frame-error">{String((reason as any)?.stack || reason)}</div>;
+  }}>{children}</ErrorBoundary>;
 }
 
 function DemoFrame({ id, resolved }: { id: string; resolved: ResolvedTheme }) {
   const demo = demos.find((item) => item.id === id);
-  const [module, setModule] = useState<any>(null);
-  const [frameTheme, setFrameTheme] = useState<ResolvedTheme>(resolved);
-  const [args, setArgs] = useState<Record<string, unknown>>({});
-  const [argsRevision, setArgsRevision] = useState(0);
-  const [error, setError] = useState("");
+  const [module, setModule] = useCell<any>(null);
+  const [frameTheme, setFrameTheme] = useCell<ResolvedTheme>(resolved);
+  const [args, setArgs] = useCell<Record<string, unknown>>({});
+  const [argsRevision, setArgsRevision] = useCell(0);
+  const [error, setError] = useCell("");
   useEffect(() => {
     if (!demo) return;
     setError("");
@@ -432,7 +410,7 @@ function DemoFrame({ id, resolved }: { id: string; resolved: ResolvedTheme }) {
         }
       }
     }).catch((reason) => setError(String(reason?.stack || reason)));
-  }, [demo]);
+  });
   useEffect(() => {
     const send = (message: any) => window.parent.postMessage(message, "*");
     let pendingFrame = 0;
@@ -491,46 +469,46 @@ function DemoFrame({ id, resolved }: { id: string; resolved: ResolvedTheme }) {
       window.removeEventListener("error", onError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
     };
-  }, [id, resolved]);
-  useEffect(() => setFrameTheme(resolved), [resolved]);
+  });
+  useEffect(() => setFrameTheme(resolved));
   useEffect(() => {
-    if (module) window.parent.postMessage({ type: "wake:ready", id }, "*");
-  }, [id, module]);
+    if (module()) window.parent.postMessage({ type: "wake:ready", id }, "*");
+  });
   if (!demo) return <div className="frame-error">{text("Demo not found", "找不到演示")}: {id}</div>;
-  if (error) { window.parent.postMessage({ type: "wake:error", error }, "*"); return <div className="frame-error">{error}</div>; }
-  if (!module) return <div className="frame-loading">{text("Loading preview…", "正在加载预览…")}</div>;
-  const Component = module.default;
-  const reportError = (reason: unknown) => window.parent.postMessage({
-    type: "wake:error",
-    error: String((reason as any)?.stack || reason),
-  }, "*");
-  return <DemoErrorBoundary resetKey={argsRevision} onError={reportError}>
-    <div className="demo-frame-root" data-wake-default={siteConfig.customPreview ? undefined : 'Preview'}
-      data-wake-custom={siteConfig.customPreview ? 'Preview' : undefined} data-theme={frameTheme}
-      style={siteConfig.accentColor ? { '--wake-accent': siteConfig.accentColor } as React.CSSProperties : undefined}>
-      <Preview>{siteConfig.customPreview ? <Component {...args} /> : <div data-wake-demo><Component {...args} /></div>}</Preview>
-    </div>
-  </DemoErrorBoundary>;
+  return <>{bind(() => {
+    if (error()) { window.parent.postMessage({ type: "wake:error", error: error() }, "*"); return <div className="frame-error">{error()}</div>; }
+    if (!module()) return <div className="frame-loading">{text("Loading preview…", "正在加载预览…")}</div>;
+    const Component = module().default;
+    const reportError = (reason: unknown) => window.parent.postMessage({
+      type: "wake:error",
+      error: String((reason as any)?.stack || reason),
+    }, "*");
+    return <DemoErrorBoundary resetKey={argsRevision()} onError={reportError}>
+      <div className="demo-frame-root" data-wake-default={siteConfig.customPreview ? undefined : 'Preview'}
+        data-wake-custom={siteConfig.customPreview ? 'Preview' : undefined} data-theme={bind(frameTheme)}
+        style={siteConfig.accentColor ? { '--wake-accent': siteConfig.accentColor } as CSSProperties : undefined}>
+        <Preview>{siteConfig.customPreview ? <Component {...args()} /> : <div data-wake-demo><Component {...args()} /></div>}</Preview>
+      </div>
+    </DemoErrorBoundary>;
+  }, () => [module(), argsRevision(), args(), error()])}</>;
 }
 
 function Application() {
-  const components = useMemo(() => resolveUI(), []);
+  const components = resolveUI();
   const { theme, resolved, setTheme } = useTheme();
-  const [path, setPath] = useState(appPath);
-  const [search, setSearch] = useState(false);
-  const [drawer, setDrawer] = useState(false);
-  const [announcement, setAnnouncement] = useState({ key: 0, message: "" });
+  const [path, setPath] = useCell(appPath);
+  const [search, setSearch] = useCell(false);
+  const [drawer, setDrawer] = useCell(false);
+  const [announcement, setAnnouncement] = useCell({ key: 0, message: "" });
   const contentRef = useRef<HTMLElement>(null);
-  const pathRef = useRef(path);
   const pendingNavigation = useRef<{ route: string; hash: string; focus: boolean } | null>(window.location.hash ? {
     route: appPath().split("#")[0],
     hash: window.location.hash.slice(1),
     focus: false,
   } : null);
 
-  useLayoutEffect(() => { pathRef.current = path; }, [path]);
 
-  const finishNavigation = useCallback((slug: string, title: string) => {
+  const finishNavigation = (slug: string, title: string) => {
     const pending = pendingNavigation.current;
     const route = slug.split("#")[0].replace(/\/$/, "") || "/";
     if (!pending || (pending.route.replace(/\/$/, "") || "/") !== route) return;
@@ -552,9 +530,9 @@ function Application() {
         setAnnouncement((current) => ({ key: current.key + 1, message: text("Opened " + title, "已打开“" + title + "”") }));
       }
     });
-  }, []);
+  };
 
-  const go = useCallback((slug: string) => {
+  const go = (slug: string) => {
     const [rawRoute, rawHash = ""] = slug.split("#", 2);
     const route = rawRoute.replace(/\/$/, "") || "/";
     const targetPage = pageForPath(route);
@@ -562,23 +540,23 @@ function Application() {
     const next = docsHref(route) + (rawHash ? "#" + rawHash : "");
     if (window.location.pathname + window.location.hash !== next) history.pushState(null, "", next);
     if (targetPage) void loadPage(targetPage).catch(() => {});
-    const currentRoute = pathRef.current.split("#")[0].replace(/\/$/, "") || "/";
+    const currentRoute = path().split("#")[0].replace(/\/$/, "") || "/";
     if (currentRoute === route) {
       setPath(appPath());
       finishNavigation(route, targetPage?.title || siteConfig.title);
     } else {
-      startTransition(() => setPath(appPath()));
+      setPath(appPath());
     }
-  }, [finishNavigation]);
+  };
 
   useEffect(() => {
     const update = () => {
       const nextPath = appPath();
       const route = nextPath.split("#")[0].replace(/\/$/, "") || "/";
       const targetPage = pageForPath(route);
-      const currentRoute = pathRef.current.split("#")[0].replace(/\/$/, "") || "/";
+      const currentRoute = path().split("#")[0].replace(/\/$/, "") || "/";
       pendingNavigation.current = { route, hash: window.location.hash.slice(1), focus: true };
-      startTransition(() => setPath(nextPath));
+      setPath(nextPath);
       if (currentRoute === route) finishNavigation(route, targetPage?.title || siteConfig.title);
     };
     const keys = (event: KeyboardEvent) => {
@@ -588,7 +566,7 @@ function Application() {
     window.addEventListener("popstate", update);
     window.addEventListener("keydown", keys);
     return () => { window.removeEventListener("popstate", update); window.removeEventListener("keydown", keys); };
-  }, [finishNavigation]);
+  }, []);
   useEffect(() => {
     const ready = (event: Event) => {
       const detail = (event as CustomEvent<{ slug: string; title: string }>).detail;
@@ -596,7 +574,7 @@ function Application() {
     };
     window.addEventListener("wake:page-ready", ready);
     return () => window.removeEventListener("wake:page-ready", ready);
-  }, [finishNavigation]);
+  }, []);
   useEffect(() => {
     const anchorFor = (event: Event) => event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
     const preload = (event: Event) => {
@@ -623,17 +601,16 @@ function Application() {
       document.removeEventListener("pointerover", preload);
       document.removeEventListener("focusin", preload);
     };
-  }, [go]);
+  }, []);
   const demoId = new URLSearchParams(window.location.search).get("__wake_demo");
-  const routePath = path.split('#')[0].replace(/\/$/, '') || '/';
-  const page = pageForPath(routePath);
-  const LazyPage = page ? lazyPage(page) : null;
+  const currentPage = () => pageForPath(path().split("#")[0].replace(/\/$/, "") || "/");
   const searchState = useSearch(search, setSearch, go);
-  const navigationState = useNavigation(page?.slug || '');
+  const navigationState = useNavigation(() => currentPage()?.slug || "");
   const common: UI.CommonProps = {
     site: { title: siteConfig.title, description: siteConfig.description, locale: siteConfig.locale,
       logo: siteConfig.logo, repositoryUrl: siteConfig.repositoryUrl, basePath: siteConfig.basePath, homeHref: docsHref('/'), accentColor: siteConfig.accentColor },
-    theme: { theme, resolved, setTheme }, route: { path, page: pageInfo(page, docsHref), navigate: go, href: docsHref,
+    theme: { get theme() { return theme(); }, get resolved() { return resolved(); }, setTheme },
+    route: { get path() { return path(); }, get page() { return pageInfo(currentPage(), docsHref); }, navigate: go, href: docsHref,
       focusContent() {
         const target = contentRef.current?.querySelector<HTMLElement>('h1') || contentRef.current;
         if (target) { target.tabIndex = -1; target.focus({ preventScroll: true }); }
@@ -641,25 +618,31 @@ function Application() {
     },
   };
   useEffect(() => {
-    if (!page && !demoId) updateDocumentMetadata('404 · ' + siteConfig.title, text('The requested documentation page could not be found.', '找不到请求的文档页面。'));
-  }, [page, demoId]);
+    if (!currentPage() && !demoId) updateDocumentMetadata('404 · ' + siteConfig.title, text('The requested documentation page could not be found.', '找不到请求的文档页面。'));
+  });
   const navigate = (slug: string) => { go(slug); setDrawer(false); };
-  const navigation = <Slot name="Navigation" fallback={DefaultNavigation} {...navigationState} onNavigate={navigate} />;
+  const navigation = <>{bind(() => <Slot name="Navigation" fallback={DefaultNavigation}
+    groups={navigationState.groups()} current={navigationState.current()}
+    toggleSection={navigationState.toggleSection} onNavigate={navigate} />,
+    () => [navigationState.current(), navigationState.expandedByUser()])}</>;
   const content = <main id="wake-docs-content" ref={contentRef} tabIndex={-1}>
-    {page && <TableOfContents page={page} variant="mobile" />}
-    <PageErrorBoundary key={routePath}><Suspense fallback={<Slot name="PageLoading" fallback={DefaultPageLoading} />}>
-      {LazyPage ? <LazyPage /> : <Slot name="NotFound" fallback={DefaultNotFound} />}
-    </Suspense></PageErrorBoundary>
+    {bind(() => {
+      const page = currentPage();
+      return page ? <>
+        <TableOfContents page={page} variant="mobile" />
+        <PageErrorBoundary><PageLoader page={page} /></PageErrorBoundary>
+      </> : <Slot name="NotFound" fallback={DefaultNotFound} />;
+    }, () => [currentPage()])}
   </main>;
   return <UIProvider value={common} components={components}>
-    {demoId ? <DemoFrame id={demoId} resolved={resolved} /> : <Slot name="Root" fallback={DefaultRoot}>
-      <p role="status" aria-live="polite" aria-atomic="true" key={announcement.key} style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clipPath: 'inset(50%)' }}>{announcement.message}</p>
+    {demoId ? <DemoFrame id={demoId} resolved={resolved()} /> : <Slot name="Root" fallback={DefaultRoot}>
+      <p role="status" aria-live="polite" aria-atomic="true" style={{ position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)' }}>{() => announcement().message}</p>
       <Slot name="Layout" fallback={DefaultLayout}
-        header={<Slot name="Header" fallback={DefaultHeader} search={searchState} mobileNavigation={{ open: drawer, setOpen: setDrawer }} />}
+        header={<Slot name="Header" fallback={DefaultHeader} search={searchState} mobileNavigation={{ get open() { return drawer(); }, setOpen: setDrawer }} />}
         navigation={navigation}
-        mobileNavigation={<Slot name="MobileNavigation" fallback={DefaultMobileNavigation} open={drawer} setOpen={setDrawer} navigation={navigation} />}
-        tableOfContents={page ? <TableOfContents page={page} /> : null}
-        searchDialog={<Slot name="SearchDialog" fallback={DefaultSearchDialog} search={searchState} />}>
+        mobileNavigation={<>{bind(() => <Slot name="MobileNavigation" fallback={DefaultMobileNavigation} open={drawer()} setOpen={setDrawer} navigation={navigation} />, () => [drawer()])}</>}
+        tableOfContents={<>{bind(() => currentPage() ? <TableOfContents page={currentPage()!} /> : null, () => [currentPage()])}</>}
+        searchDialog={<>{bind(() => <Slot name="SearchDialog" fallback={DefaultSearchDialog} search={searchState} />, () => [search()])}</>}>
         {content}
       </Slot>
     </Slot>}

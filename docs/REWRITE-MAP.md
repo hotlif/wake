@@ -8,11 +8,11 @@
 | `/start/how-it-works` | 认识 Wake | 新增 |
 | `/start/support` | 认识 Wake | 新增 |
 | `/start/install` | 快速开始 | 保留 URL，重写或补全内容 |
-| `/start/create-react-app` | 快速开始 | 保留 URL，重写或补全内容 |
+| `/start/create-aot-dom-app` | 快速开始 | 保留 URL，重写或补全内容 |
 | `/start/existing-project` | 快速开始 | 保留 URL，重写或补全内容 |
 | `/app/project-structure` | 快速开始 | 保留 URL，重写或补全内容 |
 | `/start/next-steps` | 快速开始 | 保留 URL，重写或补全内容 |
-| `/app/react-typescript` | 开发应用 | 保留 URL，重写或补全内容 |
+| `/app/aot-dom-typescript` | 开发应用 | 保留 URL，重写或补全内容 |
 | `/app/dev-server` | 开发应用 | 保留 URL，重写或补全内容 |
 | `/app/live-reload` | 开发应用 | 保留 URL，重写或补全内容 |
 | `/app/modules` | 开发应用 | 新增 |
@@ -31,7 +31,7 @@
 | `/testing/assertions` | 测试代码 | 新增 |
 | `/testing/mocks` | 测试代码 | 新增 |
 | `/testing/time-and-network` | 测试代码 | 新增 |
-| `/testing/react` | 测试代码 | 新增 |
+| `/testing/dom` | 测试代码 | 新增 |
 | `/testing/environments` | 测试代码 | 新增 |
 | `/testing/snapshots` | 测试代码 | 新增 |
 | `/testing/ci` | 测试代码 | 新增 |
@@ -61,7 +61,7 @@
 | `/integration/build-pipeline` | 脚本与自动化 | 新增 |
 | `/integration/federation` | 远程组件 | 保留 URL，作为最小远程模块入门 |
 | `/integration/remote-components` | 远程组件 | 新增概览与模式选择 |
-| `/integration/remote-react` | 远程组件 | React 宿主渲染教程，保留原隔离方案入口 |
+| `/integration/remote-aot-dom` | 远程组件 | AOT DOM 宿主渲染教程，保留原隔离方案入口 |
 | `/integration/remote-isolated` | 远程组件 | 独立的隔离组件教程，包含完整生命周期示例 |
 | `/integration/remote-delivery` | 远程组件 | 新增类型同步、开发更新和生产发布指南 |
 | `/reference/experimental` | 脚本与自动化 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |

@@ -42,6 +42,8 @@ const panel = css`
 
 上面的模板可以直接用于导出的组件：`export function Panel() { return <section className={panel}>内容已就绪</section>; }`。重新挂载 Panel 时进入动画重新开始；单纯修改文本不意味着 animation 必然重播。
 
+演示每次点击「重新播放」都会切换面板的 `key`，让 Wake 重新挂载面板并播放进入动画。
+
 需要等待动画后移动焦点或卸载 DOM 时，由组件管理相关生命周期。CSS 提取只生成动画规则，不替代交互状态机。在减少动态效果模式下仍应能完成同一操作。
 
 ## 验证方式

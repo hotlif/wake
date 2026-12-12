@@ -1,0 +1,10 @@
+{
+  "name": "wake-aot-dom-components-yarn-pnp-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@crab-dev/wake": "0.1.58",
+    "@crab-dev/aot-dom": "0.1.58"
+  }
+}

@@ -38,7 +38,7 @@ import type { ApiTableProps } from "@crab-dev/wake/docs";
 export function ApiTable(props: ApiTableProps) {
   return <section>
     <h2>{props.symbol}</h2><p>{props.description}</p>
-    <label>筛选属性 <input value={props.filter} onChange={event => props.setFilter(event.target.value)} /></label>
+    <label>筛选属性 <input value={props.filter} onInput={event => props.setFilter(event.currentTarget.value)} /></label>
     <p>显示 {props.properties.length} / {props.total} 项</p>
     {props.error && <p role="alert">{props.error}</p>}
     <div style={{ overflowX: "auto" }}><table>
@@ -68,38 +68,21 @@ preview 在任何时刻只渲染一次。进入全屏时把它安排到全屏区
 
 `background`、`padding`、loading 和 error 都是展示输入，自定义组件应决定如何反馈。不要从内部生成路径重新构造 iframe。Demo 的上下文仍由独立 `docs.preview` 包装器负责。
 
-以下版本与可运行 fixture 使用相同的单 iframe 安排。依赖 Button 和 Dialog，安装方式见
-[导航与搜索](/wake-docs/ui-navigation)。将 Demo 加入现有注册表即可使用；卡片尺寸和颜色由项目 CSS 设置。
+用一个容器切换全屏样式，可以保留 iframe 内部状态。退出动作和遮罩、焦点处理应覆盖键盘和指针操作。
 
 ```tsx title="site/demo.tsx"
-import { useEffect, useRef, useState } from "react";
-import type * as UI from "@crab-dev/wake/docs";
-import Button from "@crab-dev/rc-button";
-import Dialog from "@crab-dev/rc-dialog";
+import type { DemoProps } from '@crab-dev/wake/docs';
 
-export function Demo(props: UI.DemoProps) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [dialogSurface, setDialogSurface] = useState(false);
-  useEffect(() => { if (props.fullscreen) setDialogSurface(true); }, [props.fullscreen]);
-  useEffect(() => {
-    const element = dialog.current;
-    const closed = () => setDialogSurface(false);
-    element?.addEventListener('close', closed);
-    return () => element?.removeEventListener('close', closed);
-  }, []);
-  // Dialog 退出动画尚未结束时，继续把唯一的 iframe 留在弹层内。
-  const inDialog = props.fullscreen || dialogSurface;
-  return <section className="crab-demo"><h3>{props.title}</h3><p>{props.description}</p>
-    {props.error && <p role="alert">{props.error}</p>}
-    {!inDialog && <div style={{ maxWidth: props.viewport === 'mobile' ? 390 : props.viewport === 'tablet' ? 768 : '100%' }}>{props.preview}</div>}
-    <Button onClick={() => props.setCodeOpen(!props.codeOpen)}>源码</Button>
-    <Button onClick={() => props.setViewport(props.viewport === 'mobile' ? 'responsive' : 'mobile')}>视口： {props.viewport}</Button>
-    <Button onClick={() => props.setFullscreen(true)}>全屏</Button>
-    <Button onClick={props.copy}>{props.copied ? '已复制' : '复制'}</Button>
+export function Demo(props: DemoProps) {
+  return <section className={props.fullscreen ? "demo fullscreen" : "demo"}>
+    <h3>{props.title}</h3>
+    <button onClick={() => props.setFullscreen(!props.fullscreen)}>
+      {props.fullscreen ? "退出全屏" : "全屏"}
+    </button>
+    <button onClick={() => props.setCodeOpen(!props.codeOpen)}>源码</button>
+    <button onClick={props.copy}>{props.copied ? "已复制" : "复制"}</button>
+    {props.preview}
     {props.codeOpen && <pre><code>{props.highlightedSource || props.source}</code></pre>}
-    <Dialog ref={dialog} title={props.title} open={props.fullscreen} onOpenChange={props.setFullscreen}>
-      {inDialog && props.preview}
-    </Dialog>
   </section>;
 }
 ```
@@ -126,4 +109,4 @@ export function NotFound({ site }: NotFoundProps) {
 
 ## 下一步
 
-使用[Crab UI 接入示例](/wake-docs/crab-ui)组合完整界面，完成后[构建部署](/wake-docs/deployment)。
+使用[AOT DOM 接入示例](/wake-docs/crab-ui)组合完整界面，完成后[构建部署](/wake-docs/deployment)。

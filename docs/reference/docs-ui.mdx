@@ -18,7 +18,9 @@ const Header = ({ site }: HeaderProps) => <header>{site.title}</header>;
 export default defineDocsUI({ Header });
 ```
 
-`defineDocsUI` 校验并返回只读注册表，保留组件身份。支持普通 React 组件以及 memo、forwardRef、lazy 组件。未提供的字段（或 undefined）使用默认实现；隐藏界面需传返回 null 的组件。未知字段、无效值和访问器式注册等配置错误会报告。
+`defineDocsUI` 校验并返回只读注册表，保留组件身份。每个注册值都必须是 AOT DOM 函数组件。包装对象和访问器在渲染前会被拒绝。未提供的字段（或 undefined）使用默认实现；隐藏界面需传返回 null 的组件。未知字段、无效值和访问器式注册等配置错误会报告。
+
+站点在挂载时调用每个展示函数。Wake 会为 JSX 中读取的 props 生成更新逻辑。搜索框可以直接写 `value={search.query}`，文本可以写 `{search.query}`，两者都会随搜索状态更新。组件参数支持 `({ search }: SearchDialogProps)` 这样的解构。
 
 模块通过 `[docs].ui` 显式配置，不是运行时插件扫描。普通使用从[组件覆盖教程](/wake-docs/ui)开始；下面按公开类型描述数据，不公开内部 registry、生成路径或可变状态容器。
 
@@ -38,11 +40,11 @@ export default defineDocsUI({ Header });
 
 | 名称与 props 类型 | 专有输入 | 渲染职责 |
 | --- | --- | --- |
-| Root / RootProps | children: ReactNode | Provider 和应用环境；渲染 children |
-| Layout / LayoutProps | header、navigation、mobileNavigation、tableOfContents、searchDialog、children: ReactNode | 安排已选择的节点；正文 children 只渲染一次 |
+| Root / RootProps | children: DOMChild | Provider 和应用环境；渲染 children |
+| Layout / LayoutProps | header、navigation、mobileNavigation、tableOfContents、searchDialog、children: DOMChild | 安排已选择的节点；正文 children 只渲染一次 |
 | Header / HeaderProps | search: SearchState；mobileNavigation 的 open 和 setOpen | 顶栏、导航及搜索入口 |
 | Navigation / NavigationProps | groups、current；toggleSection(id)、onNavigate(slug) | 导航树、当前项和展开操作 |
-| MobileNavigation / MobileNavigationProps | open、setOpen、navigation: ReactNode | 移动导航容器及弹层交互 |
+| MobileNavigation / MobileNavigationProps | open、setOpen、navigation: DOMChild | 移动导航容器及弹层交互 |
 | SearchDialog / SearchDialogProps | search: SearchState | 搜索输入、结果、焦点与弹层 |
 | TableOfContents / TableOfContentsProps | headings、activeId、variant: desktop/mobile；navigate(id) | 目录链接和当前章节 |
 
@@ -71,7 +73,7 @@ export default defineDocsUI({ Header });
 
 ApiProperty 含 name、description、type_text、required、deprecated，以及可选或 null 的 default_value、since。inherited 的每项包含 name、source、type_text；warnings 是字符串数组。properties 已经反映 Wake 筛选结果，total 表示完整属性数。
 
-Demo 的 viewport 为 responsive/tablet/mobile。highlightedSource 与 preview 是 ReactNode，copy 返回 Promise。preview 在普通与全屏界面之间只渲染一次，不通过公开 id 拼接私有生成路径。`docs.preview` 仍负责 iframe 内内容包装，与此组件并存。
+Demo 的 viewport 为 responsive/tablet/mobile。highlightedSource 与 preview 是 DOMChild，copy 返回 Promise。preview 在普通与全屏界面之间只渲染一次，不通过公开 id 拼接私有生成路径。`docs.preview` 仍负责 iframe 内内容包装，与此组件并存。
 
 ## 完整 TypeScript 契约
 
@@ -81,7 +83,7 @@ Demo 的 viewport 为 responsive/tablet/mobile。highlightedSource 与 preview �
 <summary>展开完整示例：完整 TypeScript 契约（164 行）</summary>
 
 ```ts
-import type { ComponentType, ReactNode } from 'react';
+import type { ComponentType, DOMChild } from '@crab-dev/aot-dom';
 
 export type Theme = 'light' | 'dark' | 'system';
 export type ResolvedTheme = 'light' | 'dark';
@@ -133,15 +135,15 @@ export interface SearchState {
   select(slug: string): void;
 }
 export interface CommonProps { readonly site: SiteInfo; readonly theme: ThemeState; readonly route: RouteState }
-export interface RootProps extends CommonProps { readonly children: ReactNode }
+export interface RootProps extends CommonProps { readonly children: DOMChild }
 export interface LayoutProps extends CommonProps {
-  readonly header: ReactNode;
-  readonly navigation: ReactNode;
-  readonly mobileNavigation: ReactNode;
-  readonly tableOfContents: ReactNode;
-  readonly searchDialog: ReactNode;
+  readonly header: DOMChild;
+  readonly navigation: DOMChild;
+  readonly mobileNavigation: DOMChild;
+  readonly tableOfContents: DOMChild;
+  readonly searchDialog: DOMChild;
   /** 包含正文焦点目标、加载与错误边界；只渲染一次。 */
-  readonly children: ReactNode;
+  readonly children: DOMChild;
 }
 export interface HeaderProps extends CommonProps {
   readonly search: SearchState;
@@ -158,7 +160,7 @@ export interface NavigationProps extends CommonProps {
 }
 export interface MobileNavigationProps extends CommonProps {
   readonly open: boolean;
-  readonly navigation: ReactNode;
+  readonly navigation: DOMChild;
   setOpen(open: boolean): void;
 }
 export interface SearchDialogProps extends CommonProps { readonly search: SearchState }
@@ -173,13 +175,13 @@ export interface PageProps extends CommonProps {
   readonly breadcrumbs: readonly string[];
   readonly previous: PageLink | null;
   readonly next: PageLink | null;
-  readonly children: ReactNode;
+  readonly children: DOMChild;
 }
 export interface CodeBlockProps extends CommonProps {
   readonly language: string;
   readonly code: string;
   readonly title?: string;
-  readonly children: ReactNode;
+  readonly children: DOMChild;
   readonly copyStatus: 'idle' | 'copied' | 'error';
   copy(): Promise<void>;
 }
@@ -212,14 +214,14 @@ export interface DemoProps extends CommonProps {
   readonly padding: string;
   readonly error: string | null;
   readonly source: string;
-  readonly highlightedSource: ReactNode;
+  readonly highlightedSource: DOMChild;
   readonly sourceLanguage: string;
   readonly codeOpen: boolean;
   readonly fullscreen: boolean;
   readonly viewport: Viewport;
   readonly copied: boolean;
   /** 只渲染一次；fullscreen 时放入全屏区域。 */
-  readonly preview: ReactNode;
+  readonly preview: DOMChild;
   setCodeOpen(open: boolean): void;
   setFullscreen(open: boolean): void;
   setViewport(viewport: Viewport): void;
@@ -251,7 +253,7 @@ export function defineDocsUI<T extends DocsUI>(components: T & Record<Exclude<ke
 
 ## 样式、生命周期与支持范围
 
-自定义组件负责自己的字体、颜色、token、Portal、遮罩、焦点和控件键盘交互。正文选择器排除自定义边界，但 CSS 自定义属性仍可能从默认祖先继承；默认变量不是公开主题 API。Root 与页面共享 Context，但隔离 iframe 不共享这个 React 根。
+自定义组件负责自己的字体、颜色、token、Portal、遮罩、焦点和控件键盘交互。正文选择器排除自定义边界，但 CSS 自定义属性仍可能从默认祖先继承；默认变量不是公开主题 API。Root 与页面共享 Context，但隔离 iframe 不共享这个 AOT DOM 根。
 
 配置 UI 的 Site 开发采用完整单图，UI 模块参与监听；改变路径或启停配置需重启。缺省注册不改变默认站点。Components 模式不支持 ui；聚合主站不会向独立工作台传递注册表。
 

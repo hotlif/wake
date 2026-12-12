@@ -14,11 +14,9 @@ pub struct DevModule {
 }
 
 pub const DEV_SHARED_REQUESTS: &[&str] = &[
-    "react",
-    "react/jsx-runtime",
-    "react/jsx-dev-runtime",
-    "react-dom",
-    "react-dom/client",
+    "@crab-dev/aot-dom",
+    "@crab-dev/aot-dom/jsx-runtime",
+    "@crab-dev/aot-dom/jsx-dev-runtime",
     "@@wake/docs/runtime/app.tsx",
 ];
 

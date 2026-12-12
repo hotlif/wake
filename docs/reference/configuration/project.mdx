@@ -8,6 +8,7 @@ status = "stable"
 # 项目配置
 
 Wake 从命令目标向上寻找 `wake.config.toml`。配置使用静态 TOML，不执行 JavaScript。
+加载时会忽略未知的顶层配置键。
 
 首次使用请先阅读[项目接入](/start/existing-project)。
 
@@ -26,7 +27,7 @@ Wake 从命令目标向上寻找 `wake.config.toml`。配置使用静态 TOML，
 | `html` | HTML 模板与应用入口 |
 | `hooks` | 声明式启动文件路径调整 |
 | `typescript` | TypeScript 转换选项 |
-| `react` | React JSX 转换选项 |
+| `aot_dom` | AOT DOM JSX 转换选项 |
 | `federation` | Wake-native 浏览器模块联邦配置 |
 | `docs` | Wake Docs 配置，见[Wake Docs 配置](/reference/configuration/docs) |
 | `test` | 原生测试配置，见[测试配置](/reference/configuration/test) |
@@ -39,9 +40,9 @@ Wake 从命令目标向上寻找 `wake.config.toml`。配置使用静态 TOML，
 [html]
 entry = "src/entry.tsx"
 
-[react]
+[aot_dom]
 enabled = true
-jsx_import_source = "react"
+jsx_import_source = "@crab-dev/aot-dom"
 
 [typescript]
 enabled = true
@@ -56,7 +57,7 @@ Federation 是浏览器 CSR 的 Wake-native 协议，不兼容 Webpack/Rspack co
 Node、SSR 和 Worker 构建不在 v1 范围内。
 
 <details className="wake-details">
-<summary>展开完整示例：Module Federation（67 行）</summary>
+<summary>展开完整示例：Module Federation</summary>
 
 ```toml
 [federation]
@@ -71,7 +72,7 @@ dev_follow = true
 [federation.exposes."./Button"]
 entry = "src/button.tsx"
 mode = "host-rendered"
-scope = "react18"
+scope = "dom"
 shadow = "none"
 # 默认 false；仅在明确接受宿主 document 全局样式污染时开启
 allow_global_css = false
@@ -79,53 +80,36 @@ allow_global_css = false
 [federation.exposes.LegacyCard]
 entry = "src/legacy-card.tsx"
 mode = "isolated"
-scope = "react17"
+scope = "independent"
 # isolated 默认 shadow = "open"
 
-[federation.shared.react]
-scope = "react18"
-required_version = "^18.3.0"
+[federation.shared."@crab-dev/aot-dom"]
+scope = "dom"
+required_version = "^0.1.58"
 singleton = true
 strict = true
 fallback = false
-coherence_group = "react18"
+coherence_group = "dom"
 owner = "shell"
 
-[federation.shared."react/jsx-runtime"]
-scope = "react18"
-required_version = "^18.3.0"
+[federation.shared."@crab-dev/aot-dom/jsx-runtime"]
+scope = "dom"
+required_version = "^0.1.58"
 singleton = true
 strict = true
 fallback = false
-coherence_group = "react18"
+coherence_group = "dom"
 owner = "shell"
 
-[federation.shared."react/jsx-dev-runtime"]
-scope = "react18"
-required_version = "^18.3.0"
+[federation.shared."@crab-dev/aot-dom/jsx-dev-runtime"]
+scope = "dom"
+required_version = "^0.1.58"
 singleton = true
 strict = true
 fallback = false
-coherence_group = "react18"
+coherence_group = "dom"
 owner = "shell"
 
-[federation.shared.react-dom]
-scope = "react18"
-required_version = "^18.3.0"
-singleton = true
-strict = true
-fallback = false
-coherence_group = "react18"
-owner = "shell"
-
-[federation.shared."react-dom/client"]
-scope = "react18"
-required_version = "^18.3.0"
-singleton = true
-strict = true
-fallback = false
-coherence_group = "react18"
-owner = "shell"
 ```
 
 </details>
@@ -140,24 +124,24 @@ Expose key 可写成 `Button` 或 `./Button`，两者都会规范为 Manifest �
 | mode | scope | Shadow DOM | CSS 边界 | 边界 |
 | --- | --- | --- | --- | --- |
 | `generic` | 可选 | 仅 `none` | 不施加组件样式策略 | 普通模块命名空间 |
-| `host-rendered` | 必填 | 仅 `none` | 默认仅 CSS Modules 与 Wake CSS-in-JS | 进入宿主 React tree，使用宿主冻结的 coherence group |
+| `host-rendered` | 必填 | 仅 `none` | 默认仅 CSS Modules 与 Wake CSS-in-JS | 进入宿主 组件树，使用宿主冻结的 coherence group |
 | `isolated` | 必填且不能为 `default` | `open`（可省略） | CSS 在隔离 root 中加载 | 独立 root，只传递结构化 props、事件和 DOM slots |
 
 `isolated` 的 props 与事件 detail 只接受由 own、enumerable data properties 组成的有限数字、
-字符串、布尔值、`null`、稠密数组和 plain object；函数、symbol、循环、accessor、React Element/ref
+字符串、布尔值、`null`、稠密数组和 plain object；函数、symbol、循环、accessor、挂载函数和 DOM 引用
 以及额外数组属性都会在执行 remote lifecycle 前失败，getter 不会被调用。Slots 必须是 plain record
-中的真实 DOM `Node`；React value、函数、accessor 或伪造的 Node-like 对象不能跨越该边界。
+中的真实 DOM `Node`；组件值、函数、accessor 或伪造的 Node-like 对象不能跨越该边界。
 
 `shared` 只处理显式列出的依赖。`scope` 默认 `default`，`fallback` 默认开启；`strict = true`
 必须同时给出 `required_version`。设置 `coherence_group` 的依赖必须是 singleton，以保证
-`react`、JSX runtime 与 renderer 等依赖作为一个原子组选择。宿主候选优先于已加载 remote，
+`@crab-dev/aot-dom` 与两个 JSX runtime作为一个原子组选择。宿主候选优先于已加载 remote，
 只有两者都不兼容时才加载当前 remote 的 fallback。生产环境中的 singleton 必须显式设置
-`owner` 为宿主 `name` 或一个已配置 remote，避免首次导航顺序决定 React 等关键依赖的实例。
+`owner` 为宿主 `name` 或一个已配置 remote，避免首次导航顺序决定 AOT DOM 等关键依赖的实例。
 
-`host-rendered` expose 的 scope 必须完整列出 `react`、`react/jsx-runtime`、
-`react/jsx-dev-runtime`、`react-dom`、`react-dom/client`。五项必须全部设置 `singleton = true`，
+`host-rendered` expose 的 scope 必须完整列出 `@crab-dev/aot-dom`、`@crab-dev/aot-dom/jsx-runtime`、
+`@crab-dev/aot-dom/jsx-dev-runtime`。三项必须全部设置 `singleton = true`，
 使用同一个非空 `coherence_group`，并且要么都省略 `owner`，要么使用同一个 `owner`；缺项或
-策略分裂会在配置和 Manifest 校验阶段直接失败。`generic` 与 `isolated` 不要求这套五项完整组。
+策略分裂会在配置和 Manifest 校验阶段直接失败。`generic` 与 `isolated` 不要求这套三项完整组。
 
 `host-rendered` expose 的同步和异步 chunk closure 默认拒绝普通、未作用域的 `.css`，包括依赖包
 自动注入的样式；检测到后构建以 `FED_CONFIG_INVALID` 失败。`.module.css` 与 Wake CSS-in-JS
@@ -232,8 +216,8 @@ Wake Federation v1 暂不创建或接收 Trusted Types policy，浏览器 transp
 | --- | --- | --- |
 | `html` | `template` | HTML 外壳路径，相对项目根目录解析；未设置时只读取根目录 `index.html`，不存在则使用内置外壳 |
 | `html` | `entry` | 应用入口；默认 `src/entry.tsx` |
-| `react` | `enabled` | 是否启用 React JSX automatic runtime |
-| `react` | `jsx_import_source` | JSX runtime 的包来源 |
+| `aot_dom` | `enabled` | 默认开启。仅接受 true，关闭会导致配置错误。可省略该字段 |
+| `aot_dom` | `jsx_import_source` | JSX runtime 的包来源 |
 | `typescript` | `enabled` | 是否转换 `.ts` 和 `.tsx` |
 | `typescript` | `only_remove_type_imports` | 只删除显式类型导入，避免猜测值导入 |
 | `browserslist_options` | `mobile_to_desktop` | 移动浏览器缺少数据时复用桌面数据 |
@@ -297,8 +281,7 @@ const module = await loadPage();
 迁移：0.1.50 及更早版本的 `component` 是在扫描模块求值时创建的 Promise。从 0.1.52 起必须把
 `await page.component` 改为 `await page.component()`，把 `page.component.then(...)` 改为
 `page.component().then(...)`，并将应用中的类型声明改为 `() => Promise<页面模块类型>`。
-React `lazy` 可直接接收 `page.component`（页面需有默认组件导出）；路由框架需要其他导出形状时，
-在其 `lazy` 回调内部调用加载函数并适配模块。不提供隐式 Promise 兼容或同时创建 eager Promise。
+可在用户打开页面时执行 `const { default: Page } = await page.component()`，再调用 `mount(container, <Page />)`。不提供隐式 Promise 兼容或同时创建 eager Promise。
 
 ## 加载与错误
 

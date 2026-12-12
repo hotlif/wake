@@ -1,6 +1,6 @@
 +++
 title = "Wake Test API"
-description = "查询断言、Mock、时钟、网络和 React 测试工具。"
+description = "查询断言、Mock、时钟、网络和 AOT DOM 测试工具。"
 kind = "reference"
 status = "experimental"
 +++
@@ -52,7 +52,7 @@ DOM 宿主的 `node:crypto.createHash` 支持 SHA-1、SHA-256、SHA-384、SHA-51
 字符串和字节视图，支持连续 update，以及 Buffer、hex、base64 digest。其他算法、编码和 browser
 宿主调用明确报 `WAKE_TEST_UNSUPPORTED`；digest 后不能再更新或重复取值。它不代表完整 Node crypto 兼容。
 
-`await clock.fake(options?)` 启用异步虚拟时钟，支持 now、timerLimit 和排除项。advanceBy、advanceTo、runNext、runAll、flushMicrotasks 均需要等待；restore 返回真实时间。React 更新会经过相应 act 检查点，不提供旧式 timer 模式。
+`await clock.fake(options?)` 启用异步虚拟时钟，支持 now、timerLimit 和排除项。advanceBy、advanceTo、runNext、runAll、flushMicrotasks 均需要等待；restore 返回真实时间。时钟推进会提交待处理的 DOM 更新，不提供旧式 timer 模式。
 
 `network.route(matcher, handler)` 和 `network.allow(matcher)` 返回释放函数。matcher 可使用 URL、字符串、正则、方法/URL 对象或请求判断函数。handler 返回 Response 或含 status、headers、body、delayMs 的响应对象。
 
@@ -66,22 +66,23 @@ DOM 宿主的 `node:crypto.createHash` 支持 SHA-1、SHA-256、SHA-384、SHA-51
 
 `--update-snapshots` 用于有意更新，普通 CI 不应自动接受变化。截图首期精确比较，不提供容差、字体归一化、跨 profile 比较或全页拼接。失败保留原基线并生成实际 PNG 与 HTML diff。参见[快照教程](/testing/snapshots)。
 
-## React 测试工具
+## AOT DOM 测试工具
 
 ```tsx
-import { render, renderHook, screen, within, userEvent, fireEvent, act, waitFor, cleanup } from "@crab-dev/wake/test/react";
+import { render, renderComponent, renderHook, screen, within, userEvent, fireEvent, waitFor, cleanup } from "@crab-dev/wake/test/dom";
 ```
 
 | API | 返回或用途 |
 | --- | --- |
 | render(ui, options?) | Promise，结果含 container、rerender、unmount、asFragment、debug |
-| renderHook(callback, options?) | Hook 结果与重渲染、卸载操作 |
+| renderComponent(Component, initialProps, options?) | Promise，结果含 updateProps、unmount、容器和查询方法。更新时保留组件实例 |
+| renderHook(callback, options?) | Promise，结果含 result.current、rerender 和 unmount。普通对象参数更新时保留 Hook 实例 |
 | screen / within(element) | 按 role、文本、标签等查询 |
 | userEvent.setup() | click、type、keyboard 等可等待交互 |
 | fireEvent | 直接分发指定事件 |
-| act / waitFor / waitForElementToBeRemoved | 等待更新、断言成立或元素移除 |
+| waitFor / waitForElementToBeRemoved | 等待断言成立或元素移除 |
 | cleanup / prettyDOM | 卸载测试树、格式化 DOM |
 
-render options 包括 container、baseElement、hydrate、strict、wrapper、identifierPrefix 和 React 错误回调。操作使用异步 act，默认测试后清理挂载。当前源码要求 react 与 react-dom 来自匹配的项目实例，且使用同一稳定版本（`>=19.2.8 <=19.3.1`）。已发布版本的范围见 [React 版本支持](/testing/react)。
+`render` 和 `renderComponent` 支持 `container`、`baseElement` 和 `wrapper`。`render().rerender(next)` 会先卸载旧实例，再挂载下一份内容。`renderComponent().updateProps(nextProps)` 完整替换参数并保留局部状态。每个测试结束时默认清理挂载。见 [AOT DOM 组件测试](/testing/dom)。
 
 DOM 和 browser 的选择见[环境教程](/testing/environments)，运行参数见[test 命令](/reference/cli/test)。

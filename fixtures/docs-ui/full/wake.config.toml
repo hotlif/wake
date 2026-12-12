@@ -1,7 +1,7 @@
 root_dir = ".."
 
 [docs]
-title = "Crab UI rendering fixture"
+title = "AOT DOM rendering fixture"
 source_dir = "docs"
 ui = "site/full.tsx"
 base_path = "/handbook/"

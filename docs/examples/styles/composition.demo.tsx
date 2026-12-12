@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "@crab-dev/aot-dom";
 import { css, cx } from "@crab-dev/css";
 
 export const meta = {
@@ -51,8 +51,8 @@ export default function CompositionDemo() {
     <div className={layout}>
       <div className={cx(item, active && selected, [small && compact])}>可组合项目</div>
       <div className={controls}>
-        <label><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} />选中</label>
-        <label><input type="checkbox" checked={small} onChange={(event) => setSmall(event.target.checked)} />紧凑</label>
+        <label><input type="checkbox" checked={active} onChange={(event) => setActive(event.currentTarget.checked)} />选中</label>
+        <label><input type="checkbox" checked={small} onChange={(event) => setSmall(event.currentTarget.checked)} />紧凑</label>
       </div>
     </div>
   );

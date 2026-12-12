@@ -22,7 +22,7 @@ Wake 保留内容加载、元数据更新、页面完成通知与错误捕获。
 ## Provider 与布局
 
 ```tsx title="site/shell.tsx"
-import { createContext, useContext } from "react";
+import { createContext, useContext } from "@crab-dev/aot-dom";
 import type { RootProps, LayoutProps, PageProps } from "@crab-dev/wake/docs";
 import "./shell.css";
 
@@ -90,4 +90,4 @@ Root 与页面可以导入同一个普通模块中的 Context。Demo iframe 独�
 
 ## 下一步
 
-实现[导航与搜索](/wake-docs/ui-navigation)，或使用[Crab UI 示例](/wake-docs/crab-ui)中的完整布局。
+实现[导航与搜索](/wake-docs/ui-navigation)，或使用[AOT DOM 示例](/wake-docs/crab-ui)中的完整布局。

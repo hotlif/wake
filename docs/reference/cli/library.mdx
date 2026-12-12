@@ -18,7 +18,36 @@ status = "experimental"
 wake library token [PROJECT] [--config token.toml]
 wake library docgen [PROJECT] [--entry src/button.tsx]
 wake library build [PROJECT] [--entry src/index.ts]
+wake library build [PROJECT] --modules
 ```
+
+## 按源码目录构建多个入口
+
+`--modules` 与 `--entry` 互斥。用于已按发布路径组织好的工具包，Node 调用为
+`buildLibrary({ cwd, modules: true })`，通过返回的 `files` 读取产物清单。
+从包内的 `src/` 递归编译，保留相对目录结构。默认写入包根，可在 `wake.library.json` 中
+将 `outDir` 指定为包内的输出目录。输出目录不能指向源码目录、包外路径或符号链接。
+每个模块只有一份 `.ts` 源码，默认生成 ESM。下例将 `src/bin/tool.ts` 编译成 `dist/bin/tool.mjs`。
+包根可用 `wake.library.json` 指定格式，`overrides` 的键为相对 `src/` 的源码路径。
+
+```json
+{
+  "outDir": "dist",
+  "format": "esm",
+  "overrides": { "index.ts": "node-default", "shared.ts": "cjs", "util.ts": "dual" }
+}
+```
+
+- `esm` 和 `cjs` 分别生成 `.mjs` 和 `.cjs`。
+- `dual` 为独立模块生成两种格式和自包含的 `.d.ts`，适用于无共享状态的工具函数。
+- `node` 生成一份 CommonJS 实现和一个 ESM 入口，ESM 在加载时读取具名导出。
+  `node-default` 还把同一个 CommonJS 对象作为默认导出。两者都用于具名导出固定的 Node 模块，
+  不支持默认导出和 `export *`。对外类型可由包显式提供。
+
+模块按最终路径共享，源码相对请求用 `.js`（如 `./shared.js`），由编译器按目标格式改写。
+裸包保持外部依赖。显式的 `.d.ts` 按原样发布，需独立执行 TypeScript 类型检查。
+此模式不做 CSS 提取或资源复制。输出路径重叠、语法错误或 CommonJS 顶层 await 会中止整次写入。
+只替换本次清单中的文件，删除或重命名源码后还需移除旧产物。普通单入口模式保持原有目录布局。
 
 ## 生成设计 token
 
@@ -35,7 +64,7 @@ PnP（包括 zip 包）与传统 `node_modules` 均受支持。
 
 `docgen` 的入口优先级是 `--entry`、`package.json` 的 `docgen.entry`，最后是从
 `src/index.ts` 的默认导出沿 import、re-export 和局部别名追踪。它原子写入紧凑且确定性的
-`public/docgen.json`，保持 react-docgen 的 `displayName`、`description`、`props`、
+`public/docgen.json`，包含 `displayName`、`description`、`props`、
 `tsType` 和 `defaultValue` 消费结构。公开 props 无法安全确定时命令严格失败。
 Docgen 会保留递归类型解析的实际读取清单；固定输出若与入口、索引、package 配置或传递类型源
 重合，也会在写入前以 `WAKE_OUTPUT_COLLISION` 拒绝。

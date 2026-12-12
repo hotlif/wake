@@ -179,7 +179,7 @@ PnP loader 自行启动的后代进程；后代可能继承句柄并继续消耗
 内容身份；扩展代码或其传递依赖主动变化
 时，首期不提供完整依赖图快照保证。SDK 不暴露 Wake 内部 AST 或 TypeScript 句柄。
 
-ESLint 配置迁移使用 `node scripts/lint-migration-report.mjs <eslintrc.json>` 生成
+ESLint 配置迁移使用 `node scripts/lint/lint-migration-report.mjs <eslintrc.json>` 生成
 `wake.lint.migration.v1` 报告。报告会映射规则注册表中的全部 Wake 原生规则，也识别未命名空间的
 ESLint 规则和 `@typescript-eslint/*` 别名；无法安全映射的插件规则、parser、processor、overrides
 和其他配置会保留在 `unsupported`/`unsupportedConfig`，不会被静默执行。迁移后的参数和语义仍需
@@ -205,37 +205,40 @@ ESLint 规则和 `@typescript-eslint/*` 别名；无法安全映射的插件规�
 
 | 规则 | 检查范围 |
 | --- | --- |
-| `react/jsx-no-duplicate-props` | 同一开标签内重复的显式属性，区分大小写，含 `key`；不推断 spread 内容 |
-| `react/no-danger` | 显式 `dangerouslySetInnerHTML` 属性，包含自定义组件 |
-| `react/no-children-prop` | 显式 `children` 属性，包含自定义组件 |
-| `react/self-closing-comp` | 开闭标签间完全没有源码内容的元素；保留空白、注释或表达式的元素不报告 |
+| `aot-dom/jsx-no-duplicate-props` | 同一开标签内重复的显式属性，区分大小写，含 `key`；不推断 spread 内容 |
+| `aot-dom/no-danger` | 显式的 `innerHTML` 属性，包含自定义组件 |
+| `aot-dom/no-children-prop` | 显式 `children` 属性，包含自定义组件 |
+| `aot-dom/self-closing-comp` | 开闭标签间完全没有源码内容的元素；保留空白、注释或表达式的元素不报告 |
 
-这些规则不扫描普通对象或字符串。`react/self-closing-comp` 支持安全修复；改写范围含真实注释时
+这些规则不扫描普通对象或字符串。`aot-dom/self-closing-comp` 支持安全修复；改写范围含真实注释时
 只报告诊断，保留注释。其余三条只报告诊断。
 
 `style/eol-last` 默认关闭，要求非空源码以 ECMAScript 换行符结束；安全修复只在缺少换行时追加指定换行。
 
-`react-hooks/rules-of-hooks` 默认关闭，无参数和自动修复，支持 JS/TS/JSX/TSX。
-它按原始符号识别 `react` 具名导入别名、default/namespace 成员及 use + 大写字母/数字的
-自定义 Hook；普通对象同名成员不作为 React 调用。组件/Hook 函数、匿名默认导出和真实
-React `memo`/`forwardRef` 回调可以使用 Hooks；普通回调、类、参数默认值、async/generator
-不能使用。普通 Hook 必须在正常返回的路径中保持调用顺序，不能进入条件、循环或
-try/catch/finally。React `use` 允许条件和循环，其他位置限制仍有效。不可达调用不报告。
-未解析、不完整的绑定和通过普通赋值传递的 React 别名不推测其身份。
+`aot-dom/rules-of-hooks` 支持 JS/TS/JSX/TSX，按绑定身份识别 `@crab-dev/aot-dom` 的具名导入、
+命名空间成员和静态常量别名。自定义 Hook 使用 `use` 加大写字母或数字的命名约定。组件和 Hook
+可直接声明成普通函数。普通回调、类成员、参数默认值、async 和 generator 中禁止调用 Hook。
+正常返回路径必须经过同一调用，循环与 try/catch/finally 中禁止调用。未解析的符号、同名对象
+属性和其他库的同名内置函数不视作 AOT DOM 的核心 Hook。不可达调用不报告。
+使用条件表达式在运行时选择 Hook 后调用，或通过常量保存该选择后调用，都会收到动态调用诊断。
+
+`aot-dom/no-implicit-snapshot` 对组件或 Hook 顶层把动态值传给未解析全局函数的常量发出警告，也会提示直接调用 `register`、`subscribe` 等注册或释放方法时可能保留的初始值。将纯函数显式导入后直接写 `const label = format(amount)` 即可共享计算。事件里的局部快照不受影响。
+
+`aot-dom/no-stale-narrowing` 检查同步状态写入后失效的非空判断，支持直接的真值判断以及与 null 的不等比较。
+例如 `if (user) { setUser(null); consume(user.name) }` 中，第二次读取时 `user` 已是空值。先保存旧值或重新判断再读取。
+仅检查同一块内直接清空状态后紧接的成员访问，跳过可选链、跨函数与不确定的控制流。
+
+`aot-dom/no-state-mutation` 要求用 setter 替换状态。直接对 `useState` 绑定下的成员赋值、
+自增、自减或删除都会报错。规则不会跟踪对象别名，也不会仅凭方法名推断对象是否被修改。
 
 需要控制流图的规则遇到单文件分析资源上限时，返回 `WAKE_LINT_ANALYSIS`，CLI 退出 2；
 Node Promise 拒绝且上下文保留结构化错误。失败不会成为空诊断、缓存条目或源码修复结果。
 
-`react-hooks/exhaustive-deps` 默认关闭，无自动修复。检查 React effect、memo、callback 以及
-imperative-handle 回调使用的响应值；导入别名、静态属性路径及嵌套回调保留原始符号身份。
-`additional_effect_hooks = "^useObserve$"` 可登记采用“回调、依赖数组”参数顺序的自定义 Hook，
-使用 Rust 正则，默认空且最多 4096 字符。普通对象同名方法不参与检查。
-
-effect 可省略数组；memo/callback 需要数组。缺失、重复、动态、外部依赖和 memo 的未使用
-依赖分别诊断；effect 允许额外响应依赖。真实 useRef 对象和 useState/useReducer/useTransition
-第二个返回绑定、const 字面量及不捕获响应值的局部函数可稳定。`ref.current` 不作为有效的
-React 更新触发条件。原始作用域不完整、未知或重赋值回调会明确报告；异步 effect 和陈旧
-赋值也会诊断。数组内包含局部回调本身时，其身份覆盖内部捕获；修复须由使用者决定。
+`aot-dom/exhaustive-deps` 默认关闭。它检查 `useEffect(fn)`、`useEffect(fn, [])` 两种调用，提示手写依赖列表和异步回调。对 `useLayoutEffect` 与 `useBeforeUpdate` 的显式依赖，按符号与静态路径检查数组字面量、专用局部常量和返回数组的无参箭头函数。
+`additional_effect_hooks = "^useObserve$"` 可登记采用同一参数顺序的自定义 effect Hook，
+使用 Rust 正则，默认空且最多 4096 字符。规则对动态依赖、无法分析的回调和异步 effect 给出诊断。
+`useRef` 返回对象、`useState` 和 `useCell` 的 setter 具有稳定身份。修改 `ref.current` 不会触发更新。
+这些 Hook 规则均不自动修复。
 
 ## 参数、预设与配置解释
 
@@ -292,27 +295,27 @@ never 保留同一行必须的分隔与可能连接相邻表达式的分号；�
 `[lint].presets` 声明顺序 → `[lint.rules]` → 匹配的 overrides 声明顺序 → 请求 `rules`。
 每次整体替换该规则的等级与参数；使用等级简写会恢复该规则的默认参数。
 
-`presets = ["react@1", "style@1"]` 可启用版本化预设：recommended@1 是上述六条默认规则；
-react@1 启用四条 JSX 规则（no-danger、self-closing-comp 为 warn，其余为 error）；
-style@1 启用 eol-last/warn；all@1 是三者并集。无 `@1` 的别名指向当前版本。
+`presets = ["aot-dom@1", "style@1"]` 可启用版本化预设：recommended@1 是上述六条默认规则；
+aot-dom@1 启用四条 JSX 规则、rules-of-hooks、no-state-mutation、no-stale-narrowing 和 no-implicit-snapshot。no-danger、self-closing-comp 与 no-implicit-snapshot 为 warn，其余为 error。
+style@1 启用 eol-last/warn。all@2 是三者并集。无版本号的别名指向当前版本。
 新规则不会静默加入旧版本预设。
 
 以下规则默认关闭，须显式配置；它们不改变已有 `@1` 预设：
 
 | 规则 | 行为与修复 |
 | --- | --- |
-| `react/jsx-key` | 原始数组元素及 map/flatMap 内联回调返回的最外层 JSX 需要 key；排除生成的 children 数组及调用包装器；无修复 |
-| `react/no-array-index-key` | 以符号身份识别 map/flatMap 第二参数，检查 key 表达式对索引的读取及属性覆盖顺序；无修复 |
+| `aot-dom/jsx-key` | 原始数组元素及 map/flatMap 内联回调返回的最外层 JSX 需要 key；排除生成的 children 数组及调用包装器；无修复 |
+| `aot-dom/no-array-index-key` | 以符号身份识别 map/flatMap 第二参数，检查 key 表达式对索引的读取及属性覆盖顺序；无修复 |
 | `js/no-sparse-arrays` | 报告数组表达式空槽，允许数组解构空位；无修复 |
 | `js/valid-typeof` | 检查 typeof 与静态字符串的等/不等比较；无修复 |
 | `js/no-cond-assign` | 检查条件内的直接或嵌套赋值，括号不豁免，跳过函数/类内部；无修复 |
 | `js/no-var` | 检查 var 声明，包含 for 头部；无修复 |
 | `js/no-unused-vars` | 检查未读取、未导出的原始值绑定与类型声明；写入不算使用。参数见下文；不提供删除修复 |
-| `react/jsx-uses-vars` | 将开标签组件根的已解析符号标记为使用，供 no-unused-vars 消费；无独立诊断或修复 |
+| `aot-dom/jsx-uses-vars` | 将开标签组件根的已解析符号标记为使用，供 no-unused-vars 消费；无独立诊断或修复 |
 | `js/prefer-const` | 检查初始化后无写入的 let，以及同一作用域内作为独立语句的一次延后赋值；包含 for-in/of 的逐次绑定。`destructuring = "any"`（默认）或 `"all"`，`ignore_read_before_assign = false`。仅当整条声明均可转换且已有初始化器/迭代绑定时安全替换 let；混合声明和延后赋值只报告。动态 with/直接全局 eval 的文件保守跳过 |
 | `js/no-console` | 检查全局 console 成员访问，排除同名局部绑定；无修复 |
 | `js/no-undef` | 检查原始值读取和写入的未定义名称；标准与显式 globals 有效。默认允许直接 `typeof missing`，`typeof = true` 参数启用该检查；成员访问基对象仍检查。类型引用、类型查询和 JSX 标签由各自规则处理；无修复 |
-| `react/jsx-no-undef` | 检查开标签组件根名称（含 `UI.Panel` 的 UI）；不检查属性名、成员尾部、原生标签或闭标签；使用同一作用域和 globals；无修复 |
+| `aot-dom/jsx-no-undef` | 检查开标签组件根名称（含 `UI.Panel` 的 UI）；不检查属性名、成员尾部、原生标签或闭标签；使用同一作用域和 globals；无修复 |
 | `js/no-async-promise-executor` | 检查全局 Promise 构造器的 async 执行器；无修复 |
 | `js/no-promise-executor-return` | 检查 Promise 执行器的带值 return/隐式返回，允许 void；不检查嵌套函数；无修复 |
 | `js/no-self-assign` | 检查标识符及对应数组/对象字面量解构自赋值；不推断动态 spread 或成员 getter；无修复 |
@@ -384,7 +387,7 @@ wake lint src --fix-dry-run --format json
 wake lint src --fix
 ```
 
-`--fix` 和 `--fix-dry-run` 互斥。当前修复规则为 `react/self-closing-comp`、`style/eol-last`、
+`--fix` 和 `--fix-dry-run` 互斥。当前修复规则为 `aot-dom/self-closing-comp`、`style/eol-last`、
 `style/quotes`、`style/no-trailing-spaces`、`style/semi`、`style/comma-dangle`、`style/indent` 和 `js/prefer-const`，
 均须先在配置启用。其他规则不会猜测性改写。诊断可携带 `messageId` 和 `fix.edits`，编辑的
 `start`/`end` 是 UTF-8 字节半开范围，`text` 是替换文本。

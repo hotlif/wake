@@ -1,0 +1,18 @@
+{
+  "name": "wake-aot-dom-components-yarn-pnp-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "yarn@4.19.0",
+  "workspaces": [
+    "workspaces/*"
+  ],
+  "scripts": {
+    "components:build": "wake docs build . --mode components --outdir dist",
+    "docs:build": "wake docs build . --outdir aggregate-dist"
+  },
+  "dependencies": {
+    "@crab-dev/wake": "0.1.58",
+    "@crab-dev/aot-dom": "0.1.58"
+  }
+}

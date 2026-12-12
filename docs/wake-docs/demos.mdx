@@ -16,7 +16,7 @@ import { NextActions, NextLink, ResultPanel, Step, StepFlow } from "../site/comp
 ## 创建一个示例
 
 ```tsx title="docs/examples/counter.demo.tsx"
-import { useState } from "react";
+import { useState } from "@crab-dev/aot-dom";
 
 export const meta = {
   title: "计数器",
@@ -50,7 +50,7 @@ export default function CounterDemo() {
 
 ## 视口与展示定制
 
-一个示例默认导出 React 组件，可选 meta 描述标题、说明和初始视口。先让示例在最小环境中运行，再通过 Preview 添加共同 Provider。视口按钮改变预览容器，不能代替真实手机浏览器验证。
+一个示例默认导出 AOT DOM 组件，可选 meta 描述标题、说明和初始视口。先让示例在最小环境中运行，再通过 Preview 添加共同 Provider。视口按钮改变预览容器，不能代替真实手机浏览器验证。
 
 源码展示来自 Demo 源文件，修改示例后不需要在 MDX 复制第二份代码。全屏展示可能重建 iframe，因此不要承诺所有切换都保持示例内部状态。需要替换卡片与工具栏时使用 [Demo 展示接口](/wake-docs/ui-content)。
 

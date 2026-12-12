@@ -11,7 +11,7 @@ status = "stable"
 
 ## 页面空白
 
-检查开发服务器是否启动成功、配置入口是否真实存在、HTML 容器与 createRoot 是否一致。网络成功但页面空白时检查运行时异常；HTML 返回 200 不能证明 JavaScript 已执行。复现到[最小应用](/start/create-react-app)，逐个加入原项目依赖。
+检查开发服务器是否启动成功、配置入口是否真实存在、HTML 容器与 mount 的目标是否一致。网络成功但页面空白时检查运行时异常；HTML 返回 200 不能证明 JavaScript 已执行。复现到[最小应用](/start/create-aot-dom-app)，逐个加入原项目依赖。
 
 ## 依赖或别名无法解析
 
@@ -35,7 +35,7 @@ Wake 不自动接管非空、未标记目录，也不覆盖源码或项目根。
 
 ## 测试未发现或无法运行
 
-检查 `--root`、include/exclude、路径与名称筛选；`--project` 是项目名而不是目录。浏览器测试找不到浏览器时安装或指定系统浏览器路径。React 测试的 react/react-dom 版本必须匹配。Mock 没生效时检查注册是否晚于静态导入。详见[测试配置](/testing/configuration)与[环境](/testing/environments)。
+检查 `--root`、include/exclude、路径与名称筛选；`--project` 是项目名而不是目录。浏览器测试找不到浏览器时安装或指定系统浏览器路径。组件测试须从 `@crab-dev/wake/test/dom` 引入渲染工具。Mock 没生效时检查注册是否晚于静态导入。详见[测试配置](/testing/configuration)与[环境](/testing/environments)。
 
 ## 文档页面、Demo 或 API 失败
 

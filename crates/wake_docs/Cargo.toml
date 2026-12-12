@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Wake-native React component documentation compiler and runtime generator."
+description = "Wake-native AOT DOM component documentation compiler and runtime generator."
 
 [lints]
 workspace = true
@@ -26,4 +26,4 @@ wake_tsdoc.workspace = true
 [dev-dependencies]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem"] }

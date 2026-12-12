@@ -12,12 +12,12 @@ status = "stable"
 ## 三类导入
 
 ```tsx title="src/App.tsx 中的导入"
-import { useState } from "react";
+import { useState } from "@crab-dev/aot-dom";
 import { Counter } from "./Counter";
 import { Message } from "@/Message";
 ```
 
-`react` 是包依赖，需要安装并声明；`./Counter` 相对当前文件；`@` 是项目配置的别名。安装失败、别名缺失和源文件不存在是不同问题，应根据诊断逐项处理。
+`@crab-dev/aot-dom` 是包依赖，需要安装并声明；`./Counter` 相对当前文件；`@` 是项目配置的别名。安装失败、别名缺失和源文件不存在是不同问题，应根据诊断逐项处理。
 
 ## 安装布局
 

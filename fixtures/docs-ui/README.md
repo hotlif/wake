@@ -14,7 +14,7 @@ The same source content covers Context sharing, a legacy Preview wrapper, API da
 search, deployment paths, navigation and inline/portal style probes.
 
 For crab-dev, copy the component registration and adapters into `.website/site`, declare
-the directly imported Crab UI packages in `.website/package.json`, and set
+the @crab-dev/aot-dom package in `.website/package.json`, and set
 `[docs].ui = "site/ui.tsx"`. Keep the existing content generator, navigation, workspace
 mounts and Preview configuration. Start with the partial registration before replacing
 Layout and Page. The adapter consumes public props; do not import Wake's generated modules.

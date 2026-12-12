@@ -1,6 +1,6 @@
 # Wake 用户文档可执行示例
 
-这里的源码对应用户教程。`app` 包含首次应用、独立 Counter、逻辑/Mock/时间/网络/React 测试；
+这里的源码对应用户教程。`app` 包含首次应用、独立 Counter、逻辑/Mock/时间/网络/DOM 测试；
 `library` 对应工具包构建；`site` 对应最小 Docs 与 Demo；`federation` 是两个本地项目。
 app 中的 `tools` 还包含教程中的 Node API 脚本和代理后端；`verify-node.mjs` 验证 API 生命周期。
 Docs UI 使用相邻 `fixtures/docs-ui` 的默认、局部与完整覆盖配置。

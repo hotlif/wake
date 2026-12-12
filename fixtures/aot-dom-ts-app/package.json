@@ -1,0 +1,20 @@
+{
+  "name": "aot-dom-ts-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AOT DOM TypeScript client fixture for Wake",
+  "type": "module",
+  "scripts": {
+    "dev": "cargo run -q --manifest-path ../../Cargo.toml -p wake_cli -- dev .",
+    "build": "cargo run -q --manifest-path ../../Cargo.toml -p wake_cli -- build src/index.tsx --outdir dist"
+  },
+  "dependencies": {
+    "lodash": "^4.18.1",
+    "@crab-dev/aot-dom": "file:../../npm/aot-dom"
+  },
+  "devDependencies": {
+    "@crab-dev/css": "file:../../npm/css",
+    "@types/lodash": "^4.17.28",
+    "typescript": "^7.0.2"
+  }
+}

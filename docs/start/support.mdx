@@ -11,7 +11,7 @@ status = "stable"
 
 ## 环境和依赖
 
-运行 npm 包需要 Node.js `>=22.14 <27`。React 应用教程和文档运行时采用 React 19。Windows、Linux、macOS 的支持取决于已发布的原生平台包；正常使用 npm 包无需安装 Rust。精确平台与解析规则见[兼容性](/reference/compatibility)。
+运行 npm 包需要 Node.js `>=22.14 <27`。应用教程和文档站使用 `@crab-dev/aot-dom`。Windows、Linux、macOS 的支持取决于已发布的原生平台包；正常使用 npm 包无需安装 Rust。精确平台与解析规则见[兼容性](/reference/compatibility)。
 
 支持 npm 的 `node_modules` 与 Yarn 4 PnP。存在有效 `.pnp.cjs` 时，包依赖由 Yarn 解析。切换包管理器时，应一起调整配置、锁文件和安装目录。
 
@@ -23,7 +23,7 @@ status = "stable"
 | 修改组件保留状态 | 普通开发服务使用整页自动刷新 | 按刷新后重新初始化状态验证 |
 | 第三方构建插件 | 不提供其他构建器的插件兼容层 | 逐项核对插件承担的工作 |
 | Web API 补齐 | 浏览器语法目标不等于 polyfill | 显式安装和加载所需实现 |
-| React/DOM 测试 | Wake Test 仍为 experimental | 对项目交互建立测试后再替换现有流程 |
+| AOT DOM/DOM 测试 | Wake Test 仍为 experimental | 对项目交互建立测试后再替换现有流程 |
 | 微前端 | 使用 Wake-native 浏览器 Federation | 先运行最小 host/remote，不直接复用其他 container |
 
 ## 如何理解状态标记

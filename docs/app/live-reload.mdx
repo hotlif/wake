@@ -18,8 +18,8 @@ import { NextActions, NextLink, ResultPanel, Step, StepFlow, VisualFigure } from
 Wake 当前提供 Live Reload，不提供模块级 HMR。开发服务器会复用上一代模块图，只重建受影响的
 编译任务；成功发布新产物后，浏览器收到 `reload` 消息并调用 `location.reload()`。
 
-因此 React state、滚动位置和其他页面内存状态不会由 Wake 保留。`import.meta.hot` 始终编译为
-`false`，也没有 `accept`、`dispose` 或 React Fast Refresh API。
+因此 AOT DOM state、滚动位置和其他页面内存状态不会由 Wake 保留。`import.meta.hot` 始终编译为
+`false`，也没有 `accept`、`dispose` 或局部热替换 API。
 
 ## 更新顺序
 

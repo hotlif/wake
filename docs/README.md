@@ -1,6 +1,6 @@
 # Wake 中文文档
 
-`docs/` 面向掌握基本 JavaScript、TypeScript 和 React 的使用者。正文按任务编写，参考按接口查询；
+`docs/` 面向掌握基本 JavaScript、TypeScript 和 AOT DOM 的使用者。正文按任务编写，参考按接口查询；
 页面路径是公开 URL，导航顺序由 [navigation.toml](navigation.toml) 管理。
 
 ## 内容边界
@@ -11,9 +11,9 @@
 | 快速开始 | start 与项目结构 | 从安装到可运行应用 |
 | 开发应用 | app 中的开发与资源页面 | 日常操作与排错 |
 | 编写样式 | styles | 普通 CSS 与构建期 CSS-in-JS |
-| 测试代码 | testing | 逻辑、React、浏览器与 CI |
+| 测试代码 | testing | 逻辑、AOT DOM、浏览器与 CI |
 | 构建与发布 | app 中的构建、库、部署、CI 页面 | 可验证的交付产物 |
-| 远程组件 | integration 中的 Federation 与远程组件页面 | 远程模块、React 渲染边界、类型与独立部署 |
+| 远程组件 | integration 中的 Federation 与远程组件页面 | 远程模块、AOT DOM 渲染边界、类型与独立部署 |
 | 建设文档站 | wake-docs | 内容、展示接口、工作台与部署 |
 | 脚本与自动化 | integration 中的 Node API、构建流水线与实验 API | Node 自动化与工具集成 |
 | 参考与排错 | reference | 精确接口、配置、诊断与术语 |

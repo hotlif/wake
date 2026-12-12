@@ -7,7 +7,7 @@ status = "stable"
 
 # Wake 的工作方式
 
-Wake 是项目中的开发和构建工具。安装后，你可以用命令行操作整个项目，也可以在 Node.js 脚本中调用同一组能力。React 是主要使用场景之一，普通 JavaScript 和 TypeScript 模块也可以编译与打包。
+Wake 是项目中的开发和构建工具。安装后，你可以用命令行操作整个项目，也可以在 Node.js 脚本中调用同一组能力。AOT DOM 是主要使用场景之一，普通 JavaScript 和 TypeScript 模块也可以编译与打包。
 
 ## 从入口开始
 
@@ -17,9 +17,9 @@ Wake 是项目中的开发和构建工具。安装后，你可以用命令行操
 [html]
 entry = "src/entry.tsx"
 
-[react]
+[aot_dom]
 enabled = true
-jsx_import_source = "react"
+jsx_import_source = "@crab-dev/aot-dom"
 ```
 
 配置文件使用 TOML。安装依赖仍由 npm 或 Yarn 负责；Wake 读取已有依赖布局，不代替包管理器。TypeScript 转换负责去除类型语法，类型正确性另用 `tsc --noEmit` 检查。

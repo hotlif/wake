@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "@crab-dev/aot-dom";
 import { css, keyframes } from "@crab-dev/css";
 
 export const meta = {
@@ -42,12 +42,16 @@ const action = css`
   cursor: pointer;
 `;
 
+function AnimatedPanel() {
+  return <div className={panel}>内容始终可读，动画只是辅助反馈。</div>;
+}
+
 export default function AnimationDemo() {
-  const [iteration, setIteration] = useState(0);
+  const [replays, setReplays] = useState(0);
   return (
     <div className={layout}>
-      <div className={panel} key={iteration}>内容始终可读，动画只是辅助反馈。</div>
-      <button className={action} type="button" onClick={() => setIteration((value) => value + 1)}>重新播放</button>
+      {replays % 2 === 0 ? <AnimatedPanel key="even" /> : <AnimatedPanel key="odd" />}
+      <button className={action} type="button" onClick={() => setReplays((value) => value + 1)}>重新播放</button>
     </div>
   );
 }

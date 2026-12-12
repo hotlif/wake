@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState } from "@crab-dev/aot-dom";
 
 export const meta = {
   title: "计数器",

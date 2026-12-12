@@ -1,5 +1,5 @@
 import { expect, test } from "@crab-dev/wake/test";
-import { render, screen, userEvent } from "@crab-dev/wake/test/react";
+import { render, screen, userEvent } from "@crab-dev/wake/test/dom";
 import { Counter } from "./Counter";
 
 test("点击后显示新计数", async () => {

@@ -1,4 +1,4 @@
-import React from 'react';
-export default function Preview({ children }: { children: React.ReactNode }) {
-  return <div data-testid="legacy-preview" style={{ padding: 16, background: 'white', color: 'black' }}>{children}</div>;
+import type { DOMChild } from "@crab-dev/aot-dom";
+export default function Preview({ children }: { children: DOMChild }) {
+  return <div data-testid="legacy-preview" style={{ padding: "16px", background: 'white', color: 'black' }}>{children}</div>;
 }

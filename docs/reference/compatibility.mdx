@@ -1,6 +1,6 @@
 +++
 title = "兼容性"
-description = "查找 Node.js、React、操作系统和浏览器的支持范围。"
+description = "查找 Node.js、AOT DOM、操作系统和浏览器的支持范围。"
 kind = "reference"
 status = "stable"
 +++
@@ -14,7 +14,7 @@ status = "stable"
 | 项目 | 支持范围 |
 | --- | --- |
 | Node.js | `>=22.14 <27` |
-| React | 19 |
+| TSX | 与 Wake 同版本的 `@crab-dev/aot-dom` |
 | 模块 | ESM、CommonJS、TypeScript、JSX/TSX |
 | 操作系统 | Windows、Linux、macOS 的已发布原生包 |
 | 原生测试语言目标 | ES2024；TypeScript 仅擦除类型 |
@@ -52,18 +52,17 @@ ignore/unmanaged 的 issuer 才执行经典解析；孤立 `.pnp.data.json` 或 
 
 ## Wake Docs
 
-文档运行时使用 React 19，输出纯静态文件。MDX 是可信源码输入，不应编译不可信用户上传内容。
+文档运行时使用 AOT DOM，输出纯静态文件。MDX 是可信源码输入，不应编译不可信用户上传内容。
 
 ## 原生测试
 
-Wake Test 是 experimental、Wake-native、React-first 的测试框架。测试模块支持 ESM、CommonJS、
+Wake Test 是 experimental、Wake-native、面向 AOT DOM 的测试框架。测试模块支持 ESM、CommonJS、
 JSON、TS、TSX 与 JSX，执行目标为嵌入式 V8。产品路径不启动外部 Node、Deno CLI 或第三方测试
 runner，也不兼容它们的 CLI、配置、插件、snapshot 或结果 schema。
 
 `dom` 为每个 suite 创建隔离的 V8 realm、module registry、Window 和 Document。其私有 DOM
-adapter 的当前适配回归固定使用 React 19.2.8、19.3.0 和 19.3.1，具体 Wake 发布版本范围见
-[React 版本支持](/testing/react)，不宣称完整浏览器兼容。layout、
-CSS 渲染、原生输入、导航、截图和浏览器敏感 hydration 只以 `browser` 环境中的系统 Chrome、
+adapter 支持[组件测试](/testing/dom)中列出的交互。布局、
+CSS 渲染、原生输入、导航、截图和浏览器事件时序只以 `browser` 环境中的系统 Chrome、
 Edge 或 Chromium 为权威；结果会记录浏览器身份、版本与 headless 状态。
 
 Wake 不要求本地项目安装某个固定浏览器主版本；可识别且能建立 CDP 会话的系统
@@ -73,5 +72,5 @@ Chromium-family major，并在托管 runner 升级后通过显式清单变更与
 
 范围外 DOM、宿主或浏览器行为以 `WAKE_TEST_UNSUPPORTED`、`WAKE_TEST_DOM` 或
 `WAKE_TEST_BROWSER` 失败。第三方 runner、reporter、environment、transform、resolver 与 watch
-plugin ABI 不受支持。转为 stable 前仍须通过 ADR 0020 的 V8/React/DOM/Chromium、coverage、
+plugin ABI 不受支持。转为 stable 前仍须通过 V8、DOM、Chromium、coverage、
 snapshot/watch、崩溃隔离和五平台 clean-install 门禁。

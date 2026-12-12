@@ -44,68 +44,41 @@ SearchDialog 接收 `search.open/query/results/activeIndex/loading/error`。输�
 
 ## 可运行的弹层适配
 
-本例选择 Crab Dialog 处理模态框与退出动画，LineEdit 提供输入框。先在文档项目安装直接依赖：
-
-```bash
-npm install @crab-dev/rc-button@0.0.2 @crab-dev/rc-dialog@0.0.2 @crab-dev/rc-line-edit@0.0.4
-```
-
-创建以下文件，将导出的 SearchDialog、MobileNavigation 与前面的 Navigation 一起加入现有注册表。
-不要在每次打开时重新创建注册表。此处保留原生按钮列表的语义：方向键改变候选，Enter 选择，
-Tab 仍能逐项访问结果按钮。
+原生 dialog 提供模态层和 Escape 操作。对话框打开后聚焦输入框，选择结果后关闭并把焦点交回正文。输入框独立于动态结果列表，更新关键词不会替换输入节点。
 
 ```tsx title="site/dialogs.tsx"
-import { useEffect, useRef } from "react";
-import type * as UI from "@crab-dev/wake/docs";
-import Button from "@crab-dev/rc-button";
-import Dialog from "@crab-dev/rc-dialog";
-import LineEdit from "@crab-dev/rc-line-edit";
+import { useEffect, useRef } from "@crab-dev/aot-dom";
+import type { SearchDialogProps } from "@crab-dev/wake/docs";
 
-export function MobileNavigation({ open, setOpen, navigation, route }: UI.MobileNavigationProps) {
+export function SearchDialog({ search, route }: SearchDialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const dismissed = useRef(false);
-  const focusContent = useRef(route.focusContent);
-  focusContent.current = route.focusContent;
-  useEffect(() => { if (open) dismissed.current = false; }, [open]);
-  useEffect(() => {
-    const element = dialog.current;
-    const closed = () => { if (!dismissed.current) focusContent.current(); };
-    element?.addEventListener('close', closed);
-    return () => element?.removeEventListener('close', closed);
-  }, []);
-  return <Dialog ref={dialog} title="文档导航" open={open} onOpenChange={value => { dismissed.current = !value; setOpen(value); }}>{navigation}</Dialog>;
-}
-export function SearchDialog({ search, route }: UI.SearchDialogProps) {
   const input = useRef<HTMLInputElement>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
-  const navigating = useRef(false);
-  const focusContent = useRef(route.focusContent);
-  focusContent.current = route.focusContent;
+  const select = (slug: string) => {
+    dialog.current?.close();
+    search.select(slug);
+    route.focusContent();
+  };
   useEffect(() => {
-    const element = dialog.current;
-    const closed = () => { if (navigating.current) { navigating.current = false; focusContent.current(); } };
-    element?.addEventListener('close', closed);
-    return () => element?.removeEventListener('close', closed);
-  }, []);
-  const select = (slug: string) => { navigating.current = true; search.select(slug); };
-  useEffect(() => { if (search.open) input.current?.focus(); }, [search.open]);
-  return <Dialog ref={dialog} title="搜索文档" open={search.open} onOpenChange={search.setOpen}>
-    <LineEdit ref={input} aria-label="搜索文档" value={search.query} onChange={event => search.setQuery(event.target.value)}
+    if (search.open) {
+      dialog.current?.showModal();
+      input.current?.focus();
+    } else dialog.current?.close();
+  });
+  return <dialog ref={dialog} aria-label="搜索文档" onClose={() => search.setOpen(false)}>
+    <input ref={input} aria-label="搜索文档" value={search.query}
+      onInput={event => search.setQuery(event.currentTarget.value)}
       onKeyDown={event => {
-        if (event.key === 'ArrowDown' && search.results.length > 0) { event.preventDefault(); search.setActiveIndex(Math.min(search.activeIndex + 1, search.results.length - 1)); }
-        if (event.key === 'ArrowUp') { event.preventDefault(); search.setActiveIndex(Math.max(search.activeIndex - 1, 0)); }
-        if (event.key === 'Enter' && search.results[search.activeIndex]) { event.preventDefault(); select(search.results[search.activeIndex].slug); }
+        if (event.key === "ArrowDown") search.setActiveIndex(Math.min(search.activeIndex + 1, Math.max(0, search.results.length - 1)));
+        if (event.key === "ArrowUp") search.setActiveIndex(Math.max(search.activeIndex - 1, 0));
+        if (event.key === "Enter" && search.results[search.activeIndex]) select(search.results[search.activeIndex].slug);
       }} />
-    {search.loading && <p role="status">正在搜索…</p>}{search.error && <p role="alert">{search.error}</p>}
-    <ul>{search.results.map((result, index) => <li key={result.slug + index}><Button aria-pressed={index === search.activeIndex} onClick={() => select(result.slug)}>{result.title}</Button></li>)}</ul>
-  </Dialog>;
+    <ul>{search.results.map((result, index) => <li key={result.slug + index}>
+      <button aria-pressed={index === search.activeIndex} onClick={() => select(result.slug)}>{result.title}</button>
+    </li>)}</ul>
+    <button onClick={() => dialog.current?.close()}>取消</button>
+  </dialog>;
 }
 ```
-
-导航弹层直接渲染收到的 navigation 节点，这样桌面和移动端使用同一个覆盖后的 Navigation。
-SearchDialog 记录本次关闭是否源于选择页面，只在这种情况下把最终焦点交还正文；取消搜索时
-让 Dialog 恢复触发器。不要删掉 close 事件监听，否则关闭动画可能把焦点从新页面拉回旧按钮。
-品牌颜色和 Portal 作用域按[Crab UI 接入](/wake-docs/crab-ui)配置。
 
 ## 弹层与焦点
 
@@ -115,7 +88,7 @@ SearchDialog 记录本次关闭是否源于选择页面，只在这种情况下�
 
 ## 验证方式
 
-测试深层链接、浏览器后退、展开偏好刷新后保留，以及 Ctrl/Meta+K 搜索。移动端从菜单跳转新页，检查菜单关闭、焦点到标题；取消时检查触发器恢复。完整可运行适配见[Crab UI](/wake-docs/crab-ui)。
+测试深层链接、浏览器后退、展开偏好刷新后保留，以及 Ctrl/Meta+K 搜索。移动端从菜单跳转新页，检查菜单关闭、焦点到标题；取消时检查触发器恢复。完整可运行适配见[AOT DOM](/wake-docs/crab-ui)。
 
 ## 下一步
 

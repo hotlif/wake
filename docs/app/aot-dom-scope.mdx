@@ -1,0 +1,90 @@
++++
+title = "Context 与组件作用域"
+description = "在独立挂载、嵌套组件和 Portal 中读取动态上下文。"
+kind = "guide"
+status = "experimental"
++++
+
+# Context 与组件作用域
+
+组件从逻辑父级中查找最近的同一 Context 的 Provider。没有匹配项时使用创建时的默认值。
+Portal 只改变 DOM 的插入位置，也能读取原组件树中的值。单独调用 mount 会创建独立的作用域。
+
+~~~tsx
+import { createContext, useContext, useState } from '@crab-dev/aot-dom'
+
+const Theme = createContext({ tone: 'light' })
+
+function Badge() {
+  const theme = useContext(Theme)
+  return <span>{theme.tone}</span>
+}
+
+function Picker() {
+  const [theme, setTheme] = useState({ tone: 'light' })
+  return <Theme.Provider value={theme}>
+    <Badge />
+    <button onClick={() => setTheme({ tone: 'dark' })}>深色</button>
+  </Theme.Provider>
+}
+~~~
+
+`Picker` 更新状态后，Wake 会把新的 `value` 传给 Provider。`Badge` 直接在 JSX 中读取 `theme.tone`，会随最近的 Provider 更新。
+同一批次中多次写入只提交最终值。使用 Object.is 比较值，值不变时直接绑定的文本与依赖此值的副作用会跳过更新。
+用新对象替换上下文值时，组件实例会保留。
+
+绕过 Wake 编译直接调用运行时，`useContext(context)` 返回调用时的值。
+需要在回调、文本或副作用里持续读取字符串、数字或对象时，使用 useContextReader(context) 返回的读取函数。
+
+## 提交顺序
+
+一次提交可能同时包含几个独立挂载点。首次挂载直接写 DOM，后续更新按以下顺序执行。
+
+1. `useBeforeUpdate(fn, deps?)` 在任何挂载点写入之前执行。此时能测量旧 DOM 的尺寸或滚动位置。
+   它跳过首次挂载。可以把测量结果保存在 useRef 中。
+2. 提交 DOM 更新，绑定节点引用并移除已经失效的子树。
+3. `useImperativeHandle(ref, create, deps?)` 把公开方法交给对象或回调引用。
+   `useLayoutEffect(fn, deps?)` 随后可以读取新 DOM 和已经就绪的句柄。
+4. `useEffect(fn)` 或 `useEffect(fn, [])` 在布局回调完成后执行。它仍在本次提交内运行，不保证浏览器已经绘制。
+
+`useBeforeUpdate`、`useLayoutEffect` 和 `useImperativeHandle` 的显式依赖使用 Object.is 逐项比较。经 Wake 编译的组件可以传 `[count]`，也可用顶层 `const deps = [count]` 再传 `deps`。
+提取的非空数组应只用作依赖，元素应能安全重复读取。需要普通数组或复杂逻辑时，另写 `() => [count]`。直接调用底层运行时也使用这种读取函数。
+
+`const total = compute(items)` 声明纯派生值，按需跟踪同步读取，多个绑定共享结果。用 `{total}` 直接显示它。
+`useEffect` 和 `useLayoutEffect` 省略依赖时自动追踪回调同步读取的状态、属性与派生值。
+条件分支切换后只订阅新分支。清理函数和异步续体的读取不会成为依赖。
+如果回调只读取自动缓存的总价，商品变动后总价按 Object.is 比较仍相同，就不会重新执行回调或清理。
+`useEffect` 没有可追踪读取时仅运行一次。传入 `[]` 可以明确固定为挂载一次，其他依赖参数会报错。只读原生 DOM 的 `useLayoutEffect` 仍在所属作用域更新时执行。
+回调返回的清理函数会在下一次执行前和组件销毁时运行。
+回调引用若返回清理函数，释放时调用此函数。否则传入 null。对象引用只在仍持有本次句柄时清空。
+
+~~~tsx
+import { useBeforeUpdate, useLayoutEffect, useRef } from '@crab-dev/aot-dom'
+
+function ScrollArea(props: { entries: string }) {
+  const box = useRef<HTMLDivElement>(null)
+  const position = useRef(0)
+  useBeforeUpdate(() => { position.current = box.current!.scrollTop })
+  useLayoutEffect(() => { box.current!.scrollTop = position.current })
+  return <div ref={box}>{props.entries}</div>
+}
+~~~
+
+## 稳定事件与外部数据
+
+`useEvent(fn)` 返回身份稳定的事件函数，转发接收者、参数和返回值。
+处理函数可能随 props 更新时，可以写 `useEvent((value: string) => props.onChange(value))`，在事件发生时读取当前的 `onChange`。
+
+在组件顶层写 `const width = useSyncExternalStore(subscribe, getSnapshot)`，用 `{width}` 读取当前快照。
+subscribe 接收一个通知函数并返回取消订阅函数。组件初始化时先读快照，订阅后立即复核，
+因此订阅过程中发生的更新也能用于首次挂载。后续通知按 Object.is 跳过相同快照，多个通知会合并提交。
+当数据没有改变时，getSnapshot 应返回同一个对象引用。组件释放时取消订阅，迟到的通知不会再触发读取。
+
+## 验证方式
+
+在两个挂载点同时修改状态，记录测量回调和布局回调看到的文本。测量阶段两个挂载点都应保留旧值，
+布局阶段都应显示新值。移除包含 Portal 的组件后，检查外部节点已移除，订阅只取消一次。
+
+## 下一步
+
+参考[组件测试](/testing/dom)通过 updateProps 替换 Provider 的输入，并验证子组件实例和焦点保持不变。

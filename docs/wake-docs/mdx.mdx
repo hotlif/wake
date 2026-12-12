@@ -1,6 +1,6 @@
 +++
 title = "编写 MDX"
-description = "把说明文字、代码和 React 组件放进同一篇文档。"
+description = "把说明文字、代码和 AOT DOM 组件放进同一篇文档。"
 kind = "tutorial"
 status = "stable"
 +++
@@ -34,7 +34,7 @@ status = "stable"
 
 ## 可用内容
 
-普通段落、列表、表格、任务列表、代码围栏、链接和静态 JSX 都会编译成 React。导入语句必须位于 Frontmatter 后、正文前。
+普通段落、列表、表格、任务列表、代码围栏、链接和静态 JSX 都会编译成 AOT DOM。导入语句必须位于 Frontmatter 后、正文前。
 
 块组件会作为独立内容显示，文字和行内 JSX 保留在段落中。组件内部的 Markdown 仍会生成正常段落；Wake 会处理块元素的结构，无需手动用 HTML 段落包住卡片或示例。
 

@@ -1,0 +1,8 @@
+{
+  "name": "wake-aot-docs-workspaces-fixture",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@crab-dev/aot-dom": "0.1.58"
+  }
+}

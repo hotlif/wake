@@ -1,10 +1,6 @@
 [html]
 entry = "src/entry.tsx"
 
-[react]
-enabled = true
-jsx_import_source = "react"
-
 [alias]
 "@" = "./src"
 
@@ -20,6 +16,3 @@ ws = false
 [test]
 environment = "dom"
 include = ["src/**/*.test.ts", "src/**/*.test.tsx"]
-
-[test.react]
-act_warnings = "error"

@@ -1,6 +1,6 @@
 # Monaco 静态 Worker URL / Yarn PnP 回归
 
-此独立 fixture 使用真实的 `monaco-editor@0.57.0`，验证依赖包中的
+此独立 fixture 使用真实的 `monaco-editor@0.58.0`，验证依赖包中的
 `new URL('../../common/services/editorWebWorkerMain.js', import.meta.url)`
 位于项目根外的 Yarn 缓存时，Wake 能构建并发布正确的资源。
 

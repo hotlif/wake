@@ -112,20 +112,11 @@
 }
 
 .workbench-tree {
-  --tree-indent-size: 16px;
-  --tree-border-radius: 6px;
-  --tree-node-hover-background-color: color-mix(in srgb, var(--workbench-accent) 5%, var(--surface));
-  --tree-node-select-background-color: color-mix(in srgb, var(--workbench-accent) 9%, var(--surface));
-  --tree-node-select-indicator-color: var(--workbench-accent);
-  --tree-node-select-indicator-width: 2px;
-  --tree-node-expand-icon-color: var(--text-faint);
-  --tree-node-icon-hover-background-color: color-mix(in srgb, var(--workbench-accent) 7%, var(--surface));
-  --tree-node-icon-loading-color: var(--workbench-accent);
-  --tree-node-indent-line-color: color-mix(in srgb, var(--border) 70%, transparent);
+  height: 100%;
   max-width: 100%;
   min-width: 0;
   display: block;
-  overflow: hidden;
+  overflow: auto;
   color: var(--text-soft);
   background: transparent;
 }
@@ -136,16 +127,18 @@
   border-radius: 6px;
 }
 
-/* RcVirtual renders zero-height sentinels as inline blocks. Keep them from
-   creating anonymous line boxes above and below an otherwise compact tree. */
-.workbench-tree > :first-child > :first-child,
-.workbench-tree > :first-child > :last-child {
-  display: block;
-}
-
 .workbench-tree [data-selected] {
+  display: block;
+  text-align: left;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
   width: calc(100% - 8px);
-  height: calc(100% - 2px);
+  height: 32px;
   min-width: 0;
   top: 1px;
   margin-inline: 0 8px;
@@ -155,7 +148,7 @@
   letter-spacing: -.005em;
 }
 
-.workbench-tree [data-selected]:has(> [data-expanded]) {
+.workbench-tree [aria-expanded] {
   color: var(--text);
   font-weight: 600;
 }
@@ -165,6 +158,7 @@
 }
 
 .workbench-tree [data-selected="true"]:not([data-disabled="true"]) {
+  background: color-mix(in srgb, var(--workbench-accent) 12%, var(--surface));
   color: var(--text);
   font-weight: 650;
 }
@@ -873,3 +867,43 @@
     padding: 16px;
   }
 }
+
+.workbench-tooltip { display: inline-flex; min-width: 0; }
+.workbench-tooltip > button, .workbench-mobile-trigger, .workbench-viewport-selector button, .workbench-shell dialog button {
+  border: 0;
+  border-radius: 5px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  padding: 6px 9px;
+}
+.workbench-tooltip > button:hover, .workbench-viewport-selector button[aria-pressed="true"], .workbench-shell dialog button:hover {
+  background: color-mix(in srgb, var(--workbench-accent) 12%, var(--surface));
+  color: var(--workbench-accent);
+}
+.workbench-viewport-selector { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; }
+.workbench-shell :is(input:not([type=checkbox]), textarea, select) {
+  box-sizing: border-box;
+  max-width: 100%;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 8px;
+}
+.workbench-shell input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--workbench-accent); }
+.workbench-shell dialog {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  border-radius: 10px;
+}
+.workbench-shell dialog::backdrop { background: rgb(0 0 0 / 42%); }
+.workbench-shell dialog > :is(header, footer) { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.workbench-shell dialog > footer { justify-content: flex-end; padding-top: 12px; }
+.workbench-shell dialog > header { margin-bottom: 12px; }
+.workbench-mobile-drawer { width: min(365px, 90vw); height: 100dvh; max-height: none; margin: 0; box-sizing: border-box; }
+.workbench-mobile-drawer[data-placement="right"] { margin-left: auto; }

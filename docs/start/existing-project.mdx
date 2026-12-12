@@ -17,7 +17,7 @@ import { ResultPanel } from "../site/components.tsx"
 
 记录浏览器入口、HTML 模板、路径别名、公开资源、API 代理、环境常量以及构建插件承担的任务。Wake 不直接读取其他构建器的配置或插件。需要特殊代码生成时，把它作为显式前置步骤运行。
 
-按[安装](/start/install)添加 Wake。React 教程采用 19；旧版项目先确认升级条件，不在接入构建工具时盲目更换运行依赖。
+按[安装](/start/install)添加 Wake。TSX 项目要同时迁移组件入口、状态读写、测试和类型配置。请先验证一个独立入口，再替换其他页面。
 
 ## 添加最小配置
 
@@ -25,9 +25,9 @@ import { ResultPanel } from "../site/components.tsx"
 [html]
 entry = "src/entry.tsx"
 
-[react]
+[aot_dom]
 enabled = true
-jsx_import_source = "react"
+jsx_import_source = "@crab-dev/aot-dom"
 
 [dev_server]
 host = "127.0.0.1"

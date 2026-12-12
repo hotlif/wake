@@ -1,0 +1,96 @@
++++
+title = "测试 AOT DOM 组件"
+description = "渲染组件、点击按钮，检查用户能看到的变化。"
+kind = "tutorial"
+status = "experimental"
++++
+
+import { ResultPanel } from "../site/components.tsx"
+
+# 测试 AOT DOM 组件
+
+<ResultPanel title="一个验证点击计数的组件测试" label="完成效果">
+测试会渲染 Counter、点击按钮并验证计数变化。先在测试项目安装 `@crab-dev/aot-dom`，再使用[项目结构](/app/project-structure)中的独立 Counter 组件。
+</ResultPanel>
+
+## 编写测试
+
+```tsx title="src/Counter.test.tsx"
+import { expect, test } from "@crab-dev/wake/test";
+import { render, screen, userEvent } from "@crab-dev/wake/test/dom";
+import { Counter } from "./Counter";
+
+test("点击后显示新计数", async () => {
+  const user = userEvent.setup();
+  await render(<Counter />);
+  await user.click(screen.getByRole("button", { name: "点击次数：0" }));
+  expect(screen.getByRole("button", { name: "点击次数：1" })).toBeInTheDocument();
+});
+```
+
+```bash
+npx wake test src/Counter.test.tsx --environment dom --serial
+```
+
+## 查询与等待
+
+优先用 role 和可访问名称查询，测试同时帮助发现按钮没有名称、表单没有标签等问题。`getBy*` 要求元素已经存在，`queryBy*` 适合检查不存在，`findBy*` 等待异步出现。重复区域使用 `within` 缩小范围。
+
+`render`、`rerender`、用户操作和相关等待都返回 Promise。Wake 使用项目中的 `mount` 挂载组件，在交互后刷新待提交的更新，并默认在每个测试后自动清理挂载。通过辅助模块转导出测试工具，或用 `await mock.import("@crab-dev/wake/test/dom")` 延迟加载时，也会使用项目安装的 AOT DOM。直接调用外部异步代码时，先等待该操作完成，再通过 `findBy*` 查询变化。
+
+## 只更新组件参数
+
+需要检查局部状态、焦点或 ref 是否保留时，用 `renderComponent` 挂载组件函数。
+
+```tsx title="src/Status.test.tsx"
+import { useState } from "@crab-dev/aot-dom";
+import { expect, renderComponent, test, userEvent } from "@crab-dev/wake/test/dom";
+
+function Status({ label }: { label: string }) {
+  const [count, setCount] = useState(0);
+  return <button onClick={() => setCount(count + 1)}>{label} {count}</button>;
+}
+
+test("更换标签后保留计数和按钮", async () => {
+  const view = await renderComponent(Status, { label: "保存" });
+  const button = view.getByRole("button", { name: "保存 0" });
+  await userEvent.setup().click(button);
+  await view.updateProps({ label: "提交" });
+  expect(view.getByRole("button", { name: "提交 1" })).toBe(button);
+});
+```
+
+`updateProps(nextProps)` 提交完整的新参数对象，省略的可选属性恢复为缺省值。组件及外层 `wrapper` 只挂载一次。卸载或自动清理之后，再调用 `updateProps` 会返回被拒绝的 Promise。
+
+测试带有多个提前返回分支的组件时，可在同一分支连续更新参数，检查子节点身份和显示内容，再从加载提示切换到空内容或列表，确认离开的分支已经执行清理。
+
+## 包装组件与清理
+
+`render` 的 `wrapper` 接收 children，可安装组件需要的 Context Provider。`await view.rerender(next)` 会销毁当前实例，再挂载传入的内容。旧实例的状态不会保留。`await view.unmount()` 可以安全地重复调用。传入自有容器时，卸载和清理保留容器本身。
+
+`renderHook(callback, { initialProps })` 在组件作用域调用回调。传入普通对象时，`rerender(nextProps)` 会保留 Hook 实例、ref 和返回对象。回调只在挂载时执行，顶层直接计算的普通值会保留初始值。通过 getter 或函数读取参数即可看到最新值。
+
+```ts
+const hook = await renderHook(props => ({
+  get doubled() { return props.value * 2; },
+}), { initialProps: { value: 4 } });
+await hook.rerender({ value: 6 });
+expect(hook.result.current.doubled).toBe(12);
+await hook.unmount();
+```
+
+没有传入 `initialProps` 时，调用 `rerender()` 也会保留实例。为兼容直接接收数字、字符串等非普通对象的回调，使用此类参数时仍会重新挂载并刷新 `result.current`。
+
+检查跨模块 Hook 时，可以让组件在两处调用同一个 Hook，其中一处通过另一个 Hook 解构并返回状态。连续点击第一个按钮，验证其派生值随状态变化，同时第二个按钮保持原状。
+
+## 验证方式
+
+运行测试，临时去掉 Counter 的点击处理器，测试应失败；恢复后通过。需要证明按钮位置、实际焦点移动或 CSS 时，将对应行为放到 browser 环境验证。
+
+## 常见错误
+
+- 找不到按钮：先看可访问名称是否符合实际渲染内容，再检查是否遗漏 await。
+
+## 下一步
+
+阅读[DOM 与浏览器环境](/testing/environments)，必要时加入[截图](/testing/snapshots)。

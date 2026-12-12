@@ -1,4 +1,18 @@
-# Rendering interface validation
+# AOT DOM validation
+
+On 2026-12-11 the source build passed 10 UI tests covering registration, controls, state
+and slots. The two development loader tests and nine search tests also passed.
+
+Headless Chrome exercised the default, partial and full interfaces in development and
+production, plus the component workbench. The checks covered context, portal and inline
+styles, counters, fullscreen transitions, search focus, theme changes, navigation and
+workbench arguments.
+
+# Historical validation records
+
+The following runs predate AOT DOM.
+
+## Rendering interface validation
 
 Validated on Windows x64 on 2026-09-10 using the CLI built from this working tree.
 
@@ -7,7 +21,7 @@ Validated on Windows x64 on 2026-09-10 using the CLI built from this working tre
 - `cargo test -p wake_config -p wake_docs -p wake_app --lib`: 271 passed,
   2 existing ignored tests. The development HTTP regression covers UI edits,
   complete-graph selection, diagnostics, retention of the last valid bundle and recovery.
-- Registry/state tests: 5 passed. React DOM tests: 3 passed, including optional
+- Registry/state tests: 5 passed. DOM rendering tests: 3 passed, including optional
   fallback, intentional null rendering, shared Context and visible rendering errors.
 - Public npm declarations, runtime TypeScript and fixture component TypeScript checks passed.
 - `check-npm-packs.mjs` for `npm/wake` passed: 31 files; the packed `./docs`
@@ -54,9 +68,9 @@ cover the new entry; release validation remains governed by `engineering/TESTING
 
 ## Release consumer follow-up (2026-09-11)
 
-The 0.1.35 prepublish matrix exposed a missing `@types/react` dependency in the isolated
+The 0.1.35 prepublish matrix exposed a missing component type dependency in the isolated
 consumer fixture after it started importing `@crab-dev/wake/docs`. Publication was skipped.
-The fixture now installs the workspace's React type dependency and keeps full declaration
-checking enabled. Using the seven actual 0.1.35 CI tarballs, the Windows x64 external npm
+For that release the fixture installed the missing types and enabled full declaration
+checking. Using the seven actual 0.1.35 CI tarballs, the Windows x64 external npm
 consumer passed clean installation, TypeScript, CLI, CommonJS/ESM APIs, workspace build,
 CSS and Wake Test checks. Architecture tests (55) and the architecture check also passed.

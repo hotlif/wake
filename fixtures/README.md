@@ -27,13 +27,17 @@ fixtures/
 | case | 类型 | 说明 |
 |------|------|------|
 | `hello-esm` | 最小 ESM | 3 模块 ESM import/export 打包验证 |
-| `react-ts-app` | React 19 + TypeScript | 真实 React+TS 项目（npm 依赖） |
-| `react-ts-app-yarn-pnp` | Yarn PnP | 同上，使用 Yarn Plug'n'Play zip 依赖 |
+| `aot-dom-ts-app` | AOT DOM + TypeScript | 真实 TSX 应用（npm 依赖） |
+| `aot-dom-ts-app-yarn-pnp` | Yarn PnP | 同上，使用 Yarn Plug'n'Play zip 依赖 |
 | `typescript-7` | TypeScript 7 兼容矩阵 | TS7 CLI 类型基准与 Wake parser/codegen/Bundler 回归输入 |
-| `react-docs` | React 19+ 组件文档 | Wake 原生 MDX、Demo、Props API 与主题运行时 |
-| `react-docs-workspaces` | Docs 聚合站 | 一个主站 + 两个隔离工作台，覆盖 embedded/standalone 与 lazy/eager |
-| `react-components-yarn-pnp` | Yarn PnP Components | 隔离安装下的组件工作台、包产物与样式聚合验证 |
+| `aot-dom-docs` | AOT DOM 组件文档 | Wake 原生 MDX、Demo、Props API 与主题运行时 |
+| `aot-dom-docs-workspaces` | Docs 聚合站 | 一个主站 + 两个隔离工作台，覆盖 embedded/standalone 与 lazy/eager |
+| `aot-dom-components-yarn-pnp` | Yarn PnP Components | 隔离安装下的组件工作台、包产物与样式聚合验证 |
 | `2k-modules` | Northstar 业务压力项目 | 约 2000 个自然可达的商务控制台模块，用于 Wake、Vite、webpack 的无缓存生产构建对比 |
+
+### `aot-dom-ts-app-yarn-pnp` — 准备 PnP 安装
+
+从仓库根目录运行 `corepack yarn --cwd fixtures/aot-dom-ts-app-yarn-pnp install --immutable`。Yarn 根据夹具的锁文件生成本地加载器和依赖缓存。生成文件由 Git 忽略，构建和 lint 冒烟使用本地安装。
 
 ### `2k-modules` — 使用方式
 

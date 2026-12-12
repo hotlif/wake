@@ -35,13 +35,13 @@ async function transport(run) {
 test("Docs demand loads deduplicate and preserve shared object identity", async () => {
   await transport(async (state) => {
     const base = "/dedupe";
-    const react = { useState() {} };
-    docsDevContext(base).shared.set("react", react);
+    const aotDom = { useState() {} };
+    docsDevContext(base).shared.set("@crab-dev/aot-dom", aotDom);
     const first = loadDevModule(base, "page-61");
     expect(loadDevModule(base, "page-61")).toBe(first);
     expect(await first).toBe(state.value);
     expect(await loadDevModule(base, "page-61")).toBe(state.value);
-    expect(docsDevContext(base).shared.get("react")).toBe(react);
+    expect(docsDevContext(base).shared.get("@crab-dev/aot-dom")).toBe(aotDom);
     expect(state.fetches).toBe(1);
     expect(state.scripts).toBe(1);
     expect(state.sockets.length).toBe(1);

@@ -10,7 +10,7 @@ import { ResultPanel } from "../site/components.tsx"
 # 第一次加载远程模块
 
 <ResultPanel title="点击按钮，显示 Hello, Wake" label="完成效果">
-页面在 host 中运行，问候函数由 remote 提供。先用一个普通函数跑通连接，再把它换成 React 组件。
+页面在 host 中运行，问候函数由 remote 提供。先用一个普通函数跑通连接，再把它换成 AOT DOM 组件。
 </ResultPanel>
 
 ## 1. 准备两个项目
@@ -19,10 +19,10 @@ import { ResultPanel } from "../site/components.tsx"
 
 ```bash title="分别在 host 和 remote 执行"
 npm init -y
-npm install -D @crab-dev/wake@0.1.55 typescript
+npm install -D @crab-dev/wake@0.1.58 typescript
 ```
 
-此例只使用 TypeScript 和 DOM，不需要 React。以下路径分别相对各自项目根。在两个项目中都创建这份 TypeScript 配置；`wake-federation.d.ts` 会在后面的类型同步步骤生成：
+此例只使用 TypeScript 和 DOM。以下路径分别相对各自项目根。在两个项目中都创建这份 TypeScript 配置。后续的类型同步步骤会生成 `wake-federation.d.ts`。
 
 ```json title="host/tsconfig.json 与 remote/tsconfig.json"
 {
@@ -122,13 +122,17 @@ npx wake dev . --port 4173
 
 ## 从开发走向生产
 
+只部署远程模块时，在 remote 项目运行 `wake federation build`，将 `dist-federation` 中的清单和
+资源一起部署。该命令保留项目根，跳过应用入口和站点静态资源。需要同时部署独立应用页面时继续使用
+`wake build`。已有应用输出目录应与远程容器输出目录分开。
+
 本地 HTTP 示例仅用于开发。生产 remote 先发布完整产物与 HTTPS Manifest，host 配置生产 URL 和允许 origin，再运行 `wake federation lock .`，最后构建 host。lock 绑定 build、声明和资源完整性；配置不匹配或 remote 缺失时应修复，不跳过校验。
 
 浏览器接受生产 Manifest 并解析目标 expose 后，会有界并行预检初始 CSS、容器入口、同步
 JavaScript 和 expose 入口。多个 ShadowRoot 可以复用同一资源的预检。样式的挂载顺序、
 脚本的执行顺序和原生 SHA-384 SRI 均保持原有语义。懒加载资源仍在使用时预检。
 调用 `attachIsolatedStyleTarget` 时可传入 `{ signal }` 来取消等待中的挂载，其他预览可以继续等待同一资源。
-Federation React bridge 在卸载时也会取消尚未完成的样式挂载。
+`@crab-dev/wake/federation/dom` 提供的隔离桥在卸载时也会取消尚未完成的样式挂载。
 
 默认预检通过 `HEAD` 检查 MIME 和 `Content-Length`。如果静态托管的 `HEAD` 响应省略
 `Content-Length`，可在浏览器注册生产 remote 时为已锁定的同源 HTTPS 资源启用直接校验。
@@ -149,9 +153,16 @@ runtime.registerRemote({
 
 具体发布顺序和检查项见[开发与发布](/integration/remote-delivery)。
 
-## 接入 React 时的选择
+## 接入 AOT DOM 组件
 
-`host-rendered` 进入宿主 React 树，需要完整、一致的 React/JSX/React DOM singleton 组和 owner；`isolated` 使用独立 root，只传递支持的结构化数据、事件与 DOM slots。不要把 React element 或函数当普通结构化 props 跨隔离边界传递。继续阅读[使用 React 远程组件](/integration/remote-react)中的配置和挂载示例；完整契约见[项目配置](/reference/configuration/project)。
+`host-rendered` 组件在宿主的挂载作用域中运行。在同一 scope 中将 `@crab-dev/aot-dom`、
+`@crab-dev/aot-dom/jsx-runtime` 和 `@crab-dev/aot-dom/jsx-dev-runtime` 声明为同组 singleton，
+三者使用同一 owner。开发时可以一起省略 owner。配置和 Manifest 会在加载前检查这三个入口，
+缺失成员或拆分 owner 都会失败。迁移时需要一起更新 host、remote、Manifest 和生产 lock。
+
+`isolated` 使用独立的 ShadowRoot，跨边界只传递结构化数据、事件与 DOM slots。组件、函数和
+ref 不可作为结构化 props 传递。普通模块和隔离组件都无需声明宿主的共享组。
+完整契约见[项目配置](/reference/configuration/project)。
 
 ## 验证方式
 
@@ -165,4 +176,4 @@ runtime.registerRemote({
 
 ## 下一步
 
-继续[在 React 中使用远程组件](/integration/remote-react)，或让组件使用[独立的 React root](/integration/remote-isolated)。查询命令时再看[Federation CLI](/reference/cli/federation)。
+继续[在 AOT DOM 中使用远程组件](/integration/remote-aot-dom)，或让组件使用[独立的挂载作用域](/integration/remote-isolated)。查询命令时再看[Federation CLI](/reference/cli/federation)。

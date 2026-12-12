@@ -22,9 +22,8 @@ exclude = ["**/node_modules/**", "**/dist/**"]
 timeout_ms = 5000
 forbid_only = true
 
-[test.react]
+[test.dom]
 cleanup = true
-act_warnings = "error"
 ```
 
 `auto` 根据 `browser_include` 选择环境。浏览器文件也必须先被 `include` 选中；不要把两者理解为互不相关的文件集合。

@@ -1,8 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from '@crab-dev/aot-dom';
 import type * as UI from '@crab-dev/wake/docs';
-import Button from '@crab-dev/rc-button';
-import Dialog from '@crab-dev/rc-dialog';
-import LineEdit from '@crab-dev/rc-line-edit';
 import { ExampleContext } from './shared';
 
 export function Root({ children, theme }: UI.RootProps) {
@@ -14,58 +11,62 @@ export function Layout(props: UI.LayoutProps) {
 }
 export function Header({ site, search, theme, mobileNavigation }: UI.HeaderProps) {
   return <header className="crab-header"><a href={site.homeHref}>{site.title}</a>
-    <Button onClick={() => mobileNavigation.setOpen(true)}>Navigation</Button>
-    <Button onClick={() => search.setOpen(true)}>Search</Button>
-    <Button onClick={() => theme.setTheme(theme.resolved === 'dark' ? 'light' : 'dark')}>Theme: {theme.resolved}</Button>
+    <button onClick={() => mobileNavigation.setOpen(true)}>Navigation</button>
+    <button onClick={() => search.setOpen(true)}>Search</button>
+    <button onClick={() => theme.setTheme(theme.resolved === 'dark' ? 'light' : 'dark')}>Theme: {theme.resolved}</button>
   </header>;
 }
 export function Navigation({ groups, toggleSection, onNavigate, current }: UI.NavigationProps) {
-  const link = (page: UI.PageLink) => <Button key={page.slug} aria-current={page.slug === current ? 'page' : undefined} onClick={() => onNavigate(page.slug)}>{page.title}</Button>;
+  const link = (page: UI.PageLink) => <button key={page.slug} aria-current={page.slug === current ? 'page' : undefined} onClick={() => onNavigate(page.slug)}>{page.title}</button>;
   return <nav className="crab-navigation" aria-label="Documentation">{groups.map(group => <section key={group.id}>
     <h2>{group.title}</h2>{group.pages.map(link)}{group.sections.map(section => <div key={section.id}>
-      <Button aria-expanded={section.expanded} onClick={() => toggleSection(section.id)}>{section.title}</Button>
+      <button aria-expanded={section.expanded} onClick={() => toggleSection(section.id)}>{section.title}</button>
       {section.expanded && section.pages.map(link)}
     </div>)}
   </section>)}</nav>;
 }
 export function MobileNavigation({ open, setOpen, navigation, route }: UI.MobileNavigationProps) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const dismissed = useRef(false);
-  const focusContent = useRef(route.focusContent);
-  focusContent.current = route.focusContent;
-  useEffect(() => { if (open) dismissed.current = false; }, [open]);
   useEffect(() => {
-    const element = dialog.current;
-    const closed = () => { if (!dismissed.current) focusContent.current(); };
-    element?.addEventListener('close', closed);
-    return () => element?.removeEventListener('close', closed);
+    if (!open) return;
+    dialog.current?.showModal();
+    return () => dialog.current?.close();
   }, []);
-  return <Dialog ref={dialog} title="Documentation" open={open} onOpenChange={value => { dismissed.current = !value; setOpen(value); }}>{navigation}</Dialog>;
+  if (!open) return null;
+  return <dialog ref={dialog} aria-label="Documentation" onCancel={() => setOpen(false)}>
+    <button onClick={() => setOpen(false)}>Close</button>
+    <div onClick={event => { if ((event.target as Element).closest("a,button[aria-current]")) route.focusContent(); }}>{navigation}</div>
+  </dialog>;
 }
 export function SearchDialog({ search, route }: UI.SearchDialogProps) {
   const input = useRef<HTMLInputElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
-  const navigating = useRef(false);
-  const focusContent = useRef(route.focusContent);
-  focusContent.current = route.focusContent;
   useEffect(() => {
-    const element = dialog.current;
-    const closed = () => { if (navigating.current) { navigating.current = false; focusContent.current(); } };
-    element?.addEventListener('close', closed);
-    return () => element?.removeEventListener('close', closed);
+    if (!search.open) return;
+    const modal = dialog.current!;
+    modal.showModal();
+    input.current?.focus();
+    return () => modal.close();
   }, []);
-  const select = (slug: string) => { navigating.current = true; search.select(slug); };
-  useEffect(() => { if (search.open) input.current?.focus(); }, [search.open]);
-  return <Dialog ref={dialog} title="Search documentation" open={search.open} onOpenChange={search.setOpen}>
-    <LineEdit ref={input} aria-label="Search documentation" value={search.query} onChange={event => search.setQuery(event.target.value)}
+  if (!search.open) return null;
+  const select = (slug: string) => {
+    dialog.current?.close();
+    search.select(slug);
+    route.focusContent();
+  };
+  return <dialog ref={dialog} aria-label="Search documentation" onCancel={() => search.setOpen(false)}>
+    <input ref={input} aria-label="Search documentation" value={search.query}
+      onInput={event => search.setQuery(event.currentTarget.value)}
       onKeyDown={event => {
-        if (event.key === 'ArrowDown') { event.preventDefault(); search.setActiveIndex(Math.min(search.activeIndex + 1, search.results.length - 1)); }
+        if (event.key === 'ArrowDown' && search.results.length > 0) { event.preventDefault(); search.setActiveIndex(Math.min(search.activeIndex + 1, search.results.length - 1)); }
         if (event.key === 'ArrowUp') { event.preventDefault(); search.setActiveIndex(Math.max(search.activeIndex - 1, 0)); }
         if (event.key === 'Enter' && search.results[search.activeIndex]) { event.preventDefault(); select(search.results[search.activeIndex].slug); }
       }} />
     {search.loading && <p role="status">Loading search…</p>}{search.error && <p role="alert">{search.error}</p>}
-    <ul>{search.results.map((result, index) => <li key={result.slug + index}><Button aria-pressed={index === search.activeIndex} onClick={() => select(result.slug)}>{result.title}</Button></li>)}</ul>
-  </Dialog>;
+    <ul>{search.results.map((result, index) => <li key={result.slug + index}><button
+      aria-pressed={index === search.activeIndex} onClick={() => select(result.slug)}>{result.title}</button></li>)}</ul>
+    <button onClick={() => search.setOpen(false)}>Cancel</button>
+  </dialog>;
 }
 export function TableOfContents({ headings, activeId, variant }: UI.TableOfContentsProps) {
   return <nav className={'crab-toc crab-toc-' + variant} aria-label="On this page">{headings.map(heading => <a key={heading.id} href={heading.href} aria-current={heading.id === activeId ? 'location' : undefined}>{heading.title}</a>)}</nav>;
@@ -77,38 +78,35 @@ export function Page({ page, breadcrumbs, children, previous, next }: UI.PagePro
 }
 export function Demo(props: UI.DemoProps) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [dialogSurface, setDialogSurface] = useState(false);
-  useEffect(() => { if (props.fullscreen) setDialogSurface(true); }, [props.fullscreen]);
   useEffect(() => {
-    const element = dialog.current;
-    const closed = () => setDialogSurface(false);
-    element?.addEventListener('close', closed);
-    return () => element?.removeEventListener('close', closed);
-  }, []);
-  // Keep one iframe while Dialog retains its exiting children for animation.
-  const inDialog = props.fullscreen || dialogSurface;
+    if (props.fullscreen) dialog.current?.showModal();
+    else dialog.current?.close();
+  });
   return <section className="crab-demo"><h3>{props.title}</h3><p>{props.description}</p>
     {props.error && <p role="alert">{props.error}</p>}
-    {!inDialog && <div style={{ maxWidth: props.viewport === 'mobile' ? 390 : props.viewport === 'tablet' ? 768 : '100%' }}>{props.preview}</div>}
-    <Button onClick={() => props.setCodeOpen(!props.codeOpen)}>Source</Button>
-    <Button onClick={() => props.setViewport(props.viewport === 'mobile' ? 'responsive' : 'mobile')}>Viewport: {props.viewport}</Button>
-    <Button onClick={() => props.setFullscreen(true)}>Fullscreen</Button>
-    <Button onClick={props.copy}>{props.copied ? 'Copied' : 'Copy'}</Button>
+    <div style={{ maxWidth: props.viewport === 'mobile' ? '390px' : props.viewport === 'tablet' ? '768px' : '100%' }}>
+      {!props.fullscreen && props.preview}
+    </div>
+    <button onClick={() => props.setCodeOpen(!props.codeOpen)}>Source</button>
+    <button onClick={() => props.setViewport(props.viewport === 'mobile' ? 'responsive' : 'mobile')}>Viewport: {props.viewport}</button>
+    <button onClick={() => props.setFullscreen(true)}>Fullscreen</button>
+    <button onClick={props.copy}>{props.copied ? 'Copied' : 'Copy'}</button>
     {props.codeOpen && <pre><code>{props.highlightedSource || props.source}</code></pre>}
-    <Dialog ref={dialog} title={props.title} open={props.fullscreen} onOpenChange={props.setFullscreen}>
-      {inDialog && props.preview}
-    </Dialog>
+    <dialog ref={dialog} aria-label={props.title} onCancel={() => props.setFullscreen(false)}>
+      <button onClick={() => props.setFullscreen(false)}>Close</button>
+      {props.fullscreen && props.preview}
+    </dialog>
   </section>;
 }
 export function CodeBlock({ title, language, children, copy, copyStatus }: UI.CodeBlockProps) {
-  return <figure className="crab-code"><figcaption>{title || language}<Button onClick={copy}>{copyStatus === 'copied' ? 'Copied' : 'Copy code'}</Button></figcaption><pre><code>{children}</code></pre></figure>;
+  return <figure className="crab-code"><figcaption>{title || language}<button onClick={copy}>{copyStatus === 'copied' ? 'Copied' : 'Copy code'}</button></figcaption><pre><code>{children}</code></pre></figure>;
 }
-export function ApiTable({ symbol, properties, filter, setFilter, error }: UI.ApiTableProps) {
-  return <section><h2>{symbol}</h2><LineEdit aria-label="Filter properties" value={filter} onChange={event => setFilter(event.target.value)} />
+export function ApiTable({ symbol, filter, setFilter, error, properties }: UI.ApiTableProps) {
+  return <section><h2>{symbol}</h2><input aria-label="Filter properties" value={filter} onInput={event => setFilter(event.currentTarget.value)} />
     {error && <p role="alert">{error}</p>}
     <table><thead><tr><th>Property</th><th>Type</th><th>Description</th></tr></thead><tbody>{properties.map(prop => <tr key={prop.name}><td>{prop.name}</td><td>{prop.type_text}</td><td>{prop.description}</td></tr>)}</tbody></table>
   </section>;
 }
 export function PageLoading() { return <p role="status">Loading page…</p>; }
-export function PageError({ error, retry }: UI.PageErrorProps) { return <div role="alert"><p>{error}</p><Button onClick={retry}>Retry</Button></div>; }
+export function PageError({ error, retry }: UI.PageErrorProps) { return <div role="alert"><p>{error}</p><button onClick={retry}>Retry</button></div>; }
 export function NotFound({ site }: UI.NotFoundProps) { return <section><h1>Page not found</h1><a href={site.homeHref}>Home</a></section>; }

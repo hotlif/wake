@@ -1,23 +1,21 @@
 # UI 组件工程集成
 
-本文记录 Wake 文档站消费 `@crab-dev/rc-*` 发布包时的维护者约束。它不进入产品文档路由，
-也不构成业务项目必须采用的目录结构。
+本文记录 Wake 文档站与 Components 工作台的集成边界。项目目录只描述当前仓库，业务项目可自行组织。
 
 ## 集成边界
 
-- `wake_docs` 生成器和通用运行时不依赖 UI 组件库。
-- 当前仓库的 `docs/site` 可以通过 npm 使用组件，作为真实消费者验证发布质量。
-- 组件源码仓库只用于组件开发和发布；Wake 文档不得导入本机绝对源码路径。
-- React 和 React DOM 由文档项目提供，组件包必须把它们声明为 peer dependency。
-- Wake 项目的 CSS-in-JS 唯一入口是 `@crab-dev/css`。
+- Docs、Demo 与工作台的组件采用普通函数，使用 `@crab-dev/aot-dom` 的 JSX 类型和挂载语义。
+- 工作台使用原生控件和随 Wake 分发的函数组件。页面与预览在各自的运行环境内共享 AOT DOM 及其
+  `jsx-runtime` 和 `jsx-dev-runtime` 入口。不要从本机绝对路径导入组件源码。
+- 编译期 CSS-in-JS 入口为 `@crab-dev/css`。普通样式表沿用现有 CSS 管线。
 
 ## 当前文档站依赖
 
-文档站使用 Alert、Button、Card、Prose 和 Tag 构建首页、提示块及组件示例。版本由根
-`package.json`、`.yarnrc.yml` 与 `yarn.lock` 锁定；本文不复制版本号，避免升级后形成第二份事实来源。
-
-项目级包装集中在 `docs/site/components.tsx`，主题映射集中在 `docs/site/theme.css`，Demo
-Provider 位于 `docs/site/preview.tsx`。MDX 页面应优先导入这些包装，而不是散布组件包依赖。
+首页、流程图、任务卡片和提示块由 [站点组件](../docs/site/components.tsx) 实现。
+主题样式集中在 [theme.css](../docs/site/theme.css)，Demo 外层由
+[preview.tsx](../docs/site/preview.tsx) 提供。页面可直接复用这些函数组件。
+根项目和 Wake 主包都显式声明 `@crab-dev/aot-dom`。版本以各自的清单和锁文件为准，
+组件边界见 [ADR 0095](decisions/0095-aot-dom.md)。
 
 ## 自动样式发现
 
@@ -30,28 +28,19 @@ Wake loader 只对满足以下条件的入口启用组件样式发现：
 loader 把 CSS 作为普通模块加入依赖图，因此开发注入、生产抽取、资源改写、顺序和缓存失效复用
 标准 CSS 管线。内部实现文件、业务源码和其他第三方包不能触发这项行为。
 
-## 已发布组件迁移桥
+## 已发布组件的 CSS 兼容边界
 
-仓库自有源码、示例和清单只使用 `@crab-dev/css`。部分已发布 `@crab-dev/rc-*` 归档的公开
-ESM/CJS 入口仍包含前代 CSS runtime 的 bare import，且没有完整声明新的 CSS runtime 与图标运行时
-依赖。hoisted `node_modules` 会隐藏后一个问题，Yarn PnP 则会正确拒绝解析。
+对不可修改的旧归档，只有已验证身份的 `@crab-dev/rc-*` 公开入口中由 parser 记录的静态
+ESM/CJS 请求，才可以把旧 CSS runtime 的解析目标映射到 `@crab-dev/css`。loader 不修改源码，
+模块记录、缓存和代码生成保留原始 specifier 与 kind。业务源码、组件内部文件和动态 import 不映射。
+具体条件见 [ADR 0035](decisions/0035-parser-owned-crab-runtime-resolution.md)。
 
-Wake 对无法原地修改的发布归档保留两条受限迁移措施：
-
-- parser 只为已经验证包身份的 `@crab-dev/rc-*` 公开入口记录的静态 ESM/CJS 依赖选择内部
-  `@crab-dev/css` 解析目标；loader 不改源码，ModuleRec/缓存/codegen 保留旧 runtime 的原始
-  specifier/kind，业务源码、其他第三方包、组件内部文件和动态 import 不映射；
-- Yarn `.yarnrc.yml#packageExtensions` 显式补齐已知 `@crab-dev/rc-*` 归档的 CSS、Lucide、React 与
-  React DOM 元数据；这些条目进入 PnP 清单，Wake resolver 不再提供 Components 私有供给桥。
-
-使用旧归档的 Yarn PnP 项目应迁移根仓库 `.yarnrc.yml` 中对应的 `packageExtensions`；不得通过
-`pnpFallbackMode` 或隐式顶层 fallback 放宽可见性。当所有受支持组件版本都声明完整元数据后，应删除
-这些扩展及 resolution bridge，但保留隔离 PnP fixture。详见
-[ADR 0035](decisions/0035-parser-owned-crab-runtime-resolution.md)。
+Yarn PnP 按发起请求的包检查依赖。项目应显式声明所需依赖，不能依赖 hoist 或隐式顶层 fallback。
+本仓库的文档站无需为组件归档补充 `packageExtensions`。
 
 ## 发布与验证
 
-组件集成变更至少执行：
+组件集成变更可通过下列命令核对页面、生产构建与隔离安装。
 
 ```powershell
 corepack yarn docs:check
@@ -59,13 +48,10 @@ corepack yarn docs:build
 corepack yarn pnp:components:check
 ```
 
-PnP 门禁从本地 tarball 建立无 `node_modules` hoist 的隔离安装，验证：
+PnP 门禁从本地 tarball 建立隔离安装。fixture 直接依赖 Wake 和 AOT DOM，检查独立工作台与
+聚合工作区的生产输出，包括带内容哈希的入口和样式、HTML 引用、工作台控件导出与样式选择器，
+以及工作区清单和独立入口。检查脚本见
+[check-components-pnp.mjs](../scripts/conformance/check-components-pnp.mjs) 与
+[components-runtime-smoke.mjs](../scripts/conformance/components-runtime-smoke.mjs)。
 
-- `@crab-dev/css`、Wake 主包和当前平台原生包可以解析；
-- Components 模式可以完成生产构建；
-- 入口和 CSS 文件带内容 hash；
-- Lucide barrel 和组件运行时导出在真实 bundle 中可用；
-- 当前文档站使用的组件样式前缀全部进入 CSS asset。
-
-升级 UI 组件时还要人工检查浅色、暗色、键盘、移动端和 portal 组件，并同步更新公开的
-“UI 组件库”指南。发布问题不应通过新增业务包名特例或绝对路径导入规避。
+组件导出检查只验证打包后的函数入口。明暗主题、键盘、移动视口与 portal 的实际交互需要浏览器验证。

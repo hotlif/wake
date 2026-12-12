@@ -1,0 +1,154 @@
++++
+title = "AOT DOM 组件与加载成本"
+description = "用普通 TypeScript 函数声明组件和 Hook，按加载路径评估优化。"
+kind = "guide"
+status = "experimental"
++++
+
+# AOT DOM 组件与加载成本
+
+Wake 的 JSX 和 TSX 应用使用 @crab-dev/aot-dom。项目依赖需要声明该包。将旧项目的组件入口改为 mount，删除旧渲染器配置和类型依赖。组件作用域中的 useState 由编译器识别。状态同步写入，纯派生值随读取更新，事件函数内的普通局部变量保留当时的值，DOM 在微任务中批量提交。
+
+~~~tsx
+import { mount, useState } from '@crab-dev/aot-dom'
+
+function Counter() {
+  const [count, setCount] = useState(0)
+  const double = count * 2
+  return <button onClick={() => setCount(count + 1)}>{double}</button>
+}
+
+const dispose = mount(document.getElementById('app')!, <Counter />)
+~~~
+
+离开页面时调用 dispose()。在 `useEffect` 中注册监听器，返回负责释放资源的函数。不要在条件、循环或事件回调中创建状态。事件需要旧值时先写入局部常量。避免在设置状态后依赖此前的类型收窄。
+
+直接把状态值作为子节点时，编译器传递已有读取函数，避免额外包装。组件与 Hook 的状态应在函数体顶层用常量数组解构。命名的箭头组件和 Hook 也遵循此规则。支持具名导入和命名空间的静态属性访问。组件顶层写 `const label = format(total)` 即可共享纯计算，在 JSX 中直接使用 `{label}`。使用 `[aot_dom]` 配置 JSX 运行时。
+
+自定义 Hook 使用以 use 和大写字母开头的名字，可返回对象或固定长度的元组。中间模块可以只导入下层 Hook，解构并继续返回字段。可以先用 `const model = useCart()` 保存结果，再在组件顶层用 `const { total } = model` 解构。通过具名导入调用时，状态和派生字段在每层读取时取新值，回调保持原来的函数身份。组件参数和 Hook 结果支持对象解构、别名、简单默认值和剩余属性。同一字段有多处绑定或默认值引用同组变量时，按原生解构进行一次求值。匿名渲染回调内的局部变量也保留当次快照，适合在异步事件完成后检查请求是否已被替换。
+
+## 自定义 Hook 的参数和返回值
+
+设计 Hook 时，先写出调用方需要的结果，例如 `const { items, total } = useCart(products, keyword)`。商品和关键字由调用方持有，Hook 只负责筛选和汇总。用对象返回相关字段，后来增加 `discount` 时，原有调用方仍然能按名字取值。像 `[value, setValue]` 这样顺序固定、调用方常常需要改名的一对值，适合用元组。
+
+~~~tsx
+import { useState } from '@crab-dev/aot-dom'
+
+type Item = { name: string, price: number }
+
+function useCart(products: Item[], keyword: string) {
+  const items = products.filter(p => p.name.includes(keyword))
+  const total = items.reduce((sum, p) => sum + p.price, 0)
+  return { items, total }
+}
+
+function Cart({ products }: { products: Item[] }) {
+  const [keyword, setKeyword] = useState('')
+  const { items, total } = useCart(products, keyword)
+  return <section>
+    <input value={keyword} onInput={e => setKeyword(e.currentTarget.value)} />
+    <output>{items.length} 件，共 {total} 元</output>
+  </section>
+}
+~~~
+
+直接传入状态、属性或纯派生值时，Hook 内部能读取最新输入。把输入用于 `useState(initial)` 时只取首次值。普通对象和固定数组的顶层解构也能跟随派生来源更新。为便于静态识别，请使用具名 Hook、简单形参和直接调用。参数相互引用、复杂默认值或调用处展开参数时，保留普通 JavaScript 求值。独立的无 JSX 文件需导入 AOT DOM 或下层 Hook。
+
+结果只用于返回时，可以直接写 `return { info: { keyword }, items }`，也可以先声明 `const result = { info: { keyword }, items }`，再写 `return result`。固定元组同样适用。多次读取 `info` 会得到同一引用，只有关键字变化时才需要生成新对象。若要在 Hook 内部同时读取和返回某项计算，请单独声明该字段，例如 `const info = { keyword }`。
+
+## 从状态派生列表和总价
+
+把筛选与汇总写成组件顶层的普通常量。更新关键词时，列表和总价共用筛选结果。
+回调读取当前值，组件函数只需初始化一次。
+
+~~~tsx
+import { useEffect, useState } from '@crab-dev/aot-dom'
+
+type Product = { id: number, name: string, price: number }
+
+export function ProductList({ products }: { products: Product[] }) {
+  const [keyword, setKeyword] = useState('')
+  const filtered = products.filter(product => product.name.includes(keyword))
+  const total = filtered.reduce((sum, product) => sum + product.price, 0)
+  useEffect(() => { document.title = String(total) })
+
+  return <section>
+    <input value={keyword} onInput={event => setKeyword(event.currentTarget.value)} />
+    <output>总价 {total}</output>
+    <ul>{filtered.map(product => <li key={product.id}>{product.name}</li>)}</ul>
+  </section>
+}
+~~~
+
+支持标准数组的 `filter`、`map`、`reduce`、`some`、`every`、`find` 和 `findIndex`，可以链式调用。
+回调使用简单参数。`p => p.price > minimum` 与 `p => { return p.price > minimum }` 都会更新。支持属性读取、算术、比较和条件表达式，
+以及 `includes`、`startsWith`、`endsWith`、`trim`、`toLowerCase`、`toUpperCase` 等常见字符串操作。
+编译器按语法识别这些调用。请使用标准方法和不可变数据，修改集合时传入新数组。
+依赖由计算时实际读取的状态和属性决定，包括回调中访问的关键词。
+## 默认缓存和副作用
+
+组件与自定义 Hook 顶层的响应式 `const` 会在首次读取时求值。多个位置共用上次结果，输入未变时，对象和数组保留引用。即使暂时没有 DOM 绑定订阅，下次读取也能复用结果。派生结果经 `Object.is` 比较相同时，依赖它的副作用无需重跑。
+
+把响应式输入直接传给纯函数。局部函数和导入函数都可以参与派生。编译器无法检查外部实现，请把请求、订阅、计时器和写入操作放到事件或副作用中。未解析的全局函数调用可能只在初始化时执行，组件 lint 预设会提示这种快照。如需保存一次事件发生时的值，请在事件里声明局部常量。
+
+~~~tsx
+import { useEffect } from '@crab-dev/aot-dom'
+
+function formatPrice(amount: number, currency: string) {
+  return amount.toLocaleString('zh-CN', { style: 'currency', currency })
+}
+
+function Price({ amount, currency }: { amount: number, currency: string }) {
+  const label = formatPrice(amount, currency)
+  useEffect(() => { document.title = label })
+  useEffect(() => {
+    const onResize = () => console.log(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  return amount > 0 ? <output>{label}</output> : null
+}
+~~~
+
+`useEffect(fn)` 在挂载提交后执行，自动跟踪本次同步读取。没有响应式读取时只执行一次。`useEffect(fn, [])` 即使读取了响应式值也只运行一次。清理函数在下次执行前和卸载时调用。回调不接受非空依赖列表。
+
+为每次订阅保留对应的释放函数，例如 `useEffect(() => subscribe(roomId))`，其中 `subscribe` 返回取消订阅的函数。也可以写成下面这样。清理时直接读取组件状态会得到当前值，捕获局部资源可以确保释放的是上次创建的连接。
+
+~~~tsx
+useEffect(() => {
+  const connection = connect(roomId)
+  return () => connection.close()
+})
+~~~
+
+如果清理过程中卸载组件，下一次副作用不会启动。如果组件在启动过程中卸载，刚返回的清理函数会立即执行。
+
+## 条件返回
+
+末尾的提前返回链、三元表达式、完整的 if/else 和带 default 的 switch 都能按条件切换。条件应可安全重复求值，每条路径直接返回 JSX、null 或布尔值。分支不变时保留节点。涉及执行语句、贯穿多个 case 或调用外部函数的分支请拆到子组件中。
+
+## 迁移已有应用
+
+| 位置 | 迁移操作 |
+| --- | --- |
+| 依赖与类型 | 移除旧渲染器及其类型包，安装同版的 @crab-dev/aot-dom。按 [TypeScript 配置](/app/aot-dom-typescript) 设置 jsxImportSource。 |
+| 入口与组件 | 用 mount 挂载，保存并调用返回的清理函数。组件函数只在挂载时执行，随状态更新的逻辑放到动态绑定或 useEffect 中。 |
+| 组件测试 | 从 `@crab-dev/wake/test/dom` 导入工具。`render(ui)` 的 `rerender(next)` 会重新挂载，`renderComponent(Component, props)` 的 `updateProps(nextProps)` 会保留实例。见[组件测试](/testing/dom)。 |
+| 联邦组件 | 使用 @crab-dev/wake/federation/dom。共享组件的宿主和远端需要协调根包及两个 JSX 入口。 |
+| Lint | 组件预设改为 aot-dom@1，聚合预设改为 all@2。 |
+
+## 编译器如何选择
+
+生产入口如果只具名导入 mount，随后把只含无属性 HTML 标签、文本和数字的 JSX 树挂载到一个现有容器，Wake 只引用 @crab-dev/aot-dom/static 的精简挂载函数。容器可以是已有变量，或通过 document.getElementById、document.querySelector 和字符串字面量定位。这里不需要列表、事件和状态逻辑。带组件、属性、动态子节点或其他语句的模块和开发模式保留通用路径。
+
+对单个状态读取与数值字面量组成的派生表达式，比较共享一次定义与在各处展开的紧凑 token 字节。未知频率不允许增加体积。循环体内的重复读取可优先消除调用，但必须先从本模块内已经确定的节省中预留增长额度，总额最多 128 字节，同一组最多增长 50%，同时至少减少四分之一的操作或分配。额度不能跨模块抵扣，也不允许引入新请求。超过四处使用、有名称遮蔽或无法证明安全时保留共享读取函数。此处的字节是编译期估算，压缩和加载时间需要用产物另行验证。
+
+组件或 Hook 多次读取解构后的剩余属性时，Wake 会比较每处展开与在当前模块中保留一份解构函数的成本。只在估算的紧凑代码更小时共享该函数，单次读取仍直接展开。每次读取都从当前输入重新取得属性，省略的字段和默认值不参与结果。请使用不可变数据。对于顶层局部解构，直接写入、递增或删除剩余对象的属性时，整条解构保留原生快照，后续读取同一个对象。
+
+## 验证方式
+
+同时比较紧凑 JS、按文件压缩后的传输大小、首屏新增请求、挂载与更新耗时。把静态调用位置与每次交互中的实际执行次数分开统计。保留可共享实现时，函数定义仅计一次。先排除破坏绑定、求值次序和实例身份的方案，再核算剩余候选。可量化的热点收益只能使用剩余增长预算。没有收益时保持原形，懒加载功能不能单为去重而搬到首屏。
+
+## 下一步
+
+用[分包、性能与缓存](/app/performance)里的方法验证懒加载页面的请求与传输体积。

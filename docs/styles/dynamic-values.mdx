@@ -1,6 +1,6 @@
 +++
 title = "动态样式"
-description = "让颜色、进度和主题随 React 状态变化。"
+description = "让颜色、进度和主题随 AOT DOM 状态变化。"
 kind = "tutorial"
 status = "experimental"
 +++
@@ -10,10 +10,10 @@ import { NextActions, NextLink, ResultPanel, Step, StepFlow, VisualFigure } from
 # 动态样式
 
 <ResultPanel title="随状态变化的颜色与进度" label="完成效果">
-  React 只更新元素上的自定义属性；生成类名与抽取样式表保持稳定。
+  AOT DOM 只更新元素上的自定义属性；生成类名与抽取样式表保持稳定。
 </ResultPanel>
 
-<VisualFigure visual="dynamic-css" alt="React 运行时数值通过 CSS 自定义属性进入静态样式" caption="类名和样式表保持稳定，只有元素上的自定义属性变化。" />
+<VisualFigure visual="dynamic-css" alt="AOT DOM 运行时数值通过 CSS 自定义属性进入静态样式" caption="类名和样式表保持稳定，只有元素上的自定义属性变化。" />
 
 ## 完整示例
 

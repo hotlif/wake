@@ -84,14 +84,14 @@ self.addEventListener('activate', event => {
 没有已有 Service Worker 时，可部署 `@crab-dev/wake/browser/service-worker` 对应的独立模块；此入口
 会主动 skipWaiting/claim。注册后等待当前页面被控制，再将 registration 交给 preview。无需刷新页面。
 
-预览使用 Federation 的 `preview` 模式，保留 Manifest、资源完整性、包身份和 React 五成员组校验。
+预览使用 Federation 的 `preview` 模式，保留 Manifest、资源完整性、包身份和 AOT DOM 三成员组校验。
 该模式不订阅开发服务器租约、不执行整页刷新。`refreshPreviewRemote(name)` 重新读取已注册的本地
 Manifest；`releasePreviewBuild(name, buildId)` 在消费者卸载后释放该代受 Wake 管理的记录和资源节点。
 这些操作只适用于 preview remote，不能绕过 production lock 或修改原有 development 更新策略。
 
 宿主先准备新视图，再同步提交到预览区域；只有新视图提交后才卸载并释放旧视图。旧视图仍活跃时，
 其延迟资源保持可用。构建、加载或视图准备失败时，旧视图继续显示。首版允许组件重新挂载，不保证
-React 状态保持或 Fast Refresh。编辑器文档、撤销历史及业务 API 生命周期由宿主管理。
+组件状态保持或局部热替换。编辑器文档、撤销历史及业务 API 生命周期由宿主管理。
 
 ```ts
 const preview = await createBrowserPreview({
@@ -112,7 +112,7 @@ builder.dispose();
 
 `commit()` 必须同步且不抛错；SDK 无法撤销宿主回调已经执行的任意副作用。`dispose()` 只处理自己的
 视图，因为新视图可能已提交。旧视图释放失败时，update 返回 `cleanupError`，已提交的新视图继续显示。
-同一 buildId 不重复准备视图，重复的更新请求只允许最新请求提交。失败的 prepare 若已创建 React root，
+同一 buildId 不重复准备视图，重复的更新请求只允许最新请求提交。失败的 prepare 若已挂载视图，
 须在抛错前自行 unmount。输入快照会复制；调用 update 后不要修改它持有的 manifest 或产物字节。
 
 存储按受控页面 client、preview session 和 publication 隔离，暂存上限为每次 40,000 个产物、256 MiB、
@@ -141,12 +141,12 @@ ABI 和体积预算。构建后的 WASM 约 6.8 MB（未压缩），主 npm 包�
 
 ## 验证与首版范围
 
-覆盖多文件 JS/TS/JSX/TSX、React automatic runtime、Wake CSS、CSS Modules、JSON、静态图片、
-字面量动态导入和 source map。宿主仍须提供与配置匹配的 React 共享组及依赖包文件。浏览器构建使用
+覆盖多文件 JS/TS/JSX/TSX、AOT DOM JSX、Wake CSS、CSS Modules、JSON、静态图片、
+字面量动态导入和 source map。宿主仍须提供与配置匹配的 AOT DOM 共享组及依赖包文件。浏览器构建使用
 现代浏览器目标；不支持 Node 内置模块、磁盘插件、远程 Federation 依赖或共享依赖的本地 fallback。
 浏览器自身的 ES module 缓存由浏览器管理，释放 Wake 记录不等于强制卸载浏览器的模块缓存。
-宿主 React 五成员组包括 `react`、`react-dom`、`react-dom/client`、`react/jsx-runtime`、
-`react/jsx-dev-runtime`。本地验证覆盖 Windows Chromium 中的开发与生产模式 React 宿主；跨平台浏览器验证交由仓库已审查的 CI 矩阵，
+宿主 共享组包括 `@crab-dev/aot-dom`、`@crab-dev/aot-dom/jsx-runtime` 和
+`@crab-dev/aot-dom/jsx-dev-runtime`。跨平台浏览器验证依照仓库已审查的 CI 矩阵，
 不据此宣称 Safari、Firefox 或所有浏览器版本均已验证。
 
 接入后至少检查：编译错误保留旧预览、连续编辑只提交最新结果、旧视图准备交接期间仍可加载 lazy
@@ -155,6 +155,6 @@ Worker 实际耗时，首次初始化的 WASM 下载和编译耗时应单独统�
 
 ## 下一步
 
-- [配置宿主 React 共享组](/integration/remote-react)
+- [配置宿主 AOT DOM 共享组](/integration/remote-aot-dom)
 - [了解 Federation 资源与身份契约](/integration/federation)
 - [正式发布检查](/integration/remote-delivery)

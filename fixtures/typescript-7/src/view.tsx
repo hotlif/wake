@@ -1,9 +1,10 @@
-import type { JSX, ReactNode } from 'react'
+import type { JSX } from '@crab-dev/aot-dom/jsx-runtime'
+import type { Child } from '@crab-dev/aot-dom'
 import type { Row } from './shared.js'
 
 interface FormProps<Value> {
   value: Value
-  children?: ReactNode
+  children?: Child
 }
 
 function Form<Value>({ value, children }: FormProps<Value>): JSX.Element {

@@ -1,6 +1,6 @@
-import React from 'react';
+import { bind, createContext, flushSync, useCell, useContext } from '@crab-dev/aot-dom';
 import { test, expect, afterEach } from '@crab-dev/wake/test';
-import { render, screen } from '@crab-dev/wake/test/react';
+import { render, screen } from '@crab-dev/wake/test/dom';
 import type { CommonProps, HeaderProps } from '@crab-dev/wake/docs';
 import { Slot, UIProvider, UIErrorBoundary } from '../ui';
 import { ui } from './config';
@@ -29,9 +29,9 @@ test('omitted, overridden and deliberately hidden slots use one controller value
 });
 
 test('a custom Root provider reaches a nested custom Page through a default parent', async () => {
-  const Context = React.createContext('missing');
+  const Context = createContext('missing');
   ui.Root = ({ children }) => <Context.Provider value="shared">{children}</Context.Provider>;
-  ui.Page = ({ children }) => <section><p>{React.useContext(Context)}</p>{children}</section>;
+  ui.Page = ({ children }) => <section><p>{useContext(Context)}</p>{children}</section>;
   await render(<UIProvider value={common} components={ui}><Slot name="Root" fallback={() => null}>
     <Slot name="Layout" fallback={({ children }) => <main>{children}</main>}>
       <Slot name="Page" fallback={() => null}><b>Content</b></Slot>
@@ -46,7 +46,35 @@ test('a custom Root provider reaches a nested custom Page through a default pare
 test('custom rendering errors are visible and do not invoke the default renderer', async () => {
   let fallbackCalls = 0;
   ui.Header = () => { throw new Error('custom-header-failed'); };
-  await render(<UIErrorBoundary><UIProvider value={common} components={ui}><Slot name="Header" fallback={() => { fallbackCalls++; return <p>Default</p>; }} /></UIProvider></UIErrorBoundary>, { onCaughtError() {} });
+  await render(<UIErrorBoundary><UIProvider value={common} components={ui}><Slot name="Header" fallback={() => { fallbackCalls++; return <p>Default</p>; }} /></UIProvider></UIErrorBoundary>);
   expect(screen.getByRole('alert').textContent).toContain('custom-header-failed');
   expect(fallbackCalls).toBe(0);
+});
+
+test('live slot props update the current DOM without remounting the input', async () => {
+  ui.ApiTable = props => <section>
+    <input aria-label="Filter" value={bind(() => props.filter)}
+      onInput={event => props.setFilter(event.currentTarget.value)} />
+    <p>{() => props.filter.toUpperCase()}</p>
+    <output role="status">{() => props.symbol + ': ' + props.properties.map(property => property.name).join(', ')}</output>
+  </section>;
+  function Controller() {
+    const [filter, setFilter] = useCell('');
+    const properties = () => ['name', 'size'].filter(name => name.includes(filter())).map(name => ({
+      name, description: '', type_text: 'string', required: false, deprecated: false,
+    }));
+    return <UIProvider value={common} components={ui}>
+      <Slot name="ApiTable" fallback={() => null} symbol="ButtonProps" live={{ properties, filter }} setFilter={setFilter} />
+    </UIProvider>;
+  }
+  await render(<Controller />);
+  expect(screen.getByRole('status').textContent).toBe('ButtonProps: name, size');
+  const input = screen.getByRole('textbox') as HTMLInputElement;
+  input.focus();
+  input.value = 'name';
+  flushSync(() => input.dispatchEvent(new Event('input', { bubbles: true })));
+  expect(screen.getByText('NAME').textContent).toBe('NAME');
+  expect(screen.getByRole('status').textContent).toBe('ButtonProps: name');
+  expect(screen.getByRole('textbox')).toBe(input);
+  expect(document.activeElement).toBe(input);
 });

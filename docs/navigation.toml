@@ -11,7 +11,7 @@ pages = ["start/how-it-works", "start/support"]
 [[group]]
 id = "start"
 title = "快速开始"
-pages = ["start/install", "start/create-react-app"]
+pages = ["start/install", "start/create-aot-dom-app"]
 
 [[group.section]]
 id = "start-more"
@@ -26,7 +26,7 @@ pages = ["app/dev-server"]
 [[group.section]]
 id = "app-guides"
 title = "组件、依赖与资源"
-pages = ["app/react-typescript", "app/live-reload", "app/modules", "app/aliases-and-proxy", "app/assets"]
+pages = ["app/aot-dom", "app/aot-dom-typescript", "app/aot-dom-scope", "app/live-reload", "app/modules", "app/aliases-and-proxy", "app/assets"]
 
 [[group]]
 id = "styles"
@@ -51,7 +51,7 @@ pages = ["testing/first-test", "testing/configuration", "testing/assertions", "t
 [[group.section]]
 id = "test-browser"
 title = "组件、浏览器与 CI"
-pages = ["testing/react", "testing/environments", "testing/snapshots", "testing/ci"]
+pages = ["testing/dom", "testing/environments", "testing/snapshots", "testing/ci"]
 
 [[group]]
 id = "build"
@@ -71,7 +71,7 @@ pages = ["integration/remote-components"]
 [[group.section]]
 id = "remote-guides"
 title = "接入与发布"
-pages = ["integration/federation", "integration/remote-react", "integration/remote-isolated", "integration/remote-delivery", "integration/browser-preview"]
+pages = ["integration/federation", "integration/remote-aot-dom", "integration/remote-isolated", "integration/remote-delivery", "integration/browser-preview"]
 
 [[group]]
 id = "wake-docs"

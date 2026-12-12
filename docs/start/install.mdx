@@ -29,21 +29,23 @@ npm init -y
 
 ## 使用 npm 安装
 
+以下步骤适用于已包含 AOT DOM 的配套发行版。从源码验证时请把两个包名换成本地构建的相同版本 tarball。
+
 ```bash
-npm install react@19 react-dom@19
-npm install --save-dev --save-exact @crab-dev/wake@0.1.55
-npm install --save-dev typescript @types/react@19 @types/react-dom@19
+npm install @crab-dev/aot-dom
+npm install --save-dev --save-exact @crab-dev/wake
+npm install --save-dev typescript
 npx wake --version
 ```
 
-React 是应用运行依赖，Wake 和类型工具是开发依赖。示例固定 Wake 版本以便复现；升级时同时验证开发、测试和生产构建。提交 `package.json` 与 `package-lock.json`，CI 使用 `npm ci`。
+`@crab-dev/aot-dom` 提供 UI API 和 TSX 类型，Wake 和类型工具是开发依赖。请使用同一次发布的 Wake 与 AOT DOM，升级后验证开发、测试和生产构建。提交 `package.json` 与 `package-lock.json`，CI 使用 `npm ci`。
 
 ## 使用 Yarn Plug'n'Play 安装
 
 ```bash
-corepack yarn add react@19 react-dom@19
-corepack yarn add --dev --exact @crab-dev/wake@0.1.55
-corepack yarn add --dev typescript @types/react@19 @types/react-dom@19
+corepack yarn add @crab-dev/aot-dom
+corepack yarn add --dev --exact @crab-dev/wake
+corepack yarn add --dev typescript
 corepack yarn wake --version
 ```
 
@@ -64,4 +66,4 @@ corepack yarn wake --version
 
 ## 下一步
 
-继续[创建 React 应用](/start/create-react-app)。已有源码时进入[接入现有项目](/start/existing-project)。
+继续[创建 AOT DOM 应用](/start/create-aot-dom-app)。已有源码时进入[接入现有项目](/start/existing-project)。

@@ -1,7 +1,7 @@
 [docs]
 source_dir = "docs"
 title = "Wake"
-description = "从 React 应用开发、样式与测试，到生产构建和技术文档"
+description = "从 AOT DOM 应用开发、样式与测试，到生产构建和技术文档"
 locale = "zh-CN"
 repository_url = "https://github.com/hotlif/wake"
 base_path = "/"
@@ -15,6 +15,6 @@ host = "127.0.0.1"
 port = 5173
 open = false
 
-[react]
+[aot_dom]
 enabled = true
-jsx_import_source = "react"
+jsx_import_source = "@crab-dev/aot-dom"

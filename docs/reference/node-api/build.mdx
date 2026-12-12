@@ -35,12 +35,12 @@ HTML 与 manifest 在同盘 staging 中全部成功后才提交，失败会保�
 camelCase 字段；`enabled: true` 时 `name` 必填：
 
 ```ts
-const react18 = {
-  scope: "react18",
-  requiredVersion: "^18.3.0",
+const dom = {
+  scope: "dom",
+  requiredVersion: "^0.1.58",
   singleton: true,
   strict: true,
-  coherenceGroup: "react18",
+  coherenceGroup: "dom",
   owner: "shell",
 } as const;
 
@@ -60,17 +60,15 @@ await build({
       "./Button": {
         entry: "src/button.tsx",
         mode: "host-rendered",
-        scope: "react18",
+        scope: "dom",
         shadow: "none",
         allowGlobalCss: false,
       },
     },
     shared: {
-      react: react18,
-      "react/jsx-runtime": react18,
-      "react/jsx-dev-runtime": react18,
-      "react-dom": react18,
-      "react-dom/client": react18,
+      "@crab-dev/aot-dom": dom,
+      "@crab-dev/aot-dom/jsx-runtime": dom,
+      "@crab-dev/aot-dom/jsx-dev-runtime": dom,
     },
   },
 });
@@ -78,8 +76,8 @@ await build({
 
 该选项只支持 browser/Wake-native 构建；remote 通过字面量动态 `import("catalog/Button")`
 加载，不提供 Webpack/Rspack ABI、静态远程导入或 Node/SSR federation。
-`host-rendered` expose 必须在同一 scope 完整声明 React、两个 JSX runtime、React DOM 及
-`react-dom/client`，五项使用同一个 singleton coherence group 与一致的 owner。它默认只允许
+`host-rendered` expose 必须在同一 scope 完整声明 AOT DOM 包及两个 JSX runtime，
+三项使用同一个 singleton coherence group 与一致的 owner。它默认只允许
 CSS Modules 与 Wake CSS-in-JS；同步或异步 closure 中的普通 `.css` 会使构建以
 `FED_CONFIG_INVALID` 失败。只有明确接受样式进入宿主 document 时才设置
 `allowGlobalCss: true`；该字段不写入 Federation Manifest。

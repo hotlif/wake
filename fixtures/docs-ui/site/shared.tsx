@@ -1,5 +1,4 @@
-import React, { createContext, useContext } from 'react';
-import { createPortal } from 'react-dom';
+import { createContext, createPortal, useContext } from '@crab-dev/aot-dom';
 export const ExampleContext = createContext('default-context');
 export function ContextProbe() { return <p data-testid="context">{useContext(ExampleContext)}</p>; }
 export function InlineProbe() {

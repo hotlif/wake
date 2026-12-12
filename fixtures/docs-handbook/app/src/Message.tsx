@@ -1,8 +1,8 @@
-import type { ReactNode } from "react";
+import type { DOMChild } from "@crab-dev/aot-dom";
 
 export interface MessageProps {
   title: string;
-  children?: ReactNode;
+  children?: DOMChild;
 }
 
 export function Message({ title, children }: MessageProps) {

@@ -1,4 +1,3 @@
-import React from "react";
 import { css } from "@crab-dev/css";
 
 export const meta = {

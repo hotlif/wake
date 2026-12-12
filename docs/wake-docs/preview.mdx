@@ -14,12 +14,12 @@ status = "stable"
 当多个 Demo 都需要主题、语言或业务 Context 时，把共同环境放进 Preview，避免每个示例重复安装。以下模块位于项目根下的 `site`，与 docs 内容目录相邻。
 
 ```tsx title="site/preview.tsx"
-import { createContext, type ReactNode } from "react";
+import { createContext, type DOMChild } from "@crab-dev/aot-dom";
 import "./preview.css";
 
 export const DemoLocale = createContext("zh-CN");
 
-export default function Preview({ children }: { children: ReactNode }) {
+export default function Preview({ children }: { children: DOMChild }) {
   return <DemoLocale.Provider value="zh-CN"><div className="demo-environment">{children}</div></DemoLocale.Provider>;
 }
 ```
@@ -37,7 +37,7 @@ preview = "site/preview.tsx"
 
 ## 隔离原则
 
-Preview 在 Demo iframe 的 React 根内运行，包装传入的 children。站点顶栏、搜索和导航不属于这个树。反过来，站点 `ui.Root` 安装的 Provider 不会自动进入 iframe，需要在 Preview 中安装示例需要的环境。
+Preview 在 Demo iframe 的 AOT DOM 根内运行，包装传入的 children。站点顶栏、搜索和导航不属于这个树。反过来，站点 `ui.Root` 安装的 Provider 不会自动进入 iframe，需要在 Preview 中安装示例需要的环境。
 
 修改 Preview 不等于修改预览卡片工具栏。需要替换源码按钮、视口选择或全屏展示时使用 `ui.Demo`，见[内容组件](/wake-docs/ui-content)。两项配置可以同时存在。
 

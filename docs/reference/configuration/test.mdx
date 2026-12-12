@@ -28,10 +28,8 @@ workers = "auto"
 forbid_only = false
 leaks = "warn"
 
-[test.react]
-strict_mode = false
+[test.dom]
 cleanup = true
-act_warnings = "error"
 test_id_attribute = "data-testid"
 
 [test.browser]
@@ -90,9 +88,10 @@ setup 和 coverage.collect glob 相对该 project 的 root。
 `retries` 为非负 32 位整数，默认 0。仅普通测试回调失败触发重试，每次重新执行 beforeEach、afterEach
 和清理，beforeAll/afterAll 不重复；hook、超时、泄漏、快照和框架错误不重试。结果 attempts 为实际尝试次数。
 
-`workers` 接受 `auto`、正整数或 `1%`–`100%`。`leaks` 接受 `off`、`warn`、`error`；
-`act_warnings` 也接受这三个值：Wake 捕获 React 的 `act(...)` 警告并归因到当前 phase；`off`
-静默忽略，`warn` 产生 `WAKE_TEST_ACT` diagnostic，`error` 同时使当前 case 失败。`network.mode`
+`workers` 接受 `auto`、正整数或 `1%`–`100%`。`leaks` 接受 `off`、`warn`、`error`。
+`test.dom.cleanup` 默认在每个测试结束时卸载由 `render` 和 `renderHook` 创建的挂载。关闭后可以显式调用 `cleanup()`。
+`test.dom.test_id_attribute` 指定 `getByTestId` 等查询读取的属性。
+`network.mode`
 接受 `deny` 或 `allow`，默认拒绝未列入
 `allow_hosts` 的网络访问。`color_scheme` 接受 `light` 或 `dark`。coverage reporter 只接受
 `text`、`json`、`lcov`、`html`。`threshold` 是整个项目的最小百分比；`per_file` 使用相对项目根的

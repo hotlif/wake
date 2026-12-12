@@ -31,7 +31,7 @@ export function StaticCard() { return <div className={box}>固定间距</div>; }
 
 | 不能静态确定的来源 | 调整方式 |
 | --- | --- |
-| React props 或状态 | 用 createVar/assignVars 写运行时值 |
+| AOT DOM props 或状态 | 用 createVar/assignVars 写运行时值 |
 | 固定设计常量 | 提取为清楚的不可变叶子常量 |
 | 主题选择 | 分配 CSS 自定义属性，模板保持静态 |
 | 相对图片、字体 | 使用普通 CSS url 或资源 import |

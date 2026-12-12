@@ -1,6 +1,6 @@
 # Wake
 
-Wake 为 JavaScript、TypeScript 和 React 项目提供编译、构建和开发服务器，也提供配套的样式、测试、
+Wake 为 JavaScript、TypeScript 和 AOT DOM 项目提供编译、构建和开发服务器，也提供配套的样式、测试、
 组件包构建和文档站能力。可以使用 CLI，也可以通过带 TypeScript 类型的 Node.js API 集成到脚本。
 
 项目当前为 0.1.x Beta。CSS-in-JS、Wake Test、库构建和低层实验 API 有各自的实验性边界，
@@ -8,25 +8,25 @@ Wake 为 JavaScript、TypeScript 和 React 项目提供编译、构建和开发�
 
 ## 从任务开始
 
-- [创建 React 应用](docs/start/create-react-app.mdx)：完整入口、配置、样式和类型检查。
+- [创建 AOT DOM 应用](docs/start/create-aot-dom-app.mdx)：完整入口、配置、样式和类型检查。
 - [接入现有项目](docs/start/existing-project.mdx)：核对插件、别名、资源和代理。
 - [编写样式](docs/styles/overview.mdx)：普通 CSS 或构建期 CSS-in-JS。
-- [编写测试](docs/testing/overview.mdx)：逻辑断言、React 交互和浏览器环境。
+- [编写测试](docs/testing/overview.mdx)：逻辑断言、AOT DOM 交互和浏览器环境。
 - [构建组件库](docs/app/library.mdx)：ESM、CJS、声明和可选样式。
 - [建设文档站](docs/wake-docs/overview.mdx)：MDX、Demo、Props API 和自定义展示组件。
 - [进阶集成](docs/integration/overview.mdx)：Node API 与浏览器 Federation。
 
 ## 安装与运行
 
-运行发布包需要 Node.js `>=22.14 <27`，React 教程使用 React 19。普通使用无需安装 Rust。
+运行发布包需要 Node.js `>=22.14 <27`，组件教程使用同一版本的 Wake 和 AOT DOM。普通使用无需安装 Rust。
 
 ```bash
-npm install react@19 react-dom@19
+npm install @crab-dev/aot-dom
 npm install --save-dev --save-exact @crab-dev/wake@0.1.34
-npm install --save-dev typescript @types/react@19 @types/react-dom@19
+npm install --save-dev typescript
 ```
 
-按[快速开始](docs/start/create-react-app.mdx)创建配置和入口后运行：
+按[快速开始](docs/start/create-aot-dom-app.mdx)创建配置和入口后运行：
 
 ```bash
 npx wake dev .
@@ -39,7 +39,8 @@ npx wake build --outdir dist
 ## 文档与源码贡献
 
 用户文档从 [Wake 首页](docs/index.mdx)阅读。贡献者先阅读 [工程入口](engineering/README.md)
-和 [测试与门禁](engineering/TESTING.md)，再运行与变更对应的检查。
+和 [测试与门禁](engineering/TESTING.md)。首次检出后，先运行 `corepack yarn install --immutable`
+和 `corepack yarn npm:build`，生成三个 npm 包的 `dist/`，再运行 Rust 测试、类型检查或文档构建。
 
 影响 npm 用户的变更随代码提交 `corepack yarn changeset` 生成的说明，选择受影响的公共包及
 patch、minor 或 major。CI 会汇总为面向 `canary` 的 Release PR。维护者核对版本和变更日志后合并，
@@ -54,4 +55,4 @@ corepack yarn docs:build
 
 ## License
 
-MIT OR Apache-2.0。见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。
+Wake 采用 [MIT 许可证](LICENSE)。

@@ -16,7 +16,7 @@ status = "experimental"
 | 函数返回值、组件条件渲染、props 更新 | dom |
 | 用户操作后文本和可访问状态变化 | 优先 dom，涉及浏览器语义时用 browser |
 | 元素几何位置、CSS 和媒体查询 | browser |
-| 原生输入、导航、浏览器敏感 hydration、截图 | browser |
+| 原生输入、焦点移动、导航、截图 | browser |
 
 DOM 环境提供 Wake 支持范围内的 Window 和 Document，不是完整浏览器。它的通过结果不代表样式布局正确。browser 使用系统安装的 Chrome、Edge 或 Chromium，为 suite 创建独立 BrowserContext。
 

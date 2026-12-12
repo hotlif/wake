@@ -15,7 +15,7 @@ import { ResultPanel } from "../site/components.tsx"
 
 ## 准备包入口
 
-在独立包目录中安装 Wake，创建 `package.json`，并加入下面的源码。工具函数示例不需要 React。
+在独立包目录中安装 Wake，创建 `package.json`，并加入下面的源码。工具函数示例不需要 AOT DOM。
 
 ```ts title="src/index.ts"
 export interface GreetingOptions {
@@ -54,7 +54,7 @@ npx wake library build . --entry src/index.ts
 }
 ```
 
-有 CSS 时显式提供样式子路径，并告诉使用者如何导入；不要给没有生成样式的包声明一个不存在的文件。React 组件包应根据实际消费要求声明 React peer dependency。
+有 CSS 时显式提供样式子路径，并告诉使用者如何导入；不要给没有生成样式的包声明一个不存在的文件。组件包应明确声明 `@crab-dev/aot-dom` 依赖。
 
 ## 类型和依赖边界
 

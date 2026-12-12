@@ -1,15 +1,42 @@
 +++
-title = "Node.js Federation 控制面 API"
-description = "查询远程类型入口初始化和生产 lock 生成接口。"
+title = "Node.js Federation API"
+description = "独立构建远程容器、初始化远程类型入口和生成生产 lock。"
 kind = "reference"
 status = "stable"
 +++
 
-# Node.js Federation 控制面 API
-
-这两个函数分别对应 CLI 的类型初始化和生产锁定命令，使用相同的文件保护、错误码和校验规则。
+# Node.js Federation API
 
 首次使用请先阅读[Federation 教程](/integration/federation)。
+
+## `buildFederation(options)`
+
+只发布远程容器时，可以直接使用项目的 Federation 配置，也可以传入程序化配置。
+
+```ts
+import { buildFederation } from "@crab-dev/wake";
+
+const result = await buildFederation({
+  cwd: process.cwd(),
+  outdir: ".tmp/remote",
+  federation: {
+    enabled: true,
+    name: "catalog",
+    exposes: { "./greeting": { entry: "src/greeting.ts", mode: "generic" } },
+  },
+});
+console.log(result.outputDir, result.files);
+```
+
+返回 `Promise<BuildResult>`。支持 `cwd`、`configPath`、`define`、`cache`、`sourceMap`、`signal`、
+`outdir` 和 `federation`。省略 `federation` 时读取项目配置。必须启用 Federation，否则报
+`FED_CONFIG_INVALID`。应用参数 `entry` 会被拒绝。允许只配置共享提供方。配置了 remotes 时仍校验生产 lock，
+加载容器的宿主负责注册这些远程依赖。
+
+默认输出目录为 `dist-federation`。清单、remote entry、分块、样式、资源、共享提供方和声明使用
+与同根 `build()` 相同的构建身份。映射默认保存在 `.wake/federation/source-maps/`，设置
+`sourceMap: true` 后随资源公开。构建跳过应用入口、HTML、宿主 bootstrap 和 `public/` 复制。
+切换时请使用新的输出目录，已有应用或文档输出目录不能由独立容器接管。发布全部资源后再更新站点的版本指针。
 
 ## `initializeFederation(options)`
 
@@ -40,5 +67,5 @@ console.log(result.lockPath, result.remotes);
 结构化 `lock`。Manifest、origin、schema、runtime ABI、完整性、MIME、大小、类型或 singleton
 owner 任一校验失败时 Promise 会拒绝，已有 lock 不会被半成品替换。
 
-两个 API 都接受 `cwd` 和 `signal`。取消使用 `WAKE_CANCELLED`；其他 Federation 失败保留公开
+这些 API 都接受 `cwd` 和 `signal`。取消使用 `WAKE_CANCELLED`。其他 Federation 失败保留公开
 `FED_*` 错误码，调用方可以与 `build()` 使用同一 `WakeError` 分支。

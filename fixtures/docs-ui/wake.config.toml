@@ -1,5 +1,5 @@
 [docs]
-title = "Crab UI rendering fixture"
+title = "AOT DOM rendering fixture"
 source_dir = "docs"
 ui = "site/partial.tsx"
 base_path = "/handbook/"

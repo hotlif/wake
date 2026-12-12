@@ -27,6 +27,11 @@ npx wake build --outdir dist --cache
 
 缓存保存在 `.wake` 中，服务于可重建的派生结果。新进程仍读取真实源码内容，文件时间戳相同也不会跳过内容检查。缓存缺失或不兼容会重建；损坏和 I/O 问题可能给出非致命 WAKE_CACHE warning，不能把它当成源码编译错误。
 
+使用 Crab CSS 时，直接引用 `@crab-dev/css` 的模块会重新计算样式。它们静态导入或经由其他模块转导的
+设计 token 也会按当前源码求值。这些依赖的 JavaScript 代码和其他普通模块仍可按模块复用。因而修改
+一个颜色值后，样式会更新，未变的 JavaScript 可以继续命中。应用构建和 `wake federation build --cache`
+遵循相同规则。
+
 ## 代码分割
 
 ```ts title="src/report.ts"
