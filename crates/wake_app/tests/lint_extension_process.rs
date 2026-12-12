@@ -100,6 +100,8 @@ fn thread_count() -> usize {
 
 #[test]
 fn cancelling_workers_with_inherited_stdout_does_not_leave_reader_threads() {
+    // Include the process-wide lint pool in the baseline even when this test runs first.
+    wake_turbo::global_executor();
     let before = thread_count();
     let mut roots = Vec::new();
     for _ in 0..5 {
