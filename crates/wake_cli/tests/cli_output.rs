@@ -142,7 +142,7 @@ fn parse_json_keeps_stdout_machine_readable() {
     assert!(value["diagnostics"].is_array());
 
     let tsx_fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/react-docs/docs/components/demos/basic.demo.tsx");
+        .join("../../fixtures/aot-dom-docs/docs/components/demos/basic.demo.tsx");
     let output = Command::new(env!("CARGO_BIN_EXE_wake"))
         .args(["parse", tsx_fixture.to_str().unwrap()])
         .output()
@@ -544,7 +544,7 @@ fn library_build_emits_packify_compatible_entry_paths() {
     .unwrap();
     std::fs::write(
         root.join("src/button.tsx"),
-        "import type { FC } from 'react';\nexport interface ButtonProps { label: string; }\nconst Button: FC<ButtonProps> = (props) => <button>{props.label}</button>;\nexport default Button;\n",
+        "export interface ButtonProps { label: string; }\nconst Button = (props: ButtonProps) => <button>{props.label}</button>;\nexport default Button;\n",
     )
     .unwrap();
 
@@ -621,6 +621,44 @@ fn federation_fixture(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&root).unwrap();
     root
+}
+
+#[test]
+fn federation_build_publishes_a_remote_without_a_host() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::write(
+        root.join("wake.config.toml"),
+        "[html]\ntemplate='absent.html'\n[federation]\nenabled=true\nname='catalog'\n[federation.exposes.Greeting]\nentry='greeting.ts'\nmode='generic'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("greeting.ts"),
+        "export const hello: string = 'hello'",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_wake"))
+        .args(["federation", "build"])
+        .arg(root)
+        .args(["--outdir", "remote", "--sourcemap", "--cache"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = root.join("remote");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("wake-federation.json")).unwrap())
+            .unwrap();
+    assert!(
+        output
+            .join(manifest["remoteEntrySourceMap"]["url"].as_str().unwrap())
+            .is_file()
+    );
+    assert!(!output.join("index.html").exists());
+    assert!(!output.join("wake-federation-bootstrap.mjs").exists());
 }
 
 #[test]

@@ -88,7 +88,7 @@ fn docs_demo_matrix_uses_real_css_preview_and_reviewed_baselines() {
     .unwrap();
     fs::write(
         root.join("package.json"),
-        r#"{"dependencies":{"react":"19.2.8","react-dom":"19.2.8"}}"#,
+        r#"{"dependencies":{"@crab-dev/aot-dom":"0.1.58"}}"#,
     )
     .unwrap();
     fs::write(

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Serialize, Serializer};
 use wake_common::FileSystem;
 
-use super::WakeError;
+use super::{WakeError, normalize_path};
 
 /// Source input captured before analysis. Unlike generated outputs this explicitly owns an
 /// expected old value; it must never be replaced by an empty protected-input set.
@@ -766,11 +766,53 @@ pub(super) fn acquire_output_commit_lock(product: &str) -> Result<OutputCommitLo
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct PathIdentity {
-    lexical: String,
-    physical: String,
-    file: Option<Arc<same_file::Handle>>,
+    lexical: Arc<str>,
+    // None means the physical comparison uses the lexical key, not that it is skipped.
+    distinct_physical: Option<String>,
+    file: Option<same_file::Handle>,
+}
+
+impl PathIdentity {
+    fn physical(&self) -> &str {
+        self.distinct_physical.as_deref().unwrap_or(&self.lexical)
+    }
+}
+
+// Only absolute lexical paths are invariant for the transaction. A relative input must
+// still resolve against the current working directory at each checkpoint.
+struct ProtectedInput<'a> {
+    path: &'a Path,
+    absolute: Option<(PathBuf, Arc<str>)>,
+}
+
+impl<'a> ProtectedInput<'a> {
+    fn new(path: &'a Path) -> Self {
+        let absolute = path.is_absolute().then(|| {
+            let normalized = normalize_path(path);
+            let key = Arc::from(path_key(&normalized));
+            (normalized, key)
+        });
+        Self { path, absolute }
+    }
+
+    fn identify(&self, batch: Option<&mut InputBatch>) -> Result<PathIdentity, WakeError> {
+        match &self.absolute {
+            Some((absolute, key)) => {
+                identify_normalized(self.path, absolute, key.clone(), true, batch)
+            }
+            None => identify_path(self.path, true),
+        }
+    }
+}
+
+// A batch belongs to a single worker in a single validation pass. Never retain
+// a drive mapping on ProtectedInput, which lives across all four checkpoints.
+#[derive(Default)]
+struct InputBatch {
+    #[cfg(windows)]
+    drive: Option<LocalDrive>,
 }
 
 struct StagedOutput {
@@ -787,6 +829,8 @@ struct StagedOutput {
 /// temporary is created; all byte payloads are then staged beside their destination and synced.
 /// Existing files are moved to unique same-directory backups before any new file becomes visible;
 /// every handled error rolls the whole set back before the lock is released.
+/// Within each validation pass independent input lookups may overlap. Never carry file identities
+/// across passes, and report the first failing input in the caller's order.
 pub(super) fn publish_exact_outputs(
     candidates: &[ExactOutput<'_>],
     protected_inputs: &[PathBuf],
@@ -809,12 +853,16 @@ fn publish_exact_outputs_inner(
         ));
     }
 
-    validate_exact_output_set(candidates, protected_inputs)?;
+    let inputs: Vec<_> = protected_inputs
+        .iter()
+        .map(|path| ProtectedInput::new(path))
+        .collect();
+    validate_exact_output_set(candidates, &inputs)?;
     validate_exact_output_lock_names(candidates)?;
     let commit = acquire_output_commit_lock("exact-file")?;
     // A protected input or destination can change while waiting. Detect that before creating even
     // destination-parent metadata, then keep the same global guard through all remaining work.
-    validate_exact_output_set(candidates, protected_inputs)?;
+    validate_exact_output_set(candidates, &inputs)?;
     for candidate in candidates {
         let parent = candidate.path.parent().ok_or_else(|| {
             WakeError::new("WAKE_CONFIG", "exact output requires a parent directory")
@@ -826,7 +874,7 @@ fn publish_exact_outputs_inner(
     // The complete output/input set and the reserved lock identity are checked while every other
     // Wake publisher is excluded. The guard is deliberately acquired before a NamedTempFile is
     // created: an ancestor directory publisher must not move or delete exact staging in between.
-    validate_exact_output_set(candidates, protected_inputs)?;
+    validate_exact_output_set(candidates, &inputs)?;
     validate_exact_output_commit_scope(candidates, commit.lock_paths())?;
 
     let mut staged = Vec::with_capacity(candidates.len());
@@ -851,7 +899,7 @@ fn publish_exact_outputs_inner(
     after_staging();
     // Staging can take time and external non-Wake actors are outside the commit lock protocol, so
     // repeat both identity checks immediately before the first destination mutation.
-    validate_exact_output_set(candidates, protected_inputs)?;
+    validate_exact_output_set(candidates, &inputs)?;
     validate_exact_output_commit_scope(candidates, commit.lock_paths())?;
 
     // Deterministic ordering makes fault behavior and rollback tests independent from caller order.
@@ -993,14 +1041,75 @@ fn rollback_exact_outputs(
     Err(original)
 }
 
+fn identify_inputs(paths: &[ProtectedInput<'_>]) -> Result<Vec<Vec<PathIdentity>>, WakeError> {
+    fn batch(paths: &[ProtectedInput<'_>]) -> Result<Vec<PathIdentity>, WakeError> {
+        let mut lookup = (paths.len() > 1).then(InputBatch::default);
+        paths
+            .iter()
+            .map(|input| input.identify(lookup.as_mut()))
+            .collect()
+    }
+
+    // Keep small sets on the caller. Limit concurrent filesystem requests even on large hosts.
+    const MIN_BATCH: usize = 128;
+    const MAX_WORKERS: usize = if cfg!(windows) { 8 } else { 4 };
+    let workers = (paths.len() / MIN_BATCH).min(MAX_WORKERS);
+    if workers < 2 {
+        return Ok(vec![batch(paths)?]);
+    }
+    let workers = workers.min(thread::available_parallelism().map_or(1, usize::from));
+    if workers == 1 {
+        return Ok(vec![batch(paths)?]);
+    }
+    thread::scope(|scope| {
+        let mut chunks = paths.chunks(paths.len().div_ceil(workers));
+        let first = chunks.next().expect("nonempty input batch");
+        let jobs = chunks
+            .map(|chunk| {
+                let job = thread::Builder::new().spawn_scoped(scope, move || batch(chunk));
+                (chunk, job)
+            })
+            .collect::<Vec<_>>();
+        // Join in input order, retaining all live handles until alias comparisons finish.
+        // Thread creation is optional: a resource-constrained host can run the batch inline.
+        let mut identities = Vec::with_capacity(workers);
+        identities.push(batch(first)?);
+        for (chunk, job) in jobs {
+            let result = match job {
+                Ok(job) => job
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(_) => batch(chunk),
+            };
+            identities.push(result?);
+        }
+        Ok(identities)
+    })
+}
+
+// Closing large sets of Windows file handles serially can take longer than the
+// comparisons themselves. Reuse the lookup partition and wait for every close
+// before leaving this checkpoint. Small sets stay on the caller.
+#[cfg(windows)]
+fn release_input_batches(mut batches: Vec<Vec<PathIdentity>>) {
+    if batches.len() < 2 {
+        return;
+    }
+    thread::scope(|scope| {
+        let local = batches.pop();
+        for batch in batches {
+            // If thread creation fails, dropping the closure releases the batch here.
+            let _ = thread::Builder::new().spawn_scoped(scope, move || drop(batch));
+        }
+        drop(local);
+    });
+}
+
 fn validate_exact_output_set(
     candidates: &[ExactOutput<'_>],
-    protected_inputs: &[PathBuf],
+    protected_inputs: &[ProtectedInput<'_>],
 ) -> Result<(), WakeError> {
-    let inputs = protected_inputs
-        .iter()
-        .map(|path| identify_path(path, true))
-        .collect::<Result<Vec<_>, _>>()?;
+    let inputs = identify_inputs(protected_inputs)?;
     let mut outputs = BTreeMap::<String, (&Path, PathIdentity)>::new();
     for candidate in candidates {
         if !candidate.path.is_absolute() || candidate.path.file_name().is_none() {
@@ -1011,10 +1120,7 @@ fn validate_exact_output_set(
             .at(candidate.path));
         }
         let identity = identify_path(candidate.path, false)?;
-        if let Some((previous, _)) = outputs.insert(
-            identity.physical.clone(),
-            (candidate.path, identity.clone()),
-        ) {
+        if let Some((previous, _)) = outputs.get(identity.physical()) {
             return Err(WakeError::new(
                 "WAKE_OUTPUT_COLLISION",
                 format!(
@@ -1025,7 +1131,7 @@ fn validate_exact_output_set(
             )
             .at(candidate.path));
         }
-        for input in &inputs {
+        for input in inputs.iter().flatten() {
             if identities_alias(&identity, input) {
                 return Err(WakeError::new(
                     "WAKE_OUTPUT_COLLISION",
@@ -1046,7 +1152,10 @@ fn validate_exact_output_set(
                 .at(candidate.path));
             }
         }
+        outputs.insert(identity.physical().to_owned(), (candidate.path, identity));
     }
+    #[cfg(windows)]
+    release_input_batches(inputs);
     Ok(())
 }
 
@@ -1098,12 +1207,139 @@ pub(super) fn is_output_commit_lock_path(path: &Path) -> bool {
 
 fn identities_alias(left: &PathIdentity, right: &PathIdentity) -> bool {
     left.lexical == right.lexical
-        || left.physical == right.physical
+        || left.physical() == right.physical()
         || left
             .file
             .as_ref()
             .zip(right.file.as_ref())
             .is_some_and(|(left, right)| left == right)
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    static DOS_PATH_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+#[derive(PartialEq, Eq, Debug)]
+struct LocalDrive {
+    letter: u8,
+    volume: u32,
+}
+
+#[cfg(windows)]
+impl LocalDrive {
+    // Accept only a drive root and an exact, normalized volume-relative spelling.
+    // A redirected directory, a short name or a network device must use the DOS query.
+    fn matching(path: &Path, file: &same_file::Handle) -> Option<Self> {
+        use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_NT;
+
+        let path = path.to_str()?;
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        let [letter, b':', b'\\', ..] = *path.as_bytes() else {
+            return None;
+        };
+        if !letter.is_ascii_alphabetic() {
+            return None;
+        }
+        let native = final_input_path(file, VOLUME_NAME_NT)?;
+        Self::from_native(letter, &path[3..], &native)
+    }
+
+    fn from_native(letter: u8, relative: &str, native: &Path) -> Option<Self> {
+        let (volume, tail) = native
+            .to_str()?
+            .strip_prefix(r"\Device\HarddiskVolume")?
+            .split_once('\\')?;
+        if tail != relative
+            || volume.starts_with('0')
+            || !volume.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            letter,
+            volume: volume.parse().ok()?,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn final_input_path(file: &same_file::Handle, flags: u32) -> Option<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buffer = [0u16; 512];
+    #[cfg(test)]
+    if flags == 0 {
+        DOS_PATH_QUERIES.set(DOS_PATH_QUERIES.get() + 1);
+    }
+    // SAFETY: the handle remains live and the writable length is in UTF-16 code units.
+    // Both volume formats request the normalized name, never FILE_NAME_OPENED.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            flags,
+        )
+    } as usize;
+    if len == 0 || len >= buffer.len() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+}
+
+/// Resolve the physical path and pin the file ID through the same open handle.
+/// Fall back to the ordinary path for long names, virtual inputs and filesystem errors.
+#[cfg(windows)]
+fn open_input_identity(
+    path: &Path,
+    lexical: &Arc<str>,
+    batch: Option<&mut InputBatch>,
+) -> Option<PathIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let file = same_file::Handle::from_file(handle).ok()?;
+    let identity = |file, distinct_physical| PathIdentity {
+        lexical: lexical.clone(),
+        distinct_physical,
+        file: Some(file),
+    };
+
+    // Derive the device-to-drive mapping from both names of one live handle.
+    // Each later handle must independently prove the device and the full tail.
+    let drive = batch
+        .as_ref()
+        .and_then(|_| LocalDrive::matching(path, &file));
+    if drive.is_some() && batch.as_ref().is_some_and(|batch| batch.drive == drive) {
+        return Some(identity(file, None));
+    }
+    let physical = final_input_path(&file, 0)?;
+    // The spelling passed to open was already normalized. Only an exact match
+    // (modulo the extended-length prefix) proves its key can be reused. Junctions,
+    // short names and other spellings still take the full normalization path.
+    let same_path = physical.as_os_str() == path.as_os_str()
+        || physical
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .is_some_and(|s| path.as_os_str() == s);
+    if same_path
+        && let Some(batch) = batch
+        && drive.is_some()
+    {
+        batch.drive = drive;
+    }
+    Some(identity(
+        file,
+        (!same_path).then(|| path_key(&normalize_path(&physical))),
+    ))
 }
 
 fn identify_path(path: &Path, must_exist: bool) -> Result<PathIdentity, WakeError> {
@@ -1114,37 +1350,55 @@ fn identify_path(path: &Path, must_exist: bool) -> Result<PathIdentity, WakeErro
             .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(path))?;
         normalize_path(&cwd.join(path))
     };
-    let lexical = path_key(&absolute);
+    identify_normalized(
+        path,
+        &absolute,
+        Arc::from(path_key(&absolute)),
+        must_exist,
+        None,
+    )
+}
 
-    match std::fs::canonicalize(&absolute) {
+fn identify_normalized(
+    path: &Path,
+    absolute: &Path,
+    lexical: Arc<str>,
+    must_exist: bool,
+    _batch: Option<&mut InputBatch>,
+) -> Result<PathIdentity, WakeError> {
+    #[cfg(windows)]
+    if must_exist && let Some(identity) = open_input_identity(absolute, &lexical, _batch) {
+        return Ok(identity);
+    }
+
+    match std::fs::canonicalize(absolute) {
         Ok(canonical) => {
             let canonical = normalize_path(&canonical);
             let file = same_file::Handle::from_path(&canonical)
-                .map(Arc::new)
                 .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(path))?;
             Ok(PathIdentity {
                 lexical,
-                physical: path_key(&canonical),
+                distinct_physical: Some(path_key(&canonical)),
                 file: Some(file),
             })
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !must_exist => {
-            let physical = project_missing_path(&absolute)?;
+            let physical = project_missing_path(absolute)?;
             Ok(PathIdentity {
                 lexical,
-                physical: path_key(&physical),
+                distinct_physical: Some(path_key(&physical)),
                 file: None,
             })
         }
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
-                && looks_like_archive_virtual_path(&absolute) =>
+                && looks_like_archive_virtual_path(absolute) =>
         {
             Ok(PathIdentity {
                 // Virtual archive paths can be valid reads without a standalone OS file. They
                 // still participate in lexical comparisons, which is the only identity available.
-                lexical: lexical.clone(),
-                physical: lexical,
+                distinct_physical: None,
+                lexical,
                 file: None,
             })
         }
@@ -1193,20 +1447,6 @@ fn project_missing_path(path: &Path) -> Result<PathBuf, WakeError> {
             Err(error) => return Err(WakeError::new("WAKE_IO", error.to_string()).at(&cursor)),
         }
     }
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
 }
 
 #[cfg(windows)]
@@ -1411,6 +1651,138 @@ mod tests {
     }
 
     #[test]
+    fn exact_output_rechecks_hard_link_created_after_staging() {
+        let fixture = tempfile::tempdir().unwrap();
+        let input = fixture.path().join("input.js");
+        let other = fixture.path().join("other.js");
+        let output = fixture.path().join("out.js");
+        std::fs::write(&input, "source").unwrap();
+        std::fs::write(&other, "unrelated").unwrap();
+        std::fs::write(&output, "old").unwrap();
+        // Only the final batch contains the input that will become a hard link.
+        let mut inputs = vec![other; 511];
+        inputs.push(input.clone());
+        let error = publish_exact_outputs_inner(
+            &[ExactOutput::write(&output, b"new")],
+            &inputs,
+            None,
+            || {
+                std::fs::remove_file(&input).unwrap();
+                std::fs::hard_link(&output, &input).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "WAKE_OUTPUT_COLLISION");
+        assert_eq!(std::fs::read(&input).unwrap(), b"old");
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_output_drive_match_requires_the_full_device_and_relative_name() {
+        use super::LocalDrive;
+
+        let key = |letter, native: &str| {
+            LocalDrive::from_native(letter, r"src\a.js", std::path::Path::new(native))
+        };
+        let native = r"\Device\HarddiskVolume1\src\a.js";
+        let drive = key(b'C', native).unwrap();
+        assert_ne!(Some(&drive), key(b'D', native).as_ref());
+        assert_ne!(
+            Some(&drive),
+            key(b'C', r"\Device\HarddiskVolume11\src\a.js").as_ref()
+        );
+        for other in [
+            r"\Device\HarddiskVolume1\other\src\a.js",
+            r"\Device\HarddiskVolume1\src\A.js",
+            r"\Device\HarddiskVolume01\src\a.js",
+            r"\Device\HarddiskVolumeShadowCopy1\src\a.js",
+            r"\Device\Mup\server\share\src\a.js",
+        ] {
+            assert_eq!(key(b'C', other), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_output_resolves_local_drive_once_per_batch_and_rechecks_each_pass() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let paths = ["source.js", "路径.js", "last.js"].map(|name| root.join(name));
+        for path in &paths {
+            std::fs::write(path, "input").unwrap();
+        }
+        // TEMP can be on a share or a volume without a local drive mapping.
+        let file = same_file::Handle::from_path(&paths[0]).unwrap();
+        if super::LocalDrive::matching(&paths[0], &file).is_none() {
+            return;
+        }
+        let inputs = paths.each_ref().map(|p| super::ProtectedInput::new(p));
+        super::DOS_PATH_QUERIES.set(0);
+        for pass in 1..=2 {
+            let batches = super::identify_inputs(&inputs).unwrap();
+            assert_eq!(super::DOS_PATH_QUERIES.get(), pass);
+            for (identity, path) in batches.iter().flatten().zip(&paths) {
+                assert_eq!(
+                    identity.physical(),
+                    super::path_key(&path.canonicalize().unwrap())
+                );
+                assert!(identity.file.is_some());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_output_shares_only_the_key_for_a_matching_physical_path() {
+        use std::os::windows::io::AsRawHandle;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("路径.js");
+        std::fs::write(&path, "old").unwrap();
+        let path = std::fs::canonicalize(path).unwrap();
+        let input = super::ProtectedInput::new(&path);
+        let first = input.identify(None).unwrap();
+        let second = input.identify(None).unwrap();
+        assert_eq!(first.lexical.as_ptr(), first.physical().as_ptr());
+        assert_eq!(first.physical().as_ptr(), second.physical().as_ptr());
+        assert_ne!(
+            first.file.as_ref().unwrap().as_raw_handle(),
+            second.file.as_ref().unwrap().as_raw_handle()
+        );
+    }
+
+    #[test]
+    fn exact_output_large_set_rechecks_inputs_in_order_after_staging() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("shared.js");
+        let first = fixture.path().join("first.js");
+        let last = fixture.path().join("last.js");
+        let output = fixture.path().join("out.js");
+        for path in [&source, &first, &last, &output] {
+            std::fs::write(path, "old").unwrap();
+        }
+        let mut inputs = vec![source; 512];
+        inputs[127] = first.clone();
+        inputs[384] = last.clone();
+        let error = publish_exact_outputs_inner(
+            &[ExactOutput::write(&output, b"new")],
+            &inputs,
+            None,
+            || {
+                std::fs::remove_file(&last).unwrap();
+                std::fs::remove_file(&first).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "WAKE_OUTPUT_COLLISION");
+        assert_eq!(error.path.as_deref(), first.to_str());
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn exact_output_rejects_a_hard_link_to_a_read_input() {
         let fixture = tempfile::tempdir().unwrap();
         let input = fixture.path().join("input.js");
@@ -1438,6 +1810,15 @@ mod tests {
         if create_file_symlink(&input, &output).is_err() {
             return;
         }
+
+        // Also exercise the input lookup through the symlink. A matching file
+        // handle alone would hide a broken canonical-path comparison.
+        let inputs = [&input, &output].map(|path| super::ProtectedInput::new(path));
+        let batches = super::identify_inputs(&inputs).unwrap();
+        let alias = &batches[0][1];
+        let target = super::identify_path(&input, false).unwrap();
+        assert_ne!(alias.lexical.as_ref(), alias.physical());
+        assert_eq!(alias.physical(), target.physical());
 
         let error = publish_exact_outputs(
             &[ExactOutput::write(&output, b"generated")],
