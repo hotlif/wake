@@ -4,8 +4,8 @@ import { performance } from 'node:perf_hooks'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const root = resolve(import.meta.dirname, '..')
-const cli = resolve(root, 'npm/wake/bin/wake.mjs')
+const root = resolve(import.meta.dirname, '../..')
+const cli = resolve(root, 'npm/wake/dist/bin/wake.mjs')
 const pnpRequire = resolve(root, '.pnp.cjs')
 const pnpLoader = pathToFileURL(resolve(root, '.pnp.loader.mjs')).href
 const expectedVersion = JSON.parse(

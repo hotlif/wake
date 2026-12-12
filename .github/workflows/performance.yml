@@ -25,11 +25,11 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && 'key performance gate' || 'full performance trend' }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -61,11 +61,11 @@ jobs:
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
       - name: Test performance report and history policy
-        run: node --test scripts/performance-report.test.mjs scripts/performance-history.test.mjs
+        run: node --test scripts/performance/performance-report.test.mjs scripts/performance/performance-history.test.mjs
       - name: Compare Criterion benchmarks
         id: performance
         run: >-
-          node scripts/run-performance.mjs
+          node scripts/performance/run-performance.mjs
           --mode "${{ steps.comparison.outputs.mode }}"
           --base "${{ steps.comparison.outputs.base_sha }}"
           --head "${{ steps.comparison.outputs.head_sha }}"
@@ -77,7 +77,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
-          node scripts/performance-history.mjs
+          node scripts/performance/performance-history.mjs
           --current .wake-performance/report.json
           --output .wake-performance/history.json
           --markdown .wake-performance/history.md
@@ -101,7 +101,7 @@ jobs:
           fi
       - name: Upload Criterion report and raw data
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: performance-${{ steps.comparison.outputs.mode }}-${{ github.run_id }}
           path: .wake-performance
@@ -110,7 +110,7 @@ jobs:
           if-no-files-found: error
       - name: Upload full-run history snapshot
         if: github.ref == 'refs/heads/canary' && steps.comparison.outputs.mode == 'full' && steps.performance.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: performance-snapshot-full-${{ github.run_id }}
           path: .wake-performance/report.json

@@ -21,7 +21,7 @@ import {
   renderMarkdown,
 } from './performance-report.mjs'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(import.meta.dirname, '../..')
 const CRITERION_BASELINE = 'wake-base'
 const PROBE_SCHEMA = 'wake.performance-equivalence.v1'
 const PROBE_CASES = ['bundle_2k', 'missing_dependency']
