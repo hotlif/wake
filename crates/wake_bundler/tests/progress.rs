@@ -200,9 +200,8 @@ fn progress_cache_child() {
         drop(session);
         let disk = BuildSession::new(fs, options).build(BuildRequest::new(&entry));
         assert!(warm.cached_module_count > 0);
-        if !css {
-            assert!(disk.cached_module_count > 0);
-        }
+        assert!(disk.cached_module_count > 0);
+        assert_eq!(disk.updated_module_count, usize::from(css));
         assert!(cache.join(format!("cache-{css}.bin")).is_file());
         [cold, warm, disk]
             .into_iter()

@@ -1,0 +1,675 @@
+use super::{BodyPlacement, path_to_slash};
+use super::{ModuleRec, OutputChunk};
+use std::path::Path;
+use std::sync::Arc;
+use wake_turbo::Engine;
+
+use wake_common::FxHashMap;
+use wake_ecma_codegen::{Mapping, ModuleMappings, SourceMap};
+
+/// Both single and split chunks use the final emitted positions. A cache hit may
+/// skip parsing, in which case the content cell still owns the original source.
+pub(super) fn attach_source_map(
+    chunk: &mut OutputChunk,
+    placements: &[BodyPlacement],
+    modules: &FxHashMap<u32, ModuleRec>,
+    bodies: &[(u32, Arc<String>)],
+    module_maps: &FxHashMap<u32, Arc<ModuleMappings>>,
+    engine: &Engine,
+    base: Option<&Path>,
+) {
+    let mut sources = FxHashMap::default();
+    for placement in placements {
+        let id = placement.module_id;
+        let Some(module) = modules.get(&id) else {
+            continue;
+        };
+        sources.entry(id).or_insert_with(|| {
+            let name = map_source_name(&module.path, base);
+            let content = match &module.parsed {
+                Some(parsed) => parsed.source.to_string(),
+                None => engine.enter(|| module.content_vc.read().to_string()),
+            };
+            (name, Some(content))
+        });
+    }
+    let map = merge_bundle_map(
+        &chunk.code,
+        placements,
+        bodies,
+        module_maps,
+        &sources,
+        Some(chunk.file_name.clone()),
+    );
+    chunk.source_map = Some(serialize_map(&map, &sources));
+}
+
+/// 模块路径 → SourceMap `sources` 条目名。
+///
+/// 三步规整（对齐 esbuild/Vite 的产出）：① 去掉 Windows 的 `\\?\` 扩展长度前缀——它会
+/// 泄漏成 `//?/C:/…` 且让 DevTools 无法定位；② 尽量取相对 `cwd` 的路径，避免把构建机的
+/// 目录结构写死进 map；③ 统一用正斜杠（sourcemap 规范的路径分隔符）。
+pub(crate) fn map_source_name(path: &Path, cwd: Option<&Path>) -> String {
+    /// 先转成 SourceMap 使用的 `/`，再去掉 Windows verbatim 前缀。
+    ///
+    /// 这里刻意不借助 [`Path::components`]：在 Unix 上，`C:\foo` 的反斜杠只是普通字符，
+    /// 用宿主路径语义处理其它平台的路径会导致相对化结果随 CI runner 改变。
+    fn normalize(p: &Path) -> String {
+        path_to_slash(p)
+    }
+
+    /// 仅在完整路径段边界上相对化，避免 `/proj` 误匹配 `/project`。
+    fn strip_base<'a>(path: &'a str, base: &str) -> Option<&'a str> {
+        let base = if base == "/" {
+            base
+        } else {
+            base.trim_end_matches('/')
+        };
+        if base.is_empty() {
+            return None;
+        }
+        if path == base {
+            return Some("");
+        }
+        if base == "/" {
+            return path.strip_prefix('/');
+        }
+        path.strip_prefix(base)?.strip_prefix('/')
+    }
+
+    let clean = normalize(path);
+    cwd.map(normalize)
+        .and_then(|base| strip_base(&clean, &base).map(str::to_string))
+        .unwrap_or(clean)
+}
+
+/// 序列化 [`SourceMap`] 为 V3 JSON：把各映射的**源字节偏移**换算为 0 基行 + UTF-16 列。
+///
+/// 按源文件批量计算坐标，避免压成一行的依赖被每条映射从行首重新扫描。
+/// 缺源文本时保持已有的 (0, 0) 回退。
+fn serialize_map(sm: &SourceMap, sources: &FxHashMap<u32, (String, Option<String>)>) -> String {
+    let _progress = wake_common::progress::step("sourcemap-serialize", || {
+        sm.file.clone().unwrap_or_default()
+    });
+    let by_name: FxHashMap<&str, &str> = sources
+        .values()
+        .filter_map(|(n, c)| c.as_deref().map(|c| (n.as_str(), c)))
+        .collect();
+    let mut offsets = vec![Vec::new(); sm.sources.len()];
+    for mapping in &sm.mappings {
+        if !mapping.is_unmapped
+            && let Some(requested) = offsets.get_mut(mapping.src_index as usize)
+        {
+            requested.push(mapping.src_offset);
+        }
+    }
+    let locations: Vec<FxHashMap<u32, (u32, u32)>> = sm
+        .sources
+        .iter()
+        .zip(offsets)
+        .map(|(name, mut requested)| {
+            let mut locations = FxHashMap::default();
+            let Some(source) = by_name.get(name.as_str()) else {
+                return locations;
+            };
+            requested.sort_unstable();
+            requested.dedup();
+            let (mut byte, mut line, mut column) = (0, 0, 0);
+            for offset in requested {
+                let target = (offset as usize).min(source.len());
+                for ch in source[byte..target].chars() {
+                    if ch == '\n' {
+                        line += 1;
+                        column = 0;
+                    } else {
+                        column += ch.len_utf16() as u32;
+                    }
+                }
+                byte = target;
+                locations.insert(offset, (line, column));
+            }
+            locations
+        })
+        .collect();
+    sm.to_json(|src_index, offset| {
+        locations
+            .get(src_index as usize)
+            .and_then(|locations| locations.get(&offset))
+            .copied()
+            .unwrap_or((0, 0))
+    })
+}
+
+#[cfg(test)]
+mod source_map_serialization_tests {
+    use super::*;
+
+    #[test]
+    fn source_coordinates_preserve_unicode_crlf_reordering_and_clamping() {
+        let source = format!("{}𝒳中文\r\n{}😀\n", "x;".repeat(4_000), "y;".repeat(2_000));
+        let mut offsets = source
+            .char_indices()
+            .map(|(offset, _)| offset as u32)
+            .collect::<Vec<_>>();
+        offsets.extend([source.len() as u32, source.len() as u32 + 10, 0]);
+        offsets.reverse();
+        let mut sm = SourceMap::new();
+        sm.add_source("input.js", Some(source.clone()));
+        sm.add_source("missing.js", None);
+        let final_line = offsets.len() as u32;
+        for (index, offset) in offsets.into_iter().enumerate() {
+            sm.mappings.push(Mapping {
+                gen_line: index as u32,
+                gen_col: 0,
+                src_index: 0,
+                src_offset: offset,
+                name_index: None,
+                is_unmapped: false,
+            });
+        }
+        sm.mappings.push(Mapping {
+            gen_line: final_line,
+            gen_col: 0,
+            src_index: 1,
+            src_offset: 15,
+            name_index: None,
+            is_unmapped: false,
+        });
+        sm.mappings.push(Mapping::unmapped(final_line + 1, 0));
+        let sources = FxHashMap::from_iter([(0, ("input.js".into(), Some(source.clone())))]);
+        let file = wake_common::SourceFile::new("input.js", source);
+        let reference = sm.to_json(|index, offset| {
+            if index == 0 {
+                file.location0_utf16(offset)
+            } else {
+                (0, 0)
+            }
+        });
+        assert_eq!(serialize_map(&sm, &sources), reference);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GeneratedToken<'a> {
+    text: &'a str,
+    line: u32,
+    col: u32,
+}
+
+/// Tokenize generated JavaScript just far enough to align codegen output through bundler-owned
+/// textual rewrites. This is not a parser: quoted literals are kept whole, identifier/number runs
+/// are grouped, and punctuation is a single token. The alignment is deliberately conservative.
+fn generated_tokens(code: &str) -> Vec<GeneratedToken<'_>> {
+    fn is_word(c: char) -> bool {
+        c == '_' || c == '$' || c.is_alphanumeric() || !c.is_ascii()
+    }
+
+    let mut tokens = Vec::new();
+    let mut byte = 0;
+    let mut line = 0u32;
+    let mut col = 0u32;
+    while byte < code.len() {
+        let ch = code[byte..].chars().next().expect("valid UTF-8 suffix");
+        if ch.is_whitespace() {
+            if ch == '\n' {
+                line += 1;
+                col = 0;
+            } else if ch != '\r' {
+                col += ch.len_utf16() as u32;
+            }
+            byte += ch.len_utf8();
+            continue;
+        }
+
+        let start = byte;
+        let start_line = line;
+        let start_col = col;
+        let end = if is_word(ch) {
+            let mut end = byte + ch.len_utf8();
+            let rest_start = end;
+            for (relative, next) in code[rest_start..].char_indices() {
+                if !is_word(next) {
+                    break;
+                }
+                end = rest_start + relative + next.len_utf8();
+            }
+            end
+        } else if matches!(ch, '\'' | '"' | '`') {
+            let quote = ch;
+            let mut escaped = false;
+            let mut end = byte + ch.len_utf8();
+            for next in code[end..].chars() {
+                end += next.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if next == '\\' {
+                    escaped = true;
+                } else if next == quote {
+                    break;
+                }
+            }
+            end
+        } else {
+            byte + ch.len_utf8()
+        };
+
+        let text = &code[start..end];
+        tokens.push(GeneratedToken {
+            text,
+            line: start_line,
+            col: start_col,
+        });
+        for emitted in text.chars() {
+            if emitted == '\n' {
+                line += 1;
+                col = 0;
+            } else if emitted != '\r' {
+                col += emitted.len_utf16() as u32;
+            }
+        }
+        byte = end;
+    }
+    tokens
+}
+
+/// Patience-style token alignment. A segment is mapped wholesale when it is identical; otherwise
+/// only tokens unique on both sides become anchors and recursion proves the gaps independently.
+/// Ambiguous repeated/deleted text is left unmapped rather than guessed.
+fn align_generated_tokens(
+    old: &[GeneratedToken<'_>],
+    new: &[GeneratedToken<'_>],
+) -> Vec<Option<usize>> {
+    fn recurse(
+        old: &[GeneratedToken<'_>],
+        new: &[GeneratedToken<'_>],
+        old_range: std::ops::Range<usize>,
+        new_range: std::ops::Range<usize>,
+        aligned: &mut [Option<usize>],
+    ) {
+        if old_range.is_empty() || new_range.is_empty() {
+            return;
+        }
+        if old_range.len() == new_range.len()
+            && old[old_range.clone()]
+                .iter()
+                .zip(&new[new_range.clone()])
+                .all(|(left, right)| left.text == right.text)
+        {
+            for (old_index, new_index) in old_range.zip(new_range) {
+                aligned[old_index] = Some(new_index);
+            }
+            return;
+        }
+
+        let mut old_counts: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
+        for index in old_range.clone() {
+            let entry = old_counts.entry(old[index].text).or_insert((0, index));
+            entry.0 += 1;
+            entry.1 = index;
+        }
+        let mut new_counts: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
+        for index in new_range.clone() {
+            let entry = new_counts.entry(new[index].text).or_insert((0, index));
+            entry.0 += 1;
+            entry.1 = index;
+        }
+
+        let mut anchors = Vec::new();
+        let mut last_new = None;
+        for old_index in old_range.clone() {
+            let text = old[old_index].text;
+            let Some(&(1, new_index)) = new_counts.get(text) else {
+                continue;
+            };
+            if old_counts.get(text).is_some_and(|entry| entry.0 == 1)
+                && last_new.is_none_or(|last| new_index > last)
+            {
+                anchors.push((old_index, new_index));
+                last_new = Some(new_index);
+            }
+        }
+        if anchors.is_empty() {
+            return;
+        }
+
+        let mut old_start = old_range.start;
+        let mut new_start = new_range.start;
+        for (old_anchor, new_anchor) in anchors {
+            recurse(
+                old,
+                new,
+                old_start..old_anchor,
+                new_start..new_anchor,
+                aligned,
+            );
+            aligned[old_anchor] = Some(new_anchor);
+            old_start = old_anchor + 1;
+            new_start = new_anchor + 1;
+        }
+        recurse(
+            old,
+            new,
+            old_start..old_range.end,
+            new_start..new_range.end,
+            aligned,
+        );
+    }
+
+    let mut aligned = vec![None; old.len()];
+    recurse(old, new, 0..old.len(), 0..new.len(), &mut aligned);
+    aligned
+}
+
+fn generated_positions(code: &str, placements: &[BodyPlacement]) -> Vec<(u32, u32)> {
+    let mut order: Vec<usize> = (0..placements.len()).collect();
+    order.sort_unstable_by_key(|index| placements[*index].generated_offset);
+    let mut positions = vec![(0, 0); placements.len()];
+    let mut byte = 0usize;
+    let mut line = 0u32;
+    let mut col = 0u32;
+    for index in order {
+        let target = placements[index].generated_offset.min(code.len());
+        debug_assert!(
+            target >= byte,
+            "placements must point at ordered UTF-8 boundaries"
+        );
+        for ch in code[byte..target].chars() {
+            if ch == '\n' {
+                line += 1;
+                col = 0;
+            } else if ch != '\r' {
+                col += ch.len_utf16() as u32;
+            }
+        }
+        byte = target;
+        positions[index] = (line, col);
+    }
+    positions
+}
+
+fn advance_generated_position((mut line, mut col): (u32, u32), generated: &str) -> (u32, u32) {
+    for ch in generated.chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+        } else if ch != '\r' {
+            col += ch.len_utf16() as u32;
+        }
+    }
+    (line, col)
+}
+
+struct MappingTokenIndex {
+    first_by_position: FxHashMap<(u32, u32), usize>,
+}
+
+impl MappingTokenIndex {
+    fn new(tokens: &[GeneratedToken<'_>]) -> Self {
+        let mut first_by_position = FxHashMap::default();
+        for (index, token) in tokens.iter().enumerate() {
+            first_by_position
+                .entry((token.line, token.col))
+                .or_insert(index);
+        }
+        Self { first_by_position }
+    }
+
+    fn find(&self, mapping: &Mapping) -> Option<usize> {
+        let exact = self
+            .first_by_position
+            .get(&(mapping.gen_line, mapping.gen_col))
+            .copied();
+        // `push` can insert one separator after `mark` to prevent token merging. Preserve the
+        // old linear search's first-match semantics even for duplicate or non-canonical token
+        // slices by selecting the lower index across the exact and one-column positions.
+        let next = mapping.gen_col.checked_add(1).and_then(|column| {
+            self.first_by_position
+                .get(&(mapping.gen_line, column))
+                .copied()
+        });
+        match (exact, next) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(index), None) | (None, Some(index)) => Some(index),
+            (None, None) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod mapping_token_index_tests {
+    use super::*;
+
+    fn mapping(line: u32, col: u32) -> Mapping {
+        Mapping::unmapped(line, col)
+    }
+
+    #[test]
+    fn position_index_matches_exact_and_one_column_fallback() {
+        let tokens = generated_tokens("alpha + beta");
+        let index = MappingTokenIndex::new(&tokens);
+
+        assert_eq!(index.find(&mapping(0, 0)), Some(0));
+        assert_eq!(index.find(&mapping(0, 5)), Some(1));
+    }
+
+    #[test]
+    fn position_index_retains_the_first_duplicate_position() {
+        let tokens = [
+            GeneratedToken {
+                text: "fallback-first",
+                line: 2,
+                col: 8,
+            },
+            GeneratedToken {
+                text: "exact-first",
+                line: 2,
+                col: 7,
+            },
+            GeneratedToken {
+                text: "exact-duplicate",
+                line: 2,
+                col: 7,
+            },
+        ];
+        let index = MappingTokenIndex::new(&tokens);
+
+        assert_eq!(index.find(&mapping(2, 7)), Some(0));
+        assert_eq!(index.find(&mapping(2, 6)), Some(1));
+    }
+
+    #[test]
+    fn position_index_uses_utf16_columns_and_rejects_misses() {
+        let tokens = generated_tokens("😀 x");
+        let index = MappingTokenIndex::new(&tokens);
+
+        assert_eq!(tokens[1].text, "x");
+        assert_eq!(tokens[1].col, 3);
+        assert_eq!(index.find(&mapping(0, 2)), Some(1));
+        assert_eq!(index.find(&mapping(0, 1)), None);
+        assert_eq!(index.find(&mapping(1, 3)), None);
+    }
+
+    #[test]
+    fn position_index_is_equivalent_to_linear_first_match() {
+        let tokens = [
+            GeneratedToken {
+                text: "later-line",
+                line: 3,
+                col: 2,
+            },
+            GeneratedToken {
+                text: "fallback-before-exact",
+                line: 1,
+                col: 5,
+            },
+            GeneratedToken {
+                text: "exact",
+                line: 1,
+                col: 4,
+            },
+            GeneratedToken {
+                text: "exact-duplicate",
+                line: 1,
+                col: 4,
+            },
+            GeneratedToken {
+                text: "origin",
+                line: 0,
+                col: 0,
+            },
+        ];
+        let index = MappingTokenIndex::new(&tokens);
+
+        for line in 0..=4 {
+            for col in 0..=8 {
+                let mapping = mapping(line, col);
+                let linear = tokens.iter().position(|token| {
+                    token.line == mapping.gen_line
+                        && (token.col == mapping.gen_col
+                            || mapping
+                                .gen_col
+                                .checked_add(1)
+                                .is_some_and(|next| token.col == next))
+                });
+                assert_eq!(
+                    index.find(&mapping),
+                    linear,
+                    "indexed lookup changed linear first-match semantics at ({line}, {col})"
+                );
+            }
+        }
+    }
+}
+
+/// Merge module-local mappings into a final bundle map. Each placement carries the exact emitted
+/// fragment and final byte position. Local mappings survive only when token alignment proves that
+/// the corresponding generated token remains present and in order after bundler rewrites.
+fn merge_bundle_map(
+    bundle: &str,
+    body_placements: &[BodyPlacement],
+    bodies: &[(u32, Arc<String>)],
+    module_maps: &FxHashMap<u32, Arc<ModuleMappings>>,
+    sources: &FxHashMap<u32, (String, Option<String>)>,
+    file: Option<String>,
+) -> SourceMap {
+    let _progress =
+        wake_common::progress::step("sourcemap-merge", || file.clone().unwrap_or_default());
+    let mut sm = SourceMap {
+        file,
+        ..SourceMap::new()
+    };
+    let mut name_indices: FxHashMap<String, u32> = FxHashMap::default();
+    // 源文件按模块 id 升序登记，保证产物稳定（同输入 → 同 map）。
+    let mut ids: Vec<u32> = body_placements
+        .iter()
+        .map(|placement| placement.module_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut src_index: FxHashMap<u32, u32> = FxHashMap::default();
+    for id in &ids {
+        if let Some((name, content)) = sources.get(id) {
+            let idx = sm.add_source(name.clone(), content.clone());
+            src_index.insert(*id, idx);
+        }
+    }
+    let body_of: FxHashMap<u32, &str> = bodies
+        .iter()
+        .map(|(id, body)| (*id, body.as_str()))
+        .collect();
+    let base_positions = generated_positions(bundle, body_placements);
+    // Everything before the first module body is bundler-owned wrapper code. A one-field segment
+    // at the file origin prevents that prologue from inheriting a source association.
+    sm.mappings.push(Mapping::unmapped(0, 0));
+    for (placement_index, placement) in body_placements.iter().enumerate() {
+        let id = placement.module_id;
+        let (base_line, base_col) = base_positions[placement_index];
+        // Each placement is an island of module-owned code inside wrapper/concat glue. Fence both
+        // edges even when token alignment later drops every local source anchor.
+        sm.mappings.push(Mapping::unmapped(base_line, base_col));
+        let (Some(mm), Some(&si), Some(original)) =
+            (module_maps.get(&id), src_index.get(&id), body_of.get(&id))
+        else {
+            let (end_line, end_col) =
+                advance_generated_position((base_line, base_col), &placement.emitted);
+            sm.mappings.push(Mapping::unmapped(end_line, end_col));
+            continue;
+        };
+        debug_assert_eq!(
+            bundle.get(
+                placement.generated_offset..placement.generated_offset + placement.emitted.len()
+            ),
+            Some(placement.emitted.as_str())
+        );
+        let original_tokens = generated_tokens(original);
+        let emitted_tokens = generated_tokens(&placement.emitted);
+        let aligned = align_generated_tokens(&original_tokens, &emitted_tokens);
+        let original_token_index = MappingTokenIndex::new(&original_tokens);
+        for m in &mm.mappings {
+            let Some(old_token) = original_token_index.find(m) else {
+                continue;
+            };
+            let Some(new_token) = aligned[old_token] else {
+                continue;
+            };
+            let token = emitted_tokens[new_token];
+            let gen_line = base_line + token.line;
+            let gen_col = if token.line == 0 {
+                base_col + token.col
+            } else {
+                token.col
+            };
+            if m.is_unmapped {
+                sm.mappings.push(Mapping::unmapped(gen_line, gen_col));
+            } else {
+                let name_index = m
+                    .name_index
+                    .and_then(|index| mm.names.get(index as usize))
+                    .map(|name| {
+                        if let Some(index) = name_indices.get(name) {
+                            *index
+                        } else {
+                            let index = sm.names.len() as u32;
+                            sm.names.push(name.clone());
+                            name_indices.insert(name.clone(), index);
+                            index
+                        }
+                    });
+                sm.mappings.push(Mapping {
+                    gen_line,
+                    gen_col,
+                    src_index: si,
+                    src_offset: m.src_offset,
+                    name_index,
+                    is_unmapped: false,
+                });
+            }
+        }
+        let (end_line, end_col) =
+            advance_generated_position((base_line, base_col), &placement.emitted);
+        sm.mappings.push(Mapping::unmapped(end_line, end_col));
+    }
+    sm.mappings.sort_by_key(|m| (m.gen_line, m.gen_col));
+    let mut deduplicated: Vec<Mapping> = Vec::with_capacity(sm.mappings.len());
+    for mapping in sm.mappings.drain(..) {
+        if let Some(previous) = deduplicated.last_mut()
+            && previous.gen_line == mapping.gen_line
+            && previous.gen_col == mapping.gen_col
+        {
+            // Stable insertion order models ownership boundaries: a module mapping replaces its
+            // leading wrapper fence, while the trailing fence replaces a mapping at body end.
+            // For two source anchors, retain the richer named segment as before.
+            if previous.is_unmapped != mapping.is_unmapped
+                || (!mapping.is_unmapped
+                    && previous.name_index.is_none()
+                    && mapping.name_index.is_some())
+            {
+                *previous = mapping;
+            }
+        } else {
+            deduplicated.push(mapping);
+        }
+    }
+    sm.mappings = deduplicated;
+    sm
+}

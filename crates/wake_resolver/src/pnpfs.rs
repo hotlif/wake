@@ -415,12 +415,14 @@ pub(crate) mod tests {
 
     #[test]
     fn split_zip_detects_archive_boundary() {
-        let (zip, inner) =
-            split_zip(Path::new("../cache/react.zip/node_modules/react/index.js")).unwrap();
-        assert_eq!(zip, PathBuf::from("../cache/react.zip"));
-        assert_eq!(inner, "node_modules/react/index.js");
+        let (zip, inner) = split_zip(Path::new(
+            "../cache/view-core.zip/node_modules/view-core/index.js",
+        ))
+        .unwrap();
+        assert_eq!(zip, PathBuf::from("../cache/view-core.zip"));
+        assert_eq!(inner, "node_modules/view-core/index.js");
         // zip 作为末段 → None（当普通文件）。
-        assert!(split_zip(Path::new("../cache/react.zip")).is_none());
+        assert!(split_zip(Path::new("../cache/view-core.zip")).is_none());
         // 无 zip 段 → None。
         assert!(split_zip(Path::new("src/index.ts")).is_none());
     }
@@ -449,15 +451,15 @@ pub(crate) mod tests {
     fn virtual_zip_paths_project_to_one_physical_watch_archive() {
         let fs = PnpFileSystem::new(Arc::new(wake_common::MemoryFileSystem::new()));
         let logical = Path::new(
-            ".yarn/__virtual__/react-virtual/0/cache/react.zip/node_modules/react/index.js",
+            ".yarn/__virtual__/view-core-virtual/0/cache/view-core.zip/node_modules/view-core/index.js",
         );
         assert_eq!(
             fs.physical_path(logical),
-            PathBuf::from(".yarn/cache/react.zip/node_modules/react/index.js")
+            PathBuf::from(".yarn/cache/view-core.zip/node_modules/view-core/index.js")
         );
         assert_eq!(
             fs.watch_path(logical),
-            PathBuf::from(".yarn/cache/react.zip")
+            PathBuf::from(".yarn/cache/view-core.zip")
         );
     }
 
@@ -465,12 +467,13 @@ pub(crate) mod tests {
     fn virtual_zip_read_dir_preserves_logical_path_identity() {
         let inner = Arc::new(wake_common::MemoryFileSystem::new());
         inner.insert(
-            ".yarn/cache/react.zip",
-            one_entry_zip("node_modules/react/index.js", b"react"),
+            ".yarn/cache/view-core.zip",
+            one_entry_zip("node_modules/view-core/index.js", b"view-core"),
         );
         let fs = PnpFileSystem::new(inner);
-        let logical =
-            Path::new(".yarn/__virtual__/react-virtual/0/cache/react.zip/node_modules/react");
+        let logical = Path::new(
+            ".yarn/__virtual__/view-core-virtual/0/cache/view-core.zip/node_modules/view-core",
+        );
         let logical_file = logical.join("index.js");
 
         assert_eq!(fs.read_dir(logical).unwrap(), vec![logical_file.clone()]);

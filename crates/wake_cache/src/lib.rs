@@ -34,13 +34,18 @@ use xxhash_rust::xxh3::Xxh3;
 
 mod blobs;
 mod files;
+mod snapshot;
 mod workers;
 pub use blobs::{BlobCache, BlobLoadOutcome, BlobStoreReport};
+use snapshot::Snapshot;
 
 /// 缓存文件魔数。
 const MAGIC: &[u8; 4] = b"WKC1";
 /// schema 版本：**wake 的 parse/codegen 输出语义变更时必须 +1**，否则可能取到陈旧产物。
 const SCHEMA: u32 = 13;
+// Identical payload layout. Older readers must see a normal version miss rather than
+// diagnosing a valid large snapshot as a corrupt schema-13 file.
+const STAGE_BUDGET_SCHEMA: u32 = 14;
 const HEADER_LEN: usize = 32;
 
 /// Persistent caches are an optimization, so bounded retention is preferable to allowing edited
@@ -157,6 +162,32 @@ impl std::error::Error for CacheEncodeError {}
 pub struct CacheStoreReport {
     pub repaired_corrupt_latest: bool,
     pub dropped_conflicts: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EntryCounts {
+    analysis: usize,
+    emission: usize,
+}
+
+impl EntryCounts {
+    fn fits(self, limit: usize) -> bool {
+        self.analysis <= limit && self.emission <= limit
+    }
+
+    fn schema(self) -> u32 {
+        if self.analysis.saturating_add(self.emission) <= MAX_CACHE_ENTRIES {
+            SCHEMA
+        } else {
+            STAGE_BUDGET_SCHEMA
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CacheStage {
+    Analysis,
+    Emission,
 }
 
 #[derive(Clone, Copy)]
@@ -356,7 +387,9 @@ pub struct CachedModuleMappings {
 /// 持久化构建缓存：摘要表 + 产物表。
 #[derive(Clone, Debug, Default)]
 pub struct BuildCache {
-    summaries: HashMap<u64, ModuleSummary>,
+    // Only the first normal store after a validated load can reuse the wire records.
+    snapshot: Option<Arc<Snapshot>>,
+    summaries: HashMap<u64, Arc<ModuleSummary>>,
     /// codegen 产物体。存 `Arc<String>`：命中返回引用计数自增而非整体拷贝，
     /// 与 bundler 拼接侧的 `Arc<String>` 同构，消除全命中路径的两次全 bundle memcpy。
     bodies: HashMap<u128, Arc<String>>,
@@ -397,9 +430,9 @@ impl BuildCache {
         BuildCache::default()
     }
 
-    /// Load a bounded schema-13 cache without collapsing normal misses, corruption, and I/O.
+    /// Load a bounded cache without collapsing normal misses, corruption, and I/O.
     pub fn load(path: &Path) -> CacheLoadOutcome {
-        load_open_file(File::open(path), MAX_CACHE_BYTES)
+        load_open_file(File::open(path), MAX_CACHE_BYTES, None)
     }
 
     /// Merge with the latest cache under an OS lock and atomically replace the durable file.
@@ -440,30 +473,35 @@ impl BuildCache {
         acquire_lock(&lock_file, lock_timeout)
             .map_err(|error| CacheStoreError::io(CacheStoreStage::Lock, error))?;
 
-        let mut report = CacheStoreReport::default();
-        let outcome = if worker_limits.is_some() {
-            Self::load_worker(path)
-        } else {
-            Self::load(path)
-        };
-        let latest = match outcome {
-            CacheLoadOutcome::Loaded(cache) => *cache,
-            CacheLoadOutcome::Missing | CacheLoadOutcome::Incompatible { .. } => Self::new(),
-            CacheLoadOutcome::Corrupt(_) => {
-                report.repaired_corrupt_latest = true;
-                Self::new()
-            }
-            CacheLoadOutcome::Io(error) => {
-                return Err(CacheStoreError::io(CacheStoreStage::Reload, error));
-            }
-        };
-        let (mut committed, dropped_conflicts) = self.merge_with_latest(latest);
-        report.dropped_conflicts = dropped_conflicts;
-        committed.compact(CacheLimits {
+        let limits = CacheLimits {
             max_bytes: worker_limits.map_or(MAX_CACHE_BYTES, |limits| limits.max_bytes),
             ..CacheLimits::default()
-        });
-        let bytes = committed.encode().map_err(CacheStoreError::Encode)?;
+        };
+        let mut report = CacheStoreReport::default();
+        // The index is disposable even on failure. All decoded entries and
+        // authored keys remain available for the ordinary retry path.
+        let mut snapshot = self
+            .snapshot
+            .take()
+            .filter(|base| worker_limits.is_none() && base.can_extend(self, limits));
+        if let Some(base) = &snapshot
+            && !base
+                .matches(path)
+                .map_err(|error| CacheStoreError::io(CacheStoreStage::Reload, error))?
+        {
+            snapshot = None;
+        }
+        let merged = if snapshot.is_some() {
+            None
+        } else {
+            self.reload_and_merge(path, worker_limits, limits, &mut report)?
+        };
+        let cache = merged.as_ref().unwrap_or(self);
+        let bytes = match snapshot {
+            Some(base) => cache.encode_with_snapshot(Some(&base)),
+            None => cache.encode(),
+        }
+        .map_err(CacheStoreError::Encode)?;
         if worker_limits.is_some_and(|limits| bytes.len() > limits.max_bytes) {
             return Err(CacheStoreError::Encode(CacheEncodeError::BudgetExceeded(
                 "worker snapshot bytes",
@@ -494,13 +532,64 @@ impl BuildCache {
             .persist(path)
             .map_err(|error| CacheStoreError::io(CacheStoreStage::Replace, error.error))?;
 
-        committed.dirty = false;
-        *self = committed;
+        // Leave the overlay intact on every error, including a failed atomic replace.
+        if let Some(committed) = merged {
+            *self = committed;
+        } else {
+            self.clear_authored();
+        }
+        self.dirty = false;
         Ok(report)
+    }
+
+    fn reload_and_merge(
+        &self,
+        path: &Path,
+        worker_limits: Option<workers::DirectoryLimits>,
+        limits: CacheLimits,
+        report: &mut CacheStoreReport,
+    ) -> Result<Option<BuildCache>, CacheStoreError> {
+        let outcome = if worker_limits.is_some() {
+            Self::load_worker_snapshot(path, Some(self))
+        } else {
+            load_open_file(File::open(path), MAX_CACHE_BYTES, Some(self))
+        };
+        let latest = match outcome {
+            CacheLoadOutcome::Loaded(cache) => *cache,
+            CacheLoadOutcome::Missing | CacheLoadOutcome::Incompatible { .. } => Self::new(),
+            CacheLoadOutcome::Corrupt(_) => {
+                report.repaired_corrupt_latest = true;
+                Self::new()
+            }
+            CacheLoadOutcome::Io(error) => {
+                return Err(CacheStoreError::io(CacheStoreStage::Reload, error));
+            }
+        };
+        // On first publication an entirely local snapshot already is the merged result.
+        // A missing file alone is insufficient: another writer may have evicted old keys.
+        let merged = if latest.is_empty()
+            && self.only_authored_entries()
+            && self.entry_counts().fits(limits.max_entries)
+            && self.estimated_size() <= limits.max_bytes
+        {
+            None
+        } else {
+            let (mut committed, dropped_conflicts) = self.merge_with_latest(latest);
+            report.dropped_conflicts = dropped_conflicts;
+            committed.compact(limits);
+            Some(committed)
+        };
+        Ok(merged)
     }
 
     /// 查模块摘要（命中计数 +1）。
     pub fn summary(&mut self, content_key: u64) -> Option<ModuleSummary> {
+        self.shared_summary(content_key)
+            .map(|summary| (*summary).clone())
+    }
+
+    /// Share immutable facts with the scan graph without copying dependency and liveness lists.
+    pub fn shared_summary(&mut self, content_key: u64) -> Option<Arc<ModuleSummary>> {
         let s = self.summaries.get(&content_key).cloned();
         if s.is_some() {
             self.summary_hits += 1;
@@ -511,6 +600,10 @@ impl BuildCache {
     }
 
     pub fn put_summary(&mut self, content_key: u64, summary: ModuleSummary) {
+        self.put_shared_summary(content_key, Arc::new(summary));
+    }
+
+    pub fn put_shared_summary(&mut self, content_key: u64, summary: Arc<ModuleSummary>) {
         let access = self.next_access();
         self.summary_access.insert(content_key, access);
         if self.summaries.get(&content_key) != Some(&summary) {
@@ -644,6 +737,38 @@ impl BuildCache {
             && self.mappings.is_empty()
     }
 
+    fn only_authored_entries(&self) -> bool {
+        self.summaries
+            .keys()
+            .all(|k| self.authored_summaries.contains(k))
+            && self.bodies.keys().all(|k| self.authored_bodies.contains(k))
+            && self
+                .retained_requests
+                .keys()
+                .all(|k| self.authored_retained_requests.contains(k))
+            && self
+                .mappings
+                .keys()
+                .all(|k| self.authored_mappings.contains(k))
+    }
+
+    fn clear_authored(&mut self) {
+        self.authored_summaries.clear();
+        self.authored_bodies.clear();
+        self.authored_retained_requests.clear();
+        self.authored_mappings.clear();
+    }
+
+    fn entry_counts(&self) -> EntryCounts {
+        EntryCounts {
+            analysis: self
+                .summaries
+                .len()
+                .saturating_add(self.retained_requests.len()),
+            emission: self.bodies.len().saturating_add(self.mappings.len()),
+        }
+    }
+
     fn merge_with_latest(&self, mut latest: BuildCache) -> (BuildCache, usize) {
         let mut conflicts = 0;
         merge_map(
@@ -720,10 +845,7 @@ impl BuildCache {
         latest.body_hits = self.body_hits;
         latest.retained_dependency_hits = self.retained_dependency_hits;
         latest.mapping_hits = self.mapping_hits;
-        latest.authored_summaries.clear();
-        latest.authored_bodies.clear();
-        latest.authored_retained_requests.clear();
-        latest.authored_mappings.clear();
+        latest.clear_authored();
         latest.dirty = true;
         (latest, conflicts)
     }
@@ -734,7 +856,10 @@ impl BuildCache {
     }
 
     fn estimated_size(&self) -> usize {
-        let summaries = self.summaries.values().map(summary_estimated_size);
+        let summaries = self
+            .summaries
+            .values()
+            .map(|summary| summary_estimated_size(summary));
         let bodies = self.bodies.values().map(|body| body.len() + 32);
         let retained_requests = self.retained_requests.values().map(|requests| {
             requests
@@ -757,23 +882,26 @@ impl BuildCache {
             + 64
     }
 
-    /// Retain the most recently used entries under a combined entry and byte budget. Eviction only
+    /// Retain recent entries under per-stage counts and one shared byte budget. Eviction only
     /// changes future cache hit rates; it never changes build semantics because every value is
     /// reproducible from source.
     fn compact(&mut self, limits: CacheLimits) {
-        #[derive(Clone)]
+        // Variant order and the key break recency ties deterministically.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
         enum Key {
             Summary(u64),
             RetainedDependencies(u128),
             Emission(u128),
         }
 
-        let mut emission_keys = BTreeSet::new();
-        emission_keys.extend(self.bodies.keys().copied());
-        emission_keys.extend(self.mappings.keys().copied());
-        let mut candidates = Vec::with_capacity(
-            self.summaries.len() + self.retained_requests.len() + emission_keys.len(),
-        );
+        let mut entries = self.entry_counts();
+        let mut bytes = self.estimated_size();
+        if entries.fits(limits.max_entries) && bytes <= limits.max_bytes {
+            return;
+        }
+
+        let mut candidates =
+            Vec::with_capacity(entries.analysis + self.bodies.len().max(self.mappings.len()));
         candidates.extend(self.summaries.keys().map(|&key| {
             (
                 self.summary_access.get(&key).copied().unwrap_or(0),
@@ -789,7 +917,15 @@ impl BuildCache {
                 Key::RetainedDependencies(key),
             )
         }));
-        candidates.extend(emission_keys.into_iter().map(|key| {
+        // Complete snapshots have a body for every mapping. Keep orphaned entries visible
+        // too, so partial in-memory writes never manufacture a matching provenance pair.
+        let analysis_end = candidates.len();
+        let emission_keys = self.bodies.keys().chain(
+            self.mappings
+                .keys()
+                .filter(|key| !self.bodies.contains_key(*key)),
+        );
+        candidates.extend(emission_keys.map(|&key| {
             let access = self
                 .body_access
                 .get(&key)
@@ -800,31 +936,39 @@ impl BuildCache {
                 .unwrap_or(0);
             (access, Key::Emission(key))
         }));
-        // Oldest first. Tie-breakers do not affect correctness; stable key ordering makes retained
-        // contents deterministic for a fixed cache state.
-        candidates.sort_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| match (&left.1, &right.1) {
-                    (Key::Summary(a), Key::Summary(b)) => a.cmp(b),
-                    (Key::RetainedDependencies(a), Key::RetainedDependencies(b)) => a.cmp(b),
-                    (Key::Emission(a), Key::Emission(b)) => a.cmp(b),
-                    (Key::Summary(_), _) => std::cmp::Ordering::Less,
-                    (Key::RetainedDependencies(_), Key::Emission(_)) => std::cmp::Ordering::Less,
-                    _ => std::cmp::Ordering::Greater,
-                })
-        });
+        let emission_groups = candidates.len() - analysis_end;
+        if bytes <= limits.max_bytes && emission_groups * 2 == entries.emission {
+            // With complete emissions, weights are constant within each stage. Partition
+            // in linear time instead of sorting the whole cache to evict one edited leaf.
+            let analysis_drop = entries.analysis.saturating_sub(limits.max_entries);
+            let emission_drop = entries
+                .emission
+                .saturating_sub(limits.max_entries)
+                .div_ceil(2);
+            let (analysis, emission) = candidates.split_at_mut(analysis_end);
+            for (stage, count) in [(analysis, analysis_drop), (emission, emission_drop)] {
+                if count > 0 && count < stage.len() {
+                    stage.select_nth_unstable(count);
+                }
+            }
+            candidates.truncate(analysis_end + emission_drop);
+            candidates.drain(analysis_drop..analysis_end);
+        } else {
+            // Byte pressure and partial pairs require a global, weighted eviction order.
+            candidates.sort_unstable();
+        }
 
-        let mut entries = self
-            .summaries
-            .len()
-            .saturating_add(self.bodies.len())
-            .saturating_add(self.retained_requests.len())
-            .saturating_add(self.mappings.len());
-        let mut bytes = self.estimated_size();
         for (_, key) in candidates {
-            if entries <= limits.max_entries && bytes <= limits.max_bytes {
+            if entries.fits(limits.max_entries) && bytes <= limits.max_bytes {
                 break;
+            }
+            let stage_count = match key {
+                Key::Summary(_) | Key::RetainedDependencies(_) => &mut entries.analysis,
+                Key::Emission(_) => &mut entries.emission,
+            };
+            // Emission runs last. Do not let its recency evict the facts needed to reuse it.
+            if bytes <= limits.max_bytes && *stage_count <= limits.max_entries {
+                continue;
             }
             let (removed_entries, removed_bytes) = match key {
                 Key::Summary(key) => {
@@ -862,7 +1006,7 @@ impl BuildCache {
                 }
             };
             if removed_entries > 0 {
-                entries = entries.saturating_sub(removed_entries);
+                *stage_count = stage_count.saturating_sub(removed_entries);
                 bytes = bytes.saturating_sub(removed_bytes);
                 self.dirty = true;
             }
@@ -872,29 +1016,10 @@ impl BuildCache {
     // —— 编解码（手写小端二进制）——
 
     fn encode(&self) -> Result<Vec<u8>, CacheEncodeError> {
-        let payload = self.encode_payload()?;
-        let payload_len = u64::try_from(payload.len())
-            .map_err(|_| CacheEncodeError::LengthOverflow("payload"))?;
-        let mut prefix = [0_u8; 16];
-        prefix[..4].copy_from_slice(MAGIC);
-        prefix[4..8].copy_from_slice(&SCHEMA.to_le_bytes());
-        prefix[8..16].copy_from_slice(&payload_len.to_le_bytes());
-        let checksum = envelope_checksum(&prefix, &payload);
-
-        let total = HEADER_LEN
-            .checked_add(payload.len())
-            .ok_or(CacheEncodeError::LengthOverflow("cache file"))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(total)
-            .map_err(|_| CacheEncodeError::AllocationFailed)?;
-        bytes.extend_from_slice(&prefix);
-        bytes.extend_from_slice(&checksum.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-        Ok(bytes)
+        self.encode_with_snapshot(None)
     }
 
-    fn encode_payload(&self) -> Result<Vec<u8>, CacheEncodeError> {
+    fn encode_with_snapshot(&self, base: Option<&Snapshot>) -> Result<Vec<u8>, CacheEncodeError> {
         if self
             .bodies
             .keys()
@@ -908,158 +1033,222 @@ impl BuildCache {
                 "incomplete body and mappings provenance",
             ));
         }
-        let top_entries = self
-            .summaries
-            .len()
-            .checked_add(self.bodies.len())
-            .and_then(|value| value.checked_add(self.retained_requests.len()))
-            .and_then(|value| value.checked_add(self.mappings.len()))
-            .ok_or(CacheEncodeError::LengthOverflow("top-level entries"))?;
-        if top_entries > MAX_CACHE_ENTRIES {
+        let entries = self.entry_counts();
+        if !entries.fits(MAX_CACHE_ENTRIES) {
             return Err(CacheEncodeError::BudgetExceeded("top-level entries"));
         }
 
         let mut b = Vec::new();
-        b.try_reserve(4096)
+        b.try_reserve_exact(base.map_or(4096, |s| s.payload.len() + 4096))
             .map_err(|_| CacheEncodeError::AllocationFailed)?;
-        let mut budget = EncodeBudget::default();
+        // Reserve the envelope in the payload allocation. Filling it last keeps the wire format
+        // and checksum unchanged without holding a second copy of the entire cache.
+        b.resize(HEADER_LEN, 0);
+        let mut budget = EncodeBudget {
+            items: base.map_or(0, |s| s.items),
+        };
 
-        let summary_keys = sorted_keys(&self.summaries)?;
-        put_len(&mut b, summary_keys.len(), "summaries")?;
-        for key in summary_keys {
-            let summary = &self.summaries[&key];
-            put_u64(&mut b, key)?;
-            budget.claim_items(summary.deps.len())?;
-            put_len(&mut b, summary.deps.len(), "dependencies")?;
-            for dependency in &summary.deps {
-                if dependency.kind > 3 || dependency.lo > dependency.hi {
-                    return Err(CacheEncodeError::InvalidValue("dependency"));
+        write_table(
+            &mut b,
+            &self.summaries,
+            &self.authored_summaries,
+            "summaries",
+            base.map(|s| s.summaries.runs(&s.payload)),
+            |b, key, summary| {
+                put_u64(b, key)?;
+                budget.claim_items(summary.deps.len())?;
+                put_len(b, summary.deps.len(), "dependencies")?;
+                for dependency in &summary.deps {
+                    if dependency.kind > 3 || dependency.lo > dependency.hi {
+                        return Err(CacheEncodeError::InvalidValue("dependency"));
+                    }
+                    put_str(b, &dependency.specifier)?;
+                    put_u8(b, dependency.kind)?;
+                    put_u32(b, dependency.lo)?;
+                    put_u32(b, dependency.hi)?;
                 }
-                put_str(&mut b, &dependency.specifier)?;
-                put_u8(&mut b, dependency.kind)?;
-                put_u32(&mut b, dependency.lo)?;
-                put_u32(&mut b, dependency.hi)?;
-            }
-            budget.claim_items(summary.uses.len())?;
-            put_len(&mut b, summary.uses.len(), "uses")?;
-            for usage in &summary.uses {
-                put_str(&mut b, &usage.specifier)?;
-                put_bool(&mut b, usage.all)?;
-                put_bool(&mut b, usage.reexport)?;
-                budget.claim_items(usage.names.len())?;
-                put_strings(&mut b, &usage.names)?;
-            }
-            put_bool(&mut b, summary.has_top_level_await)?;
-            put_liveness(&mut b, &summary.liveness, &mut budget)?;
-            put_bool(&mut b, summary.concat_is_esm)?;
-            put_bool(&mut b, summary.concat_block_safe)?;
-            put_bool(&mut b, summary.concat_observes_commonjs_bindings)?;
-        }
-
-        let body_keys = sorted_keys(&self.bodies)?;
-        put_len(&mut b, body_keys.len(), "bodies")?;
-        for key in body_keys {
-            put_u128(&mut b, key)?;
-            put_str(&mut b, &self.bodies[&key])?;
-        }
-
-        let retained_keys = sorted_keys(&self.retained_requests)?;
-        put_len(&mut b, retained_keys.len(), "retained requests")?;
-        for key in retained_keys {
-            let requests = &self.retained_requests[&key];
-            put_u128(&mut b, key)?;
-            budget.claim_items(requests.len())?;
-            put_len(&mut b, requests.len(), "retained request list")?;
-            let mut seen = HashSet::new();
-            seen.try_reserve(requests.len())
-                .map_err(|_| CacheEncodeError::AllocationFailed)?;
-            for request in requests.iter() {
-                if request.specifier.is_empty()
-                    || !seen.insert((request.specifier.as_str(), request.kind))
-                {
-                    return Err(CacheEncodeError::InvalidValue("retained request"));
+                budget.claim_items(summary.uses.len())?;
+                put_len(b, summary.uses.len(), "uses")?;
+                for usage in &summary.uses {
+                    put_str(b, &usage.specifier)?;
+                    put_bool(b, usage.all)?;
+                    put_bool(b, usage.reexport)?;
+                    budget.claim_items(usage.names.len())?;
+                    put_strings(b, &usage.names)?;
                 }
-                put_str(&mut b, &request.specifier)?;
-                put_u8(&mut b, request.kind.as_u8())?;
-            }
-        }
+                put_bool(b, summary.has_top_level_await)?;
+                put_liveness(b, &summary.liveness, &mut budget)?;
+                put_bool(b, summary.concat_is_esm)?;
+                put_bool(b, summary.concat_block_safe)?;
+                put_bool(b, summary.concat_observes_commonjs_bindings)?;
+                Ok(())
+            },
+        )?;
 
-        let mapping_keys = sorted_keys(&self.mappings)?;
-        put_len(&mut b, mapping_keys.len(), "mapping entries")?;
-        for key in mapping_keys {
-            let module = &self.mappings[&key];
-            put_u128(&mut b, key)?;
-            budget.claim_items(module.mappings.len())?;
-            put_len(&mut b, module.mappings.len(), "mappings")?;
-            for mapping in &module.mappings {
-                if (!mapping.is_unmapped
-                    && mapping
-                        .name_index
-                        .is_some_and(|index| index as usize >= module.names.len()))
-                    || (mapping.is_unmapped && mapping.name_index.is_some())
-                {
-                    return Err(CacheEncodeError::InvalidValue("mapping name index"));
+        write_table(
+            &mut b,
+            &self.bodies,
+            &self.authored_bodies,
+            "bodies",
+            base.map(|s| s.bodies.runs(&s.payload)),
+            |b, key, body| {
+                put_u128(b, key)?;
+                put_str(b, body)?;
+                Ok(())
+            },
+        )?;
+
+        write_table(
+            &mut b,
+            &self.retained_requests,
+            &self.authored_retained_requests,
+            "retained requests",
+            base.map(|s| s.requests.runs(&s.payload)),
+            |b, key, requests| {
+                put_u128(b, key)?;
+                budget.claim_items(requests.len())?;
+                put_len(b, requests.len(), "retained request list")?;
+                let mut seen = HashSet::new();
+                seen.try_reserve(requests.len())
+                    .map_err(|_| CacheEncodeError::AllocationFailed)?;
+                for request in requests.iter() {
+                    if request.specifier.is_empty()
+                        || !seen.insert((request.specifier.as_str(), request.kind))
+                    {
+                        return Err(CacheEncodeError::InvalidValue("retained request"));
+                    }
+                    put_str(b, &request.specifier)?;
+                    put_u8(b, request.kind.as_u8())?;
                 }
-                put_u32(&mut b, mapping.gen_line)?;
-                put_u32(&mut b, mapping.gen_col)?;
-                put_u32(&mut b, mapping.src_index)?;
-                put_u32(&mut b, mapping.src_offset)?;
-                put_u32(&mut b, mapping.name_index.unwrap_or(u32::MAX))?;
-                put_bool(&mut b, mapping.is_unmapped)?;
-            }
-            budget.claim_items(module.names.len())?;
-            put_strings(&mut b, &module.names)?;
-            budget.claim_items(module.generated_module_requests.len())?;
-            put_len(
-                &mut b,
-                module.generated_module_requests.len(),
-                "generated module requests",
-            )?;
-            if module
-                .generated_module_requests
-                .windows(2)
-                .any(|pair| pair[0].end > pair[1].start)
-                || module
+                Ok(())
+            },
+        )?;
+
+        write_table(
+            &mut b,
+            &self.mappings,
+            &self.authored_mappings,
+            "mapping entries",
+            base.map(|s| s.mappings.runs(&s.payload)),
+            |b, key, module| {
+                put_u128(b, key)?;
+                budget.claim_items(module.mappings.len())?;
+                put_len(b, module.mappings.len(), "mappings")?;
+                for mapping in &module.mappings {
+                    if (!mapping.is_unmapped
+                        && mapping
+                            .name_index
+                            .is_some_and(|index| index as usize >= module.names.len()))
+                        || (mapping.is_unmapped && mapping.name_index.is_some())
+                    {
+                        return Err(CacheEncodeError::InvalidValue("mapping name index"));
+                    }
+                    put_u32(b, mapping.gen_line)?;
+                    put_u32(b, mapping.gen_col)?;
+                    put_u32(b, mapping.src_index)?;
+                    put_u32(b, mapping.src_offset)?;
+                    put_u32(b, mapping.name_index.unwrap_or(u32::MAX))?;
+                    put_bool(b, mapping.is_unmapped)?;
+                }
+                budget.claim_items(module.names.len())?;
+                put_strings(b, &module.names)?;
+                budget.claim_items(module.generated_module_requests.len())?;
+                put_len(
+                    b,
+                    module.generated_module_requests.len(),
+                    "generated module requests",
+                )?;
+                if module
                     .generated_module_requests
-                    .iter()
-                    .any(|request| !valid_cached_module_request(request))
-                || !valid_cached_module_runtime_names(&module.runtime_names)
-                || !generated_requests_match_body(
-                    self.bodies.get(&key).map(|body| body.as_str()),
-                    &module.generated_module_requests,
-                )
-            {
-                return Err(CacheEncodeError::InvalidValue("module mappings"));
-            }
-            for request in &module.generated_module_requests {
-                put_u32(&mut b, request.start)?;
-                put_u32(&mut b, request.end)?;
-                put_str(&mut b, &request.specifier)?;
-                put_u8(&mut b, request.kind.as_u8())?;
-                put_u8(&mut b, request.role.as_u8())?;
-            }
-            put_str(&mut b, &module.runtime_names.module)?;
-            put_str(&mut b, &module.runtime_names.exports)?;
-            put_str(&mut b, &module.runtime_names.require)?;
-            let capabilities = &module.runtime_names.capabilities;
-            put_bool(&mut b, capabilities.meta_url)?;
-            put_bool(&mut b, capabilities.external_require)?;
-            put_bool(&mut b, capabilities.promise_resolve)?;
-            put_bool(&mut b, capabilities.object_assign)?;
-            put_bool(&mut b, capabilities.object_keys)?;
-            put_bool(&mut b, capabilities.object_define_property)?;
-            put_bool(&mut b, capabilities.runtime_import)?;
-            put_bool(&mut b, capabilities.shared)?;
-        }
+                    .windows(2)
+                    .any(|pair| pair[0].end > pair[1].start)
+                    || module
+                        .generated_module_requests
+                        .iter()
+                        .any(|request| !valid_cached_module_request(request))
+                    || !valid_cached_module_runtime_names(&module.runtime_names)
+                    || !generated_requests_match_body(
+                        self.bodies.get(&key).map(|body| body.as_str()),
+                        &module.generated_module_requests,
+                    )
+                {
+                    return Err(CacheEncodeError::InvalidValue("module mappings"));
+                }
+                for request in &module.generated_module_requests {
+                    put_u32(b, request.start)?;
+                    put_u32(b, request.end)?;
+                    put_str(b, &request.specifier)?;
+                    put_u8(b, request.kind.as_u8())?;
+                    put_u8(b, request.role.as_u8())?;
+                }
+                put_str(b, &module.runtime_names.module)?;
+                put_str(b, &module.runtime_names.exports)?;
+                put_str(b, &module.runtime_names.require)?;
+                let capabilities = &module.runtime_names.capabilities;
+                put_bool(b, capabilities.meta_url)?;
+                put_bool(b, capabilities.external_require)?;
+                put_bool(b, capabilities.promise_resolve)?;
+                put_bool(b, capabilities.object_assign)?;
+                put_bool(b, capabilities.object_keys)?;
+                put_bool(b, capabilities.object_define_property)?;
+                put_bool(b, capabilities.runtime_import)?;
+                put_bool(b, capabilities.shared)?;
+                Ok(())
+            },
+        )?;
+        let (header, payload) = b.split_at_mut(HEADER_LEN);
+        let payload_len = u64::try_from(payload.len())
+            .map_err(|_| CacheEncodeError::LengthOverflow("payload"))?;
+        let mut prefix = [0_u8; 16];
+        prefix[..4].copy_from_slice(MAGIC);
+        prefix[4..8].copy_from_slice(&entries.schema().to_le_bytes());
+        prefix[8..16].copy_from_slice(&payload_len.to_le_bytes());
+        let checksum = envelope_checksum(&prefix, payload);
+        header[..16].copy_from_slice(&prefix);
+        header[16..].copy_from_slice(&checksum.to_le_bytes());
         Ok(b)
     }
 
-    fn decode_payload(bytes: &[u8]) -> Result<BuildCache, CacheDecodeError> {
+    fn decode_payload(
+        bytes: &[u8],
+        schema: u32,
+        local: Option<&BuildCache>,
+        index: &mut Option<Snapshot>,
+    ) -> Result<BuildCache, CacheDecodeError> {
+        // Reload every durable record and charge its full budget. Sharing only after
+        // value equality preserves both stale-writer detection and conflict handling.
+        fn share<T: Eq>(decoded: T, existing: Option<&Arc<T>>) -> Arc<T> {
+            match existing {
+                Some(value) if **value == decoded => Arc::clone(value),
+                _ => Arc::new(decoded),
+            }
+        }
+
         let mut c = Cursor::new(bytes);
+        c.budget.separate_stages = schema == STAGE_BUDGET_SCHEMA;
         let mut cache = BuildCache::default();
 
         let summary_count = c.count()?;
-        c.reserve_map(&mut cache.summaries, summary_count, "summaries")?;
+        c.reserve_map(
+            &mut cache.summaries,
+            summary_count,
+            "summaries",
+            CacheStage::Analysis,
+        )?;
+        // The map now owns an Arc per summary. Charge the pointed-to allocation too.
+        c.budget.claim_owned(
+            summary_count
+                .checked_mul(
+                    std::mem::size_of::<ModuleSummary>() + 2 * std::mem::size_of::<usize>(),
+                )
+                .ok_or(CacheDecodeError::BudgetExceeded("owned bytes"))?,
+        )?;
+        if index
+            .as_mut()
+            .is_some_and(|s| !s.summaries.begin(c.position, summary_count))
+        {
+            *index = None;
+        }
         for _ in 0..summary_count {
             let key = c.u64()?;
             let dependency_count = c.count()?;
@@ -1104,18 +1293,42 @@ impl BuildCache {
                 concat_block_safe: c.strict_bool("concat block safety")?,
                 concat_observes_commonjs_bindings: c.strict_bool("concat CommonJS observation")?,
             };
+            let summary = share(summary, local.and_then(|cache| cache.summaries.get(&key)));
             if cache.summaries.insert(key, summary).is_some() {
                 return Err(CacheDecodeError::DuplicateKey("summary"));
+            }
+            if index
+                .as_mut()
+                .is_some_and(|s| !s.summaries.record(key, c.position))
+            {
+                *index = None;
             }
         }
 
         let body_count = c.count()?;
-        c.reserve_map(&mut cache.bodies, body_count, "bodies")?;
+        c.reserve_map(
+            &mut cache.bodies,
+            body_count,
+            "bodies",
+            CacheStage::Emission,
+        )?;
+        if index
+            .as_mut()
+            .is_some_and(|s| !s.bodies.begin(c.position, body_count))
+        {
+            *index = None;
+        }
         for _ in 0..body_count {
             let key = c.u128()?;
-            let body = Arc::new(c.str()?);
+            let body = share(c.str()?, local.and_then(|cache| cache.bodies.get(&key)));
             if cache.bodies.insert(key, body).is_some() {
                 return Err(CacheDecodeError::DuplicateKey("body"));
+            }
+            if index
+                .as_mut()
+                .is_some_and(|s| !s.bodies.record(key, c.position))
+            {
+                *index = None;
             }
         }
 
@@ -1124,7 +1337,14 @@ impl BuildCache {
             &mut cache.retained_requests,
             retained_count,
             "retained request entries",
+            CacheStage::Analysis,
         )?;
+        if index
+            .as_mut()
+            .is_some_and(|s| !s.requests.begin(c.position, retained_count))
+        {
+            *index = None;
+        }
         for _ in 0..retained_count {
             let key = c.u128()?;
             let request_count = c.count()?;
@@ -1147,17 +1367,34 @@ impl BuildCache {
             }) {
                 return Err(CacheDecodeError::InvalidValue("retained request"));
             }
-            if cache
-                .retained_requests
-                .insert(key, Arc::new(requests))
-                .is_some()
-            {
+            let requests = share(
+                requests,
+                local.and_then(|cache| cache.retained_requests.get(&key)),
+            );
+            if cache.retained_requests.insert(key, requests).is_some() {
                 return Err(CacheDecodeError::DuplicateKey("retained request"));
+            }
+            if index
+                .as_mut()
+                .is_some_and(|s| !s.requests.record(key, c.position))
+            {
+                *index = None;
             }
         }
 
         let mapping_entry_count = c.count()?;
-        c.reserve_map(&mut cache.mappings, mapping_entry_count, "mapping entries")?;
+        c.reserve_map(
+            &mut cache.mappings,
+            mapping_entry_count,
+            "mapping entries",
+            CacheStage::Emission,
+        )?;
+        if index
+            .as_mut()
+            .is_some_and(|s| !s.mappings.begin(c.position, mapping_entry_count))
+        {
+            *index = None;
+        }
         for _ in 0..mapping_entry_count {
             let key = c.u128()?;
             let mapping_count = c.count()?;
@@ -1239,20 +1476,21 @@ impl BuildCache {
             {
                 return Err(CacheDecodeError::InvalidValue("module mappings"));
             }
-            if cache
-                .mappings
-                .insert(
-                    key,
-                    Arc::new(CachedModuleMappings {
-                        mappings,
-                        names,
-                        generated_module_requests,
-                        runtime_names,
-                    }),
-                )
-                .is_some()
-            {
+            let module = CachedModuleMappings {
+                mappings,
+                names,
+                generated_module_requests,
+                runtime_names,
+            };
+            let module = share(module, local.and_then(|cache| cache.mappings.get(&key)));
+            if cache.mappings.insert(key, module).is_some() {
                 return Err(CacheDecodeError::DuplicateKey("mapping"));
+            }
+            if index
+                .as_mut()
+                .is_some_and(|s| !s.mappings.record(key, c.position))
+            {
+                *index = None;
             }
         }
         if !c.is_eof() {
@@ -1274,11 +1512,18 @@ impl BuildCache {
                 "body and mappings provenance",
             ));
         }
+        if let Some(snapshot) = index {
+            snapshot.items = c.budget.items;
+        }
         Ok(cache)
     }
 }
 
-fn load_open_file(file: io::Result<File>, max_payload: usize) -> CacheLoadOutcome {
+fn load_open_file(
+    file: io::Result<File>,
+    max_payload: usize,
+    local: Option<&BuildCache>,
+) -> CacheLoadOutcome {
     let mut file = match file {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return CacheLoadOutcome::Missing,
@@ -1296,7 +1541,7 @@ fn load_open_file(file: io::Result<File>, max_payload: usize) -> CacheLoadOutcom
         return CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidMagic);
     }
     let schema = u32::from_le_bytes(prefix[4..8].try_into().expect("fixed schema bytes"));
-    if schema != SCHEMA {
+    if !matches!(schema, SCHEMA | STAGE_BUDGET_SCHEMA) {
         return CacheLoadOutcome::Incompatible {
             found_schema: schema,
         };
@@ -1354,8 +1599,20 @@ fn load_open_file(file: io::Result<File>, max_payload: usize) -> CacheLoadOutcom
     if envelope_checksum(&checksum_prefix, &payload) != expected {
         return CacheLoadOutcome::Corrupt(CacheDecodeError::ChecksumMismatch);
     }
-    match BuildCache::decode_payload(&payload) {
-        Ok(cache) => CacheLoadOutcome::Loaded(Box::new(cache)),
+    let mut index = (local.is_none()
+        && max_payload == MAX_CACHE_BYTES
+        && payload_len <= snapshot::MAX_REUSE_BYTES)
+        .then(Snapshot::default);
+    match BuildCache::decode_payload(&payload, schema, local, &mut index) {
+        Ok(mut cache) => {
+            if let Some(mut snapshot) = index {
+                snapshot.header[..8].copy_from_slice(&prefix);
+                snapshot.header[8..].copy_from_slice(&tail);
+                snapshot.payload = payload;
+                cache.snapshot = Some(Arc::new(snapshot));
+            }
+            CacheLoadOutcome::Loaded(Box::new(cache))
+        }
         Err(error) => CacheLoadOutcome::Corrupt(error),
     }
 }
@@ -1677,16 +1934,43 @@ impl EncodeBudget {
     }
 }
 
-fn sorted_keys<K, V>(map: &HashMap<K, V>) -> Result<Vec<K>, CacheEncodeError>
+/// Write a canonical table. With a verified base only new keys need sorting
+/// and validation. Existing ranges already passed the same decoder budgets.
+fn write_table<K, V>(
+    out: &mut Vec<u8>,
+    map: &HashMap<K, V>,
+    authored: &HashSet<K>,
+    field: &'static str,
+    mut runs: Option<snapshot::Runs<'_, K>>,
+    mut write: impl FnMut(&mut Vec<u8>, K, &V) -> Result<(), CacheEncodeError>,
+) -> Result<(), CacheEncodeError>
 where
-    K: Copy + Ord,
+    K: Copy + Ord + std::hash::Hash,
 {
+    put_len(out, map.len(), field)?;
     let mut keys = Vec::new();
-    keys.try_reserve_exact(map.len())
-        .map_err(|_| CacheEncodeError::AllocationFailed)?;
-    keys.extend(map.keys().copied());
+    keys.try_reserve_exact(if runs.is_some() {
+        authored.len()
+    } else {
+        map.len()
+    })
+    .map_err(|_| CacheEncodeError::AllocationFailed)?;
+    if runs.is_some() {
+        keys.extend(authored.iter().copied());
+    } else {
+        keys.extend(map.keys().copied());
+    }
     keys.sort_unstable();
-    Ok(keys)
+    for key in keys {
+        if let Some(runs) = runs.as_mut() {
+            runs.copy_before(out, Some(key))?;
+        }
+        write(out, key, &map[&key])?;
+    }
+    if let Some(runs) = runs.as_mut() {
+        runs.copy_before(out, None)?;
+    }
+    Ok(())
 }
 
 fn append_bytes(b: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CacheEncodeError> {
@@ -1694,7 +1978,7 @@ fn append_bytes(b: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CacheEncodeError> {
         .len()
         .checked_add(bytes.len())
         .ok_or(CacheEncodeError::LengthOverflow("payload"))?;
-    if next > MAX_CACHE_BYTES {
+    if next > HEADER_LEN + MAX_CACHE_BYTES {
         return Err(CacheEncodeError::BudgetExceeded("payload bytes"));
     }
     b.try_reserve(bytes.len())
@@ -1799,18 +2083,23 @@ fn put_liveness(
 
 #[derive(Default)]
 struct DecodeBudget {
-    entries: usize,
+    entries: EntryCounts,
+    separate_stages: bool,
     items: usize,
     owned_bytes: usize,
 }
 
 impl DecodeBudget {
-    fn claim_entries(&mut self, count: usize) -> Result<(), CacheDecodeError> {
-        self.entries = self
-            .entries
+    fn claim_entries(&mut self, count: usize, stage: CacheStage) -> Result<(), CacheDecodeError> {
+        // Preserve the aggregate schema-13 bound even if each table fits separately.
+        let total = match stage {
+            CacheStage::Emission if self.separate_stages => &mut self.entries.emission,
+            _ => &mut self.entries.analysis,
+        };
+        *total = total
             .checked_add(count)
             .ok_or(CacheDecodeError::BudgetExceeded("top-level entries"))?;
-        if self.entries > MAX_CACHE_ENTRIES {
+        if *total > MAX_CACHE_ENTRIES {
             return Err(CacheDecodeError::BudgetExceeded("top-level entries"));
         }
         Ok(())
@@ -1947,11 +2236,12 @@ impl<'a> Cursor<'a> {
         map: &mut HashMap<K, V>,
         count: usize,
         field: &'static str,
+        stage: CacheStage,
     ) -> Result<(), CacheDecodeError>
     where
         K: Eq + std::hash::Hash,
     {
-        self.budget.claim_entries(count)?;
+        self.budget.claim_entries(count, stage)?;
         let bytes = count
             .checked_mul(std::mem::size_of::<(K, V)>())
             .ok_or(CacheDecodeError::BudgetExceeded("owned bytes"))?;
@@ -2046,982 +2336,4 @@ impl<'a> Cursor<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn envelope(payload: &[u8]) -> Vec<u8> {
-        let mut prefix = [0_u8; 16];
-        prefix[..4].copy_from_slice(MAGIC);
-        prefix[4..8].copy_from_slice(&SCHEMA.to_le_bytes());
-        prefix[8..].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-        let mut bytes = Vec::with_capacity(HEADER_LEN + payload.len());
-        bytes.extend_from_slice(&prefix);
-        bytes.extend_from_slice(&envelope_checksum(&prefix, payload).to_le_bytes());
-        bytes.extend_from_slice(payload);
-        bytes
-    }
-
-    fn load_bytes(bytes: &[u8]) -> CacheLoadOutcome {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.bin");
-        std::fs::write(&path, bytes).unwrap();
-        BuildCache::load(&path)
-    }
-
-    fn loaded(outcome: CacheLoadOutcome) -> BuildCache {
-        match outcome {
-            CacheLoadOutcome::Loaded(cache) => *cache,
-            other => panic!("expected loaded cache, got {other:?}"),
-        }
-    }
-
-    fn empty_payload() -> Vec<u8> {
-        let mut payload = Vec::new();
-        put_u32(&mut payload, 0).unwrap();
-        put_u32(&mut payload, 0).unwrap();
-        put_u32(&mut payload, 0).unwrap();
-        put_u32(&mut payload, 0).unwrap();
-        payload
-    }
-
-    fn put_empty_summary(payload: &mut Vec<u8>, key: u64) {
-        put_u64(payload, key).unwrap();
-        put_u32(payload, 0).unwrap();
-        put_u32(payload, 0).unwrap();
-        put_bool(payload, false).unwrap();
-        put_liveness(
-            payload,
-            &CachedLiveness::default(),
-            &mut EncodeBudget::default(),
-        )
-        .unwrap();
-        put_bool(payload, false).unwrap();
-        put_bool(payload, false).unwrap();
-        put_bool(payload, false).unwrap();
-    }
-
-    fn retained(specifier: &str, kind: CachedModuleRequestKind) -> CachedRetainedRequest {
-        CachedRetainedRequest {
-            specifier: specifier.into(),
-            kind,
-        }
-    }
-
-    fn sample() -> BuildCache {
-        let mut c = BuildCache::new();
-        c.put_summary(
-            0xDEAD_BEEF,
-            ModuleSummary {
-                deps: vec![CachedDep {
-                    specifier: "./a.js".into(),
-                    kind: 2,
-                    lo: 3,
-                    hi: 9,
-                }],
-                uses: vec![CachedUse {
-                    specifier: "react".into(),
-                    all: false,
-                    reexport: false,
-                    names: vec!["useState".into(), "default".into()],
-                }],
-                has_top_level_await: true,
-                liveness: CachedLiveness {
-                    root_refs: vec!["sideEffect".into()],
-                    ..CachedLiveness::default()
-                },
-                concat_is_esm: true,
-                concat_block_safe: true,
-                concat_observes_commonjs_bindings: false,
-            },
-        );
-        c.put_body(
-            0x1234_5678_9ABC_DEF0_1111_2222_3333_4444,
-            Arc::new("9;exports.x = 1;".to_string()),
-        );
-        c.put_retained_requests(
-            0x1234_5678_9ABC_DEF0_1111_2222_3333_4444,
-            Arc::new(vec![
-                retained("./a.js", CachedModuleRequestKind::StaticImport),
-                retained("./z.js", CachedModuleRequestKind::Require),
-            ]),
-        );
-        c.put_mappings(
-            0x1234_5678_9ABC_DEF0_1111_2222_3333_4444,
-            Arc::new(CachedModuleMappings {
-                mappings: vec![
-                    CachedMapping {
-                        gen_line: 1,
-                        gen_col: 2,
-                        src_index: 0,
-                        src_offset: 7,
-                        name_index: Some(0),
-                        is_unmapped: false,
-                    },
-                    CachedMapping {
-                        gen_line: 1,
-                        gen_col: 9,
-                        src_index: 0,
-                        src_offset: 0,
-                        name_index: None,
-                        is_unmapped: true,
-                    },
-                ],
-                names: vec!["descriptiveName".into()],
-                generated_module_requests: vec![CachedModuleRequest {
-                    start: 0,
-                    end: 1,
-                    specifier: "./dep.js".into(),
-                    kind: CachedModuleRequestKind::StaticImport,
-                    role: CachedModuleRequestRole::DiscardedStatic,
-                }],
-                runtime_names: CachedModuleRuntimeNames {
-                    module: "$module".into(),
-                    exports: "_exports2".into(),
-                    require: "require$3".into(),
-                    capabilities: CachedModuleRuntimeCapabilities {
-                        meta_url: true,
-                        ..CachedModuleRuntimeCapabilities::default()
-                    },
-                },
-            }),
-        );
-        c
-    }
-
-    #[test]
-    fn roundtrip_encode_decode() {
-        let c = sample();
-        let bytes = c.encode().unwrap();
-        assert_eq!(&bytes[..4], MAGIC);
-        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 13);
-        assert_eq!(
-            u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize,
-            bytes.len() - HEADER_LEN
-        );
-        let mut back = loaded(load_bytes(&bytes));
-        assert_eq!(
-            back.summary(0xDEAD_BEEF).unwrap().deps[0].specifier,
-            "./a.js"
-        );
-        assert_eq!(
-            back.mappings(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444)
-                .expect("cached mappings")
-                .mappings[1],
-            CachedMapping {
-                gen_line: 1,
-                gen_col: 9,
-                src_index: 0,
-                src_offset: 0,
-                name_index: None,
-                is_unmapped: true,
-            }
-        );
-        assert_eq!(back.summary(0xDEAD_BEEF).unwrap().uses[0].names.len(), 2);
-        assert!(back.summary(0xDEAD_BEEF).unwrap().has_top_level_await);
-        assert_eq!(
-            back.summary(0xDEAD_BEEF).unwrap().liveness.root_refs,
-            ["sideEffect"]
-        );
-        assert_eq!(
-            back.body(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444)
-                .as_deref()
-                .map(String::as_str),
-            Some("9;exports.x = 1;")
-        );
-        assert!(back.body(0).is_none());
-        assert_eq!(
-            back.retained_requests(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444)
-                .expect("cached retained dependencies")
-                .as_slice(),
-            [
-                retained("./a.js", CachedModuleRequestKind::StaticImport),
-                retained("./z.js", CachedModuleRequestKind::Require),
-            ]
-        );
-        assert!(back.retained_requests(0).is_none());
-        assert_eq!(
-            back.mappings(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444)
-                .expect("cached mappings")
-                .mappings[0],
-            CachedMapping {
-                gen_line: 1,
-                gen_col: 2,
-                src_index: 0,
-                src_offset: 7,
-                name_index: Some(0),
-                is_unmapped: false,
-            }
-        );
-        assert_eq!(
-            back.mappings(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444)
-                .expect("cached mappings")
-                .names,
-            ["descriptiveName"]
-        );
-        assert_eq!(
-            back.mappings(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444)
-                .expect("cached mappings")
-                .generated_module_requests,
-            [CachedModuleRequest {
-                start: 0,
-                end: 1,
-                specifier: "./dep.js".into(),
-                kind: CachedModuleRequestKind::StaticImport,
-                role: CachedModuleRequestRole::DiscardedStatic,
-            }]
-        );
-        assert_eq!(
-            back.mappings(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444)
-                .expect("cached mappings")
-                .runtime_names,
-            CachedModuleRuntimeNames {
-                module: "$module".into(),
-                exports: "_exports2".into(),
-                require: "require$3".into(),
-                capabilities: CachedModuleRuntimeCapabilities {
-                    meta_url: true,
-                    ..CachedModuleRuntimeCapabilities::default()
-                },
-            }
-        );
-        assert!(back.mappings(0).is_none());
-    }
-
-    #[test]
-    fn bad_magic_and_schema_have_distinct_outcomes() {
-        assert!(matches!(
-            load_bytes(b"XXXX................."),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidMagic)
-        ));
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&(SCHEMA + 1).to_le_bytes());
-        assert!(matches!(
-            load_bytes(&bytes),
-            CacheLoadOutcome::Incompatible { found_schema } if found_schema == SCHEMA + 1
-        ));
-    }
-
-    #[test]
-    fn store_load_file() {
-        let dir = std::env::temp_dir();
-        let path = dir.join("wake_cache_roundtrip_test.bin");
-        let mut cache = sample();
-        cache.store(&path).unwrap();
-        let mut loaded = loaded(BuildCache::load(&path));
-        assert_eq!(loaded.summary(0xDEAD_BEEF).unwrap().deps[0].kind, 2);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn successful_store_commits_dirty_state() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "wake_cache_commit_{}_{}.bin",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut cache = sample();
-
-        assert!(cache.is_dirty());
-        cache.store(&path).unwrap();
-        assert!(!cache.is_dirty());
-
-        cache.put_body(99, Arc::new("changed".to_string()));
-        cache.put_mappings(99, Arc::new(CachedModuleMappings::default()));
-        assert!(cache.is_dirty());
-        cache.store(&path).unwrap();
-        assert!(!cache.is_dirty());
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn failed_store_preserves_dirty_state_for_retry() {
-        let dir = std::env::temp_dir().join(format!(
-            "wake_cache_store_failure_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut cache = sample();
-
-        assert!(cache.store(&dir).is_err());
-        assert!(cache.is_dirty());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn compaction_keeps_recent_entries_within_budget() {
-        let mut cache = BuildCache::new();
-        for key in 0..6u128 {
-            cache.put_body(key, Arc::new(format!("body-{key}")));
-        }
-        // Refresh an old key so recency, not insertion order, owns retention.
-        assert!(cache.body(0).is_some());
-        cache.compact(CacheLimits {
-            max_bytes: usize::MAX,
-            max_entries: 2,
-        });
-
-        assert_eq!(cache.bodies.len(), 2);
-        assert!(cache.bodies.contains_key(&0));
-        assert!(cache.bodies.contains_key(&5));
-    }
-
-    #[test]
-    fn body_dependency_edges_and_source_map_entries_are_independent() {
-        let mut cache = BuildCache::new();
-        cache.put_body(7, Arc::new("body".into()));
-        assert!(cache.body(7).is_some());
-        assert!(cache.retained_requests(7).is_none());
-        assert!(cache.mappings(7).is_none());
-
-        cache.put_retained_requests(
-            7,
-            Arc::new(vec![
-                retained("./a.js", CachedModuleRequestKind::StaticImport),
-                retained("./b.js", CachedModuleRequestKind::DynamicImport),
-            ]),
-        );
-        assert_eq!(
-            cache.retained_requests(7).expect("edges").as_slice(),
-            [
-                retained("./a.js", CachedModuleRequestKind::StaticImport),
-                retained("./b.js", CachedModuleRequestKind::DynamicImport),
-            ]
-        );
-
-        cache.put_mappings(
-            7,
-            Arc::new(CachedModuleMappings {
-                mappings: vec![
-                    CachedMapping {
-                        gen_line: 0,
-                        gen_col: 1,
-                        src_index: 0,
-                        src_offset: 2,
-                        name_index: Some(0),
-                        is_unmapped: false,
-                    },
-                    CachedMapping {
-                        gen_line: 0,
-                        gen_col: 4,
-                        src_index: 0,
-                        src_offset: 5,
-                        name_index: None,
-                        is_unmapped: true,
-                    },
-                ],
-                names: vec!["original".into()],
-                generated_module_requests: Vec::new(),
-                runtime_names: CachedModuleRuntimeNames::default(),
-            }),
-        );
-        assert!(cache.body(7).is_some());
-        let mappings = cache.mappings(7).expect("map");
-        assert_eq!(mappings.mappings.len(), 2);
-        assert_eq!(mappings.mappings[1].name_index, None);
-        assert_eq!(mappings.names, ["original"]);
-    }
-
-    #[test]
-    fn mismatched_generated_request_metadata_evicts_the_body_pair() {
-        let mut cache = BuildCache::new();
-        cache.put_body(7, Arc::new("x".into()));
-        cache.put_mappings(
-            7,
-            Arc::new(CachedModuleMappings {
-                generated_module_requests: vec![CachedModuleRequest {
-                    start: 0,
-                    end: 1,
-                    specifier: "./dep.js".into(),
-                    kind: CachedModuleRequestKind::StaticImport,
-                    role: CachedModuleRequestRole::Value,
-                }],
-                ..CachedModuleMappings::default()
-            }),
-        );
-
-        assert!(matches!(
-            cache.encode(),
-            Err(CacheEncodeError::InvalidValue("module mappings"))
-        ));
-    }
-
-    #[test]
-    fn module_runtime_names_default_to_canonical_bindings() {
-        assert_eq!(
-            CachedModuleRuntimeNames::default(),
-            CachedModuleRuntimeNames {
-                module: "module".into(),
-                exports: "exports".into(),
-                require: "__wake_require__".into(),
-                capabilities: CachedModuleRuntimeCapabilities::default(),
-            }
-        );
-    }
-
-    #[test]
-    fn malformed_module_runtime_names_reject_the_persistent_cache() {
-        let malformed = [
-            CachedModuleRuntimeNames {
-                module: String::new(),
-                ..CachedModuleRuntimeNames::default()
-            },
-            CachedModuleRuntimeNames {
-                exports: "module".into(),
-                ..CachedModuleRuntimeNames::default()
-            },
-            CachedModuleRuntimeNames {
-                module: "1module".into(),
-                ..CachedModuleRuntimeNames::default()
-            },
-            CachedModuleRuntimeNames {
-                exports: "wake-exports".into(),
-                ..CachedModuleRuntimeNames::default()
-            },
-            CachedModuleRuntimeNames {
-                require: "请求".into(),
-                ..CachedModuleRuntimeNames::default()
-            },
-            CachedModuleRuntimeNames {
-                module: "class".into(),
-                ..CachedModuleRuntimeNames::default()
-            },
-        ];
-
-        for runtime_names in malformed {
-            let mut cache = BuildCache::new();
-            cache.put_emission(
-                7,
-                Arc::new("body".into()),
-                Arc::new(CachedModuleMappings {
-                    runtime_names,
-                    ..CachedModuleMappings::default()
-                }),
-            );
-            assert!(matches!(
-                cache.encode(),
-                Err(CacheEncodeError::InvalidValue("module mappings"))
-            ));
-        }
-    }
-
-    #[test]
-    fn discarded_static_role_requires_a_static_import_on_encode_and_decode() {
-        for kind in [
-            CachedModuleRequestKind::DynamicImport,
-            CachedModuleRequestKind::Require,
-        ] {
-            let mut cache = BuildCache::new();
-            cache.put_emission(
-                7,
-                Arc::new("0".into()),
-                Arc::new(CachedModuleMappings {
-                    generated_module_requests: vec![CachedModuleRequest {
-                        start: 0,
-                        end: 1,
-                        specifier: "role-kind-sentinel".into(),
-                        kind,
-                        role: CachedModuleRequestRole::DiscardedStatic,
-                    }],
-                    ..CachedModuleMappings::default()
-                }),
-            );
-            assert!(matches!(
-                cache.encode(),
-                Err(CacheEncodeError::InvalidValue("module mappings"))
-            ));
-        }
-
-        let mut cache = BuildCache::new();
-        cache.put_emission(
-            7,
-            Arc::new("0".into()),
-            Arc::new(CachedModuleMappings {
-                generated_module_requests: vec![CachedModuleRequest {
-                    start: 0,
-                    end: 1,
-                    specifier: "role-kind-sentinel".into(),
-                    kind: CachedModuleRequestKind::StaticImport,
-                    role: CachedModuleRequestRole::DiscardedStatic,
-                }],
-                ..CachedModuleMappings::default()
-            }),
-        );
-        let mut bytes = cache.encode().unwrap();
-        let sentinel = b"role-kind-sentinel";
-        let start = bytes
-            .windows(sentinel.len())
-            .position(|window| window == sentinel)
-            .expect("encoded request specifier");
-        let kind = start + sentinel.len();
-        assert_eq!(bytes[kind], CachedModuleRequestKind::StaticImport.as_u8());
-        assert_eq!(
-            bytes[kind + 1],
-            CachedModuleRequestRole::DiscardedStatic.as_u8()
-        );
-        bytes[kind] = CachedModuleRequestKind::DynamicImport.as_u8();
-        let mut checksum_prefix = [0_u8; 16];
-        checksum_prefix.copy_from_slice(&bytes[..16]);
-        let checksum = envelope_checksum(&checksum_prefix, &bytes[HEADER_LEN..]);
-        bytes[16..HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
-
-        assert!(matches!(
-            load_bytes(&bytes),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidValue("module mappings"))
-        ));
-    }
-
-    #[test]
-    fn runtime_capability_flags_use_strict_persistent_encodings() {
-        let mut valid_false = Cursor::new(&[0]);
-        assert_eq!(valid_false.strict_bool("test"), Ok(false));
-        let mut valid_true = Cursor::new(&[1]);
-        assert_eq!(valid_true.strict_bool("test"), Ok(true));
-        let mut malformed_bool = Cursor::new(&[2]);
-        assert!(matches!(
-            malformed_bool.strict_bool("test"),
-            Err(CacheDecodeError::InvalidTag {
-                field: "test",
-                value: 2
-            })
-        ));
-    }
-
-    #[test]
-    fn checksum_rejects_a_valid_utf8_body_bit_flip() {
-        let mut bytes = sample().encode().unwrap();
-        let marker = b"exports.x";
-        let offset = bytes
-            .windows(marker.len())
-            .position(|window| window == marker)
-            .expect("body marker");
-        bytes[offset] = b'f';
-        assert!(matches!(
-            load_bytes(&bytes),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::ChecksumMismatch)
-        ));
-    }
-
-    #[test]
-    fn deterministic_encoding_ignores_hash_map_insertion_order() {
-        fn build(order: &[u64]) -> BuildCache {
-            let mut cache = BuildCache::new();
-            for &key in order {
-                cache.put_summary(
-                    key,
-                    ModuleSummary {
-                        has_top_level_await: key % 2 == 0,
-                        ..ModuleSummary::default()
-                    },
-                );
-                cache.put_retained_requests(
-                    key as u128,
-                    Arc::new(vec![retained(
-                        &format!("./{key}.js"),
-                        CachedModuleRequestKind::StaticImport,
-                    )]),
-                );
-                cache.put_emission(
-                    key as u128,
-                    Arc::new(format!("body-{key}")),
-                    Arc::new(CachedModuleMappings::default()),
-                );
-            }
-            cache
-        }
-
-        assert_eq!(
-            build(&[3, 1, 2]).encode().unwrap(),
-            build(&[2, 1, 3]).encode().unwrap()
-        );
-    }
-
-    #[test]
-    fn declared_and_semantic_trailing_bytes_are_rejected() {
-        let mut declared_trailing = envelope(&empty_payload());
-        declared_trailing.push(0);
-        assert!(matches!(
-            load_bytes(&declared_trailing),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::TrailingBytes)
-        ));
-
-        let mut payload = empty_payload();
-        payload.push(0);
-        assert!(matches!(
-            load_bytes(&envelope(&payload)),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::TrailingBytes)
-        ));
-    }
-
-    #[test]
-    fn strict_decoder_rejects_invalid_bool_and_dependency_kind() {
-        let mut invalid_bool = Vec::new();
-        put_u32(&mut invalid_bool, 1).unwrap();
-        put_u64(&mut invalid_bool, 7).unwrap();
-        put_u32(&mut invalid_bool, 0).unwrap();
-        put_u32(&mut invalid_bool, 0).unwrap();
-        put_u8(&mut invalid_bool, 2).unwrap();
-        assert!(matches!(
-            load_bytes(&envelope(&invalid_bool)),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidTag {
-                field: "top-level await",
-                value: 2
-            })
-        ));
-
-        let mut invalid_kind = Vec::new();
-        put_u32(&mut invalid_kind, 1).unwrap();
-        put_u64(&mut invalid_kind, 7).unwrap();
-        put_u32(&mut invalid_kind, 1).unwrap();
-        put_str(&mut invalid_kind, "./dep.js").unwrap();
-        put_u8(&mut invalid_kind, 4).unwrap();
-        put_u32(&mut invalid_kind, 0).unwrap();
-        put_u32(&mut invalid_kind, 1).unwrap();
-        assert!(matches!(
-            load_bytes(&envelope(&invalid_kind)),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidTag {
-                field: "dependency kind",
-                value: 4
-            })
-        ));
-    }
-
-    #[test]
-    fn duplicate_top_level_keys_are_corrupt() {
-        let mut payload = Vec::new();
-        put_u32(&mut payload, 2).unwrap();
-        put_empty_summary(&mut payload, 9);
-        put_empty_summary(&mut payload, 9);
-        put_u32(&mut payload, 0).unwrap();
-        put_u32(&mut payload, 0).unwrap();
-        put_u32(&mut payload, 0).unwrap();
-        assert!(matches!(
-            load_bytes(&envelope(&payload)),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::DuplicateKey("summary"))
-        ));
-    }
-
-    #[test]
-    fn aggregate_budget_and_cursor_overflow_fail_without_allocating() {
-        let mut payload = Vec::new();
-        put_u32(&mut payload, u32::MAX).unwrap();
-        assert!(matches!(
-            load_bytes(&envelope(&payload)),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::BudgetExceeded("top-level entries"))
-        ));
-
-        let mut cursor = Cursor {
-            bytes: &[],
-            position: usize::MAX,
-            budget: DecodeBudget::default(),
-        };
-        assert_eq!(cursor.take(1), Err(CacheDecodeError::TruncatedPayload));
-
-        let mut nested = Vec::new();
-        put_u32(&mut nested, 1).unwrap();
-        put_u64(&mut nested, 1).unwrap();
-        put_u32(&mut nested, u32::MAX).unwrap();
-        assert!(matches!(
-            load_bytes(&envelope(&nested)),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::BudgetExceeded("nested items"))
-        ));
-    }
-
-    #[test]
-    fn oversized_declared_payload_is_rejected_before_reading_it() {
-        let mut prefix = [0_u8; HEADER_LEN];
-        prefix[..4].copy_from_slice(MAGIC);
-        prefix[4..8].copy_from_slice(&SCHEMA.to_le_bytes());
-        prefix[8..16].copy_from_slice(&((MAX_CACHE_BYTES as u64) + 1).to_le_bytes());
-        assert!(matches!(
-            load_bytes(&prefix),
-            CacheLoadOutcome::Corrupt(CacheDecodeError::PayloadTooLarge { .. })
-        ));
-    }
-
-    #[test]
-    fn stale_writers_merge_only_authored_disjoint_keys() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.bin");
-        let mut seed = BuildCache::new();
-        seed.put_summary(1, ModuleSummary::default());
-        seed.store(&path).unwrap();
-
-        let mut first = loaded(BuildCache::load(&path));
-        let mut second = loaded(BuildCache::load(&path));
-        first.put_summary(
-            2,
-            ModuleSummary {
-                has_top_level_await: true,
-                ..ModuleSummary::default()
-            },
-        );
-        second.put_summary(
-            3,
-            ModuleSummary {
-                concat_is_esm: true,
-                ..ModuleSummary::default()
-            },
-        );
-        first.store(&path).unwrap();
-        second.store(&path).unwrap();
-
-        let mut merged = loaded(BuildCache::load(&path));
-        assert!(merged.summary(1).is_some());
-        assert!(merged.summary(2).is_some());
-        assert!(merged.summary(3).is_some());
-    }
-
-    #[test]
-    fn concurrent_writers_are_serialized_by_the_companion_lock() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.bin");
-        let mut seed = BuildCache::new();
-        seed.put_summary(1, ModuleSummary::default());
-        seed.store(&path).unwrap();
-
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let writers = [2_u64, 3].map(|key| {
-            let path = path.clone();
-            let barrier = Arc::clone(&barrier);
-            std::thread::spawn(move || {
-                let mut cache = loaded(BuildCache::load(&path));
-                cache.put_summary(
-                    key,
-                    ModuleSummary {
-                        has_top_level_await: key == 2,
-                        concat_is_esm: key == 3,
-                        ..ModuleSummary::default()
-                    },
-                );
-                barrier.wait();
-                cache.store(&path).unwrap();
-            })
-        });
-        for writer in writers {
-            writer.join().unwrap();
-        }
-        let mut merged = loaded(BuildCache::load(&path));
-        assert!(merged.summary(1).is_some());
-        assert!(merged.summary(2).is_some());
-        assert!(merged.summary(3).is_some());
-    }
-
-    #[test]
-    fn held_companion_lock_times_out_without_replacing_or_committing() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.bin");
-        let mut seed = BuildCache::new();
-        seed.put_summary(1, ModuleSummary::default());
-        seed.store(&path).unwrap();
-        let original = std::fs::read(&path).unwrap();
-
-        let mut writer = loaded(BuildCache::load(&path));
-        writer.put_summary(
-            2,
-            ModuleSummary {
-                has_top_level_await: true,
-                ..ModuleSummary::default()
-            },
-        );
-        let held_lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(companion_lock_path(&path))
-            .unwrap();
-        held_lock.lock().unwrap();
-
-        let started = Instant::now();
-        let error = writer
-            .store_inner(&path, None, Duration::from_millis(40), || Ok(()))
-            .unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(matches!(
-            error,
-            CacheStoreError::Io {
-                stage: CacheStoreStage::Lock,
-                source,
-            } if source.kind() == io::ErrorKind::WouldBlock
-        ));
-        assert!(writer.is_dirty());
-        assert_eq!(std::fs::read(&path).unwrap(), original);
-    }
-
-    #[test]
-    fn stale_snapshot_does_not_resurrect_a_conflict_removed_key() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.bin");
-        let mut seed = BuildCache::new();
-        seed.put_summary(1, ModuleSummary::default());
-        seed.store(&path).unwrap();
-
-        let mut remover = loaded(BuildCache::load(&path));
-        let mut stale = loaded(BuildCache::load(&path));
-        remover.put_summary(
-            1,
-            ModuleSummary {
-                has_top_level_await: true,
-                ..ModuleSummary::default()
-            },
-        );
-        assert_eq!(remover.store(&path).unwrap().dropped_conflicts, 1);
-        stale.put_summary(2, ModuleSummary::default());
-        stale.store(&path).unwrap();
-
-        let mut merged = loaded(BuildCache::load(&path));
-        assert!(merged.summary(1).is_none());
-        assert!(merged.summary(2).is_some());
-    }
-
-    #[test]
-    fn body_and_mapping_conflicts_or_complementary_halves_drop_the_group() {
-        let mut latest = BuildCache::new();
-        latest.put_body(7, Arc::new("latest".into()));
-        let mut local = BuildCache::new();
-        local.put_mappings(7, Arc::new(CachedModuleMappings::default()));
-        let (merged, conflicts) = local.merge_with_latest(latest);
-        assert_eq!(conflicts, 1);
-        assert!(!merged.bodies.contains_key(&7));
-        assert!(!merged.mappings.contains_key(&7));
-
-        let mut latest = BuildCache::new();
-        latest.put_emission(
-            8,
-            Arc::new("one".into()),
-            Arc::new(CachedModuleMappings::default()),
-        );
-        let mut local = BuildCache::new();
-        local.put_emission(
-            8,
-            Arc::new("two".into()),
-            Arc::new(CachedModuleMappings::default()),
-        );
-        let (merged, conflicts) = local.merge_with_latest(latest);
-        assert_eq!(conflicts, 1);
-        assert!(!merged.bodies.contains_key(&8));
-        assert!(!merged.mappings.contains_key(&8));
-    }
-
-    #[test]
-    fn corrupt_latest_is_repaired_by_atomic_store() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("nested/cache.bin");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"corrupt").unwrap();
-        let mut cache = sample();
-        let report = cache.store(&path).unwrap();
-        assert!(report.repaired_corrupt_latest);
-        assert!(!cache.is_dirty());
-        assert!(matches!(
-            BuildCache::load(&path),
-            CacheLoadOutcome::Loaded(_)
-        ));
-        assert!(companion_lock_path(&path).is_file());
-    }
-
-    #[test]
-    fn encode_failure_preserves_old_file_and_dirty_state() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.bin");
-        let mut baseline = sample();
-        baseline.store(&path).unwrap();
-        let old = std::fs::read(&path).unwrap();
-
-        let mut invalid = loaded(BuildCache::load(&path));
-        invalid.put_summary(
-            99,
-            ModuleSummary {
-                deps: vec![CachedDep {
-                    specifier: "./bad.js".into(),
-                    kind: 9,
-                    lo: 0,
-                    hi: 1,
-                }],
-                ..ModuleSummary::default()
-            },
-        );
-        assert!(matches!(
-            invalid.store(&path),
-            Err(CacheStoreError::Encode(CacheEncodeError::InvalidValue(
-                "dependency"
-            )))
-        ));
-        assert!(invalid.is_dirty());
-        assert_eq!(std::fs::read(&path).unwrap(), old);
-    }
-
-    #[test]
-    fn failure_after_sync_before_replace_preserves_old_file_and_dirty_state() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.bin");
-        let mut baseline = sample();
-        baseline.store(&path).unwrap();
-        let old = std::fs::read(&path).unwrap();
-
-        let mut changed = loaded(BuildCache::load(&path));
-        changed.put_summary(99, ModuleSummary::default());
-        let error = changed
-            .store_inner(&path, None, LOCK_WAIT_TIMEOUT, || {
-                Err(io::Error::other("injected before replace"))
-            })
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            CacheStoreError::Io {
-                stage: CacheStoreStage::Replace,
-                ..
-            }
-        ));
-        assert!(changed.is_dirty());
-        assert_eq!(std::fs::read(&path).unwrap(), old);
-    }
-
-    #[test]
-    fn emission_compaction_is_atomic() {
-        let mut cache = BuildCache::new();
-        for key in 0..3 {
-            cache.put_emission(
-                key,
-                Arc::new(format!("body-{key}")),
-                Arc::new(CachedModuleMappings::default()),
-            );
-        }
-        assert!(cache.body(0).is_some());
-        assert!(cache.mappings(0).is_some());
-        cache.compact(CacheLimits {
-            max_bytes: usize::MAX,
-            max_entries: 2,
-        });
-        assert_eq!(cache.bodies.len(), 1);
-        assert_eq!(cache.mappings.len(), 1);
-        assert_eq!(
-            cache.bodies.keys().copied().collect::<BTreeSet<_>>(),
-            cache.mappings.keys().copied().collect()
-        );
-        assert!(cache.bodies.contains_key(&0));
-    }
-
-    #[test]
-    fn missing_file_is_empty() {
-        assert!(matches!(
-            BuildCache::load(Path::new("does/not/exist.bin")),
-            CacheLoadOutcome::Missing
-        ));
-    }
-
-    #[test]
-    fn directory_load_is_an_io_outcome() {
-        let directory = tempfile::tempdir().unwrap();
-        assert!(matches!(
-            BuildCache::load(directory.path()),
-            CacheLoadOutcome::Io(_)
-        ));
-    }
-}
+mod tests;

@@ -30,6 +30,7 @@ function node(type, props) { return { type: typeof type === "function" ? type.na
 exports.jsx = node;
 exports.jsxs = node;
 exports.Fragment = "matrix-fragment";
+exports.mergeProps = (...parts) => Object.assign({}, ...parts.map(part => typeof part === "function" ? part() : part));
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1051,9 +1052,10 @@ export const observation = <>
     <UI.Item key="member">{[1, 2].map(value => <span key={value}>{value}</span>)}</UI.Item>
   </section>
 </>;
+if (observation.props.children.props.title !== "owned") throw new Error("lost JSX spread");
 "#,
     ),
-    ("node_modules/react/jsx-runtime.js", JSX_RUNTIME),
+    ("node_modules/@crab-dev/aot-dom/jsx-runtime.js", JSX_RUNTIME),
 ];
 
 const TSX_LOWERING: &[(&str, &str)] = &[
@@ -1075,7 +1077,7 @@ void asyncIdentity(item);
 export const observation = <View<Item> value={item} />;
 "#,
     ),
-    ("node_modules/react/jsx-runtime.js", JSX_RUNTIME),
+    ("node_modules/@crab-dev/aot-dom/jsx-runtime.js", JSX_RUNTIME),
 ];
 
 const WITH_AND_DIRECT_EVAL: &[(&str, &str)] = &[(

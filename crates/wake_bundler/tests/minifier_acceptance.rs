@@ -13,6 +13,147 @@ exports.Fragment = "owned-fragment";
 "#;
 
 #[test]
+fn compact_factories_preserve_live_getter_descriptors_and_free_names() {
+    let files = [
+        (
+            "index.js",
+            r#"import * as ns from './dep.js';
+            const desc=Object.getOwnPropertyDescriptor(ns,'answer');
+            const before=ns.answer;
+            ns.increment();
+            export const result=[before,ns.answer,desc.get.name,desc.enumerable,desc.configurable,
+                typeof $m,typeof $e];"#,
+        ),
+        (
+            "dep.js",
+            "export let answer=41;export function increment(){answer++}",
+        ),
+    ];
+    assert_runtime_differential(
+        "compact-live-exports",
+        &files,
+        "index.js",
+        r#"__WAKE_EXPORT__{"result":[41,42,"get",true,false,"undefined","undefined"]}"#,
+    );
+    let compact = build(&files, "index.js", true, false);
+    assert!(
+        compact.bundle.contains("function($m,$e,$r)"),
+        "{}",
+        compact.bundle
+    );
+    assert!(
+        compact.bundle.contains("$r.d($e,\"answer\","),
+        "{}",
+        compact.bundle
+    );
+    assert_eq!(
+        normalized_javascript(&compact.bundle),
+        normalized_javascript(&build(&files, "index.js", true, true).bundle)
+    );
+}
+
+#[test]
+fn compact_default_values_are_snapshots_but_export_aliases_remain_live() {
+    let files = [
+        (
+            "index.js",
+            r#"import * as a from './snapshot.js';
+            import * as b from './live.js';
+            const desc=Object.getOwnPropertyDescriptor(a,'default');
+            const first=a.default;
+            a.change();
+            b.change();
+            export const result=[first,a.default,b.default,a.calls,desc.get.name,
+                desc.enumerable,desc.configurable,typeof desc.set,desc.get.call(null),
+                desc.get!==Object.getOwnPropertyDescriptor(b,'default').get];"#,
+        ),
+        (
+            "snapshot.js",
+            "let n=1;export let calls=0;function read(){calls++;return n}export default read();export function change(){n=2}",
+        ),
+        (
+            "live.js",
+            "let n=1;export {n as default};export function change(){n=2}",
+        ),
+    ];
+    assert_runtime_differential(
+        "compact-default-value",
+        &files,
+        "index.js",
+        r#"__WAKE_EXPORT__{"result":[1,1,2,1,"get",true,false,"undefined",1,true]}"#,
+    );
+    let compact = build(&files, "index.js", true, false);
+    assert_eq!(
+        compact.bundle.matches(r#"$r.d($e,"default","#).count(),
+        1,
+        "only the live alias needs an inline getter: {}",
+        compact.bundle
+    );
+    assert_eq!(
+        normalized_javascript(&compact.bundle),
+        normalized_javascript(&build(&files, "index.js", true, true).bundle)
+    );
+}
+
+#[test]
+fn minified_static_keys_keep_non_identifiers_computed_keys_and_prototypes() {
+    let files = [(
+        "index.js",
+        r#"const o={"plain":1,"a-b":2,"3x":3,"__proto__":null,["__proto__"]:4,"default":5};
+        export const result=[o.plain,o["a-b"],o["3x"],o.__proto__,Object.getPrototypeOf(o),o.default];"#,
+    )];
+    assert_runtime_differential(
+        "static-keys",
+        &files,
+        "index.js",
+        r#"__WAKE_EXPORT__{"result":[1,2,3,4,null,5]}"#,
+    );
+    let compact = build(&files, "index.js", true, false);
+    assert!(
+        compact.bundle.contains("{plain:1,\"a-b\":2,\"3x\":3,"),
+        "{}",
+        compact.bundle
+    );
+}
+
+#[test]
+fn compact_loader_uses_typed_names_without_capturing_source_bindings() {
+    let files = [
+        (
+            "index.js",
+            "import answer from './dep.js';export const result=answer;",
+        ),
+        ("dep.js", "export default 42;"),
+    ];
+    let compact = build(&files, "index.js", true, false);
+    assert!(
+        !compact.bundle.contains("__wake_require__"),
+        "{}",
+        compact.bundle
+    );
+    assert_eq!(
+        normalized_javascript(&compact.bundle),
+        normalized_javascript(&build(&files, "index.js", true, true).bundle),
+    );
+    assert_runtime_differential(
+        "compact-loader-collisions",
+        &[
+            (
+                "index.js",
+                "import value from './dep.js';export const result=[value,typeof $r,'__wake_require__',typeof __wake_require__];",
+            ),
+            (
+                "dep.js",
+                "import n from './n.js';function f($r){return n+$r}export default f(2);",
+            ),
+            ("n.js", "export default 40;"),
+        ],
+        "index.js",
+        r#"__WAKE_EXPORT__{"result":[42,"undefined","__wake_require__","function"]}"#,
+    );
+}
+
+#[test]
 fn bundled_local_loader_and_external_require_keep_distinct_runtime_semantics() {
     assert_runtime_differential(
         "local-loader",
@@ -305,6 +446,38 @@ fn assert_defined_runtime_differential(
 }
 
 #[test]
+fn merged_requests_reuse_the_cached_factory_without_a_second_loader() {
+    let files = [
+        (
+            "index.js",
+            "import {run} from './a.js';export const result=run();",
+        ),
+        (
+            "a.js",
+            "import {read} from './b.js';import other from './other.js';export function run(){return [read(),other,read()]}",
+        ),
+        (
+            "b.js",
+            "let count=0; export function read(){return ++count}",
+        ),
+        ("other.js", "module.exports=7;"),
+    ];
+    assert_runtime_differential(
+        "concat-cached-requests",
+        &files,
+        "index.js",
+        r#"__WAKE_EXPORT__{"result":[1,7,2]}"#,
+    );
+    let bundle = build(&files, "index.js", true, false).bundle;
+    assert!(bundle.contains("4:function("), "{bundle}");
+    assert!(!bundle.contains("var _m={"), "{bundle}");
+    assert_eq!(
+        normalized_javascript(&bundle),
+        normalized_javascript(&build(&files, "index.js", true, true).bundle)
+    );
+}
+
+#[test]
 fn scope_concat_keeps_sequence_head_require_syntactically_valid() {
     let files = [
         (
@@ -358,9 +531,7 @@ fn eager_registry_imports_stay_conservative_and_keep_sourcemap_bytes_stable() {
         "source-map collection changed the optimized JavaScript body"
     );
     assert!(
-        optimized
-            .bundle
-            .contains("__wake_require__(1),__wake_require__(2)"),
+        optimized.bundle.contains("$r(1),$r(2)"),
         "non-ESM side-effect modules must retain their typed eager requests: {}",
         optimized.bundle
     );
@@ -450,7 +621,7 @@ const items = ["one", "two"];
 export const view = <article data-kind="owned">{items.map(item => <span key={item}>{item}</span>)}</article>;
 "#,
                 ),
-                ("node_modules/react/jsx-runtime.js", JSX_RUNTIME),
+                ("node_modules/@crab-dev/aot-dom/jsx-runtime.js", JSX_RUNTIME),
             ],
         ),
         (
@@ -466,7 +637,7 @@ const item = identity({ id: "wake", label: "Wake" });
 export const view = <section id={item.id}>{item.label ?? "missing"}</section>;
 "#,
                 ),
-                ("node_modules/react/jsx-runtime.js", JSX_RUNTIME),
+                ("node_modules/@crab-dev/aot-dom/jsx-runtime.js", JSX_RUNTIME),
             ],
         ),
         (

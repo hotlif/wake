@@ -1,0 +1,1071 @@
+use super::*;
+
+fn crab_css_fixture(source: &'static str) -> MemoryFileSystem {
+    MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        ("src/index.tsx", source),
+    ])
+}
+
+/// 跨模块传递可安全复制的 design token，并由组件模块做静态插值。
+fn crab_css_token_fixture() -> MemoryFileSystem {
+    MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/index.tsx",
+            "import { css } from '@crab-dev/css';\n\
+             import { padding } from './token.js';\n\
+             const box = css`\n\
+             \x20 display: flex;\n\
+             \x20 padding: ${padding};\n\
+             \x20 &:hover { color: red; }\n\
+             `;\n\
+             export default box;",
+        ),
+        (
+            "src/token.js",
+            "export const padding = 'var(--c-pad, 24px)';",
+        ),
+    ])
+}
+
+#[test]
+fn css_in_js_extracts_styles_and_replaces_with_class() {
+    let mut b = IncrementalBundler::new(Arc::new(crab_css_token_fixture()));
+    b.enable_css_in_js();
+    b.enable_css_extraction();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+
+    // 1) 产出了 CSS 资源
+    let css_asset = out
+        .assets
+        .iter()
+        .find(|a| a.is_css)
+        .expect("应产出抽取的 CSS");
+    let css = String::from_utf8(css_asset.bytes.clone()).unwrap();
+
+    // 2) 跨模块 token 求值成功（`var(--c-pad, 24px)`）
+    assert!(
+        css.contains("padding: var(--c-pad, 24px)"),
+        "跨模块 design token 应被求值: {css}"
+    );
+    assert!(css.contains("display: flex"), "{css}");
+
+    // 3) 嵌套被展开为独立规则
+    assert!(css.contains(":hover{color: red;}"), "嵌套未展开: {css}");
+
+    // 4) bundle 里标签模板已被类名字符串替换，不再有 css`` 调用
+    assert!(
+        !out.bundle.contains("css`"),
+        "标签模板应已在构建期消解: {}",
+        &out.bundle[..out.bundle.len().min(600)]
+    );
+    // 类名以变量名 box 为前缀，且 CSS 与 JS 用的是同一个类名
+    let cls = css
+        .split('{')
+        .next()
+        .unwrap()
+        .trim_start_matches('.')
+        .to_string();
+    assert!(cls.starts_with("box_"), "类名应含变量名前缀: {cls}");
+    assert!(
+        out.bundle.contains(&format!("\"{cls}\"")),
+        "bundle 应引用同一类名 {cls}"
+    );
+}
+
+#[test]
+fn minified_css_in_js_replacement_maps_to_the_original_tag_without_changing_js() {
+    let source = "import { css } from '@crab-dev/css';\n\
+                  const box = css`color:red;`;\n\
+                  export default box;";
+
+    let build = |with_map: bool| {
+        let mut bundler = IncrementalBundler::new(Arc::new(crab_css_fixture(source)));
+        bundler
+            .enable_css_in_js()
+            .enable_css_extraction()
+            .enable_minify();
+        if with_map {
+            bundler.enable_sourcemap();
+        }
+        bundler.build(Path::new("src/index.tsx"))
+    };
+
+    let plain = build(false);
+    let mapped = build(true);
+    assert!(!plain.has_errors(), "{:?}", plain.diagnostics);
+    assert!(!mapped.has_errors(), "{:?}", mapped.diagnostics);
+    assert_eq!(
+        plain.bundle, mapped.bundle,
+        "collecting a CSS replacement mapping must not change minified JavaScript"
+    );
+
+    let css = mapped
+        .assets
+        .iter()
+        .find(|asset| asset.is_css)
+        .and_then(|asset| String::from_utf8(asset.bytes.clone()).ok())
+        .expect("CSS extraction must produce one UTF-8 asset");
+    let class_name = css
+        .split('{')
+        .next()
+        .expect("CSS rule")
+        .trim_start_matches('.');
+    let generated_literal = format!("{class_name:?}");
+    let generated_offset = mapped.bundle.find(&generated_literal).unwrap_or_else(|| {
+        panic!(
+            "generated class literal {generated_literal} missing: {}",
+            mapped.bundle
+        )
+    });
+    let generated_prefix = &mapped.bundle[..generated_offset];
+    let generated_line = generated_prefix
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count() as u32;
+    let generated_col = generated_prefix
+        .rsplit_once('\n')
+        .map_or(generated_prefix, |(_, line)| line)
+        .encode_utf16()
+        .count() as u32;
+
+    let map: serde_json::Value = serde_json::from_str(
+        mapped
+            .entry()
+            .source_map
+            .as_deref()
+            .expect("mapped CSS build must emit a source map"),
+    )
+    .expect("valid source map JSON");
+    let sources = map["sources"].as_array().expect("sources array");
+    let source_index = sources
+        .iter()
+        .position(|entry| {
+            entry
+                .as_str()
+                .is_some_and(|name| name.ends_with("src/index.tsx"))
+        })
+        .expect("source map must contain the CSS-in-JS module") as u32;
+    let tag_offset = source.find("css`color:red;`").expect("tagged template");
+    let tag_prefix = &source[..tag_offset];
+    let source_line = tag_prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
+    let source_col = tag_prefix
+        .rsplit_once('\n')
+        .map_or(tag_prefix, |(_, line)| line)
+        .encode_utf16()
+        .count() as u32;
+    let decoded = decode_mappings(map["mappings"].as_str().expect("mappings string"));
+
+    assert!(
+        decoded.iter().any(|mapping| {
+            mapping.0 == generated_line
+                && mapping.1 == generated_col
+                && mapping.2 == source_index
+                && mapping.3 == source_line
+                && mapping.4 == source_col
+        }),
+        "generated CSS class at ({generated_line},{generated_col}) must map to the original tag at ({source_line},{source_col}): {decoded:?}"
+    );
+}
+
+#[test]
+fn crab_css_cx_preserves_bindings_in_executed_bundles() {
+    for minify in [false, true] {
+        for tree_shaking in [false, true] {
+            let fs = MemoryFileSystem::from_files([
+                ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+                (
+                    "node_modules/@crab-dev/css/index.js",
+                    include_str!("../../../../npm/css/dist/index.mjs"),
+                ),
+                ("src/imported.js", "export const imported = 'imported';"),
+                (
+                    "src/index.tsx",
+                    r#"import { css, cx as merge } from '@crab-dev/css';
+import { imported } from './imported.js';
+export const base = css`color:red;`;
+const local = css`background:blue;`;
+const outer = 'outer';
+function render(enabled) { return merge(base, enabled && imported); }
+function renderLocal(enabled) { return merge(local, enabled && 'active'); }
+function shadow(outer) { return merge(outer); }
+function own(merge) { return merge('own'); }
+function booleanShadow(Boolean) { return merge('literal', false, null); }
+function nested() { return merge(css`padding:8px;`); }
+const events = [];
+function effect(value) { events.push(value); return value; }
+export const values = [
+  render(true), render(false), shadow(['first', { second: true }]),
+  booleanShadow(() => false), merge(effect('one'), effect('two')),
+  merge('head', merge('tail')), nested(), outer, renderLocal(true), own(value => 'own:' + value)
+];
+export const order = events.join(',');
+export let tdz = false;
+try { merge(late); } catch (error) { tdz = error instanceof ReferenceError; }
+const late = 'late';
+"#,
+                ),
+            ]);
+            let mut bundler = IncrementalBundler::new(Arc::new(fs));
+            bundler.enable_css_in_js();
+            bundler.enable_css_extraction();
+            bundler.enable_dead_module_elimination();
+            if minify {
+                bundler.enable_minify();
+            }
+            if tree_shaking {
+                bundler.enable_tree_shaking();
+            }
+            let output = bundler.build(Path::new("src/index.tsx"));
+            assert!(!output.has_errors(), "{:?}", output.diagnostics);
+            let retained = bundler.build(Path::new("src/index.tsx"));
+            assert_eq!(output.bundle, retained.bundle);
+            let directory = tempfile::tempdir().unwrap();
+            let bundle_path = directory.path().join("bundle.cjs");
+            std::fs::write(&bundle_path, &output.bundle).unwrap();
+            let script = format!(
+                r#"const assert = require('node:assert/strict');
+const result = require({:?});
+assert.deepEqual(result.values.slice(0, 6), [result.base + ' imported', result.base,
+  'first second', 'literal', 'one two', 'head tail']);
+assert.match(result.values[6], /^[a-zA-Z_]+_[a-zA-Z0-9]+$/);
+assert.equal(result.values[7], 'outer');
+assert.match(result.values[8], /^local_[a-zA-Z0-9]+ active$/);
+assert.equal(result.values[9], 'own:own');
+assert.equal(result.order, 'one,two');
+assert.equal(result.tdz, true);
+process.stdout.write('OK');"#,
+                bundle_path.to_string_lossy()
+            );
+            let executed = std::process::Command::new("node")
+                .args(["-e", &script])
+                .output()
+                .expect("Node is required to execute the cx binding regression");
+            assert!(
+                executed.status.success() && executed.stdout == b"OK",
+                "minify={minify} tree_shaking={tree_shaking}: {}\n{}",
+                String::from_utf8_lossy(&executed.stderr),
+                output.bundle
+            );
+            let css = output
+                .assets
+                .iter()
+                .filter(|asset| asset.is_css)
+                .map(|asset| String::from_utf8_lossy(&asset.bytes).into_owned())
+                .collect::<String>();
+            assert!(
+                css.contains("color:red")
+                    && css.contains("padding:8px")
+                    && css.contains("background:blue"),
+                "{css}"
+            );
+        }
+    }
+}
+
+#[test]
+fn crab_css_folds_literal_cx_and_eliminates_runtime_module() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/index.tsx",
+            "import { css, cx as merge } from '@crab-dev/css';\n\
+             export const base = css`color:red;`;\n\
+             export const active = css`font-weight:bold;`;\n\
+             export const className = merge('ready', false, 'active');",
+        ),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js();
+    b.enable_css_extraction();
+    b.enable_dead_module_elimination();
+    b.enable_minify();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(
+        !out.bundle.contains("css should be compiled away"),
+        "已完全消解的 @crab-dev/css 不应进入产物: {}",
+        out.bundle
+    );
+    assert!(!out.bundle.contains("@crab-dev/css"), "{}", out.bundle);
+    assert!(out.bundle.contains("ready active"), "{}", out.bundle);
+    assert!(!out.bundle.contains("filter(Boolean)"));
+    assert_eq!(out.module_count, 1, "Crab CSS 运行时模块应被 DME 删除");
+}
+
+#[test]
+fn css_in_js_dev_injects_style_tag() {
+    // dev（不开抽取）：CSS 随模块体以 <style> 注入，不产 .css 资源
+    let mut b = IncrementalBundler::new(Arc::new(crab_css_token_fixture()));
+    b.enable_css_in_js();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+
+    assert!(
+        out.assets.iter().all(|a| !a.is_css),
+        "dev 不应产出 .css 资源"
+    );
+    assert!(
+        out.bundle.contains("createElement(\"style\")"),
+        "dev 应注入 <style>"
+    );
+    assert!(
+        out.bundle.contains("var(--c-pad, 24px)"),
+        "注入的样式应含求值结果"
+    );
+}
+
+#[test]
+fn crab_css_dev_empty_style_emits_removal_only_after_a_successful_rebuild() {
+    let fs = Arc::new(crab_css_fixture(
+        "import { globalStyle } from '@crab-dev/css';\n\
+         globalStyle`body { color: rebeccapurple; }`;\n\
+         export const answer = 42;",
+    ));
+    let mut bundler = IncrementalBundler::new(fs.clone());
+    bundler.enable_css_in_js();
+
+    let first = bundler.build(Path::new("src/index.tsx"));
+    assert!(!first.has_errors(), "{:?}", first.diagnostics);
+    assert!(first.bundle.contains("createElement(\"style\")"));
+    assert!(first.bundle.contains("color: rebeccapurple"));
+    let style_id = |bundle: &str| {
+        let start = bundle.find("\"crab-css-").expect("style registry id") + 1;
+        let tail = &bundle[start..];
+        tail[..tail.find('"').expect("closing style registry id quote")].to_string()
+    };
+    let first_style_id = style_id(&first.bundle);
+
+    fs.insert(
+        "src/index.tsx",
+        "import { globalStyle } from '@crab-dev/css';\n\
+         globalStyle`body { color: ${compute()}; }`;\n\
+         export const answer = 42;",
+    );
+    let failed = bundler.build(Path::new("src/index.tsx"));
+    assert!(failed.has_errors(), "{:?}", failed.diagnostics);
+    assert!(
+        !failed.bundle.contains("document.__wake_css_styles__"),
+        "a failed rebuild must not carry any style update: {}",
+        failed.bundle
+    );
+
+    fs.insert(
+        "src/index.tsx",
+        "import { globalStyle } from '@crab-dev/css';\n\
+         globalStyle``;\n\
+         export const answer = 42;",
+    );
+    let empty = bundler.build(Path::new("src/index.tsx"));
+    assert!(!empty.has_errors(), "{:?}", empty.diagnostics);
+    assert!(
+        empty.bundle.contains("delete __wake_cij_registry__"),
+        "a successful empty style must remove the module's stable style slot: {}",
+        empty.bundle
+    );
+    assert!(!empty.bundle.contains("createElement(\"style\")"));
+    assert_eq!(
+        style_id(&empty.bundle),
+        first_style_id,
+        "the removal tombstone must target the previous successful style slot"
+    );
+    assert_eq!(
+        empty.bundle.matches("var __wake_cij_owners__").count(),
+        1,
+        "only the direct marker module may emit a style update"
+    );
+}
+
+#[test]
+fn crab_css_dev_runtime_only_module_does_not_emit_a_style_update() {
+    let mut bundler = IncrementalBundler::new(Arc::new(crab_css_fixture(
+        "import { createVar, assignVars } from '@crab-dev/css';\n\
+         const accent = createVar('accent');\n\
+         export const style = assignVars({ [accent]: 'rebeccapurple' });",
+    )));
+    bundler.enable_css_in_js();
+
+    let output = bundler.build(Path::new("src/index.tsx"));
+    assert!(!output.has_errors(), "{:?}", output.diagnostics);
+    assert!(output.bundle.contains("assignVars"), "{}", output.bundle);
+    assert!(
+        !output.bundle.contains("document.__wake_css_styles__"),
+        "a module without a style-producing template must not touch the registry: {}",
+        output.bundle
+    );
+}
+
+#[test]
+fn css_in_js_disabled_leaves_source_untouched() {
+    let out = IncrementalBundler::new(Arc::new(crab_css_token_fixture()))
+        .build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(out.assets.iter().all(|a| !a.is_css));
+    // 未启用时不应有类名替换发生
+    assert!(
+        !out.bundle.contains("box_"),
+        "未启用 CSS-in-JS 时不应生成类名"
+    );
+}
+
+#[test]
+fn crab_css_extracts_extended_api_and_eliminates_static_runtime() {
+    let mut bundler = IncrementalBundler::new(Arc::new(crab_css_fixture(
+        "import { css, cx, keyframes, globalStyle, createVar } from '@crab-dev/css';\n\
+         const accent = createVar('accent');\n\
+         const spin = keyframes`from { opacity: 0; } to { opacity: 1; }`;\n\
+         globalStyle`:root { color-scheme: light dark; }`;\n\
+         const box = css`color: ${accent}; animation: ${spin} 1s;`;\n\
+         export default [box, cx('ready')];",
+    )));
+    bundler.enable_css_in_js();
+    bundler.enable_css_extraction();
+    bundler.enable_dead_module_elimination();
+    bundler.enable_minify();
+    let out = bundler.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let css = out
+        .assets
+        .iter()
+        .find(|asset| asset.is_css)
+        .map(|asset| String::from_utf8(asset.bytes.clone()).unwrap())
+        .expect("Crab CSS should be extracted");
+    assert!(css.contains("@keyframes spin_"), "{css}");
+    assert!(css.contains(":root{color-scheme: light dark"), "{css}");
+    assert!(css.contains("var(--crab-css-accent_"), "{css}");
+    assert!(!out.bundle.contains("css should be compiled away"));
+    assert!(!out.bundle.contains("runtime-var"));
+    assert_eq!(out.module_count, 1, "static runtime should be removed");
+}
+
+#[test]
+fn crab_css_unsafe_interpolation_is_a_build_error() {
+    let mut bundler = IncrementalBundler::new(Arc::new(crab_css_fixture(
+        "import { css } from '@crab-dev/css';\n\
+         export const box = css`color: red; width: ${compute()};`;",
+    )));
+    bundler.enable_css_in_js();
+    bundler.enable_css_extraction();
+    bundler.enable_tree_shaking();
+    let out = bundler.build(Path::new("src/index.tsx"));
+    assert!(out.has_errors(), "{:?}", out.diagnostics);
+    assert!(
+        out.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code.as_deref() == Some("CRAB_CSS_STATIC_VALUE")
+                && diagnostic.path.as_deref() == Some("src/index.tsx")
+        }),
+        "{:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn crab_css_dev_is_deterministic_and_runtime_scopes_style_registry_slots() {
+    let mut bundler = IncrementalBundler::new(Arc::new(crab_css_fixture(
+        "import { css } from '@crab-dev/css';\n\
+         export const box = css`color: rebeccapurple;`;",
+    )));
+    bundler.enable_css_in_js();
+    let out = bundler.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(out.bundle.contains("document.__wake_css_styles__"));
+    assert!(out.bundle.contains("crab-css-"));
+    assert!(out.bundle.contains("if (!__wake_cij__)"));
+    assert_eq!(out.bundle.matches("createElement(\"style\")").count(), 1);
+    assert_eq!(
+        out.bundle.matches("var __wake_cij_registry__").count(),
+        1,
+        "only the module that imports Crab CSS should carry the dev registry code"
+    );
+
+    let style_id = |bundle: &str| {
+        let start = bundle.find("\"crab-css-").expect("style registry id") + 1;
+        let tail = &bundle[start..];
+        tail[..tail.find('"').expect("closing style registry id quote")].to_string()
+    };
+    let first_id = style_id(&out.bundle);
+    let rebuilt = bundler.build(Path::new("src/index.tsx"));
+    assert_eq!(
+        style_id(&rebuilt.bundle),
+        first_id,
+        "one retained bundler must keep the same development style registry slot"
+    );
+
+    let mut same_input = IncrementalBundler::new(Arc::new(crab_css_fixture(
+        "import { css } from '@crab-dev/css';\n\
+         export const box = css`color: rebeccapurple;`;",
+    )));
+    same_input.enable_css_in_js();
+    let same_input = same_input.build(Path::new("src/index.tsx"));
+    assert_eq!(
+        same_input.bundle, out.bundle,
+        "fresh development builds with identical inputs must be byte-for-byte deterministic"
+    );
+
+    let mut independent = IncrementalBundler::new(Arc::new(crab_css_fixture(
+        "import { css } from '@crab-dev/css';\n\
+         export const box = css`color: tomato;`;",
+    )));
+    independent.enable_css_in_js();
+    let independent = independent.build(Path::new("src/index.tsx"));
+    assert_eq!(
+        style_id(&independent.bundle),
+        first_id,
+        "stable module identity, rather than a build nonce, must own the emitted style id"
+    );
+
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("node unavailable; skipping Crab CSS runtime-owner execution");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "wake_crab_css_runtime_owner_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first_path = dir.join("first.cjs");
+    let second_path = dir.join("second.cjs");
+    std::fs::write(&first_path, &out.bundle).unwrap();
+    std::fs::write(&second_path, &independent.bundle).unwrap();
+    let script = format!(
+        "const styles = [];\n\
+         global.document = {{\n\
+           head: {{ appendChild(el) {{ styles.push(el); }} }},\n\
+           createElement() {{ return {{ textContent: '', remove() {{}} }}; }}\n\
+         }};\n\
+         require({:?});\n\
+         require({:?});\n\
+         if (styles.length !== 2) {{ console.error('count=', styles.length); process.exit(2); }}\n\
+         if (!styles[0].textContent.includes('rebeccapurple')) process.exit(3);\n\
+         if (!styles[1].textContent.includes('tomato')) process.exit(4);\n\
+         process.stdout.write('OK');",
+        first_path.to_string_lossy(),
+        second_path.to_string_lossy()
+    );
+    let executed = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .unwrap();
+    assert!(
+        executed.status.success() && executed.stdout == b"OK",
+        "independent bundle runtimes must not share a style registry slot: {}",
+        String::from_utf8_lossy(&executed.stderr)
+    );
+}
+
+#[test]
+fn crab_css_assign_vars_keeps_the_small_runtime() {
+    let mut bundler = IncrementalBundler::new(Arc::new(crab_css_fixture(
+        "import { css, createVar, assignVars } from '@crab-dev/css';\n\
+         const accent = createVar('accent');\n\
+         export const box = css`color: ${accent};`;\n\
+         export const style = assignVars({ [accent]: 'tomato' });",
+    )));
+    bundler.enable_css_in_js();
+    bundler.enable_css_extraction();
+    bundler.enable_tree_shaking();
+    let out = bundler.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(out.bundle.contains("assignVars"), "{}", out.bundle);
+    assert!(!out.bundle.contains("runtime-var"), "{}", out.bundle);
+}
+
+#[test]
+fn crab_css_drops_styles_owned_by_an_unreachable_module() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/styles.js",
+            "import { css } from '@crab-dev/css';\n\
+             export const unused = css`color: royalblue;`;",
+        ),
+        (
+            "src/index.js",
+            "if (false) require('./styles.js');\nexport const answer = 42;",
+        ),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler.enable_css_in_js();
+    bundler.enable_css_extraction();
+    bundler.enable_tree_shaking();
+    bundler.enable_dead_module_elimination();
+    bundler.enable_minify();
+    let out = bundler.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.module_count, 1, "{}", out.bundle);
+    assert!(
+        out.assets.iter().all(|asset| !asset.is_css),
+        "unreachable CSS must not be emitted: {:?}",
+        out.assets
+            .iter()
+            .map(|asset| &asset.file_name)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn crab_css_token_edit_invalidates_the_consumer_css_artifact() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        ("src/tokens.js", "export const color = 'red';"),
+        (
+            "src/index.js",
+            "import { css } from '@crab-dev/css';\n\
+             import { color } from './tokens.js';\n\
+             export const box = css`color: ${color};`;",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs.clone());
+    bundler.enable_css_in_js();
+    bundler.enable_css_extraction();
+
+    let first = bundler.build(Path::new("src/index.js"));
+    let first_css = first
+        .assets
+        .iter()
+        .find(|asset| asset.is_css)
+        .map(|asset| String::from_utf8(asset.bytes.clone()).unwrap())
+        .expect("first CSS asset");
+    assert!(first_css.contains("color: red"), "{first_css}");
+
+    fs.insert("src/tokens.js", "export const color = 'blue';");
+    let second = bundler.build(Path::new("src/index.js"));
+    let second_css = second
+        .assets
+        .iter()
+        .find(|asset| asset.is_css)
+        .map(|asset| String::from_utf8(asset.bytes.clone()).unwrap())
+        .expect("updated CSS asset");
+    assert!(second_css.contains("color: blue"), "{second_css}");
+    assert!(!second_css.contains("color: red"), "{second_css}");
+}
+
+#[test]
+fn crab_css_static_tokens_propagate_through_esm_barrels() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/tokens.js",
+            "export const tone = 'rebeccapurple'; export const gap = 8;",
+        ),
+        (
+            "src/barrel.js",
+            "export { tone as color } from './tokens.js'; export * from './tokens.js';",
+        ),
+        (
+            "src/index.js",
+            "import { css } from '@crab-dev/css';\n\
+             import { color, gap } from './barrel.js';\n\
+             export const box = css`color: ${color}; gap: ${gap}px;`;",
+        ),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler.enable_css_in_js();
+    bundler.enable_css_extraction();
+    let out = bundler.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let css = out
+        .assets
+        .iter()
+        .find(|asset| asset.is_css)
+        .map(|asset| String::from_utf8_lossy(&asset.bytes))
+        .expect("CSS asset");
+    assert!(css.contains("color: rebeccapurple"), "{css}");
+    assert!(css.contains("gap: 8px"), "{css}");
+}
+
+#[test]
+fn crab_css_explicitly_frozen_structured_tokens_cross_module_boundaries() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/tokens.js",
+            "import { defineTokens } from '@crab-dev/css';\n\
+             export const vars = defineTokens({ 'ring.indicator-color': '--spin-ring-indicator-color' });\n\
+             const token = defineTokens({ color: { primary: 'rebeccapurple' } });\n\
+             export default token;",
+        ),
+        (
+            "src/index.js",
+            "import { css } from '@crab-dev/css';\n\
+             import token, { vars as spinVars } from './tokens.js';\n\
+             export const button = css`\n\
+               color: ${token.color.primary};\n\
+               ${spinVars['ring.indicator-color']}: currentColor;\n\
+             `;",
+        ),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler.enable_css_in_js();
+    bundler.enable_css_extraction();
+    let out = bundler.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let css = out
+        .assets
+        .iter()
+        .find(|asset| asset.is_css)
+        .map(|asset| String::from_utf8_lossy(&asset.bytes))
+        .expect("CSS asset");
+    assert!(css.contains("color: rebeccapurple"), "{css}");
+    assert!(
+        css.contains("--spin-ring-indicator-color: currentColor"),
+        "{css}"
+    );
+}
+
+#[test]
+fn code_split_entry_css_keeps_the_stable_styles_name() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/components-entry.js",
+            "import './entry.css'; export const load = () => import('./lazy.js');",
+        ),
+        ("src/entry.css", "body { color: rebeccapurple; }"),
+        ("src/lazy.js", "export const value = 42;"),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler
+        .enable_css_extraction()
+        .enable_code_splitting()
+        .set_entry_chunk_name("entry");
+    let output = bundler.build(Path::new("src/components-entry.js"));
+
+    assert!(!output.has_errors(), "{:?}", output.diagnostics);
+    assert_eq!(output.entry().styles.len(), 1);
+    assert!(output.entry().styles[0].starts_with("styles."));
+}
+
+#[test]
+fn crab_css_dynamic_chunk_loads_style_before_javascript() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/lazy.js",
+            "import { css } from '@crab-dev/css';\n\
+             export const box = css`color: hotpink;`;",
+        ),
+        (
+            "src/index.js",
+            "export const load = () => import('./lazy.js');",
+        ),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler.enable_css_in_js();
+    bundler.enable_css_extraction();
+    bundler.enable_code_splitting();
+    let out = bundler.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(out.entry().styles.is_empty());
+    let lazy = out
+        .chunks
+        .iter()
+        .find(|chunk| chunk.name == "lazy")
+        .expect("lazy chunk");
+    assert_eq!(lazy.styles.len(), 1);
+    assert!(out.bundle.contains(&lazy.styles[0]));
+
+    if !node_available() {
+        eprintln!("node 不可用，跳过 chunk CSS 浏览器形态 e2e");
+        return;
+    }
+    let dir = std::env::temp_dir().join("wake_chunk_css_order_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    let entry = write_chunks(&out, &dir);
+    let entry_file = entry.file_name().unwrap().to_string_lossy().into_owned();
+    let runner = dir.join("run-css-order.js");
+    std::fs::write(
+        &runner,
+        r#"const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const events = [];
+function local(url) { return url.replace(/^\//, ""); }
+function run(ctx, file) { vm.runInContext(fs.readFileSync(path.join(__dirname, file), "utf8"), ctx, { filename: file }); }
+const document = {
+  createElement: function () { return {}; },
+  head: { appendChild: function (element) {
+    if (element.rel === "stylesheet") { events.push("css:" + element.href); element.onload(); return; }
+    events.push("js:" + element.src);
+    try { run(ctx, local(element.src)); element.onload(); } catch (error) { console.error(error); element.onerror(); }
+  } },
+};
+const ctx = vm.createContext({ console, document });
+run(ctx, process.argv[2]);
+ctx.__wake_entry__.load().then(function () {
+  if (events.length !== 2 || !events[0].startsWith("css:") || !events[1].startsWith("js:")) {
+    console.error(events); process.exit(2);
+  }
+  process.stdout.write(events.join("|"));
+}).catch(function (error) { console.error(error); process.exit(3); });
+"#,
+    )
+    .unwrap();
+    let result = std::process::Command::new("node")
+        .arg(&runner)
+        .arg(&entry_file)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "chunk CSS e2e failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let events = String::from_utf8_lossy(&result.stdout);
+    assert!(events.contains(&lazy.styles[0]), "{events}");
+    assert!(events.contains(&lazy.file_name), "{events}");
+}
+
+#[test]
+fn dynamic_imports_cannot_reorder_entry_owned_shared_css() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/shared.js",
+            "import { globalStyle } from '@crab-dev/css'; globalStyle`body { color: red; }`;",
+        ),
+        (
+            "src/lazy.js",
+            "import './shared.js'; export const lazy = true;",
+        ),
+        (
+            "src/other.js",
+            "import { globalStyle } from '@crab-dev/css'; globalStyle`body { color: blue; }`;",
+        ),
+        (
+            "src/b.js",
+            "import './other.js'; import './shared.js'; export const b = true;",
+        ),
+        (
+            "src/index.js",
+            "import('./lazy.js'); import './b.js'; export const entry = true;",
+        ),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler.enable_css_in_js();
+    bundler.enable_css_extraction();
+    bundler.enable_code_splitting();
+    let out = bundler.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let css = out
+        .assets
+        .iter()
+        .find(|asset| asset.is_css)
+        .map(|asset| String::from_utf8_lossy(&asset.bytes))
+        .expect("entry CSS asset");
+    let blue = css.find("color: blue").expect("blue global style");
+    let red = css.find("color: red").expect("red shared style");
+    assert!(
+        blue < red,
+        "static evaluation order must be other -> shared: {css}"
+    );
+}
+
+#[test]
+fn css_in_js_runs_in_node_with_correct_class_name() {
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("node 不可用，跳过 CSS-in-JS e2e");
+        return;
+    }
+    let mut b = IncrementalBundler::new(Arc::new(crab_css_token_fixture()));
+    b.enable_css_in_js();
+    b.enable_css_extraction();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+
+    let dir = std::env::temp_dir().join("wake_cij_e2e");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("bundle.cjs");
+    std::fs::write(&p, &out.bundle).unwrap();
+
+    // 默认导出应是类名字符串（运行时零样式计算）
+    let script = format!(
+        "const r = require({:?}); const v = r.default ?? r; \
+         if (typeof v !== 'string' || !v.startsWith('box_')) {{ console.error('got', v); process.exit(2); }} \
+         process.stdout.write('OK');",
+        p.to_string_lossy()
+    );
+    let o = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success() && o.stdout == b"OK",
+        "node 执行失败 status={:?} stderr={}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn css_in_js_cross_module_class_reference() {
+    // 跨模块 css 互相引用：base 模块导出一个 css 类，wrap 模块用 `.${base}` 当选择器
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/base.tsx",
+            "import { css } from '@crab-dev/css';\n\
+             export const base = css`color: red;`;",
+        ),
+        (
+            "src/index.tsx",
+            "import { css } from '@crab-dev/css';\n\
+             import { base } from './base.js';\n\
+             const wrap = css`.${base} { margin: 4px; }`;\n\
+             export default { base, wrap };",
+        ),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js();
+    b.enable_css_extraction();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(
+        out.diagnostics.is_empty(),
+        "跨模块引用不应报警: {:?}",
+        out.diagnostics
+    );
+
+    let css = out
+        .assets
+        .iter()
+        .find(|a| a.is_css)
+        .map(|a| String::from_utf8(a.bytes.clone()).unwrap())
+        .expect("应产出 CSS");
+
+    // 取 base 的类名（来自 base 模块的规则）
+    let base_cls = css
+        .split('{')
+        .find(|s| s.contains("base_"))
+        .map(|s| {
+            s.rsplit('.')
+                .next()
+                .unwrap()
+                .trim()
+                .trim_start_matches('.')
+                .to_string()
+        })
+        .expect("应有 base 类名");
+    assert!(base_cls.starts_with("base_"), "{base_cls} / {css}");
+
+    // wrap 的规则应把 base 的类名当作后代选择器
+    assert!(
+        css.contains(&format!(".{base_cls}{{margin: 4px;}}")),
+        "跨模块类名引用未生效\nbase={base_cls}\ncss={css}"
+    );
+}
+
+/// 跨模块**多层**常量传播：`base → mid → leaf` 三层链，css 插值须能取到最深处的值。
+#[test]
+fn css_in_js_multi_level_constant_propagation() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        // 第 3 层：最底层的原始常量
+        (
+            "src/base.js",
+            "export const UNIT = 4;\nexport const HUE = 'oklch(0.7 0.1 250)';",
+        ),
+        // 第 2 层：引用第 3 层，组合出新常量
+        (
+            "src/mid.js",
+            "import { UNIT, HUE } from './base.js';\n\
+             export const color = HUE;\n\
+             export const pad = `${UNIT}px`;",
+        ),
+        // 第 1 层：css 插值引用第 2 层（其值又来自第 3 层）
+        (
+            "src/index.tsx",
+            "import { css } from '@crab-dev/css';\n\
+             import { color, pad } from './mid.js';\n\
+             const box = css`color: ${color}; padding: ${pad};`;\n\
+             export default box;",
+        ),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js();
+    b.enable_css_extraction();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(
+        out.diagnostics.is_empty(),
+        "多层传播不应报警: {:?}",
+        out.diagnostics
+    );
+
+    let css = out
+        .assets
+        .iter()
+        .find(|a| a.is_css)
+        .map(|a| String::from_utf8(a.bytes.clone()).unwrap())
+        .expect("应产出 CSS");
+    // color 穿过 2 层（index ← mid ← base）
+    assert!(
+        css.contains("color: oklch(0.7 0.1 250)"),
+        "第 3 层常量未传播: {css}"
+    );
+    // pad 穿过 2 层且在中间模块经过模板字符串计算。
+    assert!(css.contains("padding: 4px"), "模板内算式未传播: {css}");
+}
+
+/// 一等 `keyframes` 与 `globalStyle` API 的端到端抽取。
+#[test]
+fn crab_css_keyframes_and_global_style_are_extracted() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/index.tsx",
+            "import { css, keyframes, globalStyle } from '@crab-dev/css';\n\
+             const spin = keyframes`from { transform: rotate(0deg); } to { transform: rotate(360deg); }`;\n\
+             globalStyle`html, body { margin: 0; }`;\n\
+             const spinner = css`animation: ${spin} 1s linear infinite;`;\n\
+             export default spinner;",
+        ),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js();
+    b.enable_css_extraction();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+
+    let css_asset = out.assets.iter().find(|a| a.is_css).expect("应产出 CSS");
+    assert!(
+        css_asset.unscoped_css_owner_module_ids.is_empty(),
+        "explicit Wake CSS-in-JS globalStyle is not an implicit raw CSS import"
+    );
+    let css = String::from_utf8(css_asset.bytes.clone()).unwrap();
+
+    let animation = css
+        .split("@keyframes ")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .expect("应产出 keyframes 名称");
+    assert!(animation.starts_with("spin_"), "{animation} / {css}");
+    assert!(
+        css.contains(&format!("animation: {animation} 1s linear infinite")),
+        "animation 应引用同一个静态名称: {css}"
+    );
+    assert!(css.contains("html,body{margin: 0;}"), "{css}");
+}

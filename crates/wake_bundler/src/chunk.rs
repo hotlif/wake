@@ -45,6 +45,7 @@ pub(crate) struct ModuleEdges {
 #[derive(Clone)]
 pub(crate) struct ChunkPlan {
     pub id: u32,
+    pub roots: Vec<u32>,
     pub kind: ChunkKind,
     pub name: String,
     /// 承载的模块 id（升序）。
@@ -78,6 +79,16 @@ pub(crate) fn compute_chunk_graph(
     entry_id: u32,
     share_threshold: usize,
 ) -> Option<ChunkGraph> {
+    let plans = plan_chunks(edges, entry_id, share_threshold, false)?;
+    Some(connect_chunks(edges, plans))
+}
+
+pub(crate) fn plan_chunks(
+    edges: &FxHashMap<u32, ModuleEdges>,
+    entry_id: u32,
+    share_threshold: usize,
+    isolated: bool,
+) -> Option<Vec<ChunkPlan>> {
     // 1. async roots（升序去重，去掉入口自身）。
     let mut async_roots: Vec<u32> = edges
         .values()
@@ -134,7 +145,7 @@ pub(crate) fn compute_chunk_graph(
     }
 
     // 无 async/shared chunk（只有 entry）→ 单包路径。
-    if buckets.len() <= 1 {
+    if buckets.len() <= 1 && !isolated {
         return None;
     }
 
@@ -144,14 +155,6 @@ pub(crate) fn compute_chunk_graph(
         chunk_id_of.insert(key.clone(), next as u32);
     }
     debug_assert_eq!(chunk_id_of.get(&BucketKey::Entry), Some(&0));
-
-    let mut module_chunk: FxHashMap<u32, u32> = FxHashMap::default();
-    for (key, mods) in &buckets {
-        let cid = chunk_id_of[key];
-        for &m in mods {
-            module_chunk.insert(m, cid);
-        }
-    }
 
     // chunk plans（名字冲突追加 _<id>）。
     let mut used_names: FxHashSet<String> = FxHashSet::default();
@@ -164,7 +167,7 @@ pub(crate) fn compute_chunk_graph(
             BucketKey::Shared(_) => (ChunkKind::Shared, "shared".to_string()),
         };
         let mut name = base.clone();
-        if !used_names.insert(name.clone()) {
+        if !isolated && !used_names.insert(name.clone()) {
             name = format!("{base}_{cid}");
             used_names.insert(name.clone());
         }
@@ -172,12 +175,33 @@ pub(crate) fn compute_chunk_graph(
         modules.sort_unstable();
         chunks.push(ChunkPlan {
             id: cid,
+            roots: if isolated {
+                match key {
+                    BucketKey::Entry => vec![entry_id],
+                    BucketKey::Async(root) => vec![*root],
+                    BucketKey::Shared(owners) => owners.clone(),
+                }
+            } else {
+                Vec::new()
+            },
             kind,
             name,
             modules,
         });
     }
     chunks.sort_by_key(|c| c.id);
+    Some(chunks)
+}
+
+/// Derive both edge views from the final placement, after any physical grouping.
+pub(crate) fn connect_chunks(
+    edges: &FxHashMap<u32, ModuleEdges>,
+    chunks: Vec<ChunkPlan>,
+) -> ChunkGraph {
+    let module_chunk: FxHashMap<u32, u32> = chunks
+        .iter()
+        .flat_map(|plan| plan.modules.iter().map(move |id| (*id, plan.id)))
+        .collect();
 
     // 6. chunk 间静态依赖边。
     let mut chunk_deps: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
@@ -221,12 +245,12 @@ pub(crate) fn compute_chunk_graph(
         targets.dedup();
     }
 
-    Some(ChunkGraph {
+    ChunkGraph {
         module_chunk,
         chunk_deps,
         chunk_dynamic_deps,
         chunks,
-    })
+    }
 }
 
 fn stem_of(edges: &FxHashMap<u32, ModuleEdges>, id: u32, fallback: &str) -> String {

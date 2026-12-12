@@ -13,7 +13,6 @@
 //! 的主要引用方式是 `@font-face` / `background-image` 而非 JS import，不改写就是产物死链。
 
 use std::path::Path;
-use std::sync::Arc;
 
 use wake_common::FileSystem;
 use wake_ecma_ast::SourceType;
@@ -22,6 +21,8 @@ use crate::path_to_slash;
 
 /// 加载选项（prod/dev 差异，WAKE-COMPATIBILITY §M3）。
 pub(crate) struct LoadOptions {
+    pub stable_assets: bool,
+    pub project_root: Option<std::path::PathBuf>,
     /// prod CSS 抽取：CSS 模块不再运行时注入 `<style>`，CSS 文本经 [`Loaded::css`] 带出聚合为 `.css`。
     pub extract_css: bool,
     /// 资源内联字节上限：`> limit` 的资源写为独立文件（模块导出其 URL）；`<= limit` 内联 base64。
@@ -29,20 +30,16 @@ pub(crate) struct LoadOptions {
     pub asset_inline_limit: usize,
     /// 资源 URL 的 `publicPath` 前缀（如 `/` 或 `/app/`）。
     pub public_path: String,
-    /// 当前是否使用 JSX development runtime。
-    pub jsx_dev: bool,
-    /// JSX automatic runtime 包名。生产兼容层当前只针对 React。
-    pub jsx_import_source: Arc<str>,
 }
 
 impl Default for LoadOptions {
     fn default() -> LoadOptions {
         LoadOptions {
+            stable_assets: false,
+            project_root: None,
             extract_css: false,
             asset_inline_limit: usize::MAX,
             public_path: "/".to_string(),
-            jsx_dev: false,
-            jsx_import_source: Arc::from("react"),
         }
     }
 }
@@ -76,7 +73,7 @@ pub(crate) fn load_source(
         let bytes = fs.read(path)?;
         if bytes.len() > opts.asset_inline_limit {
             // 超阈值：独立产物 + 模块导出 URL（`publicPath` + hash 文件名）。
-            let name = asset_file_name(path, &bytes);
+            let name = output_asset_name(path, &bytes, opts.stable_assets);
             let url = join_public_path(&opts.public_path, &name);
             let mut source = String::from("export default ");
             push_js_string(&mut source, &url);
@@ -106,14 +103,6 @@ pub(crate) fn load_source(
         ))
     } else {
         let text = fs.read_to_string(path)?;
-        if should_shim_react_jsx_dev_runtime(fs, path, opts) {
-            return Ok(Loaded {
-                source: react_jsx_dev_runtime_compat_source(),
-                source_type: SourceType::Module,
-                assets: Vec::new(),
-                css: None,
-            });
-        }
         if is_css_path(path) {
             // CSS 里的 `url()`（`@font-face` 的字体、`background-image` 的图片）先落地为真实
             // 产物并改写 URL——dev/prod、普通 CSS/CSS Modules 四条路径统一处理。
@@ -179,42 +168,6 @@ pub(crate) fn load_source(
     }
 }
 
-/// React 的 production `jsx-dev-runtime` 会按设计导出 `jsxDEV = undefined`。某些已经发布的
-/// 第三方包却错误地把开发期 `jsxDEV` 调用保留到了 ESM/CJS 产物中。生产构建加载 React 的
-/// package entry 时，用官方 `jsx-runtime` 的 `jsx/jsxs` 做兼容转接，避免依赖压缩后的模块 id。
-fn should_shim_react_jsx_dev_runtime(fs: &dyn FileSystem, path: &Path, opts: &LoadOptions) -> bool {
-    if opts.jsx_dev || opts.jsx_import_source.as_ref() != "react" {
-        return false;
-    }
-    if path.file_name().and_then(|name| name.to_str()) != Some("jsx-dev-runtime.js") {
-        return false;
-    }
-    let Some(package_root) = path.parent() else {
-        return false;
-    };
-    fs.read_to_string(&package_root.join("package.json"))
-        .ok()
-        .and_then(|source| serde_json::from_str::<serde_json::Value>(&source).ok())
-        .and_then(|json| json.get("name")?.as_str().map(str::to_owned))
-        .is_some_and(|name| name == "react")
-}
-
-fn react_jsx_dev_runtime_compat_source() -> String {
-    r#"'use strict';
-Object.defineProperty(exports, 'Fragment', {
-  enumerable: true,
-  get: function() {
-    return require('./jsx-runtime.js').Fragment;
-  }
-});
-exports.jsxDEV = function(type, props, key, isStaticChildren) {
-  var runtime = require('./jsx-runtime.js');
-  return (isStaticChildren ? runtime.jsxs : runtime.jsx)(type, props, key);
-};
-"#
-    .to_string()
-}
-
 /// [`prepare_css`] 的产出：`@import` 依赖 + `url()` 已改写的 CSS + 引出的资源产物
 /// + CSS Modules 的类名映射（普通 CSS 为 `None`）。
 struct Prepared {
@@ -231,7 +184,12 @@ struct Prepared {
 fn prepare_css(fs: &dyn FileSystem, path: &Path, text: &str, opts: &LoadOptions) -> Prepared {
     let _progress = wake_common::progress::task("css-transform", || path.display().to_string());
     let (imports, analyzed, exports) = if is_css_module_path(path) {
-        let seed = path_to_slash(path);
+        let seed = path_to_slash(
+            opts.project_root
+                .as_deref()
+                .and_then(|root| path.strip_prefix(root).ok())
+                .unwrap_or(path),
+        );
         let m = wake_css::transform_modules(text, &seed);
         (
             m.imports,
@@ -278,8 +236,14 @@ fn rewrite_one_css_url(
     // 读不到就原样保留：一处写错的 url 不该让整个构建失败，也不该被改成更坏的东西。
     let bytes = fs.read(&target).ok()?;
     if bytes.len() > opts.asset_inline_limit {
-        let name = asset_file_name(&target, &bytes);
-        let url = join_public_path(&opts.public_path, &name);
+        let name = output_asset_name(&target, &bytes, opts.stable_assets);
+        // An extracted sheet is already next to its assets. A relative prefix
+        // here would be applied a second time by the CSS URL resolver.
+        let url = if opts.stable_assets && opts.extract_css {
+            name.clone()
+        } else {
+            join_public_path(&opts.public_path, &name)
+        };
         assets.push((name, bytes));
         Some(format!("{url}{suffix}"))
     } else {
@@ -328,6 +292,27 @@ fn push_css_module_exports(js: &mut String, exports: &Option<Vec<(String, String
         js.push_str(&format!(" {local:?}: {scoped:?},"));
     }
     js.push_str(" };\n");
+}
+
+pub(crate) fn digest128(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut result = String::with_capacity(32);
+    for &byte in &digest[..16] {
+        result.push(char::from(HEX[usize::from(byte >> 4)]));
+        result.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    result
+}
+
+pub(crate) fn output_asset_name(path: &Path, bytes: &[u8], stable: bool) -> String {
+    if !stable {
+        return asset_file_name(path, bytes);
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    format!("{stem}.{}.{ext}", digest128(bytes))
 }
 
 /// 超阈值资源的写盘文件名：`<stem>.<hash8>.<ext>`（内容 hash）。
@@ -580,7 +565,7 @@ fn mime_for(path: &Path) -> &'static str {
 }
 
 /// 标准 base64 编码（RFC 4648，带 `=` 填充）。无外部依赖。
-fn base64(data: &[u8]) -> String {
+pub(crate) fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -685,579 +670,4 @@ pub(crate) fn push_js_string(out: &mut String, s: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use wake_common::MemoryFileSystem;
-
-    /// 用内存 FS 走**真实** [`load_source`] 路径加载一个 CSS 文件（dev 形态：不抽取、全内联）。
-    fn load_css(
-        files: impl IntoIterator<Item = (&'static str, &'static str)>,
-        path: &str,
-    ) -> Loaded {
-        let fs = MemoryFileSystem::from_files(files);
-        load_source(&fs, Path::new(path), &LoadOptions::default()).expect("load")
-    }
-
-    #[test]
-    fn css_import_becomes_js_import() {
-        let js = load_css(
-            [("a.css", "@import \"./reset.css\";\n.a { color: red; }")],
-            "a.css",
-        )
-        .source;
-        assert!(js.contains("import \"./reset.css\";"));
-        assert!(js.contains(".a { color: red; }"));
-        assert!(js.contains("document.createElement(\"style\")"));
-    }
-
-    #[test]
-    fn css_module_names_ignore_platform_path_syntax() {
-        let fs = MemoryFileSystem::new();
-        let source = ".button { color: red; }";
-        let windows = prepare_css(
-            &fs,
-            Path::new(r"\\?\C:\proj\src\button.module.css"),
-            source,
-            &LoadOptions::default(),
-        );
-        let slash = prepare_css(
-            &fs,
-            Path::new("C:/proj/src/button.module.css"),
-            source,
-            &LoadOptions::default(),
-        );
-        assert_eq!(windows.exports, slash.exports);
-        assert_eq!(windows.code, slash.code);
-    }
-
-    #[test]
-    fn production_react_jsx_dev_runtime_uses_official_runtime_compatibility() {
-        let fs = MemoryFileSystem::from_files([
-            ("node_modules/react/package.json", r#"{"name":"react"}"#),
-            (
-                "node_modules/react/jsx-dev-runtime.js",
-                "exports.jsxDEV = undefined;",
-            ),
-        ]);
-        let loaded = load_source(
-            &fs,
-            Path::new("node_modules/react/jsx-dev-runtime.js"),
-            &LoadOptions::default(),
-        )
-        .expect("load");
-        assert!(loaded.source.contains("require('./jsx-runtime.js')"));
-        assert!(
-            loaded
-                .source
-                .contains("Object.defineProperty(exports, 'Fragment'")
-        );
-        assert!(loaded.source.contains("runtime.jsxs : runtime.jsx"));
-        assert!(
-            loaded.source.find("exports.jsxDEV").unwrap()
-                < loaded.source.find("var runtime").unwrap(),
-            "runtime 必须在 jsxDEV 调用时延迟获取"
-        );
-        assert!(!loaded.source.contains("jsxDEV = undefined"));
-    }
-
-    #[test]
-    fn development_and_custom_jsx_runtimes_are_not_shimmed() {
-        let fs = MemoryFileSystem::from_files([
-            ("node_modules/react/package.json", r#"{"name":"react"}"#),
-            (
-                "node_modules/react/jsx-dev-runtime.js",
-                "exports.jsxDEV = original;",
-            ),
-        ]);
-        let dev = load_source(
-            &fs,
-            Path::new("node_modules/react/jsx-dev-runtime.js"),
-            &LoadOptions {
-                jsx_dev: true,
-                ..LoadOptions::default()
-            },
-        )
-        .expect("dev load");
-        assert_eq!(dev.source, "exports.jsxDEV = original;");
-
-        let custom = load_source(
-            &fs,
-            Path::new("node_modules/react/jsx-dev-runtime.js"),
-            &LoadOptions {
-                jsx_import_source: Arc::from("preact"),
-                ..LoadOptions::default()
-            },
-        )
-        .expect("custom load");
-        assert_eq!(custom.source, "exports.jsxDEV = original;");
-    }
-
-    #[test]
-    fn crab_component_entry_auto_imports_its_style() {
-        let fs = MemoryFileSystem::from_files([
-            (
-                "node_modules/@crab-dev/rc-alert/package.json",
-                r#"{"name":"@crab-dev/rc-alert"}"#,
-            ),
-            (
-                "node_modules/@crab-dev/rc-alert/esm/index.mjs",
-                "export default function Alert() {}",
-            ),
-            (
-                "node_modules/@crab-dev/rc-alert/css/index.css",
-                ".rc-alert { display: flex; }",
-            ),
-        ]);
-        let loaded = load_source(
-            &fs,
-            Path::new("node_modules/@crab-dev/rc-alert/esm/index.mjs"),
-            &LoadOptions::default(),
-        )
-        .expect("load");
-        assert!(
-            loaded.source.ends_with("import \"../css/index.css\";\n"),
-            "{}",
-            loaded.source
-        );
-    }
-
-    #[test]
-    fn crab_component_public_entry_keeps_legacy_runtime_source_byte_for_byte() {
-        let esm_source = r#"import { cx } from '@linaria/core';
-export { cx as forwarded } from "@linaria/core";
-const cjs = require('@linaria/core');
-const stringBait = '@linaria/core';
-const templateBait = `@linaria/core`;
-const regexBait = /@linaria\/core/;
-// '@linaria/core' must remain a comment.
-export default cx('alert', cjs('ready'));"#;
-        let cjs_source = r#"const { cx } = require("@linaria/core");
-const bait = "@linaria/core";
-module.exports = cx('alert', bait);"#;
-        let fs = MemoryFileSystem::from_files([
-            (
-                "node_modules/@crab-dev/rc-alert/package.json",
-                r#"{"name":"@crab-dev/rc-alert"}"#,
-            ),
-            ("node_modules/@crab-dev/rc-alert/esm/index.mjs", esm_source),
-            ("node_modules/@crab-dev/rc-alert/cjs/index.cjs", cjs_source),
-            (
-                "node_modules/@crab-dev/rc-alert/css/index.css",
-                ".rc-alert {}",
-            ),
-        ]);
-
-        for (path, original) in [
-            ("node_modules/@crab-dev/rc-alert/esm/index.mjs", esm_source),
-            ("node_modules/@crab-dev/rc-alert/cjs/index.cjs", cjs_source),
-        ] {
-            let loaded = load_source(&fs, Path::new(path), &LoadOptions::default()).expect("load");
-            assert_eq!(
-                loaded.source,
-                format!("{original}\nimport \"../css/index.css\";\n"),
-                "loader may only append the existing style dependency for {path}"
-            );
-        }
-
-        let ordinary = MemoryFileSystem::from_files([(
-            "src/index.js",
-            "import { cx } from '@linaria/core'; export default cx('app');",
-        )]);
-        let loaded = load_source(
-            &ordinary,
-            Path::new("src/index.js"),
-            &LoadOptions::default(),
-        )
-        .expect("ordinary source load");
-        assert_eq!(
-            loaded.source,
-            "import { cx } from '@linaria/core'; export default cx('app');"
-        );
-    }
-
-    #[test]
-    fn crab_component_workspace_pnp_virtual_and_zip_entries_auto_import_their_styles() {
-        for root in [
-            "components/alert-implementation",
-            ".yarn/__virtual__/rc-alert/1/components/rc-alert",
-            ".yarn/unplugged/rc-alert/node_modules/@crab-dev/rc-alert",
-            ".yarn/cache/rc-alert.zip/node_modules/@crab-dev/rc-alert",
-        ] {
-            let fs = MemoryFileSystem::from_files([
-                (
-                    format!("{root}/package.json"),
-                    r#"{"name":"@crab-dev/rc-alert"}"#.to_string(),
-                ),
-                (
-                    format!("{root}/esm/index.mjs"),
-                    "export default function Alert() {}".to_string(),
-                ),
-                (
-                    format!("{root}/css/index.css"),
-                    ".rc-alert { display: flex; }".to_string(),
-                ),
-            ]);
-            let entry = format!("{root}/esm/index.mjs");
-            assert_eq!(
-                crab_component_package_dir(&fs, Path::new(&entry)),
-                Some(Path::new(root)),
-                "manifest identity must not depend on installation layout"
-            );
-            let loaded =
-                load_source(&fs, Path::new(&entry), &LoadOptions::default()).expect("load");
-            assert!(
-                loaded.source.ends_with("import \"../css/index.css\";\n"),
-                "{root}: {}",
-                loaded.source
-            );
-        }
-    }
-
-    #[test]
-    fn crab_component_only_accepts_supported_public_entry_shapes() {
-        for (entry, expected_style) in [
-            ("index.js", "./css/index.css"),
-            ("index.mjs", "./css/index.css"),
-            ("index.cjs", "./css/index.css"),
-            ("esm/index.js", "../css/index.css"),
-            ("esm/index.mjs", "../css/index.css"),
-            ("esm/index.cjs", "../css/index.css"),
-            ("cjs/index.js", "../css/index.css"),
-            ("cjs/index.mjs", "../css/index.css"),
-            ("cjs/index.cjs", "../css/index.css"),
-        ] {
-            let root = "packages/component-source";
-            let fs = MemoryFileSystem::from_files([
-                (
-                    format!("{root}/package.json"),
-                    r#"{"name":"@crab-dev/rc-alert"}"#.to_string(),
-                ),
-                (
-                    format!("{root}/{entry}"),
-                    "export const Alert = 1;".to_string(),
-                ),
-                (format!("{root}/css/index.css"), ".rc-alert {}".to_string()),
-            ]);
-            let loaded = load_source(
-                &fs,
-                Path::new(&format!("{root}/{entry}")),
-                &LoadOptions::default(),
-            )
-            .expect("load");
-            assert!(
-                loaded
-                    .source
-                    .ends_with(&format!("import \"{expected_style}\";\n")),
-                "{entry}: {}",
-                loaded.source
-            );
-        }
-
-        let fs = MemoryFileSystem::from_files([
-            (
-                "packages/component-source/package.json",
-                r#"{"name":"@crab-dev/rc-alert"}"#,
-            ),
-            (
-                "packages/component-source/dist/esm/index.mjs",
-                "export const Alert = 1;",
-            ),
-            ("packages/component-source/css/index.css", ".rc-alert {}"),
-        ]);
-        let loaded = load_source(
-            &fs,
-            Path::new("packages/component-source/dist/esm/index.mjs"),
-            &LoadOptions::default(),
-        )
-        .expect("load");
-        assert!(!loaded.source.contains("css/index.css"));
-    }
-
-    #[test]
-    fn auto_style_rejects_workspace_package_with_non_crab_manifest() {
-        let fs = MemoryFileSystem::from_files([
-            (
-                "components/rc-alert/package.json",
-                r#"{"name":"example-rc-alert"}"#,
-            ),
-            (
-                "components/rc-alert/esm/index.mjs",
-                "export default function Alert() {}",
-            ),
-            (
-                "components/rc-alert/css/index.css",
-                ".rc-alert { display: flex; }",
-            ),
-        ]);
-        let loaded = load_source(
-            &fs,
-            Path::new("components/rc-alert/esm/index.mjs"),
-            &LoadOptions::default(),
-        )
-        .expect("load");
-        assert!(
-            !loaded.source.contains("css/index.css"),
-            "{}",
-            loaded.source
-        );
-    }
-
-    #[test]
-    fn auto_style_ignores_non_entry_and_missing_css() {
-        let fs = MemoryFileSystem::from_files([
-            (
-                "node_modules/@crab-dev/rc-alert/package.json",
-                r#"{"name":"@crab-dev/rc-alert"}"#,
-            ),
-            (
-                "node_modules/@crab-dev/rc-button/package.json",
-                r#"{"name":"@crab-dev/rc-button"}"#,
-            ),
-            (
-                "node_modules/@crab-dev/rc-alert/esm/internal.mjs",
-                "export const value = 1;",
-            ),
-            (
-                "node_modules/@crab-dev/rc-button/esm/index.mjs",
-                "export default function Button() {}",
-            ),
-            (
-                "node_modules/@crab-dev/rc-alert/css/index.css",
-                ".rc-alert {}",
-            ),
-        ]);
-        for path in [
-            "node_modules/@crab-dev/rc-alert/esm/internal.mjs",
-            "node_modules/@crab-dev/rc-button/esm/index.mjs",
-        ] {
-            let loaded = load_source(&fs, Path::new(path), &LoadOptions::default()).expect("load");
-            assert!(!loaded.source.contains("css/index.css"), "{path}");
-        }
-    }
-
-    #[test]
-    fn bare_css_import_gets_relative_prefix() {
-        let js = load_css([("a.css", "@import \"base.css\";\nbody{}")], "a.css").source;
-        assert!(js.contains("import \"./base.css\";"));
-    }
-
-    #[test]
-    fn external_import_stays_in_css() {
-        let js = load_css(
-            [("a.css", "@import \"https://fonts.example/x.css\";\nbody{}")],
-            "a.css",
-        )
-        .source;
-        assert!(!js.contains("import \"https"));
-        assert!(js.contains("@import \\\"https://fonts.example/x.css\\\";"));
-    }
-
-    #[test]
-    fn css_url_inlines_local_asset() {
-        // 字体与图片的**主要**引用方式是 CSS，不是 JS import。
-        let loaded = load_css(
-            [
-                (
-                    "s/a.css",
-                    "@font-face{src:url(\"./f.woff2\") format(\"woff2\"),url(../img/g.woff) format(\"woff\")}\
-                     .h{background:url(./bg.png)}",
-                ),
-                ("s/f.woff2", "FONTBYTES"),
-                ("img/g.woff", "OLDFONT"),
-                ("s/bg.png", "PNGBYTES"),
-            ],
-            "s/a.css",
-        );
-        let css = loaded.source;
-        // 三处都被换成 data URI，且 MIME 按各自扩展名。
-        assert!(css.contains("data:font/woff2;base64,"), "{css}");
-        assert!(css.contains("data:font/woff;base64,"), "{css}");
-        assert!(css.contains("data:image/png;base64,"), "{css}");
-        // 原相对路径不复存在（否则产物里是死链）。
-        assert!(!css.contains("./f.woff2"), "{css}");
-        assert!(!css.contains("../img/g.woff"), "{css}");
-        // `format(...)` 不受影响。
-        assert!(css.contains("format(\\\"woff2\\\")"), "{css}");
-        // 全内联（默认阈值 usize::MAX）→ 无独立产物。
-        assert!(loaded.assets.is_empty());
-    }
-
-    #[test]
-    fn css_url_emits_separate_file_over_limit() {
-        let fs = MemoryFileSystem::from_files([
-            ("s/a.css", ".h{background:url(./big.png)}"),
-            ("s/big.png", "0123456789"),
-        ]);
-        let opts = LoadOptions {
-            asset_inline_limit: 4,
-            public_path: "/static/".to_string(),
-            ..LoadOptions::default()
-        };
-        let loaded = load_source(&fs, Path::new("s/a.css"), &opts).expect("load");
-        assert_eq!(loaded.assets.len(), 1, "超阈值应产出独立文件");
-        let (name, bytes) = &loaded.assets[0];
-        assert!(name.starts_with("big.") && name.ends_with(".png"), "{name}");
-        assert_eq!(bytes, b"0123456789");
-        // CSS 里的 url 换成带 publicPath 前缀的最终 URL。
-        assert!(
-            loaded.source.contains(&format!("/static/{name}")),
-            "{}",
-            loaded.source
-        );
-    }
-
-    #[test]
-    fn css_url_leaves_non_local_references_alone() {
-        // 反例：这些都不该被改写——改写 `#gradient` 会直接破坏 SVG 渲染。
-        let src = ".a{background:url(data:image/gif;base64,R0lGOD)}\
-                   .b{background:url(https://cdn.example/x.png)}\
-                   .c{background:url(//cdn.example/y.png)}\
-                   .d{filter:url(#blur)}\
-                   .e{background:url(/site/abs.png)}";
-        let css = load_css([("a.css", src)], "a.css").source;
-        for kept in [
-            "data:image/gif;base64,R0lGOD",
-            "https://cdn.example/x.png",
-            "//cdn.example/y.png",
-            "#blur",
-            "/site/abs.png",
-        ] {
-            assert!(css.contains(kept), "{kept} 不应被改写:\n{css}");
-        }
-    }
-
-    #[test]
-    fn css_url_missing_file_is_left_untouched() {
-        // 读不到的引用原样保留——一处写错的 url 不该让整个构建失败。
-        let css = load_css([("a.css", ".a{background:url(./nope.png)}")], "a.css").source;
-        assert!(css.contains("./nope.png"), "{css}");
-    }
-
-    #[test]
-    fn css_url_strips_query_and_fragment_for_lookup() {
-        // 字体的 `?#iefix` / SVG 字体的 `#name`：解析时去掉，发文件 URL 时带回。
-        let fs = MemoryFileSystem::from_files([
-            (
-                "a.css",
-                "@font-face{src:url(./f.eot?#iefix) format(\"eot\")}",
-            ),
-            ("f.eot", "0123456789"),
-        ]);
-        let opts = LoadOptions {
-            asset_inline_limit: 4,
-            ..LoadOptions::default()
-        };
-        let loaded = load_source(&fs, Path::new("a.css"), &opts).expect("load");
-        assert_eq!(loaded.assets.len(), 1);
-        assert!(loaded.source.contains("?#iefix"), "{}", loaded.source);
-    }
-
-    #[test]
-    fn css_module_urls_are_rewritten_too() {
-        // `.module.css` 的 url 此前连位置都不记录，是比普通 CSS 更差的一档。
-        let loaded = load_css(
-            [
-                ("s/a.module.css", ".hero{background:url(./bg.png)}"),
-                ("s/bg.png", "PNGBYTES"),
-            ],
-            "s/a.module.css",
-        );
-        assert!(
-            loaded.source.contains("data:image/png;base64,"),
-            "{}",
-            loaded.source
-        );
-        // 作用域化仍然生效，且导出映射还在。
-        assert!(loaded.source.contains("hero_"), "{}", loaded.source);
-        assert!(
-            loaded.source.contains("export default {"),
-            "{}",
-            loaded.source
-        );
-    }
-
-    #[test]
-    fn local_css_url_classification() {
-        for local in ["./a.png", "../a.png", "a.png", "img/a.png", "a.png?v=1"] {
-            assert!(is_local_css_url(local), "{local} 应视为本地资源");
-        }
-        for external in [
-            "",
-            "#frag",
-            "/abs.png",
-            "data:image/png;base64,AA",
-            "http://x/a.png",
-            "https://x/a.png",
-            "//x/a.png",
-            "blob:abc",
-        ] {
-            assert!(!is_local_css_url(external), "{external} 不应视为本地资源");
-        }
-    }
-
-    #[test]
-    fn url_suffix_split() {
-        assert_eq!(split_url_suffix("./f.eot?#iefix"), ("./f.eot", "?#iefix"));
-        assert_eq!(split_url_suffix("./f.svg#name"), ("./f.svg", "#name"));
-        assert_eq!(split_url_suffix("./f.woff2"), ("./f.woff2", ""));
-    }
-
-    #[test]
-    fn escapes_newlines_and_quotes() {
-        let mut s = String::new();
-        push_js_string(&mut s, "a\n\"b\"\t\\c");
-        assert_eq!(s, "\"a\\n\\\"b\\\"\\t\\\\c\"");
-    }
-
-    #[test]
-    fn css_extensions_detected() {
-        assert!(is_css_path(Path::new("a.css")));
-        assert!(is_css_path(Path::new("a.module.css")));
-        assert!(!is_css_path(Path::new("a.scss")), "预处理器源不再当作 CSS");
-        assert!(is_css_preprocessor_path(Path::new("a.scss")));
-        assert!(is_css_preprocessor_path(Path::new("a.less")));
-        assert!(!is_css_preprocessor_path(Path::new("a.css")));
-        assert!(!is_css_path(Path::new("a.js")));
-    }
-
-    #[test]
-    fn json_becomes_default_export() {
-        let js = json_to_js_module("{ \"a\": 1, \"b\": [2, 3] }");
-        assert_eq!(js, "export default { \"a\": 1, \"b\": [2, 3] };\n");
-        assert_eq!(json_to_js_module("  "), "export default null;\n");
-    }
-
-    #[test]
-    fn raw_becomes_default_export_string() {
-        let js = raw_to_js_module("line1\n\"quoted\"\tend");
-        assert_eq!(js, "export default \"line1\\n\\\"quoted\\\"\\tend\";\n");
-        assert!(is_raw_path(Path::new("shader.raw")));
-        assert!(!is_raw_path(Path::new("x.css")));
-    }
-
-    #[test]
-    fn base64_matches_reference() {
-        // RFC 4648 测试向量。
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foob"), "Zm9vYg==");
-        assert_eq!(base64(b"fooba"), "Zm9vYmE=");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-    }
-
-    #[test]
-    fn asset_inlines_as_data_uri() {
-        let js = asset_to_js_module(Path::new("logo.png"), &[1, 2, 3]);
-        assert!(js.starts_with("export default \"data:image/png;base64,"));
-        assert!(js.contains(&base64(&[1, 2, 3])));
-    }
-
-    #[test]
-    fn mime_lookup() {
-        assert_eq!(mime_for(Path::new("a.svg")), "image/svg+xml");
-        assert_eq!(mime_for(Path::new("a.woff2")), "font/woff2");
-        assert_eq!(mime_for(Path::new("a.xyz")), "application/octet-stream");
-    }
-}
+mod tests;

@@ -9,17 +9,16 @@
 //! - 每 worker 一个 [`Worker`] 本地 **LIFO** 队列（新派生任务优先本核执行，吃热缓存）；
 //! - 跨核 **FIFO** 窃取（[`Stealer`]，保证扇出广度）；
 //! - 全局 [`Injector`] 承接外部提交，worker 批量搬运到本地以降争用；
-//! - 空闲 worker 经 condvar 休眠（不忙等偷电），提交时唤醒；带 1ms 兜底轮询防丢唤醒。
+//! - 空闲 worker 等待提交代次变化或关闭，不定时轮询空队列。
 //!
 //! **尚未做**（下一轮，与引擎并发整合一起）：优先级车道、generation 取消、依赖阻塞续体、
-//! 绑核、指数退避 park 的精细化（当前 condvar+超时够用且正确）。`parallel` 要求任务 `'static`
+//! 绑核。`parallel` 要求任务 `'static`
 //! （借用栈数据的 `scope` API 待后续）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 
@@ -31,8 +30,9 @@ struct Shared {
     injector: Injector<Job>,
     stealers: Vec<Stealer<Job>>,
     shutdown: AtomicBool,
-    /// 空闲 worker 的休眠协调。
-    idle_lock: Mutex<()>,
+    /// Incremented after every submitted batch. A worker can only sleep if
+    /// its empty search saw the most recent submission.
+    submission: Mutex<u64>,
     idle_cv: Condvar,
 }
 
@@ -61,15 +61,33 @@ impl Shared {
         None
     }
 
-    /// 唤醒所有空闲 worker（提交任务后调用）。
-    fn wake_all(&self) {
-        let _guard = self.idle_lock.lock().unwrap();
-        self.idle_cv.notify_all();
+    fn notify_submission(&self, jobs: usize) {
+        let mut epoch = self.submission.lock().unwrap();
+        *epoch = epoch.wrapping_add(1);
+        if jobs == 1 {
+            self.idle_cv.notify_one();
+        } else {
+            self.idle_cv.notify_all();
+        }
+    }
+
+    fn wait_for_submission(&self, observed: u64) -> u64 {
+        // The mutex closes the gap between the last unsuccessful steal and
+        // sleeping, including when another worker already took the batch
+        // out of the injector. No job or queue operation runs under this lock.
+        let epoch = self.submission.lock().unwrap();
+        *self
+            .idle_cv
+            .wait_while(epoch, |current| {
+                *current == observed && !self.shutdown.load(Ordering::Acquire)
+            })
+            .unwrap()
     }
 }
 
 /// 单个 worker 线程主循环。
 fn worker_loop(shared: Arc<Shared>, local: Worker<Job>) {
+    let mut observed = 0;
     loop {
         if let Some(job) = shared.find(&local) {
             job();
@@ -78,16 +96,7 @@ fn worker_loop(shared: Arc<Shared>, local: Worker<Job>) {
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
-        // 无活可干：休眠等待唤醒。带 1ms 超时兜底，避免任何丢唤醒导致挂死。
-        let guard = shared.idle_lock.lock().unwrap();
-        // 上锁后复检：提交方可能在我们上锁前刚 push 并 notify。
-        if !shared.injector.is_empty() || shared.shutdown.load(Ordering::Acquire) {
-            continue;
-        }
-        let _ = shared
-            .idle_cv
-            .wait_timeout(guard, Duration::from_millis(1))
-            .unwrap();
+        observed = shared.wait_for_submission(observed);
     }
 }
 
@@ -115,7 +124,7 @@ impl Executor {
             injector: Injector::new(),
             stealers,
             shutdown: AtomicBool::new(false),
-            idle_lock: Mutex::new(()),
+            submission: Mutex::new(0),
             idle_cv: Condvar::new(),
         });
         let mut handles = Vec::with_capacity(num_threads);
@@ -172,7 +181,7 @@ impl Executor {
             }));
         }
         drop(tx);
-        self.shared.wake_all();
+        self.shared.notify_submission(n);
 
         // 主线程休眠收集 n 个结果，按索引归位。
         let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
@@ -188,8 +197,11 @@ impl Executor {
 
 impl Drop for Executor {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
-        self.shared.wake_all();
+        {
+            let _guard = self.shared.submission.lock().unwrap();
+            self.shared.shutdown.store(true, Ordering::Release);
+            self.shared.idle_cv.notify_all();
+        }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -200,6 +212,30 @@ impl Drop for Executor {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "crossbeam deque")]
+    fn submission_between_empty_search_and_wait_is_not_lost() {
+        let exec = Executor::new(1);
+        let shared = &exec.shared;
+        let observed = *shared.submission.lock().unwrap();
+        assert_eq!(exec.parallel(vec![|| 42]), vec![42]);
+        // The injector is already drained and the notification has passed.
+        // A late waiter must retry even though it missed that notification.
+        assert_ne!(shared.wait_for_submission(observed), observed);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "crossbeam deque")]
+    fn single_jobs_and_full_batches_reuse_the_same_sleeping_workers() {
+        let exec = Executor::new(4);
+        for round in 0..100 {
+            assert_eq!(exec.parallel(vec![move || round]), vec![round]);
+            let jobs = (0..64).map(|i| move || (round, i)).collect();
+            let results = exec.parallel(jobs);
+            assert!(results.into_iter().eq((0..64).map(|i| (round, i))));
+        }
+    }
 
     #[test]
     #[cfg_attr(

@@ -70,9 +70,70 @@ pub struct Bundler {
     session: Mutex<BuildSession>,
 }
 
+/// Experimental browser delivery policy frozen for one build session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BrowserDelivery {
+    pub integrity: bool,
+    pub credentials: bool,
+    pub layered: bool,
+    /// Only the app's synthetic entry unconditionally imports its dynamic target.
+    /// In a minified browser application with no other retained dynamic imports,
+    /// the target may share its hashed startup file. Evaluation stays asynchronous
+    /// and the target's exports remain private. A pure ESM target needs no
+    /// forwarding factory. User-authored imports stay lazy.
+    pub virtual_entry: bool,
+    /// Collect per-root binding evidence without changing delivery files.
+    pub analyze: bool,
+}
+
+/// How one retained static closure reaches a shared module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootExportUse {
+    pub root: String,
+    pub startup: bool,
+    /// None when namespace access or unavailable binding facts prevent attribution.
+    pub exports: Option<Vec<String>>,
+}
+
+/// Build-local evidence. Never serialized into browser assets or the manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MixedExport {
+    pub module: String,
+    pub file: String,
+    pub uses: Vec<RootExportUse>,
+    pub early_exports: Option<Vec<String>>,
+    /// Unknown unless the emitted bytes can be attributed to individual exports.
+    pub early_bytes: Option<usize>,
+    pub reason: &'static str,
+}
+
+/// Public files needed by the HTML shell. Private bindings stay in the entry/maps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserStartup {
+    pub runtime: String,
+    pub preloads: Vec<String>,
+    pub layers: Vec<String>,
+    pub integrity: std::collections::BTreeMap<String, String>,
+    pub cross_origin: Option<&'static str>,
+    pub analysis: Vec<MixedExport>,
+}
+
+/// Exact UTF-8 range of one linked factory body, excluding its registration wrapper.
+/// Only emitted on explicit request. Invalid across builds, never stored in a manifest.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedModule {
+    pub id: String,
+    pub source: String,
+    pub file: String,
+    pub start: usize,
+    pub end: usize,
+}
+
 /// 打包产物。
 #[derive(Clone)]
 pub struct BuildOutput {
+    pub browser_startup: Option<BrowserStartup>,
     /// 入口 chunk 源码（= `chunks[entry_chunk].code`；向后兼容单产物调用方）。
     pub bundle: String,
     /// 模块数。
@@ -88,7 +149,7 @@ pub struct BuildOutput {
     pub chunks: Vec<OutputChunk>,
     /// 入口 chunk 在 `chunks` 的下标。
     pub entry_chunk: usize,
-    /// 带外产物（非 JS chunk）：超阈值独立资源文件 + prod 抽取的 `.css`（WAKE-COMPATIBILITY §M3）。
+    /// 带外产物包括超阈值资源、抽取样式和实验路径的独立加载器及绑定映射。
     /// 由 CLI 写盘；CSS 产物供 HTML `<link>` 注入。默认空（dev / 未开启抽取）。
     pub assets: Vec<OutputAsset>,
 }
@@ -194,6 +255,7 @@ pub(crate) fn single_chunk(
         source_map: None, // 由调用方（IncrementalBundler）在启用 sourcemap 时回填
     };
     BuildOutput {
+        browser_startup: None,
         bundle,
         module_count,
         updated_module_count: 0,

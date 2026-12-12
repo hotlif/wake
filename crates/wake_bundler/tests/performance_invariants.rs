@@ -135,6 +135,125 @@ fn assert_same_output(actual: &wake_bundler::BuildOutput, cold: &wake_bundler::B
 }
 
 #[test]
+fn crab_css_persistent_hits_only_restore_static_inputs_for_style_evaluation() {
+    let directory = tempfile::tempdir().unwrap();
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.js",
+            "import { box } from './style'; import { plain } from './plain'; console.log(box, plain);",
+        ),
+        ("plain.js", "export const plain = 42;"),
+        (
+            "style.js",
+            "import { css } from '@crab-dev/css';
+             import { pad } from './bridge';
+             export const box = css`padding: ${pad};`;
+             export const load = () => import('./lazy');
+             export const other = require('./other');",
+        ),
+        ("lazy.js", "export const lazy = 'lazy';"),
+        ("other.js", "module.exports = 123;"),
+        ("bridge.js", "export { space as pad } from './token';"),
+        ("token.js", "export const space = '12px';"),
+        (
+            "node_modules/@crab-dev/css/package.json",
+            r#"{"name":"@crab-dev/css","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/@crab-dev/css/index.js",
+            "export function css() { throw Error('uncompiled') }",
+        ),
+    ]));
+    let options = BuildOptions {
+        persistent_cache: Some(directory.path().join("cache.bin")),
+        css_in_js: true,
+        extract_css: true,
+        code_splitting: true,
+        ..BuildOptions::default()
+    };
+    let request = BuildRequest::new("index.js");
+    let cold = || {
+        BuildSession::new(
+            fs.clone(),
+            BuildOptions {
+                persistent_cache: None,
+                ..options.clone()
+            },
+        )
+        .build_current(request.clone())
+    };
+    let check_style = |out: &wake_bundler::BuildOutput, value: &str| {
+        let css = out
+            .assets
+            .iter()
+            .find(|asset| asset.is_css)
+            .expect("extracted CSS");
+        assert!(std::str::from_utf8(&css.bytes).unwrap().contains(value));
+    };
+    let first = BuildSession::new(fs.clone(), options.clone()).build_current(request.clone());
+    assert_same_output(&first, &cold());
+    check_style(&first, "12px");
+    let mut reopened = BuildSession::new(fs.clone(), options.clone());
+    let warm = reopened.build_current(request.clone());
+    assert_same_output(&warm, &first);
+    assert_eq!(warm.updated_module_count, 1, "only style.js needs new code");
+    assert_eq!(warm.cached_module_count, first.module_count - 1);
+    assert_eq!(reopened.load_exec_count(), 8, "read current sources");
+    assert_eq!(
+        reopened.task_exec_count(),
+        6,
+        "four static inputs, one optimization and one emission"
+    );
+
+    // The style source and the intermediate re-export are both unchanged.
+    fs.insert("token.js", "export const space = '31px';");
+    let changed = BuildSession::new(fs.clone(), options.clone()).build_current(request.clone());
+    assert_same_output(&changed, &cold());
+    check_style(&changed, "31px");
+    assert_eq!(
+        changed.updated_module_count, 2,
+        "only token.js and style.js"
+    );
+
+    // Reuse the same disk entries for injected styles and a newly requested source map.
+    let injected = BuildOptions {
+        extract_css: false,
+        source_map: true,
+        ..options.clone()
+    };
+    let mapped = BuildSession::new(fs.clone(), injected.clone()).build_current(request.clone());
+    let uncached = BuildSession::new(
+        fs.clone(),
+        BuildOptions {
+            persistent_cache: None,
+            ..injected
+        },
+    )
+    .build_current(request.clone());
+    assert_same_output(&mapped, &uncached);
+    assert_eq!(mapped.updated_module_count, 1);
+    assert!(mapped.bundle.contains("31px"));
+    assert!(!mapped.assets.iter().any(|asset| asset.is_css));
+
+    fs.insert("token.js", "export const space = compute();");
+    let invalid = BuildSession::new(fs.clone(), options.clone()).build_current(request.clone());
+    assert!(
+        invalid
+            .diagnostics
+            .iter()
+            .any(
+                |diagnostic| diagnostic.code.as_deref() == Some("CRAB_CSS_STATIC_VALUE")
+                    && diagnostic.is_error()
+            )
+    );
+    fs.insert("token.js", "export const space = '31px';");
+    let mut candidate = reopened.fork(fs.clone(), options, None);
+    let rescanned = candidate.build_current(request);
+    assert_same_output(&rescanned, &changed);
+    check_style(&rescanned, "31px");
+}
+
+#[test]
 fn candidate_forks_reuse_compilation_and_isolate_failure() {
     let options = BuildOptions {
         source_map: true,

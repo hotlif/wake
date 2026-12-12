@@ -18,6 +18,145 @@ use wake_ecma_ast::SourceType;
 pub use wake_ecma_codegen::PreserveModuleFormat;
 use wake_resolver::{ModuleIdentity, ResolutionEnvironment, ResolveOptions};
 
+/// Compile a typed module once, even if many public entries import it.
+#[derive(Default)]
+pub struct LibraryModules {
+    compiler: CompilerBackend,
+}
+
+impl LibraryModules {
+    pub fn compile(
+        &self,
+        path: &Path,
+        source: &str,
+        formats: &[PreserveModuleFormat],
+        outputs: &std::collections::BTreeSet<PathBuf>,
+        node_default: Option<bool>,
+    ) -> Result<Vec<String>, String> {
+        let (hashbang, body) = if source.starts_with("#!") {
+            source.split_at(source.find('\n').map_or(source.len(), |n| n + 1))
+        } else {
+            ("", source)
+        };
+        let parsed = self
+            .compiler
+            .parse_module(ParseInput::new(body, source_type(path)?))
+            .map_err(|error| error.to_string())?;
+        if parsed.has_errors() {
+            return Err(parsed
+                .diagnostics()
+                .iter()
+                .map(|d| d.message())
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+        let mut code = Vec::new();
+        for format in formats {
+            if *format == PreserveModuleFormat::EsModule
+                && let Some(default) = node_default
+            {
+                code.push(self.node_facade(path, &parsed, default)?);
+                continue;
+            }
+            let mut options = match format {
+                PreserveModuleFormat::EsModule => OptimizeOptions::preserve_esm(),
+                PreserveModuleFormat::CommonJs if parsed.has_top_level_await() => {
+                    return Err("CommonJS library output does not support top-level await".into());
+                }
+                PreserveModuleFormat::CommonJs => OptimizeOptions::preserve_commonjs(),
+            };
+            options.module_name = Some(path_to_slash(path));
+            let optimized = self
+                .compiler
+                .optimize_module(
+                    &parsed,
+                    &options,
+                    &OptimizeLinkFacts::default(),
+                    &TransformEdits::default(),
+                    LifetimeMode::OneShot,
+                )
+                .map_err(|e| e.message().to_owned())?;
+            let mut facts = ModuleFinalizeFacts::default();
+            facts.set_no_esmodule(true);
+            for request in optimized.retained_requests() {
+                let name = &request.specifier;
+                if is_bare_specifier(name) {
+                    continue;
+                }
+                let parent = path.parent().unwrap_or(Path::new(""));
+                let target = normalize(&parent.join(name));
+                let mut output = target.clone();
+                if target.extension().is_some_and(|ext| ext == "js") {
+                    let esm = target.with_extension("mjs");
+                    output = if *format == PreserveModuleFormat::EsModule && outputs.contains(&esm)
+                    {
+                        esm
+                    } else {
+                        target.with_extension("cjs")
+                    };
+                }
+                if !outputs.contains(&output) {
+                    return Err(format!("missing library output for request `{name}`"));
+                }
+                facts.rewrite_request(name, request.kind, relative_specifier(parent, &output));
+            }
+            let emission = self
+                .compiler
+                .emit_module(&optimized, &facts, MapMode::None)
+                .map_err(|e| e.message().to_owned())?;
+            code.push(format!("{hashbang}{}\n", emission.into_code().trim_end()));
+        }
+        Ok(code)
+    }
+
+    // Both entry points must share constructors, weak maps and the same native addon.
+    // Derive the facade from parser-owned bindings, never by loading the user's module.
+    fn node_facade(
+        &self,
+        path: &Path,
+        parsed: &ParsedModule,
+        default: bool,
+    ) -> Result<String, String> {
+        let interner = self.compiler.interner();
+        let info = parsed
+            .ast()
+            .with_ast(|program| wake_graph::collect_module_liveness(program, interner));
+        if !info.reexport_star.is_empty() {
+            return Err("Node facades require explicit named exports".into());
+        }
+        let mut names = info
+            .exports
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(info.ns_reexports.iter().map(|(name, _)| *name))
+            .chain(info.reexport_named.iter().map(|(name, _, _)| *name))
+            .map(|name| interner.resolve(name))
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        let file = path.with_extension("cjs");
+        let name = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid Node module path")?;
+        let specifier = serde_json::to_string(&format!("./{name}")).map_err(|e| e.to_string())?;
+        let mut code = format!("import api from {specifier};\n");
+        for (index, name) in names.iter().enumerate() {
+            if name == "default" {
+                return Err("Node facades require named exports, not an explicit default".into());
+            }
+            let quoted = serde_json::to_string(name).map_err(|e| e.to_string())?;
+            code.push_str(&format!(
+                "const binding{index} = api[{quoted}];\nexport {{ binding{index} as {quoted} }};\n"
+            ));
+        }
+        if default {
+            code.push_str("export default api;\n");
+        }
+        Ok(code)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryDependencyTarget {
     Internal(u32),
@@ -702,554 +841,4 @@ fn read_package_name(root: &Path) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::process::Command;
-
-    use tempfile::tempdir;
-    use wake_common::Interner;
-    use wake_ecma_parser::parse;
-
-    use super::*;
-
-    fn write(path: &Path, source: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, source).unwrap();
-    }
-
-    fn node_available() -> bool {
-        Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-    }
-
-    fn write_output(root: &Path, output: &LibraryJavaScriptOutput) {
-        for module in &output.modules {
-            write(&root.join(&module.file_name), &module.code);
-        }
-    }
-
-    #[test]
-    fn commonjs_source_keeps_script_binding_semantics_in_preserved_output() {
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"example"}"#,
-        );
-        write(
-            &project.path().join("src/index.cjs"),
-            "function dead(){if(false) function missing(){} return missing;} function live(){if(true) function fn(){return 7} return fn();} module.exports=[dead(),live()];",
-        );
-        let graph =
-            LibraryGraph::scan(LibraryGraphOptions::new(project.path(), "src/index.cjs")).unwrap();
-        let output = graph.emit(PreserveModuleFormat::CommonJs).unwrap();
-        let destination = project.path().join("out");
-        write_output(&destination, &output);
-        if node_available() {
-            let result = Command::new("node")
-                .arg("-e")
-                .arg("process.stdout.write(JSON.stringify(require(process.argv[1])))")
-                .arg(destination.join(&output.entry))
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            assert_eq!(result.stdout, b"[null,7]");
-        }
-    }
-
-    #[test]
-    fn preserved_modules_keep_kind_agnostic_internal_rewrites_and_owned_parse_diagnostics() {
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"example"}"#,
-        );
-        write(
-            &project.path().join("src/index.ts"),
-            "export { value } from './value.js'; export async function load() { return (await import('./value.js')).value; }",
-        );
-        write(
-            &project.path().join("src/value.ts"),
-            "export const value: number = 42;",
-        );
-
-        let graph =
-            LibraryGraph::scan(LibraryGraphOptions::new(project.path(), "src/index.ts")).unwrap();
-        let esm = graph.emit(PreserveModuleFormat::EsModule).unwrap();
-        let esm_entry = &esm
-            .modules
-            .iter()
-            .find(|module| module.id == 0)
-            .unwrap()
-            .code;
-        assert_eq!(esm.entry, "index.mjs");
-        assert_eq!(
-            esm_entry.matches("./_wake/src/value.mjs").count(),
-            2,
-            "static and dynamic requests must share the internal ESM rewrite:\n{esm_entry}"
-        );
-
-        let cjs = graph.emit(PreserveModuleFormat::CommonJs).unwrap();
-        let cjs_entry = &cjs
-            .modules
-            .iter()
-            .find(|module| module.id == 0)
-            .unwrap()
-            .code;
-        assert_eq!(cjs.entry, "index.cjs");
-        assert_eq!(
-            cjs_entry.matches("./_wake/src/value.cjs").count(),
-            2,
-            "static and lowered dynamic requests must share the internal CJS rewrite:\n{cjs_entry}"
-        );
-
-        write(&project.path().join("src/broken.ts"), "export const = 42;");
-        let error = LibraryGraph::scan(LibraryGraphOptions::new(project.path(), "src/broken.ts"))
-            .err()
-            .expect("invalid source must retain an owned diagnostic");
-        assert!(error.contains("cannot parse"), "{error}");
-        assert!(error.contains("broken.ts"), "{error}");
-        assert!(error.len() > "cannot parse broken.ts".len(), "{error}");
-    }
-
-    #[test]
-    fn external_analysis_targets_never_enter_runtime_outputs() {
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"example"}"#,
-        );
-        write(
-            &project.path().join("src/index.ts"),
-            r#"import React from "react";
-import { token } from "tokens";
-import { value } from "./value.js";
-export { value };
-export default React.createElement("span", null, token.color);"#,
-        );
-        write(
-            &project.path().join("src/value.ts"),
-            "export const value: number = 1;",
-        );
-        write(
-            &project.path().join("node_modules/tokens/package.json"),
-            r#"{"name":"tokens","version":"1.0.0","module":"index.js"}"#,
-        );
-        write(
-            &project.path().join("node_modules/tokens/index.js"),
-            "export { token } from './values.js';",
-        );
-        write(
-            &project.path().join("node_modules/tokens/values.js"),
-            "export const token = { color: 'red' };",
-        );
-
-        let mut options = LibraryGraphOptions::new(project.path(), "src/index.ts");
-        options.analysis_packages.push("tokens".to_string());
-        let graph = LibraryGraph::scan(options).unwrap();
-        let token = graph.dependency(0, "tokens").unwrap();
-        assert!(matches!(
-            token.target,
-            LibraryDependencyTarget::External {
-                analysis_target: Some(_),
-                ..
-            }
-        ));
-
-        let esm = graph.emit(PreserveModuleFormat::EsModule).unwrap();
-        assert_eq!(esm.runtime_module_count, 2);
-        assert_eq!(esm.analysis_module_count, 2);
-        assert_eq!(esm.entry, "index.mjs");
-        assert!(esm.modules.iter().all(|module| {
-            !module.source.ends_with("node_modules/tokens/index.js")
-                && !module.source.ends_with("node_modules/tokens/values.js")
-        }));
-        let entry = &esm
-            .modules
-            .iter()
-            .find(|module| module.id == 0)
-            .unwrap()
-            .code;
-        assert!(entry.contains("from \"react\""), "{entry}");
-        assert!(entry.contains("from \"tokens\""), "{entry}");
-        assert!(entry.contains("from \"./_wake/src/value.mjs\""), "{entry}");
-        assert!(!entry.contains("__wake_"), "{entry}");
-
-        let cjs = graph.emit(PreserveModuleFormat::CommonJs).unwrap();
-        let entry = &cjs
-            .modules
-            .iter()
-            .find(|module| module.id == 0)
-            .unwrap()
-            .code;
-        assert!(entry.contains("require(\"react\")"), "{entry}");
-        assert!(entry.contains("require(\"tokens\")"), "{entry}");
-        assert!(
-            entry.contains("require(\"./_wake/src/value.cjs\")"),
-            "{entry}"
-        );
-        assert!(!entry.contains("__wake_modules__"), "{entry}");
-    }
-
-    #[test]
-    fn runtime_promotion_propagates_through_an_analysis_first_module() {
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"example"}"#,
-        );
-        write(
-            &project.path().join("src/index.ts"),
-            "import 'tokens'; export { token } from './bridge.js';",
-        );
-        write(
-            &project.path().join("src/bridge.ts"),
-            "export { token } from '../node_modules/tokens/index.js';",
-        );
-        write(
-            &project.path().join("node_modules/tokens/package.json"),
-            r#"{"name":"tokens","version":"1.0.0","module":"index.js"}"#,
-        );
-        write(
-            &project.path().join("node_modules/tokens/index.js"),
-            "export { token } from './values.js';",
-        );
-        write(
-            &project.path().join("node_modules/tokens/values.js"),
-            "export const token = 1;",
-        );
-
-        let mut options = LibraryGraphOptions::new(project.path(), "src/index.ts");
-        options.analysis_packages.push("tokens".to_string());
-        let graph = LibraryGraph::scan(options).unwrap();
-        let esm = graph.emit(PreserveModuleFormat::EsModule).unwrap();
-        assert_eq!(esm.runtime_module_count, 4);
-        assert_eq!(esm.analysis_module_count, 0);
-        assert!(
-            esm.modules
-                .iter()
-                .any(|module| module.file_name == "_wake/node_modules/tokens/values.mjs")
-        );
-    }
-
-    #[test]
-    fn css_uses_analysis_only_exports_and_is_removed_from_javascript() {
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"@scope/button"}"#,
-        );
-        write(
-            &project.path().join("src/index.ts"),
-            r#"import { css } from "@crab-dev/css";
-import { color } from "tokens";
-export const button = css`color: ${color};`;
-"#,
-        );
-        write(
-            &project.path().join("node_modules/tokens/package.json"),
-            r#"{"name":"tokens","version":"1.0.0","module":"index.js"}"#,
-        );
-        write(
-            &project.path().join("node_modules/tokens/index.js"),
-            "export const color = 'red';",
-        );
-
-        let mut options = LibraryGraphOptions::new(project.path(), "src/index.ts");
-        options.analysis_packages.push("tokens".to_string());
-        let graph = LibraryGraph::scan(options).unwrap();
-        let esm = graph.emit(PreserveModuleFormat::EsModule).unwrap();
-        assert_eq!(esm.runtime_module_count, 1);
-        assert_eq!(esm.analysis_module_count, 1);
-        let entry = &esm.modules[0].code;
-        assert!(!entry.contains("@crab-dev/css"), "{entry}");
-        assert!(entry.contains("button-"), "{entry}");
-        let css = esm.css.unwrap();
-        assert!(css.contains("color: red"), "{css}");
-        assert!(css.contains(".button-"), "{css}");
-    }
-
-    #[test]
-    fn library_css_names_are_root_independent_and_package_prefixed() {
-        fn compile(root: &Path, package: &str) -> (String, String) {
-            write(
-                &root.join("package.json"),
-                &format!(r#"{{"name":"{package}"}}"#),
-            );
-            write(
-                &root.join("src/index.ts"),
-                "import { css } from '@crab-dev/css'; export const root = css`color: red;`;",
-            );
-            let graph = LibraryGraph::scan(LibraryGraphOptions::new(root, "src/index.ts")).unwrap();
-            let output = graph.emit(PreserveModuleFormat::EsModule).unwrap();
-            (output.modules[0].code.clone(), output.css.unwrap())
-        }
-
-        let first = tempdir().unwrap();
-        let second = tempdir().unwrap();
-        let third = tempdir().unwrap();
-        let button_a = compile(first.path(), "@crab-dev/rc-button");
-        let button_b = compile(second.path(), "@crab-dev/rc-button");
-        let card = compile(third.path(), "@crab-dev/rc-card");
-        assert_eq!(
-            button_a, button_b,
-            "absolute checkout roots must not affect output"
-        );
-        assert!(button_a.0.contains("rc-button-"), "{}", button_a.0);
-        assert!(button_a.1.contains(".rc-button-"), "{}", button_a.1);
-        assert!(card.0.contains("rc-card-"), "{}", card.0);
-        assert_ne!(
-            button_a, card,
-            "different packages must not share class names"
-        );
-    }
-
-    #[test]
-    fn native_esm_preserves_live_bindings_cycles_dynamic_import_and_tla() {
-        if !node_available() {
-            return;
-        }
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"example","type":"module"}"#,
-        );
-        write(
-            &project.path().join("src/index.ts"),
-            r#"export { value, increment } from './state.js';
-export { pair } from './a.js';
-export async function lazy() { return (await import('./lazy.js')).answer; }"#,
-        );
-        write(
-            &project.path().join("src/state.ts"),
-            "export let value = 0; export function increment() { value += 1; }",
-        );
-        write(
-            &project.path().join("src/a.ts"),
-            "import { b } from './b.js'; export const a = 'a'; export const pair = () => a + b;",
-        );
-        write(
-            &project.path().join("src/b.ts"),
-            "import { a } from './a.js'; export const b = 'b'; export const read = () => a;",
-        );
-        write(
-            &project.path().join("src/lazy.ts"),
-            "export const answer = await Promise.resolve(42);",
-        );
-
-        let graph =
-            LibraryGraph::scan(LibraryGraphOptions::new(project.path(), "src/index.ts")).unwrap();
-        let esm = graph.emit(PreserveModuleFormat::EsModule).unwrap();
-        let output = project.path().join("out/esm");
-        write_output(&output, &esm);
-        let entry_url = format!(
-            "file:///{}",
-            path_to_slash(&output.join("index.mjs")).replace(' ', "%20")
-        );
-        let script = format!(
-            "const m=await import({entry_url:?});if(m.value!==0)throw Error('initial');m.increment();if(m.value!==1)throw Error('live');if(m.pair()!=='ab')throw Error('cycle');if(await m.lazy()!==42)throw Error('tla');process.stdout.write('OK')"
-        );
-        let result = Command::new("node")
-            .args(["--input-type=module", "-e", &script])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success() && result.stdout == b"OK",
-            "status={:?} stderr={}",
-            result.status.code(),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(
-            graph
-                .emit(PreserveModuleFormat::CommonJs)
-                .unwrap_err()
-                .contains("top-level await")
-        );
-    }
-
-    #[test]
-    fn direct_commonjs_modules_preserve_named_reexports_and_live_reads() {
-        if !node_available() {
-            return;
-        }
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"example"}"#,
-        );
-        write(
-            &project.path().join("src/index.ts"),
-            "import answer from './default.js'; import { value as observed } from './state.js'; export { value, increment } from './state.js'; export { default } from './default.js'; export { pair } from './a.js'; export { read as readA } from './b.js'; export function read() { return observed; } export function readDefault() { return answer(); } export async function load() { return (await import('./lazy.js')).answer; }",
-        );
-        write(
-            &project.path().join("src/state.ts"),
-            "export let value = 0; export function increment() { value += 1; }",
-        );
-        write(
-            &project.path().join("src/default.tsx"),
-            "import value from './constant.js'; export default function answer() { return value; }",
-        );
-        write(
-            &project.path().join("src/constant.ts"),
-            "export default 42;",
-        );
-        write(
-            &project.path().join("src/a.ts"),
-            "import { b } from './b.js'; export const a = 'a'; export const pair = () => a + b;",
-        );
-        write(
-            &project.path().join("src/b.ts"),
-            "import { a } from './a.js'; export const b = 'b'; export const read = () => a;",
-        );
-        write(
-            &project.path().join("src/lazy.ts"),
-            "export const answer = 42;",
-        );
-
-        let graph =
-            LibraryGraph::scan(LibraryGraphOptions::new(project.path(), "src/index.ts")).unwrap();
-        let cjs = graph.emit(PreserveModuleFormat::CommonJs).unwrap();
-        let output = project.path().join("out/cjs");
-        write_output(&output, &cjs);
-        let entry = output
-            .join("index.cjs")
-            .to_string_lossy()
-            .replace('\\', "\\\\");
-        let script = format!(
-            "const m=require(\"{entry}\");if(m.value!==0||m.read()!==0)throw Error('initial');m.increment();if(m.value!==1||m.read()!==1)throw Error('live');if(m.default()!==42||m.readDefault()!==42)throw Error('default');if(m.pair()!=='ab'||m.readA()!=='a')throw Error('cycle');m.load().then(v=>{{if(v!==42)throw Error('dynamic');process.stdout.write('OK')}}).catch(e=>{{console.error(e);process.exit(2)}})"
-        );
-        let result = Command::new("node").args(["-e", &script]).output().unwrap();
-        assert!(
-            result.status.success() && result.stdout == b"OK",
-            "status={:?} stderr={}",
-            result.status.code(),
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
-
-    #[test]
-    fn direct_commonjs_jsx_runtime_replacement_targets_only_the_synthetic_callee() {
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"example"}"#,
-        );
-        write(
-            &project.path().join("src/index.tsx"),
-            "const _wi0_0 = 'answer'; export default <button>{_wi0_0}</button>;",
-        );
-
-        let graph =
-            LibraryGraph::scan(LibraryGraphOptions::new(project.path(), "src/index.tsx")).unwrap();
-        let cjs = graph.emit(PreserveModuleFormat::CommonJs).unwrap();
-        let entry = &cjs.modules[0].code;
-        assert!(
-            entry.contains("require(\"react/jsx-runtime\")")
-                && entry.contains("[\"jsx\"])(\"button\"")
-                && entry.contains("const _wi0_0 = \"answer\""),
-            "the semantic `_jsx` import binding must replace only the call callee:\n{entry}"
-        );
-        assert!(
-            !entry.contains("[\"Fragment\"])(\"button\"")
-                && !entry.contains("exports.default = __wake_namespace_0[\"jsx\"];")
-                && !entry.contains("exports.default=_wi0_0_1[\"jsx\"];"),
-            "the enclosing JSX call must not be replaced by a shared-span edit:\n{entry}"
-        );
-        let reparsed = parse(entry, &Interner::new(), SourceType::Script);
-        assert!(
-            !reparsed.has_errors(),
-            "{:?}\n{entry}",
-            reparsed.diagnostics
-        );
-    }
-
-    #[test]
-    fn direct_commonjs_import_reads_preserve_call_receiver_and_object_shorthand() {
-        if !node_available() {
-            return;
-        }
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"example"}"#,
-        );
-        write(
-            &project.path().join("src/index.ts"),
-            "import { check } from './dep.js'; import * as namespace from './plain.js'; export const direct = check(); export const holder = { check }; export const stable = namespace === namespace; export { namespace };",
-        );
-        write(
-            &project.path().join("src/dep.ts"),
-            "export const marker = 'namespace'; export function check() { return this && this.marker || 'value'; }",
-        );
-        write(
-            &project.path().join("src/plain.js"),
-            "module.exports = { value: 1 };",
-        );
-
-        let graph =
-            LibraryGraph::scan(LibraryGraphOptions::new(project.path(), "src/index.ts")).unwrap();
-        let cjs = graph.emit(PreserveModuleFormat::CommonJs).unwrap();
-        let output = project.path().join("out/cjs");
-        write_output(&output, &cjs);
-        let entry_code = &cjs
-            .modules
-            .iter()
-            .find(|module| module.id == 0)
-            .expect("entry module")
-            .code;
-        assert!(
-            entry_code.contains("const holder = { check: __wake_namespace_0[\"check\"] }"),
-            "object shorthand must become a value read without retaining a receiver:\n{entry_code}"
-        );
-
-        let entry = output
-            .join("index.cjs")
-            .to_string_lossy()
-            .replace('\\', "\\\\");
-        let script = format!(
-            "const m=require(\"{entry}\");if(m.direct!=='value'||m.holder.check()!=='value')throw Error('receiver');if(!m.stable||m.namespace!==m.namespace)throw Error('identity');process.stdout.write('OK')"
-        );
-        let result = Command::new("node").args(["-e", &script]).output().unwrap();
-        assert!(
-            result.status.success() && result.stdout == b"OK",
-            "status={:?} stderr={} entry={entry_code}",
-            result.status.code(),
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
-
-    #[test]
-    fn direct_commonjs_import_write_targets_are_never_replaced() {
-        let project = tempdir().unwrap();
-        write(
-            &project.path().join("package.json"),
-            r#"{"name":"example"}"#,
-        );
-        write(
-            &project.path().join("src/index.ts"),
-            "import { value } from './dep.js'; try { value = 1; value++; for (value in { x: 1 }) break; for (value of [1]) break; } catch {}",
-        );
-        write(&project.path().join("src/dep.ts"), "export let value = 0;");
-
-        let graph =
-            LibraryGraph::scan(LibraryGraphOptions::new(project.path(), "src/index.ts")).unwrap();
-        let cjs = graph.emit(PreserveModuleFormat::CommonJs).unwrap();
-        let entry = &cjs.modules[0].code;
-        assert!(!entry.contains("0,_wi"), "{entry}");
-        assert!(entry.contains("value = 1"), "{entry}");
-        assert!(entry.contains("value++"), "{entry}");
-        assert!(entry.contains("for (value in"), "{entry}");
-        assert!(entry.contains("for (value of"), "{entry}");
-        let reparsed = parse(entry, &Interner::new(), SourceType::Script);
-        assert!(
-            !reparsed.has_errors(),
-            "{:?}\n{entry}",
-            reparsed.diagnostics
-        );
-    }
-}
+mod tests;

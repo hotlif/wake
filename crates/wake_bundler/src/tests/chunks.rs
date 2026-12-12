@@ -1,0 +1,720 @@
+use super::*;
+
+#[test]
+fn code_splitting_emits_async_chunk() {
+    let mut b = IncrementalBundler::new(Arc::new(split_fixture()));
+    b.enable_code_splitting();
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.chunks.len(), 2, "entry + async");
+    assert!(out.entry().is_entry && out.entry().chunk_id == 0);
+    assert!(
+        out.bundle.contains("__wake_require__.import("),
+        "entry 应发出懒加载:\n{}",
+        out.bundle
+    );
+    assert!(out.bundle.contains("__wake__.f = "), "{}", out.bundle);
+    assert!(
+        !out.bundle
+            .contains("__wake_require__.objectDefineProperty(exports, \"value\""),
+        "lazy 不应在 entry chunk:\n{}",
+        out.bundle
+    );
+    let async_chunk = out.chunks.iter().find(|c| !c.is_entry).unwrap();
+    assert!(async_chunk.code.contains("__wake__.register("));
+    assert!(
+        async_chunk
+            .code
+            .contains("__wake_require__.objectDefineProperty(exports, \"value\"")
+    );
+    assert!(
+        !async_chunk.code.contains(".js"),
+        "async chunk 体不应含文件名:\n{}",
+        async_chunk.code
+    );
+    assert!(
+        out.bundle.contains(&async_chunk.file_name),
+        "entry.f 应含 async 文件名 {}",
+        async_chunk.file_name
+    );
+}
+
+#[test]
+fn code_splitting_second_build_cached() {
+    let mut b = IncrementalBundler::new(Arc::new(split_fixture()));
+    b.enable_code_splitting();
+    let _ = b.build(Path::new("src/index.js"));
+    let after_first = b.task_exec_count();
+    assert_eq!(after_first, 6, "2 parse + 2 optimize + 2 body");
+    let _ = b.build(Path::new("src/index.js"));
+    assert_eq!(
+        b.task_exec_count(),
+        after_first,
+        "分割不应破坏增量缓存（第二遍全命中）"
+    );
+}
+
+#[test]
+fn code_splitting_lazy_loads_in_node() {
+    if !node_available() {
+        eprintln!("node 不可用，跳过代码分割 e2e");
+        return;
+    }
+    let mut b = IncrementalBundler::new(Arc::new(split_fixture()));
+    b.enable_code_splitting();
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+
+    let dir = std::env::temp_dir().join("wake_split_basic_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    let entry = write_chunks(&out, &dir);
+
+    let script = format!(
+        "const app = require({:?});\n\
+         if (app.eager !== 1) {{ console.error('eager=', app.eager); process.exit(4); }}\n\
+         app.load().then(function(v) {{ if (v !== 42) {{ console.error('v=', v); process.exit(2); }} process.stdout.write('OK'); }})\n\
+                   .catch(function(e) {{ console.error(e); process.exit(3); }});",
+        entry.to_string_lossy()
+    );
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stdout == b"OK",
+        "node 执行失败 status={:?} stderr={}\n--- entry ---\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr),
+        out.bundle
+    );
+}
+
+#[test]
+fn minified_split_default_values_use_independent_getters() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            "export function load(){return Promise.all([import('./zero.js'), import('./missing.js')])}",
+        ),
+        ("src/zero.js", "export default 0"),
+        ("src/missing.js", "export default void 0"),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler.enable_minify().enable_code_splitting();
+    let out = bundler.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.chunks.len(), 3);
+    if !node_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let entry = write_chunks(&out, dir.path());
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(
+            r#"require(process.argv[1]).load().then(([a,b])=>{
+            const getter = ns => Object.getOwnPropertyDescriptor(ns, "default").get;
+            const x = getter(a), y = getter(b);
+            if(x===y || x()!==0 || y()!==undefined || x.name!=="get" || y.name!=="get")
+                throw new Error("wrong default export descriptor");
+            process.stdout.write("OK");
+        })"#,
+        )
+        .arg(entry)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stdout == b"OK",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn minified_code_splitting_uses_esm_marker_for_complete_cjs_interop() {
+    if !node_available() {
+        eprintln!("node 不可用，跳过 minified code-splitting interop e2e");
+        return;
+    }
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            "import staticDefault from './static-default.js';\n\
+             import * as namespace from './namespace-default.js';\n\
+             import cjsDefault from './legacy.cjs';\n\
+             import * as cjsNamespace from './legacy.cjs';\n\
+             import cjsWithDefaultField from './default-field.cjs';\n\
+             export const eager = staticDefault() + namespace.default() + cjsDefault() + cjsNamespace.default() + cjsWithDefaultField.default();\n\
+             export const cjsNamed = cjsNamespace.named + ':' + cjsWithDefaultField.named;\n\
+             export const cjsDefaultStayedObject = typeof cjsWithDefaultField === 'object';\n\
+             export async function load() { const esm = await import('./dynamic-default.js'); const cjs = await import('./dynamic-legacy.cjs'); return [esm.default(), cjs.default(), cjs.named]; }",
+        ),
+        (
+            "src/static-default.js",
+            "export default function staticDefault() { return 1; }",
+        ),
+        (
+            "src/namespace-default.js",
+            "export default function namespaceDefault() { return 2; } export const named = 'kept';",
+        ),
+        (
+            "src/legacy.cjs",
+            "module.exports = function legacyDefault() { return 3; }; module.exports.named = 'legacy';",
+        ),
+        (
+            "src/default-field.cjs",
+            "module.exports = { default: function nestedDefault() { return 5; }, named: 'field' };",
+        ),
+        (
+            "src/dynamic-default.js",
+            "export default function dynamicDefault() { return 4; } export const named = 'dynamic';",
+        ),
+        (
+            "src/dynamic-legacy.cjs",
+            "module.exports = function dynamicLegacy() { return 6; }; module.exports.named = 'dynamic-cjs';",
+        ),
+    ]);
+    let fs = Arc::new(fs);
+    let unique = format!(
+        "wake_split_interop_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    );
+    let cache_path = std::env::temp_dir().join(unique);
+    let _ = std::fs::remove_file(&cache_path);
+
+    // 先写入单包 minify（无 ESM marker）的模块体缓存。随后分割构建必须因 marker 模式不同
+    // 重新 codegen，不能把静态依赖的无 marker body 从跨进程缓存中复用。
+    let mut seed = IncrementalBundler::new(fs.clone());
+    seed.enable_minify()
+        .enable_tree_shaking()
+        .enable_persistent_cache(cache_path.clone());
+    let seed_out = seed.build(Path::new("src/index.js"));
+    assert!(!seed_out.has_errors(), "{:?}", seed_out.diagnostics);
+
+    let mut bundler = IncrementalBundler::new(fs);
+    bundler
+        .enable_minify()
+        .enable_tree_shaking()
+        .enable_code_splitting()
+        .enable_persistent_cache(cache_path.clone());
+    let out = bundler.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.chunks.len(), 3, "entry + ESM/CJS dynamic chunks");
+    assert!(
+        out.bundle.contains(".__esModule?") && out.bundle.contains(".default:"),
+        "default interop 必须内联按 ESM marker 分支:\n{}",
+        out.bundle
+    );
+    assert!(
+        !out.bundle.contains("__wake_interop_default"),
+        "split entry 不应重新引入已删除的 default helper:\n{}",
+        out.bundle
+    );
+    assert!(
+        !out.bundle.contains("'default' in m?m.default:m"),
+        "分割 runtime 不得按 default 自有键猜测模块形态:\n{}",
+        out.bundle
+    );
+    assert!(
+        out.chunks
+            .iter()
+            .any(|chunk| chunk.code.contains("__esModule")),
+        "minified 分割构建必须为 ESM 模块保留 marker"
+    );
+
+    let dir = cache_path.with_extension("chunks");
+    let _ = std::fs::remove_dir_all(&dir);
+    let entry = write_chunks(&out, &dir);
+    let script = format!(
+        "const api = require({:?});\n\
+         if (api.eager !== 14 || api.cjsNamed !== 'legacy:field' || !api.cjsDefaultStayedObject) {{ console.error('eager=', api); process.exit(2); }}\n\
+         api.load().then(function(value) {{ if (JSON.stringify(value) !== '[4,6,\"dynamic-cjs\"]') {{ console.error('dynamic=', value); process.exit(3); }} process.stdout.write('OK'); }})\n\
+                   .catch(function(error) {{ console.error(error); process.exit(4); }});",
+        entry.to_string_lossy()
+    );
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stdout == b"OK",
+        "minified code-splitting interop 执行失败 status={:?} stderr={}\n--- entry ---\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr),
+        out.bundle
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(cache_path);
+}
+
+/// Fixture B：入口动态 import a、b；a、b 都静态依赖 shared。
+fn shared_fixture() -> MemoryFileSystem {
+    MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            "export async function loadA(){ const m = await import('./a.js'); return m.run(); }\n\
+             export async function loadB(){ const m = await import('./b.js'); return m.run(); }",
+        ),
+        (
+            "src/a.js",
+            "import { bump } from './shared.js';\nexport function run(){ return 'A' + bump(); }",
+        ),
+        (
+            "src/b.js",
+            "import { bump } from './shared.js';\nexport function run(){ return 'B' + bump(); }",
+        ),
+        (
+            "src/shared.js",
+            "export let count = 0;\nexport function bump(){ count++; return count; }",
+        ),
+    ])
+}
+
+#[test]
+fn shared_chunk_extracted() {
+    let mut b = IncrementalBundler::new(Arc::new(shared_fixture()));
+    b.enable_code_splitting();
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.chunks.len(), 4, "entry + a + b + shared");
+    let n = |k: crate::ChunkKind| out.chunks.iter().filter(|c| c.kind == k).count();
+    assert_eq!(n(crate::ChunkKind::Initial), 1);
+    assert_eq!(n(crate::ChunkKind::Async), 2);
+    assert_eq!(n(crate::ChunkKind::Shared), 1);
+    let shared = out
+        .chunks
+        .iter()
+        .find(|c| c.kind == crate::ChunkKind::Shared)
+        .unwrap();
+    let asyncs: Vec<_> = out
+        .chunks
+        .iter()
+        .filter(|c| c.kind == crate::ChunkKind::Async)
+        .collect();
+    for a in &asyncs {
+        assert!(
+            a.imports.contains(&shared.file_name),
+            "async chunk {} 应依赖 shared {}",
+            a.name,
+            shared.file_name
+        );
+    }
+}
+
+#[test]
+fn shared_chunk_singleton_in_node() {
+    if !node_available() {
+        eprintln!("node 不可用，跳过 shared chunk e2e");
+        return;
+    }
+    let mut b = IncrementalBundler::new(Arc::new(shared_fixture()));
+    b.enable_code_splitting();
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+
+    let dir = std::env::temp_dir().join("wake_split_shared_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    let entry = write_chunks(&out, &dir);
+
+    let script = format!(
+        "const api = require({:?});\n\
+         (async function() {{\n\
+           const a = await api.loadA();\n\
+           const b = await api.loadB();\n\
+           if (a !== 'A1' || b !== 'B2') {{ console.error('a=', a, 'b=', b); process.exit(2); }}\n\
+           process.stdout.write('OK');\n\
+         }})().catch(function(e) {{ console.error(e); process.exit(3); }});",
+        entry.to_string_lossy()
+    );
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stdout == b"OK",
+        "node 执行失败 status={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn concurrent_dynamic_import_dedup_in_node() {
+    if !node_available() {
+        eprintln!("node 不可用，跳过并发去重 e2e");
+        return;
+    }
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            "export function run(){ return Promise.all([import('./lazy.js'), import('./lazy.js')]).then(function(r){ return [r[0].value, globalThis.__c]; }); }",
+        ),
+        (
+            "src/lazy.js",
+            "globalThis.__c = (globalThis.__c || 0) + 1;\nexport const value = 40;",
+        ),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_code_splitting();
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+
+    let dir = std::env::temp_dir().join("wake_split_dedup_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    let entry = write_chunks(&out, &dir);
+
+    let script = format!(
+        "const api = require({:?});\n\
+         api.run().then(function(r) {{ if (r[0] !== 40 || r[1] !== 1) {{ console.error('r=', r); process.exit(2); }} process.stdout.write('OK'); }})\n\
+                  .catch(function(e) {{ console.error(e); process.exit(3); }});",
+        entry.to_string_lossy()
+    );
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stdout == b"OK",
+        "node 执行失败 status={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn inline_import_when_target_in_entry() {
+    // 目标既被静态又被动态 import → 已在 entry 闭包 → 退回单包，import() 内联。
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            "import { v } from './shared.js';\n\
+             export async function get(){ const m = await import('./shared.js'); return m.v + v; }",
+        ),
+        ("src/shared.js", "export const v = 21;"),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_code_splitting();
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.chunks.len(), 1, "目标在 entry 闭包 → 单包");
+    assert!(
+        out.bundle
+            .contains("__wake_require__.promiseResolve(__wake_require__("),
+        "应内联而非切 chunk:\n{}",
+        out.bundle
+    );
+}
+
+#[test]
+fn no_dynamic_import_single_chunk() {
+    // 无动态 import 开分割 → 单 chunk、bundle.js、与不开分割逐字节一致。
+    let mut split = IncrementalBundler::new(Arc::new(fixture()));
+    split.enable_code_splitting();
+    let out_split = split.build(Path::new("src/index.js"));
+    assert_eq!(out_split.chunks.len(), 1);
+    assert_eq!(out_split.entry().file_name, "bundle.js");
+
+    let mut plain = IncrementalBundler::new(Arc::new(fixture()));
+    let out_plain = plain.build(Path::new("src/index.js"));
+    assert_eq!(
+        out_split.bundle, out_plain.bundle,
+        "无动态 import 时分割应逐字节等于单包"
+    );
+}
+
+#[test]
+fn minified_dead_dynamic_import_does_not_leave_an_empty_async_chunk() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            "if (false) import('./lazy.js'); export const answer = 42;",
+        ),
+        (
+            "src/lazy.js",
+            "globalThis.__dead_lazy_ran = true; export const value = 1;",
+        ),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler
+        .enable_minify()
+        .enable_dead_module_elimination()
+        .enable_code_splitting();
+
+    let output = bundler.build(Path::new("src/index.js"));
+
+    assert!(!output.has_errors(), "{:?}", output.diagnostics);
+    assert_eq!(
+        output.module_count, 1,
+        "the lazy module must be unreachable"
+    );
+    assert_eq!(
+        output.chunks.len(),
+        1,
+        "a removed dynamic-import edge must not leave an empty async chunk: {:?}",
+        output
+            .chunks
+            .iter()
+            .map(|chunk| (&chunk.name, &chunk.module_ids))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(output.entry().module_ids.len(), 1);
+    assert!(
+        output
+            .chunks
+            .iter()
+            .flat_map(|chunk| chunk.module_ids.iter())
+            .all(|module_id| *module_id == output.entry().module_ids[0]),
+        "chunk metadata must not retain the removed lazy module id"
+    );
+}
+
+#[test]
+fn define_selected_dynamic_import_prunes_the_unselected_split_chunk() {
+    for flag in [true, false] {
+        for minify in [false, true] {
+            let fs = MemoryFileSystem::from_files([
+                (
+                    "src/index.js",
+                    "export const load=()=>FLAG?import('./live.js'):import('./dead.js');",
+                ),
+                ("src/live.js", "export const value='live';"),
+                ("src/dead.js", "export const value='dead';"),
+            ]);
+            let mut bundler = IncrementalBundler::new(Arc::new(fs));
+            bundler
+                .set_define(vec![("FLAG".into(), flag.to_string())])
+                .enable_dead_module_elimination()
+                .enable_code_splitting();
+            if minify {
+                bundler.enable_minify();
+            }
+            let output = bundler.build(Path::new("src/index.js"));
+            assert!(!output.has_errors(), "{:?}", output.diagnostics);
+            assert_eq!(output.module_count, 2);
+            assert_eq!(
+                output.chunks.len(),
+                2,
+                "one entry and one selected async chunk"
+            );
+            let selected = if flag { "live" } else { "dead" };
+            let unselected = if flag { "dead" } else { "live" };
+            assert!(
+                output
+                    .chunks
+                    .iter()
+                    .any(|chunk| chunk.name.contains(selected)),
+                "selected chunk missing: {:?}",
+                output
+                    .chunks
+                    .iter()
+                    .map(|chunk| &chunk.name)
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                output
+                    .chunks
+                    .iter()
+                    .all(|chunk| !chunk.name.contains(unselected)),
+                "unselected chunk survived: {:?}",
+                output
+                    .chunks
+                    .iter()
+                    .map(|chunk| &chunk.name)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn retained_graph_replans_shared_module_into_the_only_live_async_chunk() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            "export const load=()=>FLAG?import('./a.js'):import('./b.js');",
+        ),
+        (
+            "src/a.js",
+            "import {shared} from './shared.js';export default()=>shared;",
+        ),
+        (
+            "src/b.js",
+            "import {shared} from './shared.js';export default()=>shared;",
+        ),
+        ("src/shared.js", "export const shared=42;"),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler
+        .set_define(vec![("FLAG".into(), "true".into())])
+        .enable_minify()
+        .enable_dead_module_elimination()
+        .enable_code_splitting();
+
+    let output = bundler.build(Path::new("src/index.js"));
+
+    assert!(!output.has_errors(), "{:?}", output.diagnostics);
+    assert_eq!(output.module_count, 3, "entry + selected target + shared");
+    assert_eq!(
+        output.chunks.len(),
+        2,
+        "the shared module has one owner after retained-edge convergence and must be rebucketed: {:?}",
+        output
+            .chunks
+            .iter()
+            .map(|chunk| (&chunk.kind, &chunk.name, &chunk.module_ids))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        output
+            .chunks
+            .iter()
+            .all(|chunk| chunk.kind != crate::ChunkKind::Shared),
+        "a stale pre-optimization shared bucket escaped"
+    );
+    let async_chunk = output
+        .chunks
+        .iter()
+        .find(|chunk| chunk.kind == crate::ChunkKind::Async)
+        .expect("selected async chunk");
+    assert_eq!(
+        async_chunk.module_ids.len(),
+        2,
+        "selected target and its now-single-owner dependency belong in one async chunk"
+    );
+}
+
+#[test]
+fn single_chunk_content_hash_is_opt_in_and_derived_from_entry_code() {
+    let mut plain = IncrementalBundler::new(Arc::new(fixture()));
+    let plain_output = plain.build(Path::new("src/index.js"));
+    assert_eq!(plain_output.entry().file_name, "bundle.js");
+
+    let mut hashed = IncrementalBundler::new(Arc::new(fixture()));
+    hashed.enable_single_chunk_content_hash();
+    let hashed_output = hashed.build(Path::new("src/index.js"));
+    let expected = format!(
+        "entry.{:08x}.js",
+        xxhash_rust::xxh3::xxh3_64(hashed_output.bundle.as_bytes()) as u32
+    );
+    assert_eq!(hashed_output.entry().file_name, expected);
+    assert_eq!(hashed_output.entry().name, "entry");
+
+    hashed.set_content_hash(false);
+    let unhashed_output = hashed.build(Path::new("src/index.js"));
+    assert_eq!(unhashed_output.entry().file_name, "entry.js");
+}
+
+#[test]
+fn configured_entry_chunk_name_applies_to_code_split_output() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/components-entry.js",
+            "export const load = () => import('./route.js');",
+        ),
+        ("src/route.js", "export const route = 'docs';"),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler
+        .enable_code_splitting()
+        .set_entry_chunk_name("entry");
+
+    let output = bundler.build(Path::new("src/components-entry.js"));
+    assert!(!output.has_errors(), "{:?}", output.diagnostics);
+    assert!(output.chunks.len() > 1);
+    assert_eq!(output.entry().name, "entry");
+    assert!(
+        output.entry().file_name.starts_with("entry.") && output.entry().file_name.ends_with(".js"),
+        "{}",
+        output.entry().file_name
+    );
+}
+
+/// 浏览器形态 e2e 的 runner：在 vm 沙箱里跑 entry chunk（无 `process`/`require` → 走 `<script>`
+/// 分支），用桩 `document` 捕获 chunk URL 并从盘上加载，最后校验 URL 前缀与懒加载结果。
+const PUBLIC_PATH_RUNNER_JS: &str = r#"const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const PUBLIC = "/app/";
+const entryFile = process.argv[2];
+const requested = [];
+
+function run(ctx, file) {
+  const code = fs.readFileSync(path.join(__dirname, file), "utf8");
+  vm.runInContext(code, ctx, { filename: file });
+}
+
+const document = {
+  createElement: function () { return {}; },
+  head: {
+    appendChild: function (s) {
+      requested.push(s.src);
+      if (s.src.slice(0, PUBLIC.length) !== PUBLIC) {
+        console.error("chunk URL 缺少 publicPath 前缀:", s.src);
+        return s.onerror();
+      }
+      try { run(ctx, s.src.slice(PUBLIC.length)); s.onload(); }
+      catch (e) { console.error(e); s.onerror(); }
+    },
+  },
+};
+// 沙箱里不放 process/require：运行时据此判定为浏览器，走 script 标签加载。
+const ctx = vm.createContext({ console: console, document: document });
+
+run(ctx, entryFile);
+const app = ctx.__wake_entry__;
+if (!app || app.eager !== 1) { console.error("entry exports=", app); process.exit(4); }
+app.load().then(function (v) {
+  if (v !== 42) { console.error("v=", v); process.exit(2); }
+  if (requested.length !== 1) { console.error("requested=", requested); process.exit(5); }
+  process.stdout.write("OK " + requested.join(","));
+}).catch(function (e) { console.error(e); process.exit(3); });
+"#;
+
+#[test]
+fn public_path_chunk_url_loads_in_browser_like_env() {
+    if !node_available() {
+        eprintln!("node 不可用，跳过 publicPath chunk URL e2e");
+        return;
+    }
+    let mut b = IncrementalBundler::new(Arc::new(split_fixture()));
+    b.enable_code_splitting().set_public_path("/app/");
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+
+    let dir = std::env::temp_dir().join("wake_split_public_path_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    let entry = write_chunks(&out, &dir);
+    let entry_file = entry.file_name().unwrap().to_string_lossy().into_owned();
+    let runner = dir.join("run-public-path.js");
+    std::fs::write(&runner, PUBLIC_PATH_RUNNER_JS).unwrap();
+
+    let output = std::process::Command::new("node")
+        .arg(&runner)
+        .arg(&entry_file)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "node 执行失败 status={:?} stdout={} stderr={}",
+        output.status.code(),
+        stdout,
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let async_chunk = out.chunks.iter().find(|c| !c.is_entry).unwrap();
+    assert_eq!(
+        stdout,
+        format!("OK /app/{}", async_chunk.file_name),
+        "chunk 应经 `/app/` 前缀加载"
+    );
+}

@@ -17,6 +17,36 @@
 //! id 分配走确定性 BFS（层序 + 依赖序），`par_request` 保序返回 → 两遍相同构建 id 相同 →
 //! linker cell 稳定 → 缓存命中不受并行影响。
 
+mod analysis;
+mod assets;
+mod cache_conversion;
+mod components;
+mod federation_runtime;
+mod isolated_chunks;
+mod jobs;
+mod packing;
+mod portable;
+mod source_map;
+mod styles;
+
+use assets::finish_assets;
+use cache_conversion::{
+    cached_dep_to_parsed, cached_liveness_to_runtime, cached_mappings_from_module,
+    cached_request_kind, generated_module_requests_are_valid, import_use_to_cached,
+    module_metadata_from_cache, module_request_kind, parsed_dep_to_cached,
+    runtime_liveness_to_cached,
+};
+use federation_runtime::{
+    RuntimeLayout, append_federation_asset_context, append_federation_expose_export,
+    append_federation_runtime_bridge, append_federation_shared_bridge,
+    append_typed_runtime_services, scope_federation_async_runtime, scope_federation_entry_runtime,
+};
+use jobs::update_input;
+use source_map::attach_source_map;
+pub(crate) use source_map::map_source_name;
+use styles::{build_style_artifacts, sort_styles};
+
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -24,12 +54,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_utils::CachePadded;
-use wake_cache::{
-    BuildCache, CacheLoadOutcome, CachedDep, CachedLiveness, CachedMapping, CachedModuleMappings,
-    CachedModuleRequest, CachedModuleRequestKind, CachedModuleRequestRole,
-    CachedModuleRuntimeCapabilities, CachedModuleRuntimeNames, CachedNamedImport,
-    CachedRetainedRequest, CachedUse, ModuleSummary,
-};
+use wake_cache::{BuildCache, CacheLoadOutcome, CachedRetainedRequest, ModuleSummary};
 use wake_common::{
     Diagnostic, FileSystem, FxHashMap, FxHashSet, Interner, Label, Severity, Span, fs::normalize,
 };
@@ -46,14 +71,14 @@ use wake_compiler_core::{
 use wake_ecma_ast::{DependencyKind, ModuleAst, Program, SourceType};
 use wake_ecma_codegen::{
     GeneratedModuleRequest, GeneratedModuleRequestRole, GeneratedModuleRuntimeCapabilities,
-    GeneratedModuleRuntimeNames, Mapping, ModuleMappings, ModuleRequestKind, SourceMap,
+    GeneratedModuleRuntimeNames, Mapping, ModuleMappings, ModuleRequestKind,
 };
 use wake_ecma_minify::LinkerExportStar;
 use wake_ecma_transform::TargetEnv;
 use wake_federation_contract::ErrorCode as FederationErrorCode;
 use wake_graph::{
-    ExportStarResolution, ImportUse, LiveResult, ModuleLiveness, NamedImport,
-    collect_module_liveness, collect_static_uses, compute_export_star_plans, compute_live_keep,
+    ExportStarResolution, ImportUse, LiveResult, ModuleLiveness, collect_module_liveness,
+    collect_static_uses, compute_export_star_plans, compute_live_keep,
 };
 use wake_resolver::{
     ModuleIdentity, ResolutionEnvironment, ResolutionProfile, ResolveError, ResolveOptions,
@@ -65,8 +90,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 use crate::chunk::{ChunkGraph, ModuleEdges, compute_chunk_graph};
 use crate::concat::{ConcatBlockInfo, scan_concat_block_info};
 use crate::loader::{
-    LoadOptions, Loaded, crab_component_package_dir, is_asset_path, is_css_module_path,
-    is_css_path, load_source, push_js_string,
+    LoadOptions, Loaded, crab_component_package_dir, is_asset_path, load_source, push_js_string,
 };
 use crate::{
     BuildOutput, BuildPlatform, ChunkKind, ModuleFormat, ModuleRequestKey, OutputAsset,
@@ -961,6 +985,12 @@ pub struct IncrementalBundler {
     tree_shaking: bool,
     /// 是否启用代码分割（默认关闭；prod build 开启）。DESIGN §6.3 / PLAN §6.5。
     code_splitting: bool,
+    /// Entry-local classic-script loader. Only affects final wrappers, never module tasks.
+    isolated_chunks: bool,
+    /// Paired P3/P4 measurements bypass only the final grouping pass.
+    #[cfg(test)]
+    pub(crate) p3_reference: bool,
+    browser_delivery: crate::BrowserDelivery,
     /// 单 chunk 路径是否使用 `entry.<content-hash>.js`（默认关闭，保留历史 `bundle.js`）。
     /// 供主动关闭代码分割、但仍需生产缓存失效语义的宿主使用。
     hash_single_chunk_entry: bool,
@@ -1046,6 +1076,45 @@ struct ModuleRec {
     /// parse 结果——缓存命中摘要时为 `None`（延迟到产物未命中才 parse）。
     parse_vc: Option<Vc<ParsedModule>>,
     parsed: Option<Arc<ParsedModule>>,
+}
+
+/// CSS transforms consume static values from imports and re-exports. A provider needs
+/// its AST for evaluation, but its own JS can still be a persistent cache hit.
+#[derive(Default)]
+struct CssEvaluationPlan {
+    transforms: FxHashSet<u32>,
+    static_inputs: FxHashSet<u32>,
+}
+
+impl CssEvaluationPlan {
+    fn from_modules(modules: &FxHashMap<u32, ModuleRec>) -> Self {
+        let mut plan = Self::default();
+        let mut pending = Vec::new();
+        for (&id, module) in modules {
+            if module
+                .deps
+                .iter()
+                .any(|dep| wake_css_in_js::is_css_in_js_source(&dep.specifier))
+            {
+                plan.transforms.insert(id);
+                plan.static_inputs.insert(id);
+                pending.push(id);
+            }
+        }
+        while let Some(id) = pending.pop() {
+            let Some(module) = modules.get(&id) else {
+                continue;
+            };
+            for dependency in &module.dep_ids {
+                if dependency.request.kind == ModuleRequestKind::StaticImport
+                    && plan.static_inputs.insert(dependency.module_id)
+                {
+                    pending.push(dependency.module_id);
+                }
+            }
+        }
+        plan
+    }
 }
 
 /// BFS 一层内的一个待处理模块（读文件后、resolve 前）。
@@ -1193,6 +1262,10 @@ impl IncrementalBundler {
             last_module_count: 0,
             tree_shaking: false,
             code_splitting: false,
+            isolated_chunks: false,
+            #[cfg(test)]
+            p3_reference: false,
+            browser_delivery: crate::BrowserDelivery::default(),
             hash_single_chunk_entry: false,
             entry_chunk_name: None,
             content_hash: true,
@@ -1477,6 +1550,7 @@ impl IncrementalBundler {
         &self,
         modules: &FxHashMap<u32, ModuleRec>,
         ordered: &[u32],
+        plan: &CssEvaluationPlan,
     ) -> FxHashMap<u32, Arc<wake_css_in_js::value::Scope>> {
         let _progress = wake_common::progress::step("css-scopes", String::new);
         use wake_css_in_js::value::{Scope, collect_imports, collect_static_reexports};
@@ -1511,14 +1585,20 @@ impl IncrementalBundler {
         }
 
         let mut exports_of: FxHashMap<u32, wake_css_in_js::StaticExports> = FxHashMap::default();
-        let mut scopes: FxHashMap<u32, Scope> = FxHashMap::default();
+        let mut scopes = FxHashMap::default();
 
         for &id in &order {
+            // Preserve the original DFS order (including cycles), but evaluate only static inputs.
+            if !plan.static_inputs.contains(&id) {
+                continue;
+            }
             let Some(rec) = modules.get(&id) else {
                 continue;
             };
-            // 未 parse 的模块（缓存摘要命中）没有 AST 可求值，跳过。
-            let Some(parsed) = &rec.parsed else { continue };
+            let parsed = rec
+                .parsed
+                .as_ref()
+                .expect("CSS evaluation input must be parsed");
             let _progress =
                 wake_common::progress::task("css-module-scope", || rec.path.display().to_string());
 
@@ -1603,31 +1683,18 @@ impl IncrementalBundler {
             if !ex.is_empty() {
                 exports_of.insert(id, ex);
             }
-            scopes.insert(id, scope);
+            if plan.transforms.contains(&id) {
+                scopes.insert(id, Arc::new(scope));
+            }
         }
-
-        // 只有直接 import 编译期 marker 的模块需要进入 transform/codegen 侧表。依赖模块的
-        // 静态导出已经在上面的后序遍历中求值；把所有模块都放进侧表会让一个 CSS import
-        // 导致整张图走 CSS codegen 分支，并在 dev bundle 中产生无意义的空 registry 脚本。
-        ordered
-            .iter()
-            .filter_map(|&id| {
-                let direct_marker_import = modules.get(&id).is_some_and(|module| {
-                    module
-                        .deps
-                        .iter()
-                        .any(|dep| wake_css_in_js::is_css_in_js_source(&dep.specifier))
-                });
-                direct_marker_import.then(|| (id, Arc::new(scopes.remove(&id).unwrap_or_default())))
-            })
-            .collect()
+        scopes
     }
 
     /// 设置 JSX 运行时口径。
     ///
     /// - `dev = true` → 用 **dev runtime**（`jsxDEV` + `{fileName,lineNumber,columnNumber}`），
-    ///   React DevTools 借此显示组件栈；`wake dev` 应开启。
-    /// - `import_source` → `jsxImportSource`（默认 `"react"`，可指向 `preact` 等）。
+    ///   开发工具 借此显示组件栈；`wake dev` 应开启。
+    /// - `import_source` → `jsxImportSource`（默认 `"@crab-dev/aot-dom"`，可指向 `@example/jsx` 等）。
     ///
     /// 该口径会**改变解析出的依赖说明符**，故已混入 `content_key`（见 [`content_key_of`]）——
     /// dev 与 prod 的模块摘要缓存彼此隔离，不会交叉复用。
@@ -1638,7 +1705,7 @@ impl IncrementalBundler {
         };
         if self.jsx != next {
             self.reset_parse_graph();
-            // loader 会在 React production 下为错误发布的 jsxDEV 依赖生成兼容入口；
+            // JSX 转换选项参与增量身份。
             // 长生命周期 bundler 切换 dev/prod 后不能复用另一口径的已加载源码。
             self.load_cache.lock().unwrap().clear();
         }
@@ -1724,6 +1791,14 @@ impl IncrementalBundler {
     pub fn enable_code_splitting(&mut self) -> &mut Self {
         self.code_splitting = true;
         self
+    }
+
+    pub(crate) fn enable_isolated_chunks(&mut self) {
+        self.isolated_chunks = true;
+    }
+
+    pub(crate) fn set_browser_delivery(&mut self, policy: crate::BrowserDelivery) {
+        self.browser_delivery = policy;
     }
 
     /// 让未分割的生产入口使用 `entry.<content-hash>.js`。
@@ -1934,7 +2009,12 @@ impl IncrementalBundler {
                 self.css_in_js,
                 &path,
             );
-            let content_vc = self.content_cell(&path, &loaded.source);
+            let content_vc = update_input(
+                &self.engine,
+                &mut self.content_cells,
+                &path,
+                Arc::from(loaded.source.as_str()),
+            );
             items.push(RefreshItem {
                 id,
                 path,
@@ -1985,7 +2065,7 @@ impl IncrementalBundler {
                 Vec::new()
             };
             let liveness = Some(Arc::new(parsed.ast.with_ast(|p| {
-                collect_module_liveness_with_css(p, self.interner.as_ref(), self.css_in_js)
+                collect_module_liveness_with_transforms(p, self.interner.as_ref(), self.css_in_js)
             })));
             // Target-kind facts are required by linked import semantics in readable and minified
             // builds alike, not just by minified scope concatenation.
@@ -2017,7 +2097,7 @@ impl IncrementalBundler {
                     },
                 );
                 if let Some(cache) = self.cache.as_mut() {
-                    cache.put_summary(item.content_key, (*summary).clone());
+                    cache.put_shared_summary(item.content_key, summary);
                 }
             }
 
@@ -2042,6 +2122,14 @@ impl IncrementalBundler {
 
     /// 从 `entry` 增量 + 并行打包。
     pub fn build(&mut self, entry: &Path) -> BuildOutput {
+        self.build_recorded(entry, None)
+    }
+
+    pub(crate) fn build_recorded(
+        &mut self,
+        entry: &Path,
+        linked: Option<&mut Vec<crate::LinkedModule>>,
+    ) -> BuildOutput {
         let _progress = wake_common::progress::phase("bundle", || entry.display().to_string());
         let scan_progress = wake_common::progress::phase("scan", || entry.display().to_string());
         assert!(
@@ -2074,11 +2162,11 @@ impl IncrementalBundler {
         // 加载选项（CSS 抽取 / 资源阈值 / publicPath）+ 带外产物收集（WAKE-COMPATIBILITY §M3）。
         // Arc 包裹：每层并行读取时克隆句柄进 worker 闭包（`'static` 约束）。
         let load_opts = Arc::new(LoadOptions {
+            stable_assets: self.isolated_chunks,
+            project_root: self.project_root.clone().filter(|_| self.isolated_chunks),
             extract_css: self.extract_css,
             asset_inline_limit: self.asset_inline_limit,
             public_path: self.public_path.clone(),
-            jsx_dev: self.jsx.dev,
-            jsx_import_source: self.jsx.import_source.clone(),
         });
         // Persistent artifacts never own source bytes. A one-shot build can therefore fuse exact
         // relative resolution with the real source read even when persistent caching is enabled.
@@ -2100,7 +2188,11 @@ impl IncrementalBundler {
         let mut next_id: u32 = 0;
         let mut modules: FxHashMap<u32, ModuleRec> =
             FxHashMap::with_capacity_and_hasher(self.last_module_count, Default::default());
-        let entry_identity = self.resolver.module_identity(&entry_norm);
+        let entry_identity = if self.isolated_chunks {
+            ModuleIdentity::File(entry_norm.clone())
+        } else {
+            self.resolver.module_identity(&entry_norm)
+        };
         let entry_id = assign_id(&mut module_to_id, &mut next_id, entry_identity);
         let mut module_resolution_contexts = FxHashMap::default();
         module_resolution_contexts.insert(entry_id, FederationResolutionContext::Broker);
@@ -2285,12 +2377,16 @@ impl IncrementalBundler {
                             &path,
                         );
 
-                        let content_vc = self.content_cell(&path, src);
+                        let content_vc = update_input(
+                            &self.engine,
+                            &mut self.content_cells,
+                            &path,
+                            Arc::from(src),
+                        );
                         let disk_cached = self
                             .cache
                             .as_mut()
-                            .and_then(|c| c.summary(content_key))
-                            .map(Arc::new);
+                            .and_then(|c| c.shared_summary(content_key));
                         let memory_cached = self.memory_summaries.get(&content_key).cloned();
                         let cached = disk_cached
                             .or_else(|| memory_cached.as_ref().map(|m| m.persisted.clone()));
@@ -2370,7 +2466,7 @@ impl IncrementalBundler {
                                 Vec::new()
                             };
                             let liveness = analyze_liveness.then(|| {
-                                Arc::new(collect_module_liveness_with_css(
+                                Arc::new(collect_module_liveness_with_transforms(
                                     program,
                                     interner.as_ref(),
                                     css_in_js,
@@ -2513,7 +2609,7 @@ impl IncrementalBundler {
                                 },
                             );
                             if let Some(c) = self.cache.as_mut() {
-                                c.put_summary(content_key, (*summary).clone());
+                                c.put_shared_summary(content_key, summary);
                             }
                         }
                         let has_tla = parsed.has_top_level_await;
@@ -2550,7 +2646,7 @@ impl IncrementalBundler {
                 let liveness = cached_liveness.or_else(|| {
                     parsed_opt.as_ref().map(|p| {
                         Arc::new(p.ast.with_ast(|prog| {
-                            collect_module_liveness_with_css(
+                            collect_module_liveness_with_transforms(
                                 prog,
                                 self.interner.as_ref(),
                                 self.css_in_js,
@@ -2884,12 +2980,15 @@ impl IncrementalBundler {
                                 );
                                 continue;
                             }
-                            let known = module_to_id.contains_key(&resolved.identity);
-                            let did = assign_id(
-                                &mut module_to_id,
-                                &mut next_id,
-                                resolved.identity.clone(),
-                            );
+                            // Do not collapse two installations before the resolver has
+                            // visited their respective downstream requests.
+                            let identity = if self.isolated_chunks {
+                                ModuleIdentity::File(resolved.path.clone())
+                            } else {
+                                resolved.identity.clone()
+                            };
+                            let known = module_to_id.contains_key(&identity);
+                            let did = assign_id(&mut module_to_id, &mut next_id, identity);
                             let target_context = if self
                                 .federation_shared_fallback_roots
                                 .binary_search(&resolved.path)
@@ -3058,18 +3157,19 @@ impl IncrementalBundler {
         let ordered: Vec<u32> = (0..next_id).filter(|id| modules.contains_key(id)).collect();
         self.last_module_count = ordered.len();
 
-        // CSS-in-JS 是否真的用得上：全项目无人 import `@crab-dev/css` 时整体跳过——
-        // 既省掉静态导出求值，也让产物磁盘缓存照常命中（见下方缓存守卫），
-        // 从而使本功能对未使用 Crab CSS 的项目零开销、可安全默认开启。
-        let cij_active = self.css_in_js
-            && modules.values().any(|r| {
-                r.deps
-                    .iter()
-                    .any(|d| wake_css_in_js::is_css_in_js_source(&d.specifier))
-            });
+        let css_plan = if self.css_in_js {
+            CssEvaluationPlan::from_modules(&modules)
+        } else {
+            CssEvaluationPlan::default()
+        };
 
         // 3a. Build optimizer identities and read optimizer-owned retained facts. Neither final
         // chunk numbering nor source-map enablement participates in this stage.
+        let duplicates = if self.isolated_chunks {
+            self.duplicate_origins(&modules)
+        } else {
+            FxHashSet::default()
+        };
         let optimizer_salt =
             optimizer_config_salt(self.minify, self.drop_console, self.drop_debugger);
         let mut plans: Vec<CgPlan> = Vec::with_capacity(ordered.len());
@@ -3094,13 +3194,20 @@ impl IncrementalBundler {
                 module_id: id,
                 deps: dep_ids,
                 internal_esm_deps,
-                export_keep: keep.get(&id).cloned().flatten(),
+                export_keep: if duplicates.contains(&id) {
+                    None
+                } else {
+                    keep.get(&id).cloned().flatten()
+                },
                 export_stars: export_stars.get(&id).cloned().unwrap_or_default(),
             };
             let optimize_linker_hash = hash_optimize_linker(&data);
             let optimize_key = ((content_key as u128) << 64)
                 | ((optimize_linker_hash ^ self.define_hash ^ optimizer_salt) as u128);
-            let cached_retained_requests = if cij_active {
+            // Persistent keys omit CSS scope and style seed. Emission records omit CSS
+            // and its diagnostics. Keep both reads and writes local to ordinary JS.
+            let cache_codegen = !css_plan.transforms.contains(&id);
+            let cached_retained_requests = if !cache_codegen {
                 None
             } else {
                 self.cache
@@ -3119,12 +3226,14 @@ impl IncrementalBundler {
                         Some(Arc::new(retained))
                     })
             };
-            let optimize_linker_vc = self.optimize_linker_cell(&path, data);
+            let optimize_linker_vc =
+                update_input(&self.engine, &mut self.optimize_linker_cells, &path, data);
             plans.push(CgPlan {
                 id,
                 path,
                 content_key,
                 optimize_key,
+                cache_codegen,
                 optimize_linker_hash,
                 optimize_linker_vc,
                 optimized_vc: None,
@@ -3141,58 +3250,22 @@ impl IncrementalBundler {
             });
         }
 
-        // 3b. Retained-fact misses must optimize before chunk planning. Parse only those modules;
-        // a complete persistent hit keeps the parser and optimizer cold. CSS static evaluation
-        // also needs the AST view of summary hits: a retained parse Vc alone does not populate
-        // ModuleRec::parsed after BFS/Rescan. Requesting it replays the memo without reparsing.
+        // 3b. A retained-fact miss needs a parse Vc. Independently, static evaluation needs
+        // the AST even on a JS cache hit. Replaying a retained Vc restores it after rescan.
         let need_parse: Vec<usize> = plans
             .iter()
             .enumerate()
             .filter(|(_, p)| {
                 let module = &modules[&p.id];
-                p.retained_requests.is_none()
-                    && (module.parse_vc.is_none() || (cij_active && module.parsed.is_none()))
+                (p.retained_requests.is_none() && module.parse_vc.is_none())
+                    || (module.parsed.is_none() && css_plan.static_inputs.contains(&p.id))
             })
             .map(|(i, _)| i)
             .collect();
-        if !need_parse.is_empty() {
-            let reqs: Vec<_> = need_parse
-                .iter()
-                .map(|&i| {
-                    let rec = &modules[&plans[i].id];
-                    let cell = rec.content_vc;
-                    let st = rec.source_type;
-                    let compiler = self.compiler.clone();
-                    let jsx = self.jsx.clone();
-                    let target = self.target.clone();
-                    // dev runtime 的 `fileName`：统一正斜杠，避免 Windows 反斜杠进入产物。
-                    let file_name = jsx.dev.then(|| Arc::<str>::from(path_to_slash(&rec.path)));
-                    let progress_path =
-                        wake_common::progress::enabled().then(|| path_to_slash(&rec.path));
-                    move || {
-                        let _progress = wake_common::progress::task("parse", || {
-                            progress_path.unwrap_or_default()
-                        });
-                        parse_request(cell, compiler, st, jsx, target, file_name)
-                    }
-                })
-                .collect();
-            let engine = Arc::clone(&self.engine);
-            let results = par_request_batched(&engine, &self.exec, reqs);
-            drop(engine);
-            for (&i, (pvc, parsed)) in need_parse.iter().zip(results) {
-                let rec = modules.get_mut(&plans[i].id).unwrap();
-                extend_module_diagnostics(&mut diagnostics, &parsed.diagnostics, &rec.path);
-                rec.parse_vc = Some(pvc);
-                rec.parsed = Some(parsed);
-            }
-        }
+        self.parse_planned_modules(&need_parse, &plans, &mut modules, &mut diagnostics);
 
-        // 3b'. CSS-in-JS：先算各模块的「静态导出常量」，再为每个模块把它的 import 绑定
-        // 解析成可求值的静态值（`token` → 那个模块 default 导出的对象）。
-        // 只做**一层**：被引用模块自身的求值仅用其模块内信息（design token 文件正是此形态）。
-        let cij_scopes: FxHashMap<u32, Arc<wake_css_in_js::value::Scope>> = if cij_active {
-            self.resolve_css_in_js_scopes(&modules, &ordered)
+        let cij_scopes = if !css_plan.transforms.is_empty() {
+            self.resolve_css_in_js_scopes(&modules, &ordered, &css_plan)
         } else {
             FxHashMap::default()
         };
@@ -3213,11 +3286,6 @@ impl IncrementalBundler {
             .map_err(|error| error.message().to_owned());
         let mut requests = Vec::with_capacity(optimize_miss.len());
         for &i in &optimize_miss {
-            let parse_vc = modules[&plans[i].id]
-                .parse_vc
-                .expect("optimizer miss must be parsed");
-            let linker_vc = plans[i].optimize_linker_vc;
-            let compiler = self.compiler.clone();
             let id = plans[i].id;
             let cij = cij_scopes.get(&id).cloned();
             // dev（未开抽取）时把 CSS 以 `<style>` 注入模块体；prod 带出聚合。
@@ -3239,28 +3307,12 @@ impl IncrementalBundler {
                     .map(|_| self.css_module_seed(&modules[&id].path)),
                 inject_style,
             };
-            let css_input_vc = self.css_codegen_cell(&plans[i].path, css_input);
-            let options_input_vc = self.optimize_options_cell(
-                &plans[i].path,
-                OptimizeOptionsInput {
-                    define: self.define.iter().cloned().collect(),
-                    prepared_defines: prepared_defines.clone(),
-                    minify: self.minify,
-                    drop_console: self.drop_console,
-                    drop_debugger: self.drop_debugger,
-                    module_name: path_to_slash(&plans[i].path),
-                    one_shot: self.one_shot,
-                },
-            );
-            requests.push(move || {
-                optimize_request(
-                    parse_vc,
-                    linker_vc,
-                    css_input_vc,
-                    options_input_vc,
-                    compiler,
-                )
-            });
+            requests.push(self.optimizer_job(
+                &plans[i],
+                &modules[&id],
+                css_input,
+                &prepared_defines,
+            ));
         }
         let engine = Arc::clone(&self.engine);
         let t_optimize_start = timing.then(crate::timer::BuildTimer::now);
@@ -3292,6 +3344,7 @@ impl IncrementalBundler {
                 }
             }
             if out.optimized.is_some()
+                && plans[i].cache_codegen
                 && let Some(c) = self.cache.as_mut()
             {
                 c.put_retained_requests(
@@ -3336,7 +3389,27 @@ impl IncrementalBundler {
         };
         let mut final_edges = retained_edges;
         final_edges.retain(|module, _| live.contains(module));
-        let chunk_graph = if self.code_splitting {
+        let portable = if self.isolated_chunks
+            && let Some(error) = portable::binding_issue(&final_edges)
+        {
+            diagnostics.push(error);
+            false
+        } else {
+            self.isolated_chunks && portable::needs_split(&final_edges, entry_id)
+        };
+        // The app owns exactly one unconditional import in its synthetic entry.
+        // Use retained edges, so adding/removing a real lazy boundary in a
+        // watch session selects the same layout as a clean build.
+        let startup = if self.minify
+            && self.code_splitting
+            && !self.isolated_chunks
+            && self.browser_delivery.virtual_entry
+        {
+            single_file_startup(&final_edges, entry_id, &modules)
+        } else {
+            None
+        };
+        let chunk_graph = if self.code_splitting && !self.isolated_chunks && startup.is_none() {
             compute_chunk_graph(&final_edges, entry_id, self.share_threshold)
         } else {
             None
@@ -3455,13 +3528,12 @@ impl IncrementalBundler {
         }
         // Single-package minify can omit the ESM marker. A split runtime needs it for ESM/CJS
         // interop; this final-layout fact is intentionally downstream of optimization.
-        let no_esmodule = self.minify && chunk_graph.is_none();
-        let live_ids: Vec<u32> = ordered
+        let no_esmodule = self.minify && !portable && chunk_graph.is_none();
+        let mut live_ids: Vec<u32> = ordered
             .iter()
             .copied()
             .filter(|id| live.contains(id))
             .collect();
-        let live_id_set: FxHashSet<u32> = live_ids.iter().copied().collect();
 
         // 3d. Final body identities and persistent hits. Every body is persisted together with
         // mapping facts, even for an unmapped request, so later map enablement never re-emits JS.
@@ -3477,7 +3549,7 @@ impl IncrementalBundler {
                 .collect();
             async_deps.sort_unstable();
             async_deps.dedup();
-            let emit_data = EmitLinkerData {
+            let mut emit_data = EmitLinkerData {
                 resource_urls: resource_urls.get(&plan.id).cloned().unwrap_or_default(),
                 deps: rec.dep_ids.clone(),
                 dyn_chunks: dyn_chunks_of(edges, chunk_graph.as_ref()),
@@ -3495,7 +3567,14 @@ impl IncrementalBundler {
                 async_deps,
                 no_esmodule,
             };
-            let emit_hash = hash_emit_linker(&emit_data);
+            if portable {
+                portable::local_slots(&mut emit_data, edges);
+            }
+            let mut emit_hash = hash_emit_linker(&emit_data);
+            if portable {
+                // Never interpret cached global numeric references as local slots.
+                emit_hash = xxh3_64_with_seed(b"wake-local-slots-v2", emit_hash);
+            }
             plan.body_key = body_key_of(
                 plan.content_key,
                 plan.optimize_linker_hash,
@@ -3503,23 +3582,39 @@ impl IncrementalBundler {
                 optimizer_salt,
                 emit_hash,
             );
-            if self.one_shot && !self.sourcemap {
-                plan.emit_linker_data = Some(Arc::new(emit_data.clone()));
-            }
-            if !cij_active && let Some(cache) = self.cache.as_mut() {
+            if plan.cache_codegen
+                && let Some(cache) = self.cache.as_mut()
+            {
                 let body = cache.body(plan.body_key);
                 let mappings = cache.mappings(plan.body_key);
                 if let (Some(body), Some(mappings)) = (body, mappings)
-                    && let Some((map, requests, runtime_names)) =
-                        module_metadata_from_cache(&body, &emit_data.deps, mappings)
+                    && let Some((map, requests, runtime_names)) = module_metadata_from_cache(
+                        &body,
+                        &emit_data.deps,
+                        &mappings,
+                        self.sourcemap,
+                    )
                 {
                     plan.cached_body = Some(body);
-                    plan.cached_map = Some(map);
+                    plan.cached_map = map;
                     plan.cached_generated_module_requests = requests;
                     plan.cached_runtime_names = Some(runtime_names);
                 }
             }
-            plan.emit_linker_vc = Some(self.emit_linker_cell(&plan.path, emit_data));
+            if self.one_shot && !self.sourcemap {
+                // Direct emission consumes the value exactly once. Cache hits do not need it
+                // at all, and neither path needs an input cell for a later generation.
+                if plan.cached_body.is_none() {
+                    plan.emit_linker_data = Some(Box::new(emit_data));
+                }
+            } else {
+                plan.emit_linker_vc = Some(update_input(
+                    &self.engine,
+                    &mut self.emit_linker_cells,
+                    &plan.path,
+                    emit_data,
+                ));
+            }
         }
 
         // A retained-fact hit can still have a missing body (for example after bounded cache
@@ -3537,66 +3632,16 @@ impl IncrementalBundler {
             .copied()
             .filter(|index| modules[&plans[*index].id].parse_vc.is_none())
             .collect();
-        if !late_need_parse.is_empty() {
-            let reqs: Vec<_> = late_need_parse
-                .iter()
-                .map(|&i| {
-                    let rec = &modules[&plans[i].id];
-                    let cell = rec.content_vc;
-                    let st = rec.source_type;
-                    let compiler = self.compiler.clone();
-                    let jsx = self.jsx.clone();
-                    let target = self.target.clone();
-                    let file_name = jsx.dev.then(|| Arc::<str>::from(path_to_slash(&rec.path)));
-                    let progress_path =
-                        wake_common::progress::enabled().then(|| path_to_slash(&rec.path));
-                    move || {
-                        let _progress = wake_common::progress::task("parse", || {
-                            progress_path.unwrap_or_default()
-                        });
-                        parse_request(cell, compiler, st, jsx, target, file_name)
-                    }
-                })
-                .collect();
-            let engine = Arc::clone(&self.engine);
-            let results = par_request_batched(&engine, &self.exec, reqs);
-            drop(engine);
-            for (&i, (parse_vc, parsed)) in late_need_parse.iter().zip(results) {
-                let rec = modules.get_mut(&plans[i].id).expect("late parse module");
-                extend_module_diagnostics(&mut diagnostics, &parsed.diagnostics, &rec.path);
-                rec.parse_vc = Some(parse_vc);
-                rec.parsed = Some(parsed);
-            }
-        }
+        self.parse_planned_modules(&late_need_parse, &plans, &mut modules, &mut diagnostics);
         let mut late_requests = Vec::with_capacity(late_optimize.len());
         for &i in &late_optimize {
-            let parse_vc = modules[&plans[i].id]
-                .parse_vc
-                .expect("late optimizer parse");
-            let linker_vc = plans[i].optimize_linker_vc;
-            let compiler = self.compiler.clone();
-            let css_input_vc = self.css_codegen_cell(&plans[i].path, CssCodegenInput::default());
-            let options_input_vc = self.optimize_options_cell(
-                &plans[i].path,
-                OptimizeOptionsInput {
-                    define: self.define.iter().cloned().collect(),
-                    prepared_defines: prepared_defines.clone(),
-                    minify: self.minify,
-                    drop_console: self.drop_console,
-                    drop_debugger: self.drop_debugger,
-                    module_name: path_to_slash(&plans[i].path),
-                    one_shot: self.one_shot,
-                },
-            );
-            late_requests.push(move || {
-                optimize_request(
-                    parse_vc,
-                    linker_vc,
-                    css_input_vc,
-                    options_input_vc,
-                    compiler,
-                )
-            });
+            let plan = &plans[i];
+            late_requests.push(self.optimizer_job(
+                plan,
+                &modules[&plan.id],
+                CssCodegenInput::default(),
+                &prepared_defines,
+            ));
         }
         let engine = Arc::clone(&self.engine);
         let t_late_optimize_start = timing.then(crate::timer::BuildTimer::now);
@@ -3701,6 +3746,7 @@ impl IncrementalBundler {
                 }
             }
             if out.cacheable
+                && plans[i].cache_codegen
                 && let Some(cache) = self.cache.as_mut()
             {
                 cache.put_emission(
@@ -3734,20 +3780,18 @@ impl IncrementalBundler {
                 body_time.as_secs_f64() * 1000.0,
             );
         }
-        for plan in plans.iter().filter(|plan| live.contains(&plan.id)) {
-            if let Some(body) = &plan.cached_body {
-                body_of.insert(plan.id, body.clone());
+        for plan in plans.iter_mut().filter(|plan| live.contains(&plan.id)) {
+            if let Some(body) = plan.cached_body.take() {
+                body_of.insert(plan.id, body);
             }
-            if let Some(requests) = &plan.cached_generated_module_requests {
-                generated_module_requests_of.insert(plan.id, requests.clone());
+            if let Some(requests) = plan.cached_generated_module_requests.take() {
+                generated_module_requests_of.insert(plan.id, requests);
             }
-            if let Some(runtime_names) = &plan.cached_runtime_names {
-                runtime_names_of.insert(plan.id, runtime_names.clone());
+            if let Some(runtime_names) = plan.cached_runtime_names.take() {
+                runtime_names_of.insert(plan.id, runtime_names);
             }
-            if self.sourcemap
-                && let Some(map) = &plan.cached_map
-            {
-                map_of.insert(plan.id, map.clone());
+            if let Some(map) = plan.cached_map.take() {
+                map_of.insert(plan.id, map);
             }
         }
         if self.sourcemap {
@@ -3770,8 +3814,34 @@ impl IncrementalBundler {
                 map_of.insert(plans[i].id, map);
             }
         }
+        let layout = portable.then(|| {
+            self.portable_layout(
+                &modules,
+                entry_id,
+                &mut final_edges,
+                &body_of,
+                &mut collected_css,
+                &mut diagnostics,
+            )
+        });
+        let chunk_graph = if let Some(layout) = &layout {
+            live_ids.retain(|id| layout.ids.contains_key(id));
+            live_ids.sort_unstable_by_key(|id| &layout.ids[id]);
+            collected_assets.retain(|(id, _, _)| layout.ids.contains_key(id));
+            Some(&layout.graph)
+        } else {
+            chunk_graph.as_ref()
+        };
+        let live_id_set: FxHashSet<u32> = live_ids.iter().copied().collect();
+        // Keep the graph and cached bodies intact. Only actual factories
+        // contribute service requirements and source-map ranges to this file.
+        let skip_forwarder = startup.is_some_and(|id| id != entry_id);
+        if skip_forwarder {
+            runtime_names_of.remove(&entry_id);
+        }
         let bodies: Vec<(u32, Arc<String>)> = live_ids
             .iter()
+            .filter(|&&id| !skip_forwarder || id != entry_id)
             .map(|id| (*id, body_of[id].clone()))
             .collect();
         // Terminal body/map consumers have taken every one-shot optimized artifact they need.
@@ -3781,15 +3851,17 @@ impl IncrementalBundler {
 
         if self.extract_css && !collected_css.is_empty() {
             collected_css.retain(|(id, _)| live_id_set.contains(id));
+            if layout.is_none() {
+                sort_styles(&final_edges, entry_id, &mut collected_css, None);
+            }
         }
         let (style_assets, style_files) = if self.extract_css {
             build_style_artifacts(
                 &modules,
-                &final_edges,
-                entry_id,
-                chunk_graph.as_ref(),
-                &mut collected_css,
+                chunk_graph,
+                &collected_css,
                 self.minify,
+                self.isolated_chunks,
             )
         } else {
             (Vec::new(), BTreeMap::new())
@@ -3799,7 +3871,7 @@ impl IncrementalBundler {
         let emit_progress = wake_common::progress::phase("emit", || entry.display().to_string());
         let t_emit_start = timing.then(crate::timer::BuildTimer::now);
 
-        // —— Emit：双路（无 async chunk → 旧单包，逐字节不变；有 → 多 chunk 全局 registry）——
+        // —— Emit：无 async chunk 时保留单包路径。分包运行时只在最终包装阶段选择。——
         // 模块 id / 数量用 `live_ids`（DME 后；未启用 DME 时 = 全量 `ordered`）。
         // concat 块安全信息（单包路径用）：id → ConcatBlockInfo（缺分析 → 保守缺省）。
         let block_infos: FxHashMap<u32, ConcatBlockInfo> = modules
@@ -3827,14 +3899,36 @@ impl IncrementalBundler {
         // Mapping collection must never participate in output decisions.
         let want_map = self.sourcemap;
         let mut body_placements = Vec::new();
+        // Both layouts report final linker offsets, excluding runtime glue.
+        let record_linked = |linked: &mut Vec<crate::LinkedModule>,
+                             chunk: &OutputChunk,
+                             placements: &[BodyPlacement]| {
+            for body in placements {
+                let id = body.module_id;
+                let source = map_source_name(&modules[&id].path, self.project_root.as_deref());
+                let start = body.generated_offset;
+                let end = start + body.emitted.len();
+                debug_assert_eq!(&chunk.code[start..end], body.emitted);
+                linked.push(crate::LinkedModule {
+                    id: layout
+                        .as_ref()
+                        .map_or_else(|| source.clone(), |l| l.ids[&id].clone()),
+                    source,
+                    file: chunk.file_name.clone(),
+                    start,
+                    end,
+                });
+            }
+        };
 
-        let mut output = match &chunk_graph {
+        let mut output = match chunk_graph {
             None => {
                 let mut bundle = emit(
                     &bodies,
                     &final_edges,
-                    entry_id,
+                    startup.unwrap_or(entry_id),
                     self.minify,
+                    startup.is_some(),
                     &block_infos,
                     &concat_export_names_by_id,
                     &namespace_identity_ids,
@@ -3846,65 +3940,57 @@ impl IncrementalBundler {
                     has_shared_imports,
                     self.federation_entry_export.as_ref(),
                     self.federation_entry_export_build_scoped,
-                    want_map.then_some(&mut body_placements),
+                    (want_map || linked.is_some()).then_some(&mut body_placements),
                 );
                 if self.module_format == ModuleFormat::Esm {
                     crate::esm_bundle::append_exports(&mut bundle, &esm_exports);
                 }
-                let mut o =
+                let mut output =
                     crate::single_chunk(bundle, live_ids.len(), diagnostics, live_ids.clone());
                 if let Some(name) = self
                     .entry_chunk_name
                     .as_deref()
-                    .or(self.hash_single_chunk_entry.then_some("entry"))
+                    .or((self.hash_single_chunk_entry || startup.is_some()).then_some("entry"))
                 {
-                    let entry = &mut o.chunks[o.entry_chunk];
+                    let entry = &mut output.chunks[output.entry_chunk];
                     entry.name = name.to_string();
-                    entry.file_name = chunk_filename(name, &entry.code, self.content_hash);
+                    entry.file_name = chunk_filename(name, &entry.code, self.content_hash, false);
+                }
+                if let Some(linked) = linked {
+                    record_linked(linked, output.entry(), &body_placements);
                 }
                 if want_map {
-                    // 源文件名 + 源文本：优先复用 parse 结果；全缓存命中而未 parse 时直接读内容
-                    // input cell，使冷热缓存的 sourcesContent 与最终 map 逐字节一致。
-                    let mut sources: FxHashMap<u32, (String, Option<String>)> =
-                        FxHashMap::default();
                     let cwd = std::env::current_dir().ok();
-                    for placement in &body_placements {
-                        let id = placement.module_id;
-                        if let Some(rec) = modules.get(&id) {
-                            let name = map_source_name(&rec.path, cwd.as_deref());
-                            let content = Some(
-                                rec.parsed
-                                    .as_ref()
-                                    .map(|p| p.source.to_string())
-                                    .unwrap_or_else(|| {
-                                        self.engine.enter(|| rec.content_vc.read().to_string())
-                                    }),
-                            );
-                            sources.insert(id, (name, content));
-                        }
-                    }
-                    let file = o.chunks[o.entry_chunk].file_name.clone();
-                    let sm = merge_bundle_map(
-                        &o.chunks[o.entry_chunk].code,
+                    attach_source_map(
+                        &mut output.chunks[output.entry_chunk],
                         &body_placements,
+                        &modules,
                         &bodies,
                         &map_of,
-                        &sources,
-                        Some(file),
+                        &self.engine,
+                        cwd.as_deref(),
                     );
-                    let json = serialize_map(&sm, &sources);
-                    o.chunks[o.entry_chunk].source_map = Some(json);
                 }
-                o
+                output
             }
             Some(g) => {
-                let token = build_token(&normalize(entry), &bodies);
+                let runtime = if let Some(layout) = &layout {
+                    SplitRuntime::Isolated(Box::new(isolated_chunks::Plan::new(
+                        &modules,
+                        &final_edges,
+                        layout,
+                        self.browser_delivery,
+                        &style_assets,
+                    )))
+                } else {
+                    SplitRuntime::Global(build_token(&normalize(entry), &bodies))
+                };
                 let mut chunk_placements: FxHashMap<u32, Vec<BodyPlacement>> = FxHashMap::default();
-                let (mut chunks, entry_chunk) = emit_chunks(
+                let (mut chunks, entry_chunk, mut delivery) = emit_chunks(
                     &bodies,
                     g,
                     entry_id,
-                    &token,
+                    runtime,
                     &self.public_path,
                     self.content_hash,
                     &async_ids,
@@ -3915,61 +4001,60 @@ impl IncrementalBundler {
                     self.federation_entry_export.as_ref(),
                     self.federation_entry_export_build_scoped,
                     &self.federation_expose_roots,
-                    want_map.then_some(&mut chunk_placements),
+                    (want_map || linked.is_some()).then_some(&mut chunk_placements),
                 );
                 if let Some(name) = self.entry_chunk_name.as_deref() {
                     let entry = &mut chunks[entry_chunk];
                     entry.name = name.to_string();
-                    entry.file_name = chunk_filename(name, &entry.code, self.content_hash);
+                    entry.file_name =
+                        chunk_filename(name, &entry.code, self.content_hash, self.isolated_chunks);
+                }
+                if let Some(linked) = linked {
+                    for chunk in &chunks {
+                        record_linked(linked, chunk, &chunk_placements[&chunk.chunk_id]);
+                    }
                 }
                 if want_map {
-                    let cwd = std::env::current_dir().ok();
+                    let cwd = if self.isolated_chunks {
+                        self.project_root.clone()
+                    } else {
+                        std::env::current_dir().ok()
+                    };
                     for chunk in &mut chunks {
                         let Some(placements) = chunk_placements.get(&chunk.chunk_id) else {
                             continue;
                         };
-                        let mut sources: FxHashMap<u32, (String, Option<String>)> =
-                            FxHashMap::default();
-                        for placement in placements {
-                            let id = placement.module_id;
-                            if let Some(rec) = modules.get(&id) {
-                                sources.entry(id).or_insert_with(|| {
-                                    (
-                                        map_source_name(&rec.path, cwd.as_deref()),
-                                        Some(
-                                            rec.parsed
-                                                .as_ref()
-                                                .map(|p| p.source.to_string())
-                                                .unwrap_or_else(|| {
-                                                    self.engine
-                                                        .enter(|| rec.content_vc.read().to_string())
-                                                }),
-                                        ),
-                                    )
-                                });
-                            }
-                        }
-                        let sm = merge_bundle_map(
-                            &chunk.code,
+                        attach_source_map(
+                            chunk,
                             placements,
+                            &modules,
                             &bodies,
                             &map_of,
-                            &sources,
-                            Some(chunk.file_name.clone()),
+                            &self.engine,
+                            cwd.as_deref(),
                         );
-                        chunk.source_map = Some(serialize_map(&sm, &sources));
+                    }
+                }
+                if let Some(delivery) = &mut delivery {
+                    delivery.finish(&chunks[entry_chunk]);
+                    if self.browser_delivery.analyze {
+                        delivery.startup.analysis =
+                            self.mixed_exports(&modules, &final_edges, entry_id, &chunks);
                     }
                 }
                 let bundle = chunks[entry_chunk].code.clone();
                 BuildOutput {
+                    browser_startup: delivery.as_mut().map(|d| std::mem::take(&mut d.startup)),
                     bundle,
-                    module_count: live_ids.len(),
+                    // Build statistics count compiled origins, even when several
+                    // equivalent installations share a single emitted instance.
+                    module_count: live.len(),
                     updated_module_count: 0,
                     cached_module_count: 0,
                     diagnostics,
                     chunks,
                     entry_chunk,
-                    assets: Vec::new(),
+                    assets: delivery.map(|d| d.assets).unwrap_or_default(),
                 }
             }
         };
@@ -3982,32 +4067,11 @@ impl IncrementalBundler {
 
         output.updated_module_count = codegen_exec_count(&self.codegen_exec_counts)
             .saturating_sub(codegen_exec_before) as usize;
-        output.cached_module_count = live_ids.len().saturating_sub(output.updated_module_count);
+        output.cached_module_count = output
+            .module_count
+            .saturating_sub(output.updated_module_count);
 
-        // —— 带外产物：超阈值资源（按文件名去重）+ prod 聚合 CSS（模块 id 升序 = BFS 发现序）——
-        let mut assets: Vec<OutputAsset> = style_assets;
-        let mut asset_indexes: FxHashMap<String, usize> = FxHashMap::default();
-        for (owner_module_id, name, bytes) in collected_assets {
-            if let Some(index) = asset_indexes.get(&name).copied() {
-                let asset = &mut assets[index];
-                debug_assert_eq!(asset.bytes, bytes, "content-addressed asset name collision");
-                asset.owner_module_ids.push(owner_module_id);
-            } else {
-                asset_indexes.insert(name.clone(), assets.len());
-                assets.push(OutputAsset {
-                    file_name: name,
-                    bytes,
-                    is_css: false,
-                    owner_module_ids: vec![owner_module_id],
-                    unscoped_css_owner_module_ids: Vec::new(),
-                });
-            }
-        }
-        for asset in &mut assets {
-            asset.owner_module_ids.sort_unstable();
-            asset.owner_module_ids.dedup();
-        }
-        output.assets = assets;
+        finish_assets(&mut output, style_assets, collected_assets, layout.as_ref());
 
         // Final output owns every string/map it needs. Remove local Arc owners before the
         // one-shot Engine is drained so its shard jobs perform the final deep drops in parallel.
@@ -4022,6 +4086,82 @@ impl IncrementalBundler {
         drop(style_files);
 
         drop(emit_progress);
+        let pre_release_total = t0.elapsed();
+        let emit_time = t_emit_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+        if timing {
+            eprintln!(
+                "[wake-timing] 模块={} workers={} lifetime={} | scan={:.1?} (read={:.1?} resolve={:.1?}) | link={:.1?} | codegen={:.1?} (optimize={:.1?} body={:.1?}) | emit={:.1?} | pre-release={:.1?}",
+                ordered.len(),
+                self.exec.num_threads(),
+                if self.one_shot { "one-shot" } else { "session" },
+                t_scan,
+                read_time,
+                resolve_time,
+                link_time,
+                codegen_time,
+                optimize_time,
+                body_time,
+                emit_time,
+                pre_release_total,
+            );
+        }
+
+        // All emitted facts now have independent owners. Drain the one-shot task graph before
+        // allocating the merge and encoding buffers for the disk cache.
+        let cleanup_progress = wake_common::progress::phase("cleanup", String::new);
+        let release = if self.one_shot {
+            let release_started = crate::timer::BuildTimer::now();
+            // These maps only describe a possible later generation. A one-shot bundler rejects a
+            // second build, so retaining them would merely serialize their destruction on the
+            // caller's return path.
+            self.content_cells.clear();
+            self.optimize_linker_cells.clear();
+            self.emit_linker_cells.clear();
+            self.css_codegen_cells.clear();
+            self.optimize_options_cells.clear();
+            self.memory_summaries.clear();
+            self.memory_parse_vcs.clear();
+            self.link_plan = None;
+            self.stable_graph = None;
+            self.topology_invalidated.store(true, Ordering::Release);
+            drop(modules);
+
+            // `build` is the terminal owner in one-shot mode. Replace the field with an empty
+            // inert engine so `release_one_shot` can consume the unique task graph Arc and spread
+            // its 128 shard drops across the existing bounded executor.
+            let engine = std::mem::replace(&mut self.engine, Arc::new(Engine::new_one_shot()));
+            self.released_task_exec_count = self
+                .released_task_exec_count
+                .saturating_add(engine.exec_count());
+            let release_stats = engine.release_one_shot(&self.exec);
+            let release_elapsed = release_started.elapsed();
+            Some((release_stats, release_elapsed))
+        } else {
+            if !output.has_errors() {
+                self.worker_artifacts = next_workers;
+                let live_content: FxHashSet<u64> =
+                    modules.values().map(|module| module.content_key).collect();
+                self.memory_summaries
+                    .retain(|content_key, _| live_content.contains(content_key));
+                self.memory_parse_vcs
+                    .retain(|content_key, _| live_content.contains(content_key));
+            }
+
+            if output.has_errors() || !self.load_cache_enabled {
+                self.stable_graph = None;
+                self.topology_invalidated.store(true, Ordering::Release);
+            } else {
+                self.stable_graph = Some(StableModuleGraph {
+                    entry: entry_norm,
+                    next_id,
+                    modules,
+                });
+                self.topology_invalidated.store(false, Ordering::Release);
+            }
+            None
+        };
+        drop(cleanup_progress);
+
         // 持久化缓存落盘（opt-in）：仅在无错误 **且本次新增过条目**（dirty）时写。
         // 全命中（未变）时缓存内容没变，跳过落盘——缓存文件常和 bundle 一样大，
         // 每次白写会让 `--cache` 的 I/O 反超它省下的 parse（实测小项目会更慢）。
@@ -4069,118 +4209,19 @@ impl IncrementalBundler {
             push_cache_warning(&mut output.diagnostics, diagnostic);
         }
 
-        let pre_release_total = t0.elapsed();
-        let emit_time = t_emit_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-        if timing {
+        if timing && let Some((release_stats, release_elapsed)) = release {
             eprintln!(
-                "[wake-timing] 模块={} workers={} lifetime={} | scan={:.1?} (read={:.1?} resolve={:.1?}) | link={:.1?} | codegen={:.1?} (optimize={:.1?} body={:.1?}) | emit={:.1?} | pre-release={:.1?}",
-                ordered.len(),
-                self.exec.num_threads(),
-                if self.one_shot { "one-shot" } else { "session" },
-                t_scan,
-                read_time,
-                resolve_time,
-                link_time,
-                codegen_time,
-                optimize_time,
-                body_time,
-                emit_time,
-                pre_release_total,
+                "[wake-release] inputs={} memos={} recomputers={} locks={} batches={} elapsed={release_elapsed:.1?} total={:.1?}",
+                release_stats.input_cells,
+                release_stats.memo_entries,
+                release_stats.recomputer_entries,
+                release_stats.task_locks,
+                release_stats.drop_batches,
+                t0.elapsed(),
             );
         }
 
-        let _cleanup_progress = wake_common::progress::phase("cleanup", String::new);
-        if self.one_shot {
-            let release_started = crate::timer::BuildTimer::now();
-            // These maps only describe a possible later generation. A one-shot bundler rejects a
-            // second build, so retaining them would merely serialize their destruction on the
-            // caller's return path.
-            self.content_cells.clear();
-            self.optimize_linker_cells.clear();
-            self.emit_linker_cells.clear();
-            self.css_codegen_cells.clear();
-            self.optimize_options_cells.clear();
-            self.memory_summaries.clear();
-            self.memory_parse_vcs.clear();
-            self.link_plan = None;
-            self.stable_graph = None;
-            self.topology_invalidated.store(true, Ordering::Release);
-            drop(modules);
-
-            // `build` is the terminal owner in one-shot mode. Replace the field with an empty
-            // inert engine so `release_one_shot` can consume the unique task graph Arc and spread
-            // its 128 shard drops across the existing bounded executor.
-            let engine = std::mem::replace(&mut self.engine, Arc::new(Engine::new_one_shot()));
-            self.released_task_exec_count = self
-                .released_task_exec_count
-                .saturating_add(engine.exec_count());
-            let release_stats = engine.release_one_shot(&self.exec);
-            let release_elapsed = release_started.elapsed();
-            if timing {
-                eprintln!(
-                    "[wake-release] inputs={} memos={} recomputers={} locks={} batches={} elapsed={release_elapsed:.1?} total={:.1?}",
-                    release_stats.input_cells,
-                    release_stats.memo_entries,
-                    release_stats.recomputer_entries,
-                    release_stats.task_locks,
-                    release_stats.drop_batches,
-                    t0.elapsed(),
-                );
-            }
-        } else {
-            if !output.has_errors() {
-                self.worker_artifacts = next_workers;
-                let live_content: FxHashSet<u64> =
-                    modules.values().map(|module| module.content_key).collect();
-                self.memory_summaries
-                    .retain(|content_key, _| live_content.contains(content_key));
-                self.memory_parse_vcs
-                    .retain(|content_key, _| live_content.contains(content_key));
-            }
-
-            if output.has_errors() || !self.load_cache_enabled {
-                self.stable_graph = None;
-                self.topology_invalidated.store(true, Ordering::Release);
-            } else {
-                self.stable_graph = Some(StableModuleGraph {
-                    entry: entry_norm,
-                    next_id,
-                    modules,
-                });
-                self.topology_invalidated.store(false, Ordering::Release);
-            }
-        }
-
         output
-    }
-
-    /// 取/建某路径的内容 cell 并写入最新文本（未变则 `set_input` 不推进 revision）。
-    fn content_cell(&mut self, path: &Path, text: &str) -> Vc<Content> {
-        let content: Content = Arc::from(text);
-        if let Some(&cell) = self.content_cells.get(path) {
-            self.engine.set_input(cell, content);
-            cell
-        } else {
-            let cell = self.engine.new_input(content);
-            self.content_cells.insert(path.to_path_buf(), cell);
-            cell
-        }
-    }
-
-    /// Get/update optimizer-owned linker facts. Final chunk numbering never enters this cell.
-    fn optimize_linker_cell(
-        &mut self,
-        path: &Path,
-        data: OptimizeLinkerData,
-    ) -> Vc<OptimizeLinkerData> {
-        if let Some(&cell) = self.optimize_linker_cells.get(path) {
-            self.engine.set_input(cell, data);
-            cell
-        } else {
-            let cell = self.engine.new_input(data);
-            self.optimize_linker_cells.insert(path.to_path_buf(), cell);
-            cell
-        }
     }
 
     fn build_worker_resource(
@@ -4411,7 +4452,8 @@ impl IncrementalBundler {
                             .fs
                             .read(&path)
                             .map_err(|error| format!("{}: {error}", path.display()))?;
-                        let name = crate::loader::asset_file_name(&path, &bytes);
+                        let name =
+                            crate::loader::output_asset_name(&path, &bytes, self.isolated_chunks);
                         assets.push((id, name.clone(), bytes));
                         Ok(name)
                     }
@@ -4441,43 +4483,6 @@ impl IncrementalBundler {
             }
         }
         urls
-    }
-
-    fn emit_linker_cell(&mut self, path: &Path, data: EmitLinkerData) -> Vc<EmitLinkerData> {
-        if let Some(&cell) = self.emit_linker_cells.get(path) {
-            self.engine.set_input(cell, data);
-            cell
-        } else {
-            let cell = self.engine.new_input(data);
-            self.emit_linker_cells.insert(path.to_path_buf(), cell);
-            cell
-        }
-    }
-
-    fn css_codegen_cell(&mut self, path: &Path, data: CssCodegenInput) -> Vc<CssCodegenInput> {
-        if let Some(&cell) = self.css_codegen_cells.get(path) {
-            self.engine.set_input(cell, data);
-            cell
-        } else {
-            let cell = self.engine.new_input(data);
-            self.css_codegen_cells.insert(path.to_path_buf(), cell);
-            cell
-        }
-    }
-
-    fn optimize_options_cell(
-        &mut self,
-        path: &Path,
-        data: OptimizeOptionsInput,
-    ) -> Vc<OptimizeOptionsInput> {
-        if let Some(&cell) = self.optimize_options_cells.get(path) {
-            self.engine.set_input(cell, data);
-            cell
-        } else {
-            let cell = self.engine.new_input(data);
-            self.optimize_options_cells.insert(path.to_path_buf(), cell);
-            cell
-        }
     }
 
     /// Link 阶段：算每个模块的「保留导出名」（`None` = 不 shake，全保留）。
@@ -4820,6 +4825,7 @@ struct CgPlan {
     path: PathBuf,
     content_key: u64,
     optimize_key: u128,
+    cache_codegen: bool,
     optimize_linker_hash: u64,
     optimize_linker_vc: Vc<OptimizeLinkerData>,
     optimized_vc: Option<Vc<OptimizeArtifact>>,
@@ -4828,164 +4834,12 @@ struct CgPlan {
     retained_requests: Option<Arc<Vec<ResolvedModuleRequest>>>,
     body_key: u128,
     emit_linker_vc: Option<Vc<EmitLinkerData>>,
-    emit_linker_data: Option<Arc<EmitLinkerData>>,
+    emit_linker_data: Option<Box<EmitLinkerData>>,
     body_vc: Option<Vc<EmittedBody>>,
     cached_body: Option<Arc<String>>,
     cached_map: Option<Arc<ModuleMappings>>,
     cached_generated_module_requests: Option<Arc<Vec<GeneratedModuleRequest>>>,
     cached_runtime_names: Option<GeneratedModuleRuntimeNames>,
-}
-
-fn cached_mappings_from_module(
-    mappings: &ModuleMappings,
-    generated_module_requests: &[GeneratedModuleRequest],
-    runtime_names: &GeneratedModuleRuntimeNames,
-) -> CachedModuleMappings {
-    CachedModuleMappings {
-        mappings: mappings
-            .mappings
-            .iter()
-            .map(|mapping| CachedMapping {
-                gen_line: mapping.gen_line,
-                gen_col: mapping.gen_col,
-                src_index: mapping.src_index,
-                src_offset: mapping.src_offset,
-                name_index: mapping.name_index,
-                is_unmapped: mapping.is_unmapped,
-            })
-            .collect(),
-        names: mappings.names.clone(),
-        generated_module_requests: generated_module_requests
-            .iter()
-            .map(|request| CachedModuleRequest {
-                start: request.start,
-                end: request.end,
-                specifier: request.specifier.clone(),
-                kind: cached_request_kind(request.kind),
-                role: match request.role {
-                    GeneratedModuleRequestRole::Value => CachedModuleRequestRole::Value,
-                    GeneratedModuleRequestRole::DiscardedStatic => {
-                        CachedModuleRequestRole::DiscardedStatic
-                    }
-                },
-            })
-            .collect(),
-        runtime_names: CachedModuleRuntimeNames {
-            module: runtime_names.module.clone(),
-            exports: runtime_names.exports.clone(),
-            require: runtime_names.require.clone(),
-            capabilities: CachedModuleRuntimeCapabilities {
-                meta_url: runtime_names.capabilities.meta_url,
-                external_require: runtime_names.capabilities.external_require,
-                promise_resolve: runtime_names.capabilities.promise_resolve,
-                object_assign: runtime_names.capabilities.object_assign,
-                object_keys: runtime_names.capabilities.object_keys,
-                object_define_property: runtime_names.capabilities.object_define_property,
-                runtime_import: runtime_names.capabilities.runtime_import,
-                shared: runtime_names.capabilities.shared,
-            },
-        },
-    }
-}
-
-type RestoredModuleMetadata = (
-    Arc<ModuleMappings>,
-    Option<Arc<Vec<GeneratedModuleRequest>>>,
-    GeneratedModuleRuntimeNames,
-);
-
-fn module_metadata_from_cache(
-    body: &str,
-    deps: &[ResolvedModuleRequest],
-    mappings: Arc<CachedModuleMappings>,
-) -> Option<RestoredModuleMetadata> {
-    let generated_module_requests = mappings
-        .generated_module_requests
-        .iter()
-        .map(|request| {
-            let kind = module_request_kind(request.kind);
-            if request.role == CachedModuleRequestRole::DiscardedStatic
-                && kind != ModuleRequestKind::StaticImport
-            {
-                return None;
-            }
-            let target_module_id = deps.iter().find_map(|dependency| {
-                (dependency.request.specifier == request.specifier
-                    && dependency.request.kind == kind)
-                    .then_some(dependency.module_id)
-            })?;
-            Some(GeneratedModuleRequest {
-                start: request.start,
-                end: request.end,
-                target_module_id,
-                role: match request.role {
-                    CachedModuleRequestRole::Value => GeneratedModuleRequestRole::Value,
-                    CachedModuleRequestRole::DiscardedStatic => {
-                        GeneratedModuleRequestRole::DiscardedStatic
-                    }
-                },
-                specifier: request.specifier.clone(),
-                kind,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if !generated_module_requests_are_valid(
-        body,
-        generated_module_requests
-            .iter()
-            .map(|request| (request.start, request.end, request.target_module_id)),
-    ) {
-        return None;
-    }
-    let module_mappings = Arc::new(ModuleMappings {
-        mappings: mappings
-            .mappings
-            .iter()
-            .map(|mapping| Mapping {
-                gen_line: mapping.gen_line,
-                gen_col: mapping.gen_col,
-                src_index: mapping.src_index,
-                src_offset: mapping.src_offset,
-                name_index: mapping.name_index,
-                is_unmapped: mapping.is_unmapped,
-            })
-            .collect(),
-        names: mappings.names.clone(),
-    });
-    let requests =
-        (!generated_module_requests.is_empty()).then(|| Arc::new(generated_module_requests));
-    let runtime_names = GeneratedModuleRuntimeNames {
-        module: mappings.runtime_names.module.clone(),
-        exports: mappings.runtime_names.exports.clone(),
-        require: mappings.runtime_names.require.clone(),
-        capabilities: GeneratedModuleRuntimeCapabilities {
-            meta_url: mappings.runtime_names.capabilities.meta_url,
-            external_require: mappings.runtime_names.capabilities.external_require,
-            promise_resolve: mappings.runtime_names.capabilities.promise_resolve,
-            object_assign: mappings.runtime_names.capabilities.object_assign,
-            object_keys: mappings.runtime_names.capabilities.object_keys,
-            object_define_property: mappings.runtime_names.capabilities.object_define_property,
-            runtime_import: mappings.runtime_names.capabilities.runtime_import,
-            shared: mappings.runtime_names.capabilities.shared,
-        },
-    };
-    Some((module_mappings, requests, runtime_names))
-}
-
-fn cached_request_kind(kind: ModuleRequestKind) -> CachedModuleRequestKind {
-    match kind {
-        ModuleRequestKind::StaticImport => CachedModuleRequestKind::StaticImport,
-        ModuleRequestKind::DynamicImport => CachedModuleRequestKind::DynamicImport,
-        ModuleRequestKind::Require => CachedModuleRequestKind::Require,
-    }
-}
-
-fn module_request_kind(kind: CachedModuleRequestKind) -> ModuleRequestKind {
-    match kind {
-        CachedModuleRequestKind::StaticImport => ModuleRequestKind::StaticImport,
-        CachedModuleRequestKind::DynamicImport => ModuleRequestKind::DynamicImport,
-        CachedModuleRequestKind::Require => ModuleRequestKind::Require,
-    }
 }
 
 fn union_runtime_capabilities<'a>(
@@ -5004,28 +4858,6 @@ fn union_runtime_capabilities<'a>(
         union.shared |= capabilities.shared;
     }
     union
-}
-
-fn generated_module_requests_are_valid(
-    body: &str,
-    requests: impl IntoIterator<Item = (u32, u32, u32)>,
-) -> bool {
-    let mut previous_end = 0usize;
-    for (start, end, target_module_id) in requests {
-        let start = start as usize;
-        let end = end as usize;
-        if start < previous_end || start >= end {
-            return false;
-        }
-        let Some(literal) = body.get(start..end) else {
-            return false;
-        };
-        if literal != target_module_id.to_string() {
-            return false;
-        }
-        previous_end = end;
-    }
-    true
 }
 
 fn extend_module_diagnostics(
@@ -5080,7 +4912,7 @@ fn content_key_with_parse_version(
         css_in_js,
         path,
         parse_pipeline_version,
-        "scope-aware-require-v1",
+        "scope-aware-require-v1+jsx-live-helpers",
     )
 }
 
@@ -5105,7 +4937,7 @@ fn content_key_with_pipeline_versions(
     seed ^= xxh3_64_with_seed(parse_pipeline_version.as_bytes(), 0x7061_7273_652d_7631);
     // Scan summaries persist file edges, not the parser's syntactic dependency candidates.
     seed ^= xxh3_64_with_seed(dependency_scan_version.as_bytes(), 0x7363_616e_2d64_6570);
-    // JSX 口径改变解析产出的依赖（`react/jsx-runtime` ↔ `react/jsx-dev-runtime`），
+    // JSX 口径改变解析产出的依赖（`@crab-dev/aot-dom/jsx-runtime` ↔ `@crab-dev/aot-dom/jsx-dev-runtime`），
     // 必须参与主键，否则跨 dev/prod 复用摘要会带错依赖。
     seed ^= jsx.salt() ^ target_fingerprint;
     if css_in_js {
@@ -5119,12 +4951,50 @@ fn content_key_with_pipeline_versions(
     xxh3_64_with_seed(src.as_bytes(), seed)
 }
 
-fn collect_module_liveness_with_css(
+fn collect_module_liveness_with_transforms(
     program: &Program,
     interner: &Interner,
     css_in_js: bool,
 ) -> ModuleLiveness {
+    use wake_ecma_ast::{ImportSpecifier, ModuleExportName, Statement};
+    use wake_ecma_transform::AutomaticJsxBinding;
+
     let mut liveness = collect_module_liveness(program, interner);
+    // Only root reserved JSX helpers that lowering actually reads. The parser
+    // reserves aliases before symbol resolution, including for ordinary locals.
+    let mut unused = None;
+    for statement in &program.body {
+        if let Statement::Import(import) = statement
+            && import.span.is_dummy()
+        {
+            for specifier in &import.specifiers {
+                if let ImportSpecifier::Named {
+                    imported: ModuleExportName::Ident(name),
+                    local,
+                    ..
+                } = specifier
+                    && interner.with_resolved(name.name, |s| {
+                        s == AutomaticJsxBinding::Derive.imported()
+                            || s == AutomaticJsxBinding::HookArgs.imported()
+                    })
+                {
+                    let unused = unused.get_or_insert_with(|| {
+                        wake_ecma_minify::unused_aot_helpers(program, interner)
+                    });
+                    if !unused.contains(&Some(local.name)) {
+                        liveness.root_refs.insert(local.name);
+                    }
+                }
+            }
+        }
+    }
+    // Namespace exposure (including the entry module) follows every named
+    // import, even when the corresponding alias has no ordinary reference.
+    if let Some(unused) = unused {
+        liveness
+            .named_imports
+            .retain(|import| !unused.contains(&Some(import.local)));
+    }
     if css_in_js {
         let consumed = wake_css_in_js::compiler_consumed_imports(program, interner);
         liveness
@@ -5146,7 +5016,7 @@ impl Default for JsxRuntimeOptions {
     fn default() -> Self {
         JsxRuntimeOptions {
             dev: false,
-            import_source: Arc::from("react"),
+            import_source: Arc::from("@crab-dev/aot-dom"),
         }
     }
 }
@@ -5295,153 +5165,6 @@ fn hash_define(define: &[(String, String)]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     define.hash(&mut h);
     h.finish()
-}
-
-fn dep_kind_to_u8(k: DependencyKind) -> u8 {
-    match k {
-        DependencyKind::Import => 0,
-        DependencyKind::ExportFrom => 1,
-        DependencyKind::DynamicImport => 2,
-        DependencyKind::Require => 3,
-    }
-}
-fn u8_to_dep_kind(v: u8) -> Option<DependencyKind> {
-    match v {
-        0 => Some(DependencyKind::Import),
-        1 => Some(DependencyKind::ExportFrom),
-        2 => Some(DependencyKind::DynamicImport),
-        3 => Some(DependencyKind::Require),
-        _ => None,
-    }
-}
-
-fn parsed_dep_to_cached(d: &ParsedDep) -> CachedDep {
-    CachedDep {
-        specifier: d.specifier.clone(),
-        kind: dep_kind_to_u8(d.kind),
-        lo: d.span.lo,
-        hi: d.span.hi,
-    }
-}
-fn cached_dep_to_parsed(d: &CachedDep) -> ParsedDep {
-    ParsedDep {
-        specifier: d.specifier.clone(),
-        kind: u8_to_dep_kind(d.kind)
-            .expect("wake_cache schema validation must reject unknown dependency kinds"),
-        span: Span::new(d.lo, d.hi),
-    }
-}
-
-fn import_use_to_cached(u: &(String, ImportUse)) -> CachedUse {
-    match &u.1 {
-        ImportUse::All => CachedUse {
-            specifier: u.0.clone(),
-            all: true,
-            reexport: false,
-            names: Vec::new(),
-        },
-        ImportUse::ReexportAll => CachedUse {
-            specifier: u.0.clone(),
-            all: true,
-            reexport: true,
-            names: Vec::new(),
-        },
-        ImportUse::Names(ns) => CachedUse {
-            specifier: u.0.clone(),
-            all: false,
-            reexport: false,
-            names: ns.clone(),
-        },
-    }
-}
-
-fn runtime_liveness_to_cached(l: &ModuleLiveness, interner: &Interner) -> CachedLiveness {
-    let resolve = |atom| interner.resolve(atom);
-    let sorted_refs = |refs: &FxHashSet<_>| {
-        let mut values: Vec<String> = refs.iter().map(|&atom| resolve(atom)).collect();
-        values.sort();
-        values
-    };
-    CachedLiveness {
-        decls: l
-            .decls
-            .iter()
-            .map(|(name, refs)| (resolve(*name), sorted_refs(refs)))
-            .collect(),
-        root_refs: sorted_refs(&l.root_refs),
-        named_imports: l
-            .named_imports
-            .iter()
-            .map(|import| CachedNamedImport {
-                local: resolve(import.local),
-                spec: import.spec.clone(),
-                imported: resolve(import.imported),
-            })
-            .collect(),
-        namespace_imports: l
-            .namespace_imports
-            .iter()
-            .map(|(local, spec)| (resolve(*local), spec.clone()))
-            .collect(),
-        reexport_star: l.reexport_star.clone(),
-        ns_reexports: l
-            .ns_reexports
-            .iter()
-            .map(|(name, spec)| (resolve(*name), spec.clone()))
-            .collect(),
-        reexport_named: l
-            .reexport_named
-            .iter()
-            .map(|(name, spec, imported)| (resolve(*name), spec.clone(), resolve(*imported)))
-            .collect(),
-        exports: l
-            .exports
-            .iter()
-            .map(|(name, local)| (resolve(*name), local.map(resolve)))
-            .collect(),
-    }
-}
-
-fn cached_liveness_to_runtime(l: &CachedLiveness, interner: &Interner) -> ModuleLiveness {
-    let intern = |name: &str| interner.intern(name);
-    ModuleLiveness {
-        decls: l
-            .decls
-            .iter()
-            .map(|(name, refs)| (intern(name), refs.iter().map(|name| intern(name)).collect()))
-            .collect(),
-        root_refs: l.root_refs.iter().map(|name| intern(name)).collect(),
-        named_imports: l
-            .named_imports
-            .iter()
-            .map(|import| NamedImport {
-                local: intern(&import.local),
-                spec: import.spec.clone(),
-                imported: intern(&import.imported),
-            })
-            .collect(),
-        namespace_imports: l
-            .namespace_imports
-            .iter()
-            .map(|(local, spec)| (intern(local), spec.clone()))
-            .collect(),
-        reexport_star: l.reexport_star.clone(),
-        ns_reexports: l
-            .ns_reexports
-            .iter()
-            .map(|(name, spec)| (intern(name), spec.clone()))
-            .collect(),
-        reexport_named: l
-            .reexport_named
-            .iter()
-            .map(|(name, spec, imported)| (intern(name), spec.clone(), intern(imported)))
-            .collect(),
-        exports: l
-            .exports
-            .iter()
-            .map(|(name, local)| (intern(name), local.as_deref().map(intern)))
-            .collect(),
-    }
 }
 
 /// parse 请求（在 worker 线程的 `enter` 上下文内执行）：登记 parse 任务、返回句柄 + 结果。
@@ -6466,6 +6189,24 @@ mod retained_dependency_liveness_tests {
     }
 
     #[test]
+    fn compact_layout_walks_deep_static_chains_without_recursion() {
+        const COUNT: u32 = 32_768;
+        let modules = (0..COUNT).map(|id| (id, "")).collect::<Vec<_>>();
+        // Deliberately include duplicate edges and a target outside this layout.
+        let mut edges = (0..COUNT)
+            .map(|id| (id, edge(&[id + 1, id + 1])))
+            .collect::<FxHashMap<_, _>>();
+        let (order, cyclic) = super::topo_sort_modules(&modules, &edges);
+        assert!(!cyclic);
+        assert!(order.iter().map(|&(id, _)| id).eq((0..COUNT).rev()));
+        let ids = order.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+        assert!(super::cyclic_module_ids(&ids, &edges).is_empty());
+        edges.insert(COUNT - 1, edge(&[0]));
+        assert!(super::topo_sort_modules(&modules, &edges).1);
+        assert_eq!(super::cyclic_module_ids(&ids, &edges).len(), modules.len());
+    }
+
+    #[test]
     fn follows_only_structured_optimizer_edges() {
         let edges = FxHashMap::from_iter([
             (0, edge(&[1, 2])),
@@ -6490,20 +6231,20 @@ mod retained_dependency_liveness_tests {
 /// Redirect only numeric target literal ranges proven by the typed finalizer and emitted by the
 /// same codegen walk as `body`. The whole fact set is validated before the first splice; malformed
 /// or stale cache metadata makes this optimization a conservative module-wide no-op.
-fn redirect_generated_request_targets(
-    body: &str,
+fn redirect_generated_request_targets<'a>(
+    body: &'a str,
     requests: &[GeneratedModuleRequest],
     redirected: &FxHashSet<u32>,
     target: u32,
-) -> String {
+) -> Cow<'a, str> {
     if requests.is_empty() || redirected.is_empty() {
-        return body.to_owned();
+        return Cow::Borrowed(body);
     }
     if requests.iter().any(|request| {
         request.role == GeneratedModuleRequestRole::DiscardedStatic
             && request.kind != ModuleRequestKind::StaticImport
     }) {
-        return body.to_owned();
+        return Cow::Borrowed(body);
     }
     if !generated_module_requests_are_valid(
         body,
@@ -6511,13 +6252,13 @@ fn redirect_generated_request_targets(
             .iter()
             .map(|request| (request.start, request.end, request.target_module_id)),
     ) {
-        return body.to_owned();
+        return Cow::Borrowed(body);
     }
     if !requests
         .iter()
         .any(|request| redirected.contains(&request.target_module_id))
     {
-        return body.to_owned();
+        return Cow::Borrowed(body);
     }
 
     let replacement = target.to_string();
@@ -6534,7 +6275,7 @@ fn redirect_generated_request_targets(
         cursor = end;
     }
     output.push_str(&body[cursor..]);
-    output
+    Cow::Owned(output)
 }
 
 #[cfg(test)]
@@ -6600,6 +6341,17 @@ mod generated_request_tests {
     }
 
     #[test]
+    fn redirects_borrow_unchanged_module_text() {
+        let body = "$r(1);";
+        let requests = [request(body, "$r(1)", 1)];
+        let redirected = FxHashSet::from_iter([2]);
+        assert!(matches!(
+            redirect_generated_request_targets(body, &requests, &redirected, 3),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
     fn malformed_or_stale_request_metadata_is_an_atomic_no_op() {
         let body = "__wake_require__(1);__wake_require__(42);";
         let redirected = FxHashSet::from_iter([1, 42]);
@@ -6636,17 +6388,25 @@ mod generated_request_tests {
             module_id: 42,
         }];
 
-        let (_, requests, runtime_names) =
-            module_metadata_from_cache("__wake_require__(42);", &deps, mappings())
+        let (map, requests, runtime_names) =
+            module_metadata_from_cache("__wake_require__(42);", &deps, &mappings(), false)
                 .expect("stable specifier should map to this generation's target id");
+        assert!(map.is_none());
+        assert!(
+            module_metadata_from_cache("__wake_require__(42);", &deps, &mappings(), true)
+                .unwrap()
+                .0
+                .is_some()
+        );
         assert!(runtime_names.is_canonical());
         assert_eq!(requests.expect("request facts")[0].target_module_id, 42);
         assert!(
-            module_metadata_from_cache("__wake_require__(41);", &deps, mappings()).is_none(),
+            module_metadata_from_cache("__wake_require__(41);", &deps, &mappings(), false)
+                .is_none(),
             "a body from another generation must miss as one body+metadata unit"
         );
         assert!(
-            module_metadata_from_cache("__wake_require__(42);", &[], mappings()).is_none(),
+            module_metadata_from_cache("__wake_require__(42);", &[], &mappings(), true).is_none(),
             "an unresolved stable specifier must miss instead of retaining an old process id"
         );
     }
@@ -6779,11 +6539,7 @@ fn scc_topology_and_concat_consume_only_structured_edges() {
         "/* __wake_require__(1);_r(3) */",
         "const r=/__wake_require__\\(2\\)|_r\\(1\\)/;"
     );
-    let modules = vec![
-        (1, poisoned.to_owned()),
-        (2, "middle".to_owned()),
-        (3, "leaf".to_owned()),
-    ];
+    let modules = vec![(1, poisoned), (2, "middle"), (3, "leaf")];
     let edges = FxHashMap::from_iter([
         (
             1,
@@ -6817,6 +6573,7 @@ fn scc_topology_and_concat_consume_only_structured_edges() {
     assert!(cyclic_module_ids(&[1, 2, 3], &edges).is_empty());
     assert_eq!(
         topo_sort_modules(&modules, &edges)
+            .0
             .into_iter()
             .map(|(id, _)| id)
             .collect::<Vec<_>>(),
@@ -6826,132 +6583,6 @@ fn scc_topology_and_concat_consume_only_structured_edges() {
         concat_cycle_source_ids(&[1, 2, 3], &edges, 0, &FxHashSet::from_iter([2])),
         FxHashSet::from_iter([1])
     );
-}
-
-/// 从 entry 出发的**依赖后序**编号（模块 id → 序号），即 ESM 的求值顺序：依赖先于消费方，
-/// 同一模块的多个依赖按源码中的出现顺序。
-///
-/// 供 prod CSS 聚合排序用——层叠顺序必须与 dev 的 `<style>` 注入顺序（模块求值序）一致。
-/// 深度优先按静态 `deps` 原序展开。动态 import 并不参与入口求值；把它先遍历会让 lazy
-/// 子图提前占据 shared module 的 `seen` 槽位，从而颠倒 entry CSS 的 cascade 顺序。
-fn css_emission_order(edges: &FxHashMap<u32, ModuleEdges>, entry_id: u32) -> FxHashMap<u32, u32> {
-    fn visit_static_postorder(
-        root: u32,
-        edges: &FxHashMap<u32, ModuleEdges>,
-        seen: &mut FxHashSet<u32>,
-        order: &mut FxHashMap<u32, u32>,
-        next: &mut u32,
-    ) {
-        if !seen.insert(root) {
-            return;
-        }
-        let mut stack: Vec<(u32, usize)> = vec![(root, 0)];
-        while let Some((id, dependency_index)) = stack.pop() {
-            let Some(module_edges) = edges.get(&id) else {
-                order.insert(id, *next);
-                *next += 1;
-                continue;
-            };
-            if dependency_index < module_edges.static_targets.len() {
-                stack.push((id, dependency_index + 1));
-                let child = module_edges.static_targets[dependency_index];
-                if seen.insert(child) {
-                    stack.push((child, 0));
-                }
-            } else {
-                order.insert(id, *next);
-                *next += 1;
-            }
-        }
-    }
-
-    let mut order: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut seen: FxHashSet<u32> = FxHashSet::default();
-    let mut next = 0u32;
-    if edges.contains_key(&entry_id) {
-        visit_static_postorder(entry_id, edges, &mut seen, &mut order, &mut next);
-    }
-
-    // Lazy roots are not part of entry evaluation, but their own static dependency order matters
-    // once activated. Visit every remaining component in deterministic module-id order.
-    let mut remaining = edges.keys().copied().collect::<Vec<_>>();
-    remaining.sort_unstable();
-    for id in remaining {
-        if !seen.contains(&id) {
-            visit_static_postorder(id, edges, &mut seen, &mut order, &mut next);
-        }
-    }
-    order
-}
-
-/// Turn extracted module styles into chunk-owned artifacts. The global dependency postorder is
-/// preserved inside every chunk; cross-chunk order follows the JavaScript chunk dependency DAG,
-/// which the runtime resolves before loading the dependent chunk's own styles.
-fn build_style_artifacts(
-    modules: &FxHashMap<u32, ModuleRec>,
-    final_edges: &FxHashMap<u32, ModuleEdges>,
-    entry_id: u32,
-    chunk_graph: Option<&ChunkGraph>,
-    collected_css: &mut [(u32, String)],
-    minify: bool,
-) -> (Vec<OutputAsset>, BTreeMap<u32, Vec<String>>) {
-    if collected_css.is_empty() {
-        return (Vec::new(), BTreeMap::new());
-    }
-    let _progress = wake_common::progress::step("css-artifacts", String::new);
-    let order = css_emission_order(final_edges, entry_id);
-    let fallback = u32::MAX;
-    collected_css.sort_by_key(|(id, _)| (*order.get(id).unwrap_or(&fallback), *id));
-
-    let mut css_by_chunk: BTreeMap<u32, (String, Vec<u32>, Vec<u32>)> = BTreeMap::new();
-    for (module_id, text) in collected_css.iter() {
-        let chunk_id = chunk_graph
-            .and_then(|graph| graph.module_chunk.get(module_id).copied())
-            .unwrap_or(0);
-        let (output, owner_module_ids, unscoped_css_owner_module_ids) =
-            css_by_chunk.entry(chunk_id).or_default();
-        output.push_str(text);
-        if !text.ends_with('\n') {
-            output.push('\n');
-        }
-        owner_module_ids.push(*module_id);
-        if modules
-            .get(module_id)
-            .is_some_and(|module| is_css_path(&module.path) && !is_css_module_path(&module.path))
-        {
-            unscoped_css_owner_module_ids.push(*module_id);
-        }
-    }
-
-    let mut assets = Vec::with_capacity(css_by_chunk.len());
-    let mut files = BTreeMap::new();
-    for (chunk_id, (css, mut owner_module_ids, mut unscoped_css_owner_module_ids)) in css_by_chunk {
-        let css = if minify { wake_css::minify(&css) } else { css };
-        // Entry CSS keeps the stable `styles.<hash>.css` public contract even when the
-        // JavaScript graph is split and its source entry has a project-specific stem.
-        let chunk_name = if chunk_id == 0 {
-            "styles"
-        } else {
-            chunk_graph
-                .and_then(|graph| graph.chunks.iter().find(|chunk| chunk.id == chunk_id))
-                .map(|chunk| chunk.name.as_str())
-                .unwrap_or("styles")
-        };
-        let file_name = format!("{chunk_name}.{}.css", hash8(&css));
-        files.insert(chunk_id, vec![file_name.clone()]);
-        owner_module_ids.sort_unstable();
-        owner_module_ids.dedup();
-        unscoped_css_owner_module_ids.sort_unstable();
-        unscoped_css_owner_module_ids.dedup();
-        assets.push(OutputAsset {
-            file_name,
-            bytes: css.into_bytes(),
-            is_css: true,
-            owner_module_ids,
-            unscoped_css_owner_module_ids,
-        });
-    }
-    (assets, files)
 }
 
 /// Internal modules whose exported namespace object is observed as an object, rather than only
@@ -7044,7 +6675,6 @@ fn cyclic_module_ids(
 ) -> FxHashSet<u32> {
     let ids: FxHashSet<u32> = module_ids.iter().copied().collect();
     let mut edges: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    let mut reverse: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     for id in module_ids {
         let mut targets = retained_edges
             .get(id)
@@ -7058,71 +6688,100 @@ fn cyclic_module_ids(
             .unwrap_or_default();
         targets.sort_unstable();
         targets.dedup();
-        for target in &targets {
-            reverse.entry(*target).or_default().push(*id);
-        }
         edges.insert(*id, targets);
     }
-
-    fn visit(
-        id: u32,
-        graph: &FxHashMap<u32, Vec<u32>>,
-        seen: &mut FxHashSet<u32>,
-        order: &mut Vec<u32>,
-    ) {
-        if !seen.insert(id) {
-            return;
-        }
-        if let Some(next) = graph.get(&id) {
-            for target in next {
-                visit(*target, graph, seen, order);
-            }
-        }
-        order.push(id);
-    }
-
-    fn collect(
-        id: u32,
-        graph: &FxHashMap<u32, Vec<u32>>,
-        seen: &mut FxHashSet<u32>,
-        component: &mut Vec<u32>,
-    ) {
-        if !seen.insert(id) {
-            return;
-        }
-        component.push(id);
-        if let Some(next) = graph.get(&id) {
-            for target in next {
-                collect(*target, graph, seen, component);
-            }
-        }
-    }
-
-    let mut order = Vec::with_capacity(module_ids.len());
-    let mut seen = FxHashSet::default();
-    let mut sorted_ids = ids.iter().copied().collect::<Vec<_>>();
-    sorted_ids.sort_unstable();
-    for id in sorted_ids {
-        visit(id, &edges, &mut seen, &mut order);
-    }
-
     let mut cyclic = FxHashSet::default();
-    seen.clear();
-    while let Some(id) = order.pop() {
-        if seen.contains(&id) {
+    for_each_static_component(&edges, |component| {
+        if component.len() > 1 || edges[&component[0]].contains(&component[0]) {
+            cyclic.extend(component.iter().copied());
+        }
+    });
+    cyclic
+}
+
+/// Iterative DFS over the ordered, closed projection. Return positions in the original
+/// slice so callers can reorder borrowed bodies directly, without sorting them again.
+/// A back edge is the only reason a compact layout needs the full SCC pass.
+fn static_postorder<'g>(ids: &[u32], targets: impl Fn(u32) -> &'g [u32]) -> (Vec<usize>, bool) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Fresh,
+        Active,
+        Done,
+    }
+    let positions: FxHashMap<_, _> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let mut state = vec![State::Fresh; ids.len()];
+    let mut order = Vec::with_capacity(ids.len());
+    let mut stack = Vec::new();
+    let mut cyclic = false;
+    for root in 0..ids.len() {
+        if state[root] != State::Fresh {
             continue;
         }
-        let mut component = Vec::new();
-        collect(id, &reverse, &mut seen, &mut component);
-        let self_cycle = component.len() == 1
-            && edges
-                .get(&component[0])
-                .is_some_and(|targets| targets.contains(&component[0]));
-        if component.len() > 1 || self_cycle {
-            cyclic.extend(component);
+        state[root] = State::Active;
+        stack.push((root, targets(ids[root]).iter()));
+        while let Some((index, children)) = stack.last_mut() {
+            let Some(child) = children.next() else {
+                state[*index] = State::Done;
+                order.push(*index);
+                stack.pop();
+                continue;
+            };
+            let Some(&next) = positions.get(child) else {
+                continue;
+            };
+            match state[next] {
+                State::Active => cyclic = true,
+                State::Done => {}
+                State::Fresh => {
+                    state[next] = State::Active;
+                    stack.push((next, targets(ids[next]).iter()));
+                }
+            }
         }
     }
-    cyclic
+    (order, cyclic)
+}
+
+/// Kosaraju on a closed adjacency list. Both the optimizer and the final
+/// package projection must account for cycles, including self-references.
+fn for_each_static_component(edges: &FxHashMap<u32, Vec<u32>>, mut emit: impl FnMut(&[u32])) {
+    let mut ids = edges.keys().copied().collect::<Vec<_>>();
+    ids.sort_unstable();
+    let (order, cyclic) = static_postorder(&ids, |id| &edges[&id]);
+    if !cyclic {
+        for index in order.into_iter().rev() {
+            emit(std::slice::from_ref(&ids[index]));
+        }
+        return;
+    }
+
+    let mut reverse: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    for (&id, targets) in edges {
+        for target in targets {
+            reverse.entry(*target).or_default().push(id);
+        }
+    }
+    let mut seen = FxHashSet::default();
+    let mut component = Vec::new();
+    let mut stack = Vec::new();
+    for index in order.into_iter().rev() {
+        let root = ids[index];
+        if seen.contains(&root) {
+            continue;
+        }
+        component.clear();
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            if seen.insert(id) {
+                component.push(id);
+                if let Some(next) = reverse.get(&id) {
+                    stack.extend(next.iter().rev().copied());
+                }
+            }
+        }
+        emit(&component);
+    }
 }
 
 /// 返回会因「把所有可合并模块折叠成同一个 concat factory」而**新造出运行时环**的
@@ -7215,67 +6874,19 @@ fn concat_cycle_source_ids(
         .filter(|id| can_reach_bridge.contains(id))
         .collect()
 }
-/// Topologically order bodies from optimizer-retained graph edges. Cycles retain deterministic
-/// input order after the DFS guard; SCC members are separately excluded from concatenation.
-fn topo_sort_modules(
-    modules: &[(u32, String)],
+/// Traverse retained edges in source order. A repeated edge is a constant-time
+/// state check, and dependencies outside the current layout are ignored.
+fn topo_sort_modules<'a>(
+    modules: &[(u32, &'a str)],
     retained_edges: &FxHashMap<u32, ModuleEdges>,
-) -> Vec<(u32, String)> {
-    let id_set: FxHashSet<u32> = modules.iter().map(|(id, _)| *id).collect();
-
-    let mut deps: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    for (id, _) in modules {
-        let mut seen = FxHashSet::default();
-        let module_deps = retained_edges
-            .get(id)
-            .map(|edge| {
-                edge.static_targets
-                    .iter()
-                    .copied()
-                    .filter(|target| {
-                        id_set.contains(target) && target != id && seen.insert(*target)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        deps.insert(*id, module_deps);
-    }
-
-    // DFS 拓扑排序（无环则严格有序，有环按访问序保证无死循环）
-    let mut sorted: Vec<u32> = Vec::with_capacity(modules.len());
-    let mut visited: FxHashSet<u32> = FxHashSet::default();
-    let mut visiting: FxHashSet<u32> = FxHashSet::default();
-
-    fn dfs(
-        id: u32,
-        deps: &FxHashMap<u32, Vec<u32>>,
-        visited: &mut FxHashSet<u32>,
-        visiting: &mut FxHashSet<u32>,
-        sorted: &mut Vec<u32>,
-    ) {
-        if visited.contains(&id) || visiting.contains(&id) {
-            return;
-        }
-        visiting.insert(id);
-        if let Some(d) = deps.get(&id) {
-            for &dep_id in d {
-                dfs(dep_id, deps, visited, visiting, sorted);
-            }
-        }
-        visiting.remove(&id);
-        visited.insert(id);
-        sorted.push(id);
-    }
-
-    for (id, _) in modules {
-        dfs(*id, &deps, &mut visited, &mut visiting, &mut sorted);
-    }
-
-    // 按 sorted 顺序重排 modules
-    let pos: FxHashMap<u32, usize> = sorted.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-    let mut result = modules.to_vec();
-    result.sort_by_key(|(id, _)| pos.get(id).copied().unwrap_or(usize::MAX));
-    result
+) -> (Vec<(u32, &'a str)>, bool) {
+    let ids = modules.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+    let (order, cyclic) = static_postorder(&ids, |id| {
+        retained_edges
+            .get(&id)
+            .map_or(&[], |edge| edge.static_targets.as_slice())
+    });
+    (order.into_iter().map(|i| modules[i]).collect(), cyclic)
 }
 
 /// Split-runtime namespace interop. Module bodies own their inline typed interop; only `nsOf`
@@ -7315,6 +6926,7 @@ fn emit(
     retained_edges: &FxHashMap<u32, ModuleEdges>,
     entry_id: u32,
     minify: bool,
+    inline_startup: bool,
     block_infos: &FxHashMap<u32, ConcatBlockInfo>,
     concat_export_names_by_id: &FxHashMap<u32, Option<Vec<String>>>,
     namespace_identity_ids: &FxHashSet<u32>,
@@ -7330,19 +6942,35 @@ fn emit(
 ) -> String {
     let runtime_capabilities = union_runtime_capabilities(runtime_names_by_id.values());
     if minify {
-        let canonical_runtime_names = GeneratedModuleRuntimeNames::canonical();
-        // Correctness-first compact emission keeps every graph module as an owned body until the
-        // structured concat policy below chooses a merge. No generated text is reclassified as a
-        // trivial registry module or parsed again for request/barrel semantics.
-        let mut filtered = bodies
+        // A concat factory shares one typed wrapper. A member with conflicting parameter
+        // spellings (including a free reference to a short name) keeps its own factory.
+        let mut concat_names = GeneratedModuleRuntimeNames::canonical();
+        if runtime_names_by_id
+            .values()
+            .any(|names| names.require == wake_ecma_minify::COMPACT_BUNDLED_REQUIRE)
+        {
+            concat_names.require = wake_ecma_minify::COMPACT_BUNDLED_REQUIRE.into();
+        }
+        if runtime_names_by_id.values().any(|names| {
+            names.module == wake_ecma_minify::COMPACT_BUNDLED_MODULE
+                && names.exports == wake_ecma_minify::COMPACT_BUNDLED_EXPORTS
+                && names.require == concat_names.require
+        }) {
+            concat_names.module = wake_ecma_minify::COMPACT_BUNDLED_MODULE.into();
+            concat_names.exports = wake_ecma_minify::COMPACT_BUNDLED_EXPORTS.into();
+        }
+        // Borrow unchanged bodies through ordering and assembly. Only actual target rewrites and
+        // the synthetic concat factory need owned JavaScript.
+        let filtered = bodies
             .iter()
-            .map(|(id, body)| (*id, (**body).clone()))
+            .map(|(id, body)| (*id, body.as_str()))
             .collect::<Vec<_>>();
 
         // 构建最终模块表。含顶层 await 时**不做模块合并**：合并闭包是单个函数，无法表达
         // 「其中一部分模块是 async、且彼此有 await 依赖顺序」；退回逐模块注册表（仍是紧凑产物）。
-        let mut final_modules: Vec<(u32, String)> = Vec::new();
-        let mut module_fragments: FxHashMap<u32, Vec<RelativeBodyPlacement>> = FxHashMap::default();
+        let mut final_modules: Vec<(u32, Cow<'_, str>)> = Vec::with_capacity(bodies.len());
+        let mut concat_fragments = Vec::new();
+        let mut concat_id = None;
         if async_ids.is_empty() {
             // —— 模块合并：将所有非 hoist 模块体拼接到一个闭包，避免命名冲突 ——
             // 被合并模块是否全为 ESM（恒 strict-safe）→ 给 concat 函数加 `"use strict"`，使**块级函数声明
@@ -7358,17 +6986,21 @@ fn emit(
                     .iter()
                     .all(|id| block_infos.get(id).is_some_and(|bi| bi.is_esm));
             let mut concat_body = String::new();
-            if all_esm {
+            if all_esm && !inline_startup {
                 concat_body.push_str("\"use strict\";");
             }
             // 拓扑排序：确保依赖模块先于消费方执行，避免
             // `__wake_require__(N)` 在目标写入共享 exports 前返回空对象。
-            filtered = topo_sort_modules(&filtered, retained_edges);
+            let (filtered, has_cycle) = topo_sort_modules(&filtered, retained_edges);
 
             // 非 ESM 的 structured block fact 保守地保留独立 factory：CJS 可重新赋值
             // `module.exports`，不能与 concat 成员共享同一 exports 对象。
             let module_ids = filtered.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-            let cyclic = cyclic_module_ids(&module_ids, retained_edges);
+            let cyclic = if has_cycle {
+                cyclic_module_ids(&module_ids, retained_edges)
+            } else {
+                FxHashSet::default()
+            };
             let mut standalone: FxHashSet<u32> = filtered
                 .iter()
                 .filter(|(id, _)| {
@@ -7379,9 +7011,11 @@ fn emit(
                             || block_infos
                                 .get(id)
                                 .is_some_and(|info| info.observes_commonjs_bindings)
-                            || !runtime_names_by_id
-                                .get(id)
-                                .is_some_and(GeneratedModuleRuntimeNames::is_canonical)
+                            || !runtime_names_by_id.get(id).is_some_and(|names| {
+                                names.module == concat_names.module
+                                    && names.exports == concat_names.exports
+                                    && names.require == concat_names.require
+                            })
                             || concat_export_names_by_id
                                 .get(id)
                                 .and_then(Option::as_ref)
@@ -7399,7 +7033,7 @@ fn emit(
             // 按 id 序「先到先得」：首个占用某导出名的模块留在 concat，之后与之冲突的降级为独立
             // 注册模块（有自己的 exports 对象）。保留尽可能多的 scope-hoist 收益。
             {
-                let mut claimed: FxHashSet<String> = FxHashSet::default();
+                let mut claimed: FxHashSet<&str> = FxHashSet::default();
                 for (id, _) in &filtered {
                     if *id == entry_id || standalone.contains(id) {
                         continue;
@@ -7408,10 +7042,10 @@ fn emit(
                         .get(id)
                         .and_then(Option::as_ref)
                         .expect("non-standalone concat member has closed export names");
-                    if names.iter().any(|n| claimed.contains(n)) {
+                    if names.iter().any(|n| claimed.contains(n.as_str())) {
                         standalone.insert(*id);
                     } else {
-                        claimed.extend(names.iter().cloned());
+                        claimed.extend(names.iter().map(String::as_str));
                     }
                 }
             }
@@ -7428,8 +7062,7 @@ fn emit(
                 &standalone,
             ));
 
-            // 真正并入 concat 的模块 id（供规范 require 垫片判定）。
-            let concat_member_ids: Vec<u32> = filtered
+            let merged_ids: FxHashSet<u32> = filtered
                 .iter()
                 .map(|(id, _)| *id)
                 .filter(|id| *id != entry_id && !standalone.contains(id))
@@ -7438,7 +7071,7 @@ fn emit(
             // one only when a module is actually merged: a failed scan has no bodies, and a
             // one-module bundle has no concat factory at all. The old eager allocation turned the
             // former into a secondary panic that hid its authoritative loader diagnostic.
-            let concat_id = (!concat_member_ids.is_empty()).then(|| {
+            concat_id = (!merged_ids.is_empty()).then(|| {
                 bodies
                     .iter()
                     .map(|(id, _)| *id)
@@ -7446,80 +7079,14 @@ fn emit(
                     .and_then(|id| id.checked_add(1))
                     .expect("bundle module id space exhausted before concat factory allocation")
             });
-            // 规范 require 垫片：并入 concat 的模块共享 exports，其余 id **转发真实
-            // require**（独立模块有自己的 module.exports，不能返回共享对象）。
-            {
-                let set = concat_member_ids
-                    .iter()
-                    .map(|i| format!("{i}:1"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let forwarded_services = [
-                    (runtime_capabilities.meta_url, "metaUrl"),
-                    (runtime_capabilities.external_require, "external"),
-                    (runtime_capabilities.promise_resolve, "promiseResolve"),
-                    (runtime_capabilities.object_assign, "objectAssign"),
-                    (runtime_capabilities.object_keys, "objectKeys"),
-                    (
-                        runtime_capabilities.object_define_property,
-                        "objectDefineProperty",
-                    ),
-                    (runtime_capabilities.runtime_import, "runtimeImport"),
-                    (runtime_capabilities.shared, "shared"),
-                ]
-                .into_iter()
-                .filter(|(needed, _)| *needed)
-                .map(|(_, member)| format!("_r.{member}=_o.{member};"))
-                .collect::<String>();
-                concat_body.push_str(&format!(
-                    "{require}=function(_o){{var _m={{{set}}},_r=function(i){{return _m[i]?{exports}:_o(i)}};{forwarded_services}return _r}}({require});", require = canonical_runtime_names.require, exports = canonical_runtime_names.exports,
-                ));
-            }
 
-            let mut concat_fragments = Vec::new();
-            for (id, body) in &filtered {
-                if *id == entry_id || standalone.contains(id) {
-                    continue;
-                }
-                let b = body.clone();
-                // 块安全（ESM 且无 `var`/`this`）+ 整组 strict → 用裸 `{}` 块（strict 下块级函数声明块作用域，
-                // let/const 本就块作用域 → 顶层名不跨块碰撞）。否则用 IIFE 建立真正函数作用域隔离
-                // （`var` 会 hoist 出块、sloppy 下块级函数亦 hoist；曾致 React Symbol 覆盖 scheduler 计数器）。
-                let block_safe = all_esm && block_infos.get(id).is_some_and(|bi| bi.block_safe);
-                if block_safe {
-                    concat_body.push('{');
-                    let offset = concat_body.len();
-                    concat_body.push_str(&b);
-                    concat_body.push('}');
-                    concat_fragments.push(RelativeBodyPlacement {
-                        module_id: *id,
-                        offset,
-                        emitted: b,
-                    });
-                } else {
-                    concat_body.push_str("(function(){");
-                    let offset = concat_body.len();
-                    concat_body.push_str(&b);
-                    concat_body.push_str("})();");
-                    concat_fragments.push(RelativeBodyPlacement {
-                        module_id: *id,
-                        offset,
-                        emitted: b,
-                    });
-                }
-            }
-
-            // 收集所有被合并到 concat 模块的原始模块 ID（非入口 + 非 stub + 非独立 CJS）
-            let merged_ids: FxHashSet<u32> = filtered
-                .iter()
-                .map(|(id, _)| *id)
-                .filter(|id| *id != entry_id && !standalone.contains(id))
-                .collect();
-
+            // r(i) caches the module before calling its factory. An internal request
+            // redirected to this same factory therefore reads the shared exports
+            // without re-entering it. Standalone targets keep their own identities.
             // Redirect only finalizer-proven numeric target ranges from this exact codegen body.
-            let redirect = |id: u32, body: &str| -> String {
+            let redirect = |id: u32, body| {
                 let Some(concat_id) = concat_id else {
-                    return body.to_owned();
+                    return Cow::Borrowed(body);
                 };
                 let requests = generated_module_requests
                     .get(&id)
@@ -7529,54 +7096,43 @@ fn emit(
                 redirect_generated_request_targets(body, requests, &merged_ids, concat_id)
             };
 
-            // 构建最终模块表：入口 + stubs + 独立 CJS 模块 + 合并模块
             for (id, body) in &filtered {
-                if *id == entry_id {
-                    let emitted = redirect(*id, body);
-                    module_fragments.insert(
-                        entry_id,
-                        vec![RelativeBodyPlacement {
-                            module_id: entry_id,
-                            offset: 0,
-                            emitted: emitted.clone(),
-                        }],
-                    );
-                    final_modules.push((entry_id, emitted));
-                    break;
+                if *id == entry_id || standalone.contains(id) {
+                    continue;
                 }
+                // 块安全（ESM 且无 `var`/`this`）+ 整组 strict → 用裸 `{}` 块（strict 下块级函数声明块作用域，
+                // let/const 本就块作用域 → 顶层名不跨块碰撞）。否则用 IIFE 建立真正函数作用域隔离
+                // （`var` 会 hoist 出块，sloppy 下块级函数也会 hoist，可能覆盖其他模块的绑定）。
+                let block_safe = all_esm && block_infos.get(id).is_some_and(|bi| bi.block_safe);
+                let body = redirect(*id, *body);
+                concat_body.push_str(if block_safe { "{" } else { "(function(){" });
+                if body_placements.is_some() {
+                    concat_fragments.push(RelativeBodyPlacement {
+                        module_id: *id,
+                        offset: concat_body.len(),
+                        emitted: (*body).to_owned(),
+                    });
+                }
+                concat_body.push_str(&body);
+                concat_body.push_str(if block_safe { "}" } else { "})();" });
             }
-            for (id, body) in &filtered {
-                if standalone.contains(id) {
-                    let emitted = redirect(*id, body);
-                    module_fragments.insert(
-                        *id,
-                        vec![RelativeBodyPlacement {
-                            module_id: *id,
-                            offset: 0,
-                            emitted: emitted.clone(),
-                        }],
-                    );
-                    final_modules.push((*id, emitted));
+
+            // 构建最终模块表：入口 + stubs + 独立 CJS 模块 + 合并模块
+            for (id, body) in filtered {
+                if id == entry_id || standalone.contains(&id) {
+                    final_modules.push((id, redirect(id, body)));
                 }
             }
             if let Some(concat_id) = concat_id {
-                module_fragments.insert(concat_id, concat_fragments);
-                final_modules.push((concat_id, concat_body));
+                final_modules.push((concat_id, Cow::Owned(concat_body)));
             }
         } else {
             // async 子图存在 → 逐模块注册（`_r` 返回 Promise，由导入点 `await`）。
-            for (id, body) in &filtered {
-                let emitted = body.clone();
-                module_fragments.insert(
-                    *id,
-                    vec![RelativeBodyPlacement {
-                        module_id: *id,
-                        offset: 0,
-                        emitted: emitted.clone(),
-                    }],
-                );
-                final_modules.push((*id, emitted));
-            }
+            final_modules.extend(
+                filtered
+                    .into_iter()
+                    .map(|(id, body)| (id, Cow::Borrowed(body))),
+            );
         }
         // Only a structurally synchronous empty factory may use the registry's missing-entry
         // no-op. An async/TLA module keeps an explicit `async function(){}` even when DCE empties
@@ -7585,6 +7141,10 @@ fn emit(
         final_modules.sort_by_key(|(id, _)| *id);
 
         let mut out = String::new();
+        if inline_startup {
+            // The split runtime's strict prelude covered every factory.
+            out.push_str("\"use strict\";");
+        }
         if module_format == ModuleFormat::Esm {
             out.push_str("const __wake_esm_entry__ = ");
         }
@@ -7612,7 +7172,22 @@ fn emit(
             }
         }});
 
-        append_typed_runtime_services(&mut out, "r", "g", &runtime_capabilities, true, false);
+        // A closed export set for every original body can rule out default
+        // snapshots. Unknown names (including star re-exports) stay conservative.
+        let may_export_default = runtime_capabilities.object_define_property
+            && bodies.iter().any(|(id, _)| {
+                concat_export_names_by_id
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .is_none_or(|names| names.iter().any(|name| name == "default"))
+            });
+        append_typed_runtime_services(
+            &mut out,
+            "r",
+            "g",
+            &runtime_capabilities,
+            RuntimeLayout::Compact { may_export_default },
+        );
         if federation_entry_export_build_scoped
             && let Some((container, _)) = federation_entry_export
         {
@@ -7645,28 +7220,41 @@ fn emit(
             } else {
                 "function"
             };
-            let runtime_names = runtime_names_by_id
-                .get(id)
-                .unwrap_or(&canonical_runtime_names);
+            let runtime_names = runtime_names_by_id.get(id).unwrap_or(&concat_names);
             out.push_str(&format!(
                 "{}:{kw}({},{},{}){{",
                 id, runtime_names.module, runtime_names.exports, runtime_names.require
             ));
             let body_offset = out.len();
             out.push_str(body);
-            if let Some(slot) = body_placements.as_deref_mut()
-                && let Some(fragments) = module_fragments.get(id)
-            {
-                slot.extend(fragments.iter().map(|fragment| BodyPlacement {
-                    module_id: fragment.module_id,
-                    generated_offset: body_offset + fragment.offset,
-                    emitted: fragment.emitted.clone(),
-                }));
+            if let Some(slot) = body_placements.as_deref_mut() {
+                if Some(*id) == concat_id {
+                    slot.extend(concat_fragments.drain(..).map(|fragment| BodyPlacement {
+                        module_id: fragment.module_id,
+                        generated_offset: body_offset + fragment.offset,
+                        emitted: fragment.emitted,
+                    }));
+                } else {
+                    slot.push(BodyPlacement {
+                        module_id: *id,
+                        generated_offset: body_offset,
+                        emitted: body.to_string(),
+                    });
+                }
             }
             out.push_str("},");
         }
         out.push_str("};r.m=t;r.c=c;");
-        out.push_str(&format!("var e=r({});", entry_id));
+        if inline_startup {
+            // The real module executes in a promise job. Returning its
+            // namespace preserves thenable assimilation and TLA rejection.
+            // Only the empty synthetic namespace is visible to the host.
+            out.push_str(&format!(
+                "var e={{}};Promise.resolve().then(function(){{return r({entry_id})}});"
+            ));
+        } else {
+            out.push_str(&format!("var e=r({});", entry_id));
+        }
         if let Some((container, expose)) = federation_entry_export {
             append_federation_expose_export(
                 &mut out,
@@ -7711,8 +7299,7 @@ fn emit(
             "__wake_require__",
             "root",
             &runtime_capabilities,
-            false,
-            false,
+            RuntimeLayout::Readable,
         );
         if federation_entry_export_build_scoped
             && let Some((container, _)) = federation_entry_export
@@ -7804,637 +7391,6 @@ fn emit(
         out
     }
 }
-
-/// 模块路径 → SourceMap `sources` 条目名。
-///
-/// 三步规整（对齐 esbuild/Vite 的产出）：① 去掉 Windows 的 `\\?\` 扩展长度前缀——它会
-/// 泄漏成 `//?/C:/…` 且让 DevTools 无法定位；② 尽量取相对 `cwd` 的路径，避免把构建机的
-/// 目录结构写死进 map；③ 统一用正斜杠（sourcemap 规范的路径分隔符）。
-pub(crate) fn map_source_name(path: &Path, cwd: Option<&Path>) -> String {
-    /// 先转成 SourceMap 使用的 `/`，再去掉 Windows verbatim 前缀。
-    ///
-    /// 这里刻意不借助 [`Path::components`]：在 Unix 上，`C:\foo` 的反斜杠只是普通字符，
-    /// 用宿主路径语义处理其它平台的路径会导致相对化结果随 CI runner 改变。
-    fn normalize(p: &Path) -> String {
-        path_to_slash(p)
-    }
-
-    /// 仅在完整路径段边界上相对化，避免 `/proj` 误匹配 `/project`。
-    fn strip_base<'a>(path: &'a str, base: &str) -> Option<&'a str> {
-        let base = if base == "/" {
-            base
-        } else {
-            base.trim_end_matches('/')
-        };
-        if base.is_empty() {
-            return None;
-        }
-        if path == base {
-            return Some("");
-        }
-        if base == "/" {
-            return path.strip_prefix('/');
-        }
-        path.strip_prefix(base)?.strip_prefix('/')
-    }
-
-    let clean = normalize(path);
-    cwd.map(normalize)
-        .and_then(|base| strip_base(&clean, &base).map(str::to_string))
-        .unwrap_or(clean)
-}
-
-/// 序列化 [`SourceMap`] 为 V3 JSON：把各映射的**源字节偏移**换算为 0 基行 + UTF-16 列。
-///
-/// 按源文件批量计算坐标，避免压成一行的依赖被每条映射从行首重新扫描。
-/// 缺源文本时保持已有的 (0, 0) 回退。
-fn serialize_map(sm: &SourceMap, sources: &FxHashMap<u32, (String, Option<String>)>) -> String {
-    let _progress = wake_common::progress::step("sourcemap-serialize", || {
-        sm.file.clone().unwrap_or_default()
-    });
-    let by_name: FxHashMap<&str, &str> = sources
-        .values()
-        .filter_map(|(n, c)| c.as_deref().map(|c| (n.as_str(), c)))
-        .collect();
-    let mut offsets = vec![Vec::new(); sm.sources.len()];
-    for mapping in &sm.mappings {
-        if !mapping.is_unmapped
-            && let Some(requested) = offsets.get_mut(mapping.src_index as usize)
-        {
-            requested.push(mapping.src_offset);
-        }
-    }
-    let locations: Vec<FxHashMap<u32, (u32, u32)>> = sm
-        .sources
-        .iter()
-        .zip(offsets)
-        .map(|(name, mut requested)| {
-            let mut locations = FxHashMap::default();
-            let Some(source) = by_name.get(name.as_str()) else {
-                return locations;
-            };
-            requested.sort_unstable();
-            requested.dedup();
-            let (mut byte, mut line, mut column) = (0, 0, 0);
-            for offset in requested {
-                let target = (offset as usize).min(source.len());
-                for ch in source[byte..target].chars() {
-                    if ch == '\n' {
-                        line += 1;
-                        column = 0;
-                    } else {
-                        column += ch.len_utf16() as u32;
-                    }
-                }
-                byte = target;
-                locations.insert(offset, (line, column));
-            }
-            locations
-        })
-        .collect();
-    sm.to_json(|src_index, offset| {
-        locations
-            .get(src_index as usize)
-            .and_then(|locations| locations.get(&offset))
-            .copied()
-            .unwrap_or((0, 0))
-    })
-}
-
-#[cfg(test)]
-mod source_map_serialization_tests {
-    use super::*;
-
-    #[test]
-    fn source_coordinates_preserve_unicode_crlf_reordering_and_clamping() {
-        let source = format!("{}𝒳中文\r\n{}😀\n", "x;".repeat(4_000), "y;".repeat(2_000));
-        let mut offsets = source
-            .char_indices()
-            .map(|(offset, _)| offset as u32)
-            .collect::<Vec<_>>();
-        offsets.extend([source.len() as u32, source.len() as u32 + 10, 0]);
-        offsets.reverse();
-        let mut sm = SourceMap::new();
-        sm.add_source("input.js", Some(source.clone()));
-        sm.add_source("missing.js", None);
-        let final_line = offsets.len() as u32;
-        for (index, offset) in offsets.into_iter().enumerate() {
-            sm.mappings.push(Mapping {
-                gen_line: index as u32,
-                gen_col: 0,
-                src_index: 0,
-                src_offset: offset,
-                name_index: None,
-                is_unmapped: false,
-            });
-        }
-        sm.mappings.push(Mapping {
-            gen_line: final_line,
-            gen_col: 0,
-            src_index: 1,
-            src_offset: 15,
-            name_index: None,
-            is_unmapped: false,
-        });
-        sm.mappings.push(Mapping::unmapped(final_line + 1, 0));
-        let sources = FxHashMap::from_iter([(0, ("input.js".into(), Some(source.clone())))]);
-        let file = wake_common::SourceFile::new("input.js", source);
-        let reference = sm.to_json(|index, offset| {
-            if index == 0 {
-                file.location0_utf16(offset)
-            } else {
-                (0, 0)
-            }
-        });
-        assert_eq!(serialize_map(&sm, &sources), reference);
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GeneratedToken<'a> {
-    text: &'a str,
-    line: u32,
-    col: u32,
-}
-
-/// Tokenize generated JavaScript just far enough to align codegen output through bundler-owned
-/// textual rewrites. This is not a parser: quoted literals are kept whole, identifier/number runs
-/// are grouped, and punctuation is a single token. The alignment is deliberately conservative.
-fn generated_tokens(code: &str) -> Vec<GeneratedToken<'_>> {
-    fn is_word(c: char) -> bool {
-        c == '_' || c == '$' || c.is_alphanumeric() || !c.is_ascii()
-    }
-
-    let mut tokens = Vec::new();
-    let mut byte = 0;
-    let mut line = 0u32;
-    let mut col = 0u32;
-    while byte < code.len() {
-        let ch = code[byte..].chars().next().expect("valid UTF-8 suffix");
-        if ch.is_whitespace() {
-            if ch == '\n' {
-                line += 1;
-                col = 0;
-            } else if ch != '\r' {
-                col += ch.len_utf16() as u32;
-            }
-            byte += ch.len_utf8();
-            continue;
-        }
-
-        let start = byte;
-        let start_line = line;
-        let start_col = col;
-        let end = if is_word(ch) {
-            let mut end = byte + ch.len_utf8();
-            let rest_start = end;
-            for (relative, next) in code[rest_start..].char_indices() {
-                if !is_word(next) {
-                    break;
-                }
-                end = rest_start + relative + next.len_utf8();
-            }
-            end
-        } else if matches!(ch, '\'' | '"' | '`') {
-            let quote = ch;
-            let mut escaped = false;
-            let mut end = byte + ch.len_utf8();
-            for next in code[end..].chars() {
-                end += next.len_utf8();
-                if escaped {
-                    escaped = false;
-                } else if next == '\\' {
-                    escaped = true;
-                } else if next == quote {
-                    break;
-                }
-            }
-            end
-        } else {
-            byte + ch.len_utf8()
-        };
-
-        let text = &code[start..end];
-        tokens.push(GeneratedToken {
-            text,
-            line: start_line,
-            col: start_col,
-        });
-        for emitted in text.chars() {
-            if emitted == '\n' {
-                line += 1;
-                col = 0;
-            } else if emitted != '\r' {
-                col += emitted.len_utf16() as u32;
-            }
-        }
-        byte = end;
-    }
-    tokens
-}
-
-/// Patience-style token alignment. A segment is mapped wholesale when it is identical; otherwise
-/// only tokens unique on both sides become anchors and recursion proves the gaps independently.
-/// Ambiguous repeated/deleted text is left unmapped rather than guessed.
-fn align_generated_tokens(
-    old: &[GeneratedToken<'_>],
-    new: &[GeneratedToken<'_>],
-) -> Vec<Option<usize>> {
-    fn recurse(
-        old: &[GeneratedToken<'_>],
-        new: &[GeneratedToken<'_>],
-        old_range: std::ops::Range<usize>,
-        new_range: std::ops::Range<usize>,
-        aligned: &mut [Option<usize>],
-    ) {
-        if old_range.is_empty() || new_range.is_empty() {
-            return;
-        }
-        if old_range.len() == new_range.len()
-            && old[old_range.clone()]
-                .iter()
-                .zip(&new[new_range.clone()])
-                .all(|(left, right)| left.text == right.text)
-        {
-            for (old_index, new_index) in old_range.zip(new_range) {
-                aligned[old_index] = Some(new_index);
-            }
-            return;
-        }
-
-        let mut old_counts: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
-        for index in old_range.clone() {
-            let entry = old_counts.entry(old[index].text).or_insert((0, index));
-            entry.0 += 1;
-            entry.1 = index;
-        }
-        let mut new_counts: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
-        for index in new_range.clone() {
-            let entry = new_counts.entry(new[index].text).or_insert((0, index));
-            entry.0 += 1;
-            entry.1 = index;
-        }
-
-        let mut anchors = Vec::new();
-        let mut last_new = None;
-        for old_index in old_range.clone() {
-            let text = old[old_index].text;
-            let Some(&(1, new_index)) = new_counts.get(text) else {
-                continue;
-            };
-            if old_counts.get(text).is_some_and(|entry| entry.0 == 1)
-                && last_new.is_none_or(|last| new_index > last)
-            {
-                anchors.push((old_index, new_index));
-                last_new = Some(new_index);
-            }
-        }
-        if anchors.is_empty() {
-            return;
-        }
-
-        let mut old_start = old_range.start;
-        let mut new_start = new_range.start;
-        for (old_anchor, new_anchor) in anchors {
-            recurse(
-                old,
-                new,
-                old_start..old_anchor,
-                new_start..new_anchor,
-                aligned,
-            );
-            aligned[old_anchor] = Some(new_anchor);
-            old_start = old_anchor + 1;
-            new_start = new_anchor + 1;
-        }
-        recurse(
-            old,
-            new,
-            old_start..old_range.end,
-            new_start..new_range.end,
-            aligned,
-        );
-    }
-
-    let mut aligned = vec![None; old.len()];
-    recurse(old, new, 0..old.len(), 0..new.len(), &mut aligned);
-    aligned
-}
-
-fn generated_positions(code: &str, placements: &[BodyPlacement]) -> Vec<(u32, u32)> {
-    let mut order: Vec<usize> = (0..placements.len()).collect();
-    order.sort_unstable_by_key(|index| placements[*index].generated_offset);
-    let mut positions = vec![(0, 0); placements.len()];
-    let mut byte = 0usize;
-    let mut line = 0u32;
-    let mut col = 0u32;
-    for index in order {
-        let target = placements[index].generated_offset.min(code.len());
-        debug_assert!(
-            target >= byte,
-            "placements must point at ordered UTF-8 boundaries"
-        );
-        for ch in code[byte..target].chars() {
-            if ch == '\n' {
-                line += 1;
-                col = 0;
-            } else if ch != '\r' {
-                col += ch.len_utf16() as u32;
-            }
-        }
-        byte = target;
-        positions[index] = (line, col);
-    }
-    positions
-}
-
-fn advance_generated_position((mut line, mut col): (u32, u32), generated: &str) -> (u32, u32) {
-    for ch in generated.chars() {
-        if ch == '\n' {
-            line += 1;
-            col = 0;
-        } else if ch != '\r' {
-            col += ch.len_utf16() as u32;
-        }
-    }
-    (line, col)
-}
-
-struct MappingTokenIndex {
-    first_by_position: FxHashMap<(u32, u32), usize>,
-}
-
-impl MappingTokenIndex {
-    fn new(tokens: &[GeneratedToken<'_>]) -> Self {
-        let mut first_by_position = FxHashMap::default();
-        for (index, token) in tokens.iter().enumerate() {
-            first_by_position
-                .entry((token.line, token.col))
-                .or_insert(index);
-        }
-        Self { first_by_position }
-    }
-
-    fn find(&self, mapping: &Mapping) -> Option<usize> {
-        let exact = self
-            .first_by_position
-            .get(&(mapping.gen_line, mapping.gen_col))
-            .copied();
-        // `push` can insert one separator after `mark` to prevent token merging. Preserve the
-        // old linear search's first-match semantics even for duplicate or non-canonical token
-        // slices by selecting the lower index across the exact and one-column positions.
-        let next = mapping.gen_col.checked_add(1).and_then(|column| {
-            self.first_by_position
-                .get(&(mapping.gen_line, column))
-                .copied()
-        });
-        match (exact, next) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (Some(index), None) | (None, Some(index)) => Some(index),
-            (None, None) => None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod mapping_token_index_tests {
-    use super::*;
-
-    fn mapping(line: u32, col: u32) -> Mapping {
-        Mapping::unmapped(line, col)
-    }
-
-    #[test]
-    fn position_index_matches_exact_and_one_column_fallback() {
-        let tokens = generated_tokens("alpha + beta");
-        let index = MappingTokenIndex::new(&tokens);
-
-        assert_eq!(index.find(&mapping(0, 0)), Some(0));
-        assert_eq!(index.find(&mapping(0, 5)), Some(1));
-    }
-
-    #[test]
-    fn position_index_retains_the_first_duplicate_position() {
-        let tokens = [
-            GeneratedToken {
-                text: "fallback-first",
-                line: 2,
-                col: 8,
-            },
-            GeneratedToken {
-                text: "exact-first",
-                line: 2,
-                col: 7,
-            },
-            GeneratedToken {
-                text: "exact-duplicate",
-                line: 2,
-                col: 7,
-            },
-        ];
-        let index = MappingTokenIndex::new(&tokens);
-
-        assert_eq!(index.find(&mapping(2, 7)), Some(0));
-        assert_eq!(index.find(&mapping(2, 6)), Some(1));
-    }
-
-    #[test]
-    fn position_index_uses_utf16_columns_and_rejects_misses() {
-        let tokens = generated_tokens("😀 x");
-        let index = MappingTokenIndex::new(&tokens);
-
-        assert_eq!(tokens[1].text, "x");
-        assert_eq!(tokens[1].col, 3);
-        assert_eq!(index.find(&mapping(0, 2)), Some(1));
-        assert_eq!(index.find(&mapping(0, 1)), None);
-        assert_eq!(index.find(&mapping(1, 3)), None);
-    }
-
-    #[test]
-    fn position_index_is_equivalent_to_linear_first_match() {
-        let tokens = [
-            GeneratedToken {
-                text: "later-line",
-                line: 3,
-                col: 2,
-            },
-            GeneratedToken {
-                text: "fallback-before-exact",
-                line: 1,
-                col: 5,
-            },
-            GeneratedToken {
-                text: "exact",
-                line: 1,
-                col: 4,
-            },
-            GeneratedToken {
-                text: "exact-duplicate",
-                line: 1,
-                col: 4,
-            },
-            GeneratedToken {
-                text: "origin",
-                line: 0,
-                col: 0,
-            },
-        ];
-        let index = MappingTokenIndex::new(&tokens);
-
-        for line in 0..=4 {
-            for col in 0..=8 {
-                let mapping = mapping(line, col);
-                let linear = tokens.iter().position(|token| {
-                    token.line == mapping.gen_line
-                        && (token.col == mapping.gen_col
-                            || mapping
-                                .gen_col
-                                .checked_add(1)
-                                .is_some_and(|next| token.col == next))
-                });
-                assert_eq!(
-                    index.find(&mapping),
-                    linear,
-                    "indexed lookup changed linear first-match semantics at ({line}, {col})"
-                );
-            }
-        }
-    }
-}
-
-/// Merge module-local mappings into a final bundle map. Each placement carries the exact emitted
-/// fragment and final byte position. Local mappings survive only when token alignment proves that
-/// the corresponding generated token remains present and in order after bundler rewrites.
-fn merge_bundle_map(
-    bundle: &str,
-    body_placements: &[BodyPlacement],
-    bodies: &[(u32, Arc<String>)],
-    module_maps: &FxHashMap<u32, Arc<ModuleMappings>>,
-    sources: &FxHashMap<u32, (String, Option<String>)>,
-    file: Option<String>,
-) -> SourceMap {
-    let _progress =
-        wake_common::progress::step("sourcemap-merge", || file.clone().unwrap_or_default());
-    let mut sm = SourceMap {
-        file,
-        ..SourceMap::new()
-    };
-    let mut name_indices: FxHashMap<String, u32> = FxHashMap::default();
-    // 源文件按模块 id 升序登记，保证产物稳定（同输入 → 同 map）。
-    let mut ids: Vec<u32> = body_placements
-        .iter()
-        .map(|placement| placement.module_id)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let mut src_index: FxHashMap<u32, u32> = FxHashMap::default();
-    for id in &ids {
-        if let Some((name, content)) = sources.get(id) {
-            let idx = sm.add_source(name.clone(), content.clone());
-            src_index.insert(*id, idx);
-        }
-    }
-    let body_of: FxHashMap<u32, &str> = bodies
-        .iter()
-        .map(|(id, body)| (*id, body.as_str()))
-        .collect();
-    let base_positions = generated_positions(bundle, body_placements);
-    // Everything before the first module body is bundler-owned wrapper code. A one-field segment
-    // at the file origin prevents that prologue from inheriting a source association.
-    sm.mappings.push(Mapping::unmapped(0, 0));
-    for (placement_index, placement) in body_placements.iter().enumerate() {
-        let id = placement.module_id;
-        let (base_line, base_col) = base_positions[placement_index];
-        // Each placement is an island of module-owned code inside wrapper/concat glue. Fence both
-        // edges even when token alignment later drops every local source anchor.
-        sm.mappings.push(Mapping::unmapped(base_line, base_col));
-        let (Some(mm), Some(&si), Some(original)) =
-            (module_maps.get(&id), src_index.get(&id), body_of.get(&id))
-        else {
-            let (end_line, end_col) =
-                advance_generated_position((base_line, base_col), &placement.emitted);
-            sm.mappings.push(Mapping::unmapped(end_line, end_col));
-            continue;
-        };
-        debug_assert_eq!(
-            bundle.get(
-                placement.generated_offset..placement.generated_offset + placement.emitted.len()
-            ),
-            Some(placement.emitted.as_str())
-        );
-        let original_tokens = generated_tokens(original);
-        let emitted_tokens = generated_tokens(&placement.emitted);
-        let aligned = align_generated_tokens(&original_tokens, &emitted_tokens);
-        let original_token_index = MappingTokenIndex::new(&original_tokens);
-        for m in &mm.mappings {
-            let Some(old_token) = original_token_index.find(m) else {
-                continue;
-            };
-            let Some(new_token) = aligned[old_token] else {
-                continue;
-            };
-            let token = emitted_tokens[new_token];
-            let gen_line = base_line + token.line;
-            let gen_col = if token.line == 0 {
-                base_col + token.col
-            } else {
-                token.col
-            };
-            if m.is_unmapped {
-                sm.mappings.push(Mapping::unmapped(gen_line, gen_col));
-            } else {
-                let name_index = m
-                    .name_index
-                    .and_then(|index| mm.names.get(index as usize))
-                    .map(|name| {
-                        if let Some(index) = name_indices.get(name) {
-                            *index
-                        } else {
-                            let index = sm.names.len() as u32;
-                            sm.names.push(name.clone());
-                            name_indices.insert(name.clone(), index);
-                            index
-                        }
-                    });
-                sm.mappings.push(Mapping {
-                    gen_line,
-                    gen_col,
-                    src_index: si,
-                    src_offset: m.src_offset,
-                    name_index,
-                    is_unmapped: false,
-                });
-            }
-        }
-        let (end_line, end_col) =
-            advance_generated_position((base_line, base_col), &placement.emitted);
-        sm.mappings.push(Mapping::unmapped(end_line, end_col));
-    }
-    sm.mappings.sort_by_key(|m| (m.gen_line, m.gen_col));
-    let mut deduplicated: Vec<Mapping> = Vec::with_capacity(sm.mappings.len());
-    for mapping in sm.mappings.drain(..) {
-        if let Some(previous) = deduplicated.last_mut()
-            && previous.gen_line == mapping.gen_line
-            && previous.gen_col == mapping.gen_col
-        {
-            // Stable insertion order models ownership boundaries: a module mapping replaces its
-            // leading wrapper fence, while the trailing fence replaces a mapping at body end.
-            // For two source anchors, retain the richer named segment as before.
-            if previous.is_unmapped != mapping.is_unmapped
-                || (!mapping.is_unmapped
-                    && previous.name_index.is_none()
-                    && mapping.name_index.is_some())
-            {
-                *previous = mapping;
-            }
-        } else {
-            deduplicated.push(mapping);
-        }
-    }
-    sm.mappings = deduplicated;
-    sm
-}
-
 // ======================================================================
 // 代码分割 emit（多产物，DESIGN §6.3 / PLAN §6.5）
 // ======================================================================
@@ -8544,6 +7500,34 @@ fn retained_module_edges(
     graph
 }
 
+/// Resolve the single deferred factory for an app-owned virtual import.
+/// CommonJS namespace interop can read getters, so keep its import factory.
+/// A real dynamic edge or a back-reference to the virtual entry rules out folding.
+fn single_file_startup(
+    edges: &FxHashMap<u32, ModuleEdges>,
+    entry: u32,
+    modules: &FxHashMap<u32, ModuleRec>,
+) -> Option<u32> {
+    let root = edges.get(&entry)?;
+    let [target] = root.dyn_targets.as_slice() else {
+        return None;
+    };
+    if *target == entry
+        || !root.static_targets.is_empty()
+        || !edges.contains_key(target)
+        || edges.iter().any(|(&id, edge)| {
+            id != entry && (!edge.dyn_targets.is_empty() || edge.static_targets.contains(&entry))
+        })
+    {
+        return None;
+    }
+    let esm = modules
+        .get(target)?
+        .block_info
+        .is_some_and(|info| info.is_esm && !info.observes_commonjs_bindings);
+    Some(if esm { *target } else { entry })
+}
+
 /// 本模块每个「跨 chunk」动态 import 的 (说明符, 目标 chunk id)（排序去重；目标落 entry=0 者不入表）。
 fn dyn_chunks_of(edges: &ModuleEdges, chunk_graph: Option<&ChunkGraph>) -> DepIds {
     let Some(g) = chunk_graph else {
@@ -8642,6 +7626,7 @@ fn render_module_entries(
     body_of: &FxHashMap<u32, &Arc<String>>,
     async_ids: &FxHashSet<u32>,
     runtime_names_by_id: &FxHashMap<u32, GeneratedModuleRuntimeNames>,
+    runtime: &SplitRuntime<'_>,
 ) -> (String, Vec<BodyPlacement>) {
     let mut out = String::new();
     let mut placements = Vec::new();
@@ -8655,8 +7640,9 @@ fn render_module_entries(
             let runtime_names = runtime_names_by_id
                 .get(&id)
                 .expect("every chunk module body carries typed runtime names");
+            let key = runtime.module_key(id);
             out.push_str(&format!(
-                "{id}: {kw}({}, {}, {}) {{\n",
+                "{key}: {kw}({}, {}, {}) {{\n",
                 runtime_names.module, runtime_names.exports, runtime_names.require
             ));
             let generated_offset = out.len();
@@ -8678,12 +7664,26 @@ fn render_module_entries(
     (out, placements)
 }
 
+enum SplitRuntime<'a> {
+    Global(String),
+    Isolated(Box<isolated_chunks::Plan<'a>>),
+}
+
+impl SplitRuntime<'_> {
+    fn module_key(&self, id: u32) -> String {
+        match self {
+            Self::Global(_) => id.to_string(),
+            Self::Isolated(plan) => format!("\"{}\"", plan.layout.ids[&id]),
+        }
+    }
+}
+
 /// 多产物 emit：先渲染并 hash 非 entry chunk（体内无文件名 → hash 无环），再渲染内嵌 f/d 映射的 entry。
 fn emit_chunks(
     bodies: &[(u32, Arc<String>)],
     g: &ChunkGraph,
     entry_id: u32,
-    token: &str,
+    mut runtime: SplitRuntime<'_>,
     public_path: &str,
     hashed: bool,
     async_ids: &FxHashSet<u32>,
@@ -8695,7 +7695,7 @@ fn emit_chunks(
     federation_entry_export_build_scoped: bool,
     federation_expose_roots: &[(String, String)],
     mut chunk_placements: Option<&mut FxHashMap<u32, Vec<BodyPlacement>>>,
-) -> (Vec<OutputChunk>, usize) {
+) -> (Vec<OutputChunk>, usize, Option<isolated_chunks::Delivery>) {
     let body_of: FxHashMap<u32, &Arc<String>> = bodies.iter().map(|(id, b)| (*id, b)).collect();
     let runtime_capabilities = union_runtime_capabilities(runtime_names_by_id.values());
     let expose_of_chunk = federation_chunk_exposes(g, federation_expose_roots);
@@ -8707,20 +7707,34 @@ fn emit_chunks(
         if plan.id == 0 {
             continue;
         }
-        let (entries, mut placements) =
-            render_module_entries(&plan.modules, &body_of, async_ids, runtime_names_by_id);
+        let (entries, mut placements) = render_module_entries(
+            &plan.modules,
+            &body_of,
+            async_ids,
+            runtime_names_by_id,
+            &runtime,
+        );
         let federation_container = federation_entry_export_build_scoped
             .then(|| federation_entry_export.map(|(container, _)| container.as_str()))
             .flatten();
-        let (code, entries_offset) =
-            render_async_chunk(token, plan.id, &entries, federation_container);
+        let (code, entries_offset) = match &mut runtime {
+            SplitRuntime::Global(token) => {
+                render_async_chunk(token, plan.id, &entries, federation_container)
+            }
+            SplitRuntime::Isolated(loader) => loader.render_chunk(plan.id, &entries, &placements),
+        };
         if let Some(slot) = chunk_placements.as_deref_mut() {
             for placement in &mut placements {
                 placement.generated_offset += entries_offset;
             }
             slot.insert(plan.id, placements);
         }
-        let file = chunk_filename(&plan.name, &code, hashed);
+        let file = chunk_filename(
+            &plan.name,
+            &code,
+            hashed,
+            matches!(runtime, SplitRuntime::Isolated(_)),
+        );
         file_of.insert(plan.id, file.clone());
         nonentry.push(OutputChunk {
             name: plan.name.clone(),
@@ -8759,19 +7773,25 @@ fn emit_chunks(
         &body_of,
         async_ids,
         runtime_names_by_id,
+        &runtime,
     );
-    let f_map = json_file_map(&file_of);
-    let d_map = json_deps_map(&g.chunk_deps);
-    let s_map = json_styles_map(style_files);
-    let x_map = json_expose_map(&expose_of_chunk);
+    let delivery = match &runtime {
+        SplitRuntime::Global(_) => None,
+        SplitRuntime::Isolated(plan) => Some(plan.delivery(
+            &nonentry,
+            public_path,
+            style_files.get(&0).map_or(&[], Vec::as_slice),
+        )),
+    };
     let (code, entries_offset) = render_entry_chunk(
-        token,
+        &runtime,
         entry_id,
         public_path,
-        &f_map,
-        &d_map,
-        &s_map,
-        &x_map,
+        delivery.as_ref(),
+        &file_of,
+        &g.chunk_deps,
+        style_files,
+        &json_expose_map(&expose_of_chunk),
         &entries,
         &runtime_capabilities,
         has_runtime_imports,
@@ -8785,7 +7805,12 @@ fn emit_chunks(
         }
         slot.insert(0, placements);
     }
-    let file = chunk_filename(&entry_plan.name, &code, hashed);
+    let file = chunk_filename(
+        &entry_plan.name,
+        &code,
+        hashed,
+        matches!(runtime, SplitRuntime::Isolated(_)),
+    );
     let entry = OutputChunk {
         name: entry_plan.name.clone(),
         file_name: file,
@@ -8811,17 +7836,18 @@ fn emit_chunks(
     chunks.extend(nonentry);
     chunks.sort_by_key(|c| c.chunk_id);
     let entry_chunk = chunks.iter().position(|c| c.chunk_id == 0).unwrap();
-    (chunks, entry_chunk)
+    (chunks, entry_chunk, delivery)
 }
 
-/// entry chunk：全局 registry bootstrap + publicPath + f/d 映射 + register 模块 + 运行入口 + 导出。
+/// entry chunk：启动运行时，安装映射和入口工厂，再运行入口并导出。
 fn render_entry_chunk(
-    token: &str,
+    runtime: &SplitRuntime<'_>,
     entry_id: u32,
     public_path: &str,
-    f_map: &str,
-    d_map: &str,
-    s_map: &str,
+    delivery: Option<&isolated_chunks::Delivery>,
+    files: &BTreeMap<u32, String>,
+    dependencies: &FxHashMap<u32, Vec<u32>>,
+    styles: &BTreeMap<u32, Vec<String>>,
     x_map: &str,
     entries: &str,
     runtime_capabilities: &GeneratedModuleRuntimeCapabilities,
@@ -8833,20 +7859,27 @@ fn render_entry_chunk(
     // 分割 runtime 跨 chunk 处理未知模块形态，必须使用 codegen 保留的 ESM marker；不能用
     // `default` 自有键猜测，因为合法 CJS 也可能导出 `{ default: value }`。
     let interop_star = interop_star_helper("interopStar", false);
-    let mut out = RUNTIME_ENTRY_PRELUDE
-        .replace("__WAKE_NS__", token)
-        .replace("__WAKE_INTEROP_STAR__", &interop_star);
-    if federation_entry_export_build_scoped && let Some((container, _)) = federation_entry_export {
-        out = scope_federation_entry_runtime(out, token, container);
-        out.push_str("__wake__.federation = __wake_federation_asset_context__;\n");
-    }
+    let mut out = match runtime {
+        SplitRuntime::Global(token) => {
+            let mut out = RUNTIME_ENTRY_PRELUDE
+                .replace("__WAKE_NS__", token)
+                .replace("__WAKE_INTEROP_STAR__", &interop_star);
+            if federation_entry_export_build_scoped
+                && let Some((container, _)) = federation_entry_export
+            {
+                out = scope_federation_entry_runtime(out, token, container);
+                out.push_str("__wake__.federation = __wake_federation_asset_context__;\n");
+            }
+            out
+        }
+        SplitRuntime::Isolated(_) => delivery.unwrap().prelude.clone(),
+    };
     append_typed_runtime_services(
         &mut out,
         "__wake_require__",
         "g",
         runtime_capabilities,
-        false,
-        true,
+        RuntimeLayout::Split,
     );
     if has_runtime_imports {
         append_federation_runtime_bridge(
@@ -8870,26 +7903,32 @@ fn render_entry_chunk(
     // 配置的 `publicPath` 注入运行时（`loadFile` 用它拼 chunk URL）：子路径部署下动态 import()
     // 才不会按当前页面 URL 相对解析而 404。写在 prelude 之后而非其对象字面量里——registry 可能
     // 已由同 token 的先前加载建好（`g.__WAKE_NS__ || (...)`），字面量那次不会再跑。
-    if federation_entry_export_build_scoped {
-        out.push_str("__wake__.publicPath = new URL(\".\", import.meta.url).href;\n");
-    } else if federation_entry_export.is_some() {
-        out.push_str("__wake__.publicPath = typeof document !== \"undefined\" && document.currentScript ? new URL(\".\", document.currentScript.src).href : \"./\";\n");
-    } else {
-        out.push_str("__wake__.publicPath = ");
-        push_js_string(&mut out, public_path);
-        out.push_str(";\n");
+    if matches!(runtime, SplitRuntime::Global(_)) {
+        if federation_entry_export_build_scoped {
+            out.push_str("__wake__.publicPath = new URL(\".\", import.meta.url).href;\n");
+        } else if federation_entry_export.is_some() {
+            out.push_str("__wake__.publicPath = typeof document !== \"undefined\" && document.currentScript ? new URL(\".\", document.currentScript.src).href : \"./\";\n");
+        } else {
+            out.push_str("__wake__.publicPath = ");
+            push_js_string(&mut out, public_path);
+            out.push_str(";\n");
+        }
+        let f_map = json_file_map(files);
+        let d_map = json_deps_map(dependencies);
+        let s_map = json_styles_map(styles);
+        out.push_str(&format!("__wake__.f = {f_map};\n"));
+        out.push_str(&format!("Object.assign(__wake__.d, {d_map});\n"));
+        out.push_str(&format!("Object.assign(__wake__.s, {s_map});\n"));
+        out.push_str(&format!("Object.assign(__wake__.x, {x_map});\n"));
+        out.push_str("__wake__.markLoaded(0);\n");
     }
-    out.push_str(&format!("__wake__.f = {f_map};\n"));
-    out.push_str(&format!("Object.assign(__wake__.d, {d_map});\n"));
-    out.push_str(&format!("Object.assign(__wake__.s, {s_map});\n"));
-    out.push_str(&format!("Object.assign(__wake__.x, {x_map});\n"));
-    out.push_str("__wake__.markLoaded(0);\n");
     out.push_str("__wake__.register({\n");
     let entries_offset = out.len();
     out.push_str(entries);
     out.push_str("});\n");
     out.push_str(&format!(
-        "var __wake_entry__ = __wake__.require({entry_id});\n"
+        "var __wake_entry__ = __wake__.require({});\n",
+        runtime.module_key(entry_id)
     ));
     if let Some((container, expose)) = federation_entry_export {
         append_federation_expose_export(
@@ -8907,270 +7946,12 @@ fn render_entry_chunk(
         );
         out.push_str("else g.__wake_entry__ = __wake_entry__;\n");
     }
-    out.push_str("})();\n");
+    out.push_str(if delivery.is_some() {
+        "});\n"
+    } else {
+        "})();\n"
+    });
     (out, entries_offset)
-}
-
-fn append_federation_runtime_bridge(
-    output: &mut String,
-    require_name: &str,
-    global_name: &str,
-    build_scoped: bool,
-    compact: bool,
-) {
-    let options = if build_scoped {
-        if compact {
-            ",{name:__wake_federation_asset_context__.name,buildId:__wake_federation_asset_context__.buildId,expose:x}"
-        } else {
-            ",{name:__wake_federation_asset_context__.name,buildId:__wake_federation_asset_context__.buildId,expose:expose}"
-        }
-    } else {
-        ""
-    };
-    if compact {
-        output.push_str(&format!(
-            "{require_name}.runtimeImport=function(s,x){{var b={global_name}[Symbol.for('wake.federation.v1')];if(!b||typeof b.loadRemote!='function'){{var e=new Error('wake federation runtime is not installed');e.code='FED_RUNTIME_ABI';return Promise.reject(e)}}return b.loadRemote(s{options})}};"
-        ));
-    } else {
-        output.push_str(&format!(
-            "{require_name}.runtimeImport = function (specifier, expose) {{\n  var broker = {global_name}[Symbol.for(\"wake.federation.v1\")];\n  if (!broker || typeof broker.loadRemote !== \"function\") {{\n    var error = new Error(\"wake federation runtime is not installed\");\n    error.code = \"FED_RUNTIME_ABI\";\n    return Promise.reject(error);\n  }}\n  return broker.loadRemote(specifier{options});\n}};\n"
-        ));
-    }
-}
-
-/// Install only services proven live by finalized typed module metadata. These assignments run in
-/// the outer runtime, never inside a user factory, so source bindings named require/Promise/Object
-/// or globalThis cannot capture compiler-owned intrinsics.
-fn append_typed_runtime_services(
-    out: &mut String,
-    require_name: &str,
-    global_name: &str,
-    capabilities: &GeneratedModuleRuntimeCapabilities,
-    compact: bool,
-    split_runtime: bool,
-) {
-    let push = |out: &mut String, compact_text: String, readable_text: String| {
-        out.push_str(if compact {
-            &compact_text
-        } else {
-            &readable_text
-        });
-    };
-    if capabilities.meta_url {
-        let value = if split_runtime {
-            format!(
-                "typeof {global_name}.document!='undefined'?new {global_name}.URL(__wake__.publicPath||'.',{global_name}.document.baseURI).href:typeof {global_name}.location!='undefined'?{global_name}.location.href:''"
-            )
-        } else {
-            format!(
-                "typeof {global_name}.document!='undefined'?{global_name}.document.baseURI:typeof {global_name}.location!='undefined'?{global_name}.location.href:''"
-            )
-        };
-        push(
-            out,
-            format!("{require_name}.metaUrl=function(){{return {value}}};"),
-            format!("{require_name}.metaUrl = function () {{ return {value}; }};\n"),
-        );
-    }
-    if capabilities.external_require {
-        let (compact_body, readable_body) = if split_runtime {
-            (
-                "if(__wake__.nreq)return __wake__.nreq(s);throw new Error('wake: external require is unavailable')",
-                "if (__wake__.nreq) return __wake__.nreq(specifier); throw new Error(\"wake: external require is unavailable\");",
-            )
-        } else {
-            (
-                "if(typeof require==='function')return require(s);throw new Error('wake: external require is unavailable')",
-                "if (typeof require === \"function\") return require(specifier); throw new Error(\"wake: external require is unavailable\");",
-            )
-        };
-        push(
-            out,
-            format!("{require_name}.external=function(s){{{compact_body}}};"),
-            format!("{require_name}.external = function (specifier) {{ {readable_body} }};\n"),
-        );
-    }
-    if capabilities.promise_resolve {
-        push(
-            out,
-            format!(
-                "{require_name}.promiseResolve=function(v){{return {global_name}.Promise.resolve(v)}};"
-            ),
-            format!(
-                "{require_name}.promiseResolve = function (value) {{ return {global_name}.Promise.resolve(value); }};\n"
-            ),
-        );
-    }
-    for (needed, member, host_member) in [
-        (capabilities.object_assign, "objectAssign", "assign"),
-        (capabilities.object_keys, "objectKeys", "keys"),
-        (
-            capabilities.object_define_property,
-            "objectDefineProperty",
-            "defineProperty",
-        ),
-    ] {
-        if needed {
-            push(
-                out,
-                format!("{require_name}.{member}={global_name}.Object.{host_member};"),
-                format!("{require_name}.{member} = {global_name}.Object.{host_member};\n"),
-            );
-        }
-    }
-}
-
-fn append_federation_asset_context(
-    output: &mut String,
-    global_name: &str,
-    container: &str,
-    compact: bool,
-) {
-    if compact {
-        output.push_str(&format!(
-            "var __wake_federation_asset_contexts__={global_name}[Symbol.for('wake.federation.asset-contexts.v1')],__wake_federation_asset_context__=__wake_federation_asset_contexts__ instanceof Map?__wake_federation_asset_contexts__.get(import.meta.url):void 0;if(!__wake_federation_asset_context__||__wake_federation_asset_context__.name!=="
-        ));
-        push_js_string(output, container);
-        output.push_str(
-            "){var __wake_federation_context_error__=new Error('wake federation asset execution context is missing or mismatched');__wake_federation_context_error__.code='FED_RUNTIME_ABI';throw __wake_federation_context_error__}",
-        );
-    } else {
-        output.push_str(&format!(
-            "var __wake_federation_asset_contexts__ = {global_name}[Symbol.for(\"wake.federation.asset-contexts.v1\")];\nvar __wake_federation_asset_context__ = __wake_federation_asset_contexts__ instanceof Map ? __wake_federation_asset_contexts__.get(import.meta.url) : undefined;\nif (!__wake_federation_asset_context__ || __wake_federation_asset_context__.name !== "
-        ));
-        push_js_string(output, container);
-        output.push_str(
-            ") {\n  var __wake_federation_context_error__ = new Error(\"wake federation asset execution context is missing or mismatched\");\n  __wake_federation_context_error__.code = \"FED_RUNTIME_ABI\";\n  throw __wake_federation_context_error__;\n}\n",
-        );
-    }
-}
-
-fn append_federation_bundle_runtime_slot(
-    output: &mut String,
-    global_name: &str,
-    container: &str,
-    token: &str,
-    create: bool,
-) {
-    output.push_str(
-        "var __wake_federation_bundle_runtimes_symbol__ = Symbol.for(\"wake.federation.bundle-runtimes.v1\");\nvar __wake_federation_bundle_runtimes__ = ",
-    );
-    output.push_str(global_name);
-    output.push_str("[__wake_federation_bundle_runtimes_symbol__];\n");
-    if create {
-        output.push_str(
-            "if (__wake_federation_bundle_runtimes__ === undefined) {\n  __wake_federation_bundle_runtimes__ = new Map();\n  Object.defineProperty(",
-        );
-        output.push_str(global_name);
-        output.push_str(", __wake_federation_bundle_runtimes_symbol__, { value: __wake_federation_bundle_runtimes__, configurable: false });\n}\n");
-    }
-    output.push_str("if (!(__wake_federation_bundle_runtimes__ instanceof Map)) {\n  var __wake_federation_registry_error__ = new Error(\"wake federation bundle runtime registry is incompatible\");\n  __wake_federation_registry_error__.code = \"FED_RUNTIME_ABI\";\n  throw __wake_federation_registry_error__;\n}\nvar __wake_federation_runtime_key__ = ");
-    push_js_string(output, container);
-    output.push_str(" + \"\\0\" + __wake_federation_asset_context__.buildId + \"\\0\" + ");
-    push_js_string(output, token);
-    output.push_str(";\nvar __wake_federation_runtime_slot__ = __wake_federation_bundle_runtimes__.get(__wake_federation_runtime_key__);\n");
-    if create {
-        output.push_str("if (__wake_federation_runtime_slot__ === undefined) {\n  __wake_federation_runtime_slot__ = Object.create(null);\n  __wake_federation_bundle_runtimes__.set(__wake_federation_runtime_key__, __wake_federation_runtime_slot__);\n}\n");
-    }
-}
-
-fn scope_federation_entry_runtime(mut prelude: String, token: &str, container: &str) -> String {
-    let runtime = format!("g.{token}");
-    let marker = format!("var __wake__ = {runtime}");
-    let position = prelude
-        .find(&marker)
-        .expect("readable Wake entry runtime marker");
-    let mut scoped = String::new();
-    append_federation_asset_context(&mut scoped, "g", container, false);
-    append_federation_bundle_runtime_slot(&mut scoped, "g", container, token, true);
-    prelude.insert_str(position, &scoped);
-    prelude.replace(&runtime, "__wake_federation_runtime_slot__.runtime")
-}
-
-fn scope_federation_async_runtime(mut prelude: String, token: &str, container: &str) -> String {
-    let marker = format!("var __wake__ = g.{token};");
-    let position = prelude
-        .find(&marker)
-        .expect("readable Wake async runtime marker");
-    let mut scoped = String::new();
-    append_federation_asset_context(&mut scoped, "g", container, false);
-    append_federation_bundle_runtime_slot(&mut scoped, "g", container, token, false);
-    scoped.push_str(
-        "var __wake__ = __wake_federation_runtime_slot__ && __wake_federation_runtime_slot__.runtime;",
-    );
-    prelude.replace_range(position..position + marker.len(), &scoped);
-    prelude
-}
-
-fn append_federation_shared_bridge(
-    output: &mut String,
-    require_name: &str,
-    global_name: &str,
-    container: &str,
-    build_scoped: bool,
-    compact: bool,
-) {
-    if compact {
-        output.push_str(&format!(
-            "{require_name}.shared=function(k,s){{var c={global_name}[Symbol.for('wake.federation.share-contexts.v1')],x=c&&c["
-        ));
-        push_js_string(output, container);
-        if build_scoped {
-            output.push_str("]&&c[");
-            push_js_string(output, container);
-            output.push_str("][__wake_federation_asset_context__.buildId");
-        }
-        output.push_str("];if(!x||typeof x.getSync!='function'){var e=new Error('wake federation share context is not initialized');e.code='FED_SHARE_UNSATISFIABLE';throw e}return x.getSync(k,s)};");
-    } else {
-        output.push_str(&format!(
-            "{require_name}.shared = function (shareKey, scope) {{\n  var contexts = {global_name}[Symbol.for(\"wake.federation.share-contexts.v1\")];\n  var context = contexts && contexts["
-        ));
-        push_js_string(output, container);
-        if build_scoped {
-            output.push_str("] && contexts[");
-            push_js_string(output, container);
-            output.push_str("][__wake_federation_asset_context__.buildId");
-        }
-        output.push_str("];\n  if (!context || typeof context.getSync !== \"function\") {\n    var error = new Error(\"wake federation share context is not initialized\");\n    error.code = \"FED_SHARE_UNSATISFIABLE\";\n    throw error;\n  }\n  return context.getSync(shareKey, scope);\n};\n");
-    }
-}
-
-fn append_federation_expose_export(
-    output: &mut String,
-    global_name: &str,
-    entry_name: &str,
-    container: &str,
-    expose: &str,
-    build_scoped: bool,
-    compact: bool,
-) {
-    if compact {
-        output.push_str(&format!(
-            "var __wf={global_name}[Symbol.for('wake.federation.exposes.v1')]||({global_name}[Symbol.for('wake.federation.exposes.v1')]={{}}),__wc=__wf["
-        ));
-        push_js_string(output, container);
-        output.push_str("]||(__wf[");
-        push_js_string(output, container);
-        output.push_str("]={});__wc[");
-        if build_scoped {
-            output.push_str("__wake_federation_asset_context__.buildId]||(__wc[__wake_federation_asset_context__.buildId]={});__wc=__wc[__wake_federation_asset_context__.buildId];__wc[");
-        }
-        push_js_string(output, expose);
-        output.push_str(&format!("]={entry_name};"));
-    } else {
-        output.push_str(&format!(
-            "var __wake_federation_exposes__ = {global_name}[Symbol.for(\"wake.federation.exposes.v1\")] || ({global_name}[Symbol.for(\"wake.federation.exposes.v1\")] = {{}});\nvar __wake_federation_container__ = __wake_federation_exposes__["
-        ));
-        push_js_string(output, container);
-        output.push_str("] || (__wake_federation_exposes__[");
-        push_js_string(output, container);
-        output.push_str("] = {});\n__wake_federation_container__[");
-        if build_scoped {
-            output.push_str("__wake_federation_asset_context__.buildId] || (__wake_federation_container__[__wake_federation_asset_context__.buildId] = {});\n__wake_federation_container__ = __wake_federation_container__[__wake_federation_asset_context__.buildId];\n__wake_federation_container__[");
-        }
-        push_js_string(output, expose);
-        output.push_str(&format!("] = {entry_name};\n"));
-    }
 }
 
 /// async/shared chunk：接入当前 build 的 registry + register 模块 + markLoaded。
@@ -9260,8 +8041,10 @@ fn json_expose_map(exposes: &BTreeMap<u32, String>) -> String {
 }
 
 /// 内容 hash 文件名 `[name].[hash8].js`（关闭 hash 则 `[name].js`）。
-fn chunk_filename(name: &str, code: &str, hashed: bool) -> String {
-    if hashed {
+fn chunk_filename(name: &str, code: &str, hashed: bool, isolated: bool) -> String {
+    if isolated {
+        format!("{name}.{}.js", crate::loader::digest128(code.as_bytes()))
+    } else if hashed {
         format!("{name}.{}.js", hash8(code))
     } else {
         format!("{name}.js")

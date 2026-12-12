@@ -40,7 +40,7 @@ fn write_file(path: &Path, contents: &str) {
 }
 
 /// 建一棵合成项目树：深层 `src` 目录（考验 `node_modules` 逐级向上查）+ ~30 个包
-/// （含 react/react-dom/lodash/@scope 与若干 `pkg_N`），每包 `package.json`(main+module)
+/// （含 view-core/view-dom/lodash/@scope 与若干 `pkg_N`），每包 `package.json`(main+module)
 /// + `index.js` + `esm/index.js` + `lib/sub.js`。
 fn setup_tree() -> TempTree {
     let root = std::env::temp_dir().join(format!("wake_resolve_bench_{}", std::process::id()));
@@ -54,17 +54,17 @@ fn setup_tree() -> TempTree {
     let nm = root.join("node_modules");
     // 具名真实包（含 main/module 分歧、subpath）。
     write_file(
-        &nm.join("react/package.json"),
-        r#"{"name":"react","main":"index.js","module":"esm/react.js"}"#,
+        &nm.join("view-core/package.json"),
+        r#"{"name":"view-core","main":"index.js","module":"esm/view-core.js"}"#,
     );
-    write_file(&nm.join("react/index.js"), "//cjs\n");
-    write_file(&nm.join("react/esm/react.js"), "//esm\n");
+    write_file(&nm.join("view-core/index.js"), "//cjs\n");
+    write_file(&nm.join("view-core/esm/view-core.js"), "//esm\n");
     write_file(
-        &nm.join("react-dom/package.json"),
-        r#"{"name":"react-dom","main":"index.js"}"#,
+        &nm.join("view-dom/package.json"),
+        r#"{"name":"view-dom","main":"index.js"}"#,
     );
-    write_file(&nm.join("react-dom/index.js"), "//dom\n");
-    write_file(&nm.join("react-dom/client.js"), "//client\n");
+    write_file(&nm.join("view-dom/index.js"), "//dom\n");
+    write_file(&nm.join("view-dom/client.js"), "//client\n");
     write_file(
         &nm.join("lodash/package.json"),
         r#"{"name":"lodash","main":"index.js"}"#,
@@ -91,8 +91,8 @@ fn setup_tree() -> TempTree {
 
 /// 从深层目录解析的一组说明符（裸包走向上查 + package.json；相对走扩展名补全 / `.ts` 孪生）。
 const SPECIFIERS: &[&str] = &[
-    "react",
-    "react-dom/client",
+    "view-core",
+    "view-dom/client",
     "lodash/debounce",
     "@scope/pkg",
     "pkg_3",

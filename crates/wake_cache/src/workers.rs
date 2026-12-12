@@ -16,8 +16,12 @@ const MAX_BYTES: usize = 256 * 1024 * 1024;
 impl BuildCache {
     /// Read a Worker snapshot. Its absolute path ends in a 32-digit lowercase hex key and `.bin`.
     pub fn load_worker(path: &Path) -> CacheLoadOutcome {
+        Self::load_worker_snapshot(path, None)
+    }
+
+    pub(super) fn load_worker_snapshot(path: &Path, local: Option<&Self>) -> CacheLoadOutcome {
         let file = directory(path, false).and_then(|_| open_regular(path));
-        load_open_file(file, MAX_BYTES - HEADER_LEN)
+        load_open_file(file, MAX_BYTES - HEADER_LEN, local)
     }
 
     /// Merge and publish a Worker snapshot under the project directory's shared writer lock.

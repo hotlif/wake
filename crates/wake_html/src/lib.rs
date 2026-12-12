@@ -1,7 +1,6 @@
 //! # wake_html — 构建期 HTML 生成（WAKE-COMPATIBILITY §M2 / 决策②）
 //!
-//! 旧实现使用 `react-dom/server` 的 `renderToString` 对 `bootstrap.tsx` 做 SSR 生成外壳；wake 无
-//! JS 运行时，改为 **静态外壳 + 资源注入**：取显式模板或根目录 `index.html`（或内置默认外壳），
+//! 使用 **静态外壳 + 资源注入**：取显式模板或根目录 `index.html`（或内置默认外壳），
 //! 在 `</head>` 前注入 `<script defer>`（JS chunk）与 `<link rel="stylesheet">`（CSS 产物），
 //! 资源 URL 前缀 `public_path`。dev 下 CSS 经运行时 `<style>` 注入并随整页 Live Reload 重新求值，
 //! `styles` 为空；
@@ -66,6 +65,56 @@ pub fn generate(template: Option<&str>, inputs: &HtmlInputs) -> String {
 
     inject_head(&mut base, &inject);
     base
+}
+
+/// Generate only the eager resources of an isolated application. The host
+/// supplies any per-response nonce after generation.
+pub fn generate_browser(
+    template: &str,
+    inputs: &HtmlInputs,
+    runtime: &str,
+    preload: &[String],
+    integrity: &std::collections::BTreeMap<String, String>,
+    cross_origin: Option<&str>,
+) -> String {
+    let mut html = template.to_owned();
+    let mut tags = String::new();
+    let escape = |value: &str| {
+        value
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+    };
+    let attrs = |file: &str| {
+        let url = escape(&join_url(inputs.public_path, file));
+        let mut attrs = format!("\"{url}\"");
+        if let Some(hash) = integrity.get(file) {
+            attrs.push_str(&format!(" integrity=\"{}\"", escape(hash)));
+        }
+        if let Some(mode) = cross_origin {
+            attrs.push_str(&format!(" crossorigin=\"{}\"", escape(mode)));
+        }
+        attrs
+    };
+    for file in std::iter::once(runtime).chain(preload.iter().map(String::as_str)) {
+        let kind = if file.ends_with(".css") {
+            "style"
+        } else {
+            "script"
+        };
+        tags.push_str(&format!(
+            "<link rel=\"preload\" as=\"{kind}\" href={}>\n",
+            attrs(file)
+        ));
+    }
+    for file in inputs.styles {
+        tags.push_str(&format!("<link rel=\"stylesheet\" href={}>\n", attrs(file)));
+    }
+    for file in inputs.scripts {
+        tags.push_str(&format!("<script defer src={}></script>\n", attrs(file)));
+    }
+    inject_head(&mut html, &tags);
+    html
 }
 
 /// 拼接 `public_path` 与文件名，规范化斜杠（避免 `//` 或缺失 `/`）。
@@ -161,6 +210,37 @@ mod tests {
         assert!(inj < head);
         // 有挂载点。
         assert!(html.contains("id=\"root\""));
+    }
+
+    #[test]
+    fn p2_preloads_match_resources_without_activating_lazy_styles() {
+        let scripts = ["entry.js".to_owned()];
+        let styles = ["shell.css".to_owned()];
+        let preload = ["app.js".to_owned(), "app.css".to_owned()];
+        let digests = ["runtime.js", "entry.js", "app.js", "shell.css", "app.css"]
+            .map(|name| (name.to_owned(), format!("sha256-{name}")))
+            .into();
+        let html = generate_browser(
+            "<head></head>",
+            &inputs(&scripts, &styles, "/a&b"),
+            "runtime.js",
+            &preload,
+            &digests,
+            Some("anonymous"),
+        );
+        for (file, hash) in digests {
+            assert_eq!(
+                html.matches(&format!(
+                    "\"/a&amp;b/{file}\" integrity=\"{hash}\" crossorigin=\"anonymous\""
+                ))
+                .count(),
+                1
+            );
+        }
+        assert_eq!(html.matches("rel=\"preload\"").count(), 3);
+        assert_eq!(html.matches("rel=\"stylesheet\"").count(), 1);
+        assert!(html.contains("as=\"style\" href=\"/a&amp;b/app.css\""));
+        assert!(html.ends_with("</head>"));
     }
 
     #[test]
