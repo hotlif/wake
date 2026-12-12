@@ -309,7 +309,8 @@ fn chromium_components_controls_round_trip_through_hash_and_refresh() {
                 && value["previewLabel"] == "Edited"
         });
         page.evaluate(
-            "document.querySelector('[aria-label=\"Preview viewport\"] input[value=\"mobile\"]').click()",
+            r#"[...document.querySelectorAll('[role="group"][aria-label="Preview viewport"] button')]
+                .find(button => button.textContent.trim() === 'Mobile').click()"#,
         )
         .unwrap();
         let mobile = wait_for_state(&page, |value| {

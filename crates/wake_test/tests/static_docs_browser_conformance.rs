@@ -542,7 +542,7 @@ export default function InteractiveDemo() {
   const [count, setCount] = useState(0);
   return <div>
     <button id="height-counter" onClick={() => setCount(value => value + 1)}>count:{count}</button>
-    <div id="height-probe" style={{height: count ? 650 : 80}} />
+    <div id="height-probe" style={{height: count ? '650px' : '80px'}} />
   </div>;
 }"#,
     )
