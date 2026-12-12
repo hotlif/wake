@@ -1,6 +1,6 @@
 {
   "name": "@crab-dev/aot-dom",
-  "version": "0.1.58",
+  "version": "0.2.0",
   "description": "Wake TSX authoring and on-demand browser DOM helpers",
   "license": "MIT",
   "repository": {
