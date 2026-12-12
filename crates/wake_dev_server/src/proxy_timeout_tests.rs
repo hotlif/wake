@@ -11,7 +11,6 @@ fn rule(address: std::net::SocketAddr, timeout: Option<u64>) -> CompiledProxy {
         connect_timeout_ms: Some(500),
         request_timeout_ms: timeout,
     })
-    .unwrap()
 }
 
 #[test]
