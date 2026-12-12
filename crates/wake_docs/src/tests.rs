@@ -893,10 +893,11 @@ fn generated_docs_publication_waits_for_a_separate_process_commit_lock() {
     assert_eq!(lock_error.kind(), std::io::ErrorKind::WouldBlock);
 
     fs::write(source, "# After\n").unwrap();
+    // The initial build wrote navigation.toml. Both publishers must read the same inputs.
     let writer_root = root.clone();
     let (completed_tx, completed_rx) = std::sync::mpsc::channel();
     let writer = thread::spawn(move || {
-        let result = generate_fixture(
+        let result = generate(
             &writer_root,
             &DocsOptions::default(),
             BuildMode::Development,
