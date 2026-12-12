@@ -70,8 +70,8 @@ assert.equal(windows156.stableConformance, false)
 assert.throws(() => validateExperimentalBrowserIdentity({
   manifest,
   target: 'win32-x64-msvc',
-  identity: { kind: 'chrome', version: 'Chrome/158.0.8127.36', headless: true },
-}), /permits reviewed Chromium-family majors 151, 152, 155, 156, 157/)
+  identity: { kind: 'chrome', version: 'Chrome/159.0.0.1', headless: true },
+}), /permits reviewed Chromium-family majors/)
 
 const missingWindowsEvidence = structuredClone(manifest)
 missingWindowsEvidence.targets['win32-x64-msvc'].reviewedRunnerEvidence.pop()
@@ -101,7 +101,7 @@ for (const major of [151, 152, 155, 156, 157, 158]) {
   assert.equal(linuxChromeEvidence.browser.executable, '/usr/bin/google-chrome')
 }
 
-for (const major of [150, 151]) {
+for (const major of [150, 151, 158]) {
   const checked = validateExperimentalBrowserIdentity({
     manifest,
     target: 'darwin-x64',
@@ -141,10 +141,12 @@ for (const major of [150, 152, 157, 158]) {
 
 for (const [target, version, mode] of [
   ['win32-x64-msvc', 'Chrome/157.0.8103.79', 'reviewed-major-conformance'],
+  ['win32-x64-msvc', 'Chrome/158.0.8127.108', 'reviewed-major-conformance'],
   ['linux-x64-gnu', 'Chrome/156.0.8078.79', 'reviewed-major-conformance'],
   ['linux-x64-gnu', 'Chrome/157.0.8103.50', 'reviewed-major-conformance'],
   ['linux-x64-gnu', 'Chrome/158.0.8127.36', 'reviewed-major-conformance'],
   ['darwin-x64', 'Chrome/151.0.7922.138', 'reviewed-major-smoke'],
+  ['darwin-x64', 'Chrome/158.0.8127.107', 'reviewed-major-smoke'],
   ['darwin-arm64', 'Chrome/157.0.8103.39', 'reviewed-major-smoke'],
   ['darwin-arm64', 'Chrome/158.0.8127.37', 'reviewed-major-smoke'],
 ]) {

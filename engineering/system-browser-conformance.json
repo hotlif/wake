@@ -23,7 +23,7 @@
       "rustTarget": "x86_64-pc-windows-msvc",
       "experimental": {
         "mode": "reviewed-major-conformance",
-        "majors": [151, 152, 155, 156, 157]
+        "majors": [151, 152, 155, 156, 157, 158]
       },
       "reviewedRunnerEvidence": [
         {
@@ -63,6 +63,14 @@
           "browserVersions": {
             "chrome": "157.0.8103.79",
             "edge": "157.0.4341.60"
+          }
+        },
+        {
+          "source": "https://github.com/actions/runner-images/blob/d7269aebcabad5f421566ae9484af8a22566dc81/images/windows/Windows2025-VS2026-Readme.md",
+          "imageVersion": "20261207.335.1",
+          "browserVersions": {
+            "chrome": "158.0.8127.108",
+            "edge": "158.0.4370.61"
           }
         }
       ]
@@ -149,7 +157,7 @@
       "rustTarget": "x86_64-apple-darwin",
       "experimental": {
         "mode": "reviewed-major-smoke",
-        "majors": [150, 151]
+        "majors": [150, 151, 158]
       },
       "reviewedRunnerEvidence": [
         {
@@ -166,6 +174,13 @@
           "browserVersions": {
             "chrome": "151.0.7922.138",
             "edge": "151.0.4129.101"
+          }
+        },
+        {
+          "source": "https://github.com/actions/runner-images/blob/db02e46481895f6c34604448a2792b826e363536/images/macos/macos-15-Readme.md",
+          "imageVersion": "20261207.0896.2",
+          "browserVersions": {
+            "chrome": "158.0.8127.107"
           }
         }
       ]

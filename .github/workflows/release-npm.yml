@@ -504,7 +504,7 @@ jobs:
           - platform: win32-x64-msvc
             runner: windows-latest
             browser_evidence: reviewed-major-conformance
-            browser_majors: '151,152,155,156,157'
+            browser_majors: '151,152,155,156,157,158'
             browser_path: 'C:/Program Files/Google/Chrome/Application/chrome.exe'
           - platform: linux-x64-gnu
             runner: ubuntu-24.04
@@ -517,7 +517,7 @@ jobs:
           - platform: darwin-x64
             runner: macos-15-intel
             browser_evidence: reviewed-major-smoke
-            browser_majors: '150,151'
+            browser_majors: '150,151,158'
             browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
           - platform: darwin-arm64
             runner: macos-15
@@ -759,7 +759,7 @@ jobs:
           - platform: win32-x64-msvc
             runner: windows-latest
             browser_evidence: reviewed-major-conformance
-            browser_majors: '151,152,155,156,157'
+            browser_majors: '151,152,155,156,157,158'
             browser_path: 'C:/Program Files/Google/Chrome/Application/chrome.exe'
           - platform: linux-x64-gnu
             runner: ubuntu-24.04
@@ -772,7 +772,7 @@ jobs:
           - platform: darwin-x64
             runner: macos-15-intel
             browser_evidence: reviewed-major-smoke
-            browser_majors: '150,151'
+            browser_majors: '150,151,158'
             browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
           - platform: darwin-arm64
             runner: macos-15

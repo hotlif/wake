@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-11-19
+- Amended by: [ADR 0102](0102-reviewed-windows-macos-intel-browser-major-158.md)
 
 ## Context
 
