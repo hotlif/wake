@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Wake native React-focused JavaScript test framework"
+description = "Wake native DOM-focused JavaScript test framework"
 
 [lints]
 workspace = true
+
+[features]
+experimental-isolated-chunks = ["wake_app/experimental-isolated-chunks"]
 
 [dependencies]
 base64.workspace = true

@@ -43,7 +43,7 @@ fn create_fixture(root: &Path) {
     write(
         root,
         "package.json",
-        r#"{"dependencies":{"react":"19.2.8","react-dom":"19.2.8"}}"#,
+        r#"{"dependencies":{"@crab-dev/aot-dom":"0.1.58"}}"#,
     );
     write(
         root,

@@ -234,8 +234,6 @@ pub enum TestEnvironmentKind {
 #[serde(rename_all = "camelCase")]
 pub struct TestEnvironmentInfo {
     pub kind: TestEnvironmentKind,
-    pub react: Option<String>,
-    pub react_dom: Option<String>,
     pub v8: String,
     pub browser: Option<BrowserEnvironmentInfo>,
 }
@@ -376,8 +374,6 @@ mod tests {
             "seed-1".to_string(),
             TestEnvironmentInfo {
                 kind: TestEnvironmentKind::Dom,
-                react: Some("19.2.8".to_string()),
-                react_dom: Some("19.2.8".to_string()),
                 v8: "150.4.0".to_string(),
                 browser: None,
             },
@@ -386,7 +382,10 @@ mod tests {
         assert_eq!(value["schemaVersion"], "wake.test.v1");
         assert_eq!(value["runId"], "run-1");
         assert_eq!(value["seed"], "seed-1");
-        assert_eq!(value["environment"]["reactDom"], "19.2.8");
+        assert_eq!(
+            value["environment"],
+            serde_json::json!({"kind":"dom","v8":"150.4.0","browser":null})
+        );
         assert!(value.get("schema_version").is_none());
         assert!(value.get("run_id").is_none());
     }

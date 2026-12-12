@@ -12,7 +12,6 @@ use wake_app::{
     BuildOptions, CancellationToken, DevServer, DevServerEvent, DevServerOptions, ProjectOptions,
     build, start_dev_server,
 };
-use wake_common::zip::ZipArchive;
 use wake_test_browser::{BrowserDriver, BrowserLaunchOptions};
 
 mod federation_preflight;
@@ -31,129 +30,21 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn cached_package_archive(package: &str, version: &str) -> PathBuf {
-    let prefix = format!("{package}-npm-{version}-");
-    let mut matches = fs::read_dir(workspace_root().join(".yarn/cache"))
-        .expect("Yarn cache is installed; run `corepack yarn install --immutable-cache`")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".zip"))
-        })
-        .collect::<Vec<_>>();
-    matches.sort();
-    assert_eq!(
-        matches.len(),
-        1,
-        "expected exactly one Yarn cache archive matching {prefix}*.zip; run `corepack yarn install --immutable-cache`: {matches:?}"
-    );
-    matches.pop().unwrap()
-}
-
-fn extract_zip_tree(archive: &ZipArchive, source: &str, target: &Path) {
-    assert!(archive.is_dir(source), "ZIP directory is missing: {source}");
-    fs::create_dir_all(target).unwrap();
-    for child in archive.read_dir(source) {
-        let child_name = child
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .expect("ZIP child has a basename");
-        let child_target = target.join(child_name);
-        if archive.is_dir(&child) {
-            extract_zip_tree(archive, &child, &child_target);
-        } else {
-            let bytes = archive
-                .read(&child)
-                .unwrap()
-                .unwrap_or_else(|| panic!("ZIP file disappeared: {child}"));
-            fs::write(child_target, bytes).unwrap();
+fn install_aot_dom_fixture(root: &Path) {
+    let source = workspace_root().join("npm/aot-dom");
+    let target = root.join("node_modules/@crab-dev/aot-dom");
+    fs::create_dir_all(&target).unwrap();
+    fs::copy(source.join("package.json"), target.join("package.json")).unwrap();
+    for folder in ["dist", "types"] {
+        fs::create_dir_all(target.join(folder)).unwrap();
+        for entry in fs::read_dir(source.join(folder)).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), target.join(folder).join(entry.file_name())).unwrap();
         }
     }
 }
 
-fn install_cached_package(root: &Path, cache_name: &str, version: &str, package_name: &str) {
-    let archive_path = cached_package_archive(cache_name, version);
-    let archive = ZipArchive::parse(fs::read(&archive_path).unwrap())
-        .unwrap_or_else(|error| panic!("cannot parse {}: {error}", archive_path.display()));
-    extract_zip_tree(
-        &archive,
-        &format!("node_modules/{package_name}"),
-        &root.join("node_modules").join(package_name),
-    );
-}
-
-fn install_react_fixture(root: &Path, react_version: &str, scheduler_version: &str) {
-    install_cached_package(root, "react", react_version, "react");
-    install_cached_package(root, "react-dom", react_version, "react-dom");
-    install_cached_package(root, "scheduler", scheduler_version, "scheduler");
-    install_cached_package(root, "loose-envify", "1.4.0", "loose-envify");
-    install_cached_package(root, "object-assign", "4.1.1", "object-assign");
-
-    // React's runtime packages intentionally do not ship declarations. These fixture-only,
-    // no-`any` declarations keep Wake's fail-closed federation type emitter enabled while the
-    // browser executes the package's actual pinned JavaScript implementation.
-    write(
-        root,
-        "node_modules/react/index.d.ts",
-        r#"export interface ReactElement {
-  readonly type: unknown;
-  readonly props: Readonly<Record<string, unknown>>;
-  readonly key: string | null;
-}
-export interface Context<T> {
-  readonly Provider: unknown;
-  readonly Consumer: unknown;
-}
-export const version: string;
-export function createElement(type: unknown, props?: Readonly<Record<string, unknown>> | null, ...children: readonly unknown[]): ReactElement;
-export function createContext<T>(defaultValue: T): Context<T>;
-export function useContext<T>(context: Context<T>): T;
-"#,
-    );
-    write(
-        root,
-        "node_modules/react/jsx-runtime.d.ts",
-        r#"import type { ReactElement } from './index';
-export const Fragment: unknown;
-export function jsx(type: unknown, props: Readonly<Record<string, unknown>>, key?: string): ReactElement;
-export function jsxs(type: unknown, props: Readonly<Record<string, unknown>>, key?: string): ReactElement;
-"#,
-    );
-    write(
-        root,
-        "node_modules/react/jsx-dev-runtime.d.ts",
-        r#"import type { ReactElement } from './index';
-export const Fragment: unknown;
-export function jsxDEV(type: unknown, props: Readonly<Record<string, unknown>>, key: string | undefined, isStaticChildren: boolean): ReactElement;
-"#,
-    );
-    write(
-        root,
-        "node_modules/react-dom/index.d.ts",
-        r#"import type { ReactElement } from 'react';
-export const version: string;
-export function render(element: ReactElement, container: Element): void;
-export function unmountComponentAtNode(container: Element): boolean;
-export function createPortal(children: ReactElement, container: Element): ReactElement;
-"#,
-    );
-    write(
-        root,
-        "node_modules/react-dom/client.d.ts",
-        r#"import type { ReactElement } from 'react';
-export interface Root {
-  render(element: ReactElement): void;
-  unmount(): void;
-}
-export function createRoot(container: Element): Root;
-"#,
-    );
-}
-
-fn install_federation_react_helper(root: &Path) {
+fn install_federation_dom_helper(root: &Path) {
     let source = workspace_root().join("npm/wake");
     write(
         root,
@@ -163,53 +54,47 @@ fn install_federation_react_helper(root: &Path) {
   "version": "0.0.0-federation-browser-fixture",
   "type": "module",
   "exports": {
-    "./federation": { "types": "./federation.d.mts", "import": "./federation.mjs" },
-    "./federation/react": { "types": "./federation-react.d.ts", "import": "./federation-react.mjs" }
+    "./federation": { "types": "./federation.d.ts", "import": "./federation.mjs" },
+    "./federation/dom": { "types": "./federation-dom.d.ts", "import": "./federation-dom.mjs" }
   }
 }"#,
     );
     for file in [
         "federation.mjs",
-        "federation.d.mts",
-        "federation-react.mjs",
-        "federation-react.d.ts",
+        "federation.d.ts",
+        "federation-dom.mjs",
+        "federation-dom.d.ts",
     ] {
-        let contents = fs::read(source.join(file)).unwrap();
+        let folder = if file.ends_with(".d.ts") {
+            "types"
+        } else {
+            "dist"
+        };
+        let contents = fs::read(source.join(folder).join(file)).unwrap();
         let target = root.join("node_modules/@crab-dev/wake").join(file);
         fs::write(target, contents).unwrap();
     }
 }
 
-fn react_shared_config(scope: &str, version: &str, group: &str, include_client: bool) -> String {
+fn dom_shared_config() -> String {
+    let package = fs::read(workspace_root().join("npm/aot-dom/package.json")).unwrap();
+    let metadata: Value = serde_json::from_slice(&package).unwrap();
+    let version = metadata["version"].as_str().unwrap();
     let mut output = String::new();
     for share_key in [
-        "react",
-        "react/jsx-runtime",
-        "react/jsx-dev-runtime",
-        "react-dom",
+        "@crab-dev/aot-dom",
+        "@crab-dev/aot-dom/jsx-runtime",
+        "@crab-dev/aot-dom/jsx-dev-runtime",
     ] {
         output.push_str(&format!(
             r#"
 [federation.shared.{share_key:?}]
-scope = {scope:?}
+scope = "host-dom"
 required_version = {version:?}
 singleton = true
 strict = true
 fallback = true
-coherence_group = {group:?}
-"#
-        ));
-    }
-    if include_client {
-        output.push_str(&format!(
-            r#"
-[federation.shared."react-dom/client"]
-scope = {scope:?}
-required_version = {version:?}
-singleton = true
-strict = true
-fallback = true
-coherence_group = {group:?}
+coherence_group = "host-dom"
 "#
         ));
     }
@@ -902,21 +787,20 @@ dev_follow = true
 }
 
 #[test]
-#[ignore = "requires an installed system Chromium browser and the immutable Yarn cache"]
-fn chromium_runs_real_react_context_and_parallel_react_17_18_isolated_roots() {
+#[ignore = "requires an installed system Chromium browser"]
+fn chromium_shares_aot_dom_context_and_mounts_parallel_isolated_roots() {
     let fixture = tempfile::Builder::new()
-        .prefix("wake-federation-react-chromium-")
+        .prefix("wake-federation-dom-chromium-")
         .tempdir()
         .unwrap();
     let catalog_root = fixture.path().join("catalog");
     let legacy_root = fixture.path().join("legacy");
     let modern_root = fixture.path().join("modern");
     let host_root = fixture.path().join("host");
-    for root in [&catalog_root, &host_root, &modern_root] {
-        install_react_fixture(root, "18.3.1", "0.23.2");
+    for root in [&catalog_root, &host_root, &legacy_root, &modern_root] {
+        install_aot_dom_fixture(root);
     }
-    install_react_fixture(&legacy_root, "17.0.2", "0.20.2");
-    install_federation_react_helper(&host_root);
+    install_federation_dom_helper(&host_root);
 
     write(
         &catalog_root,
@@ -929,11 +813,11 @@ name = "catalog"
 [federation.exposes.Reader]
 entry = "src/reader.ts"
 mode = "host-rendered"
-scope = "host-react18"
+scope = "host-dom"
 shadow = "none"
 {}
 "#,
-            react_shared_config("host-react18", "18.3.1", "host-react18", true)
+            dom_shared_config()
         ),
     );
     write(
@@ -944,178 +828,102 @@ shadow = "none"
     write(
         &catalog_root,
         "src/reader.ts",
-        r#"import * as React from 'react';
+        r#"import { useContext, type Context } from '@crab-dev/aot-dom';
+import { jsx } from '@crab-dev/aot-dom/jsx-runtime';
 
 export interface ReaderProps {
-  readonly context: React.Context<string>;
+  readonly context: Context<string>;
 }
 
-export const createElementIdentity: typeof React.createElement = React.createElement;
-export const useContextIdentity: typeof React.useContext = React.useContext;
+export const jsxIdentity: typeof jsx = jsx;
+export const useContextIdentity: typeof useContext = useContext;
 
-export function Reader(props: ReaderProps): React.ReactElement {
-  const value = React.useContext(props.context);
-  return React.createElement('p', { id: 'context-value' }, value);
+export function Reader(props: ReaderProps): ReturnType<typeof jsx> {
+  return jsx('p', { id: 'context-value', children: useContext(props.context) });
 }
 "#,
     );
 
-    write(
-        &legacy_root,
-        "wake.config.toml",
-        &format!(
-            r#"[federation]
+    for (root, name, color) in [
+        (&legacy_root, "legacy", "rgb(17, 34, 51)"),
+        (&modern_root, "modern", "rgb(68, 85, 102)"),
+    ] {
+        write(
+            root,
+            "wake.config.toml",
+            &format!(
+                r#"[federation]
 enabled = true
-name = "legacy"
+name = "{name}"
 
 [federation.exposes.Card]
 entry = "src/card.ts"
 mode = "isolated"
-scope = "react17"
+scope = "{name}"
 shadow = "open"
-{}
-"#,
-            react_shared_config("react17", "17.0.2", "react17", false)
-        ),
-    );
-    write(
-        &legacy_root,
-        "src/main.ts",
-        "globalThis.__legacyApplicationEntryExecuted=true;\n",
-    );
-    write(
-        &legacy_root,
-        "src/card.css",
-        ".card { color: rgb(17, 34, 51); }\n",
-    );
-    write(
-        &legacy_root,
-        "src/card.ts",
-        r#"declare function require(specifier: string): unknown;
+"#
+            ),
+        );
+        write(
+            root,
+            "src/main.ts",
+            &format!("globalThis.__{name}ApplicationEntryExecuted=true;\n"),
+        );
+        write(
+            root,
+            "src/card.css",
+            &format!(".card {{ color: {color}; }}\n"),
+        );
+        write(
+            root,
+            "src/card.ts",
+            &r#"declare function require(specifier: string): unknown;
 require('./card.css');
-import * as React from 'react';
-import * as ReactDOM from 'react-dom';
+import { mount as mountDom, createPortal, useCell } from '@crab-dev/aot-dom';
+import { jsx } from '@crab-dev/aot-dom/jsx-runtime';
 
+const scope = '__SCOPE__';
 export interface CardProps { readonly label?: string; }
 export interface CardContext {
   readonly mountRoot: Element;
   readonly portalRoot: Element;
   readonly props: CardProps;
   readonly slots: Readonly<Record<string, Node>>;
-  emit(type: string, detail: Readonly<{ version: string }>): boolean;
+  emit(type: string, detail: Readonly<{ scope: string }>): boolean;
 }
-export interface CardInstance { readonly version: string; }
-
-function view(context: CardContext): React.ReactElement {
-  return React.createElement(
-    'section',
-    { className: 'card', 'data-react-version': React.version },
-    React.createElement(
-      'button',
-      { id: 'select', onClick: () => context.emit('federated-select', { version: React.version }) },
-      context.props.label ?? 'legacy',
-    ),
-    ReactDOM.createPortal(
-      React.createElement('span', { id: 'portal' }, `portal-${React.version}`),
-      context.portalRoot,
-    ),
-  );
+export interface CardInstance {
+  readonly scope: string;
+  readonly dispose: () => void;
+  readonly setLabel: (value: string) => void;
 }
 
 export function mount(context: CardContext): CardInstance {
   const badge = context.slots.badge;
   if (badge !== undefined) context.portalRoot.append(badge);
-  ReactDOM.render(view(context), context.mountRoot);
-  return { version: React.version };
-}
-export function update(_instance: CardInstance, context: CardContext): void {
-  ReactDOM.render(view(context), context.mountRoot);
-}
-export function unmount(_instance: CardInstance, context: CardContext): void {
-  ReactDOM.unmountComponentAtNode(context.mountRoot);
-}
-"#,
-    );
-
-    write(
-        &modern_root,
-        "wake.config.toml",
-        &format!(
-            r#"[federation]
-enabled = true
-name = "modern"
-
-[federation.exposes.Card]
-entry = "src/card.ts"
-mode = "isolated"
-scope = "react18"
-shadow = "open"
-{}
-"#,
-            react_shared_config("react18", "18.3.1", "react18", true)
-        ),
-    );
-    write(
-        &modern_root,
-        "src/main.ts",
-        "globalThis.__modernApplicationEntryExecuted=true;\n",
-    );
-    write(
-        &modern_root,
-        "src/card.css",
-        ".card { color: rgb(68, 85, 102); }\n",
-    );
-    write(
-        &modern_root,
-        "src/card.ts",
-        r#"declare function require(specifier: string): unknown;
-require('./card.css');
-import * as React from 'react';
-import * as ReactDOM from 'react-dom';
-import { createRoot } from 'react-dom/client';
-import type { Root } from 'react-dom/client';
-
-export interface CardProps { readonly label?: string; }
-export interface CardContext {
-  readonly mountRoot: Element;
-  readonly portalRoot: Element;
-  readonly props: CardProps;
-  readonly slots: Readonly<Record<string, Node>>;
-  emit(type: string, detail: Readonly<{ version: string }>): boolean;
-}
-export interface CardInstance { readonly version: string; readonly root: Root; }
-
-function view(context: CardContext): React.ReactElement {
-  return React.createElement(
-    'section',
-    { className: 'card', 'data-react-version': React.version },
-    React.createElement(
-      'button',
-      { id: 'select', onClick: () => context.emit('federated-select', { version: React.version }) },
-      context.props.label ?? 'modern',
-    ),
-    ReactDOM.createPortal(
-      React.createElement('span', { id: 'portal' }, `portal-${React.version}`),
-      context.portalRoot,
-    ),
-  );
-}
-
-export function mount(context: CardContext): CardInstance {
-  const badge = context.slots.badge;
-  if (badge !== undefined) context.portalRoot.append(badge);
-  const root = createRoot(context.mountRoot);
-  root.render(view(context));
-  return { version: React.version, root };
+  let setLabel: (value: string) => void;
+  function Card() {
+    const [label, write] = useCell(context.props.label ?? scope);
+    setLabel = write;
+    return jsx('section', { className: 'card', children: [
+      jsx('button', {
+        id: 'select', onClick: () => context.emit('federated-select', { scope }), children: label,
+      }),
+      createPortal(jsx('span', { id: 'portal', children: 'portal-' + scope }), context.portalRoot),
+    ] });
+  }
+  const dispose = mountDom(context.mountRoot, jsx(Card, {}));
+  return { scope, dispose, setLabel: (value: string) => setLabel(value) };
 }
 export function update(instance: CardInstance, context: CardContext): void {
-  instance.root.render(view(context));
+  instance.setLabel(context.props.label ?? scope);
 }
 export function unmount(instance: CardInstance, _context: CardContext): void {
-  instance.root.unmount();
+  instance.dispose();
 }
-"#,
-    );
+"#
+            .replace("__SCOPE__", name),
+        );
+    }
 
     let catalog_port = reserve_port();
     let legacy_port = reserve_port();
@@ -1154,7 +962,7 @@ allowed_origins = [{modern_origin:?}]
 dev_follow = true
 {}
 "#,
-            react_shared_config("host-react18", "18.3.1", "host-react18", true),
+            dom_shared_config(),
             catalog_manifest = format!("{catalog_origin}/wake-federation.json"),
             legacy_manifest = format!("{legacy_origin}/wake-federation.json"),
             modern_manifest = format!("{modern_origin}/wake-federation.json"),
@@ -1163,9 +971,9 @@ dev_follow = true
     write(
         &host_root,
         "src/main.ts",
-        r#"import * as React from 'react';
-import { createRoot } from 'react-dom/client';
-import { createFederatedIsolatedBridge } from '@crab-dev/wake/federation/react';
+        r#"import { createContext, mount, useContext } from '@crab-dev/aot-dom';
+import { jsx } from '@crab-dev/aot-dom/jsx-runtime';
+import { createFederatedIsolatedBridge } from '@crab-dev/wake/federation/dom';
 import { getFederationRuntime } from '@crab-dev/wake/federation';
 
 const runtime = getFederationRuntime();
@@ -1177,23 +985,18 @@ async function waitFor(read: () => Element | null): Promise<Element> {
     if (value !== null) return value;
     await new Promise<void>((resolve) => setTimeout(resolve, 10));
   }
-  throw new Error('timed out waiting for a React commit');
+  throw new Error('timed out waiting for a DOM commit');
 }
 
 async function run(): Promise<void> {
   const catalog = await import('catalog/Reader');
-  const context = React.createContext('context-fallback');
+  const context = createContext('context-fallback');
   const hostRenderedRoot = document.createElement('div');
   hostRenderedRoot.id = 'host-rendered-root';
   document.body.append(hostRenderedRoot);
-  const hostRoot = createRoot(hostRenderedRoot);
-  hostRoot.render(
-    React.createElement(
-      context.Provider,
-      { value: 'context-from-host' },
-      React.createElement(catalog.Reader, { context }),
-    ),
-  );
+  const dispose = mount(hostRenderedRoot, jsx(context.Provider, {
+    value: 'context-from-host', children: jsx(catalog.Reader, { context }),
+  }));
   const contextValue = await waitFor(() => hostRenderedRoot.querySelector('#context-value'));
 
   const legacyHost = document.createElement('div');
@@ -1201,10 +1004,10 @@ async function run(): Promise<void> {
   legacyHost.id = 'legacy-host';
   modernHost.id = 'modern-host';
   document.body.append(legacyHost, modernHost);
-  const events: Array<Readonly<{ version: string; composed: boolean }>> = [];
+  const events: Array<Readonly<{ scope: string; composed: boolean }>> = [];
   const recordEvent = (event: Event): void => {
-    const detail = (event as CustomEvent<Readonly<{ version: string }>>).detail;
-    events.push({ version: detail.version, composed: event.composed });
+    const detail = (event as CustomEvent<Readonly<{ scope: string }>>).detail;
+    events.push({ scope: detail.scope, composed: event.composed });
   };
   legacyHost.addEventListener('federated-select', recordEvent);
   modernHost.addEventListener('federated-select', recordEvent);
@@ -1228,18 +1031,21 @@ async function run(): Promise<void> {
   const legacyButton = legacyBridge.shadowRoot?.querySelector<HTMLButtonElement>('#select');
   const modernButton = modernBridge.shadowRoot?.querySelector<HTMLButtonElement>('#select');
   if (legacyButton === undefined || legacyButton === null || modernButton === undefined || modernButton === null) {
-    throw new Error('isolated React buttons were not rendered');
+    throw new Error('isolated DOM buttons were not rendered');
+  }
+  await legacyBridge.update({ label: 'updated' });
+  if (legacyButton.textContent !== 'updated' || modernButton.textContent !== 'modern-card') {
+    throw new Error('isolated state crossed instance boundaries or replaced its button');
   }
   legacyButton.click();
   modernButton.click();
 
   const result = {
-    hostReactVersion: React.version,
-    sameCreateElement: catalog.createElementIdentity === React.createElement,
-    sameUseContext: catalog.useContextIdentity === React.useContext,
+    sameJsx: catalog.jsxIdentity === jsx,
+    sameUseContext: catalog.useContextIdentity === useContext,
     contextValue: contextValue.textContent,
-    legacyVersion: (legacyInstance as Readonly<{ version: string }>).version,
-    modernVersion: (modernInstance as Readonly<{ version: string }>).version,
+    legacyScope: (legacyInstance as Readonly<{ scope: string }>).scope,
+    modernScope: (modernInstance as Readonly<{ scope: string }>).scope,
     legacyShadowMode: legacyBridge.shadowRoot?.mode,
     modernShadowMode: modernBridge.shadowRoot?.mode,
     legacyColor: getComputedStyle(legacyCard).color,
@@ -1254,16 +1060,16 @@ async function run(): Promise<void> {
     modernApplicationEntryExecuted: globalThis.__modernApplicationEntryExecuted ?? false,
   };
   await Promise.all([legacyBridge.unmount(), modernBridge.unmount()]);
-  globalThis.__reactFederationE2e = {
+  globalThis.__domFederationE2e = {
     ...result,
     legacyUnmounted: legacyBridge.shadowRoot?.childNodes.length === 0,
     modernUnmounted: modernBridge.shadowRoot?.childNodes.length === 0,
   };
-  hostRoot.unmount();
+  dispose();
 }
 
 run().catch((error: unknown) => {
-  globalThis.__reactFederationE2eError = {
+  globalThis.__domFederationE2eError = {
     code: typeof error === 'object' && error !== null && 'code' in error ? error.code : null,
     message: error instanceof Error ? error.message : String(error),
     stack: error instanceof Error ? error.stack : null,
@@ -1284,10 +1090,10 @@ run().catch((error: unknown) => {
             r#"new Promise((resolve) => {
               const deadline=Date.now()+30000;
               const inspect=()=>{
-                if(globalThis.__reactFederationE2e||globalThis.__reactFederationE2eError){
+                if(globalThis.__domFederationE2e||globalThis.__domFederationE2eError){
                   resolve({
-                    result: globalThis.__reactFederationE2e ?? null,
-                    error: globalThis.__reactFederationE2eError ?? null,
+                    result: globalThis.__domFederationE2e ?? null,
+                    error: globalThis.__domFederationE2eError ?? null,
                   });
                   return;
                 }
@@ -1317,23 +1123,22 @@ run().catch((error: unknown) => {
             )
             .unwrap();
         panic!(
-            "React federation page timed out: observed={observed:#}, state={state:#}, exceptions={exceptions:#?}, console={console:#?}"
+            "AOT DOM federation page timed out: observed={observed:#}, state={state:#}, exceptions={exceptions:#?}, console={console:#?}"
         );
     }
     assert_eq!(observed["error"], Value::Null, "{observed:#}");
     let result = &observed["result"];
-    assert_eq!(result["hostReactVersion"], "18.3.1", "{result:#}");
-    assert_eq!(result["sameCreateElement"], true, "{result:#}");
+    assert_eq!(result["sameJsx"], true, "{result:#}");
     assert_eq!(result["sameUseContext"], true, "{result:#}");
     assert_eq!(result["contextValue"], "context-from-host", "{result:#}");
-    assert_eq!(result["legacyVersion"], "17.0.2", "{result:#}");
-    assert_eq!(result["modernVersion"], "18.3.1", "{result:#}");
+    assert_eq!(result["legacyScope"], "legacy", "{result:#}");
+    assert_eq!(result["modernScope"], "modern", "{result:#}");
     assert_eq!(result["legacyShadowMode"], "open", "{result:#}");
     assert_eq!(result["modernShadowMode"], "open", "{result:#}");
     assert_eq!(result["legacyColor"], "rgb(17, 34, 51)", "{result:#}");
     assert_eq!(result["modernColor"], "rgb(68, 85, 102)", "{result:#}");
-    assert_eq!(result["legacyPortal"], "portal-17.0.2", "{result:#}");
-    assert_eq!(result["modernPortal"], "portal-18.3.1", "{result:#}");
+    assert_eq!(result["legacyPortal"], "portal-legacy", "{result:#}");
+    assert_eq!(result["modernPortal"], "portal-modern", "{result:#}");
     assert_eq!(result["legacySlot"], "legacy-slot", "{result:#}");
     assert_eq!(result["modernSlot"], "modern-slot", "{result:#}");
     assert_eq!(result["legacyUnmounted"], true, "{result:#}");
@@ -1355,12 +1160,12 @@ run().catch((error: unknown) => {
     assert!(
         events
             .iter()
-            .all(|event| event["composed"] == true && event["version"].is_string()),
+            .all(|event| event["composed"] == true && event["scope"].is_string()),
         "{result:#}"
     );
     assert!(
-        events.iter().any(|event| event["version"] == "17.0.2")
-            && events.iter().any(|event| event["version"] == "18.3.1"),
+        events.iter().any(|event| event["scope"] == "legacy")
+            && events.iter().any(|event| event["scope"] == "modern"),
         "{result:#}"
     );
 }

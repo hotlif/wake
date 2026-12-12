@@ -34,7 +34,6 @@
     timerState: null,
     realTimerTracking: null,
     leaks: [],
-    diagnostics: [],
     networkRoutes: [],
     networkRequests: [],
     networkFetchOriginal: null,
@@ -46,13 +45,7 @@
     browserOperationPending: new Map(),
     environment: 'dom',
     forbidOnly: false,
-    reactStrictMode: false,
-    reactCleanup: true,
-    reactActWarnings: 'error',
-    reactActWarningKeys: new Set(),
-    pendingActFailures: [],
-    reactRuntimeOverride: null,
-    reactRecoveryRuntime: null,
+    domCleanup: true,
     testIdAttribute: 'data-testid',
     scheduler: null,
   }
@@ -443,7 +436,7 @@
     const active = state.activeTest
     if (!active) throw Object.assign(new Error('toMatchScreenshot must be called inside a test'), {code: 'WAKE_TEST_SNAPSHOT'})
     const key = snapshotKey(hint)
-    await optionalReactAct(async () => {
+    await commitDom(async () => {
       if (document.fonts && document.fonts.ready) await document.fonts.ready
       await new Promise(resolve => realRequestAnimationFrame(resolve))
       await new Promise(resolve => realRequestAnimationFrame(resolve))
@@ -926,25 +919,23 @@
     await Promise.resolve()
   }
 
-  async function clockAct(callback) {
-    if (reactRoots.size) return reactAct(async () => { await callback(); await clockCheckpoint() })
-    await callback()
-    await clockCheckpoint()
+  async function runClockStep(callback) {
+    await commitDom(callback)
   }
 
   const clock = {
     async fake(options) { installFakeTimers(options); await clockCheckpoint(); return clock },
     async restore() { restoreClock(); await clockCheckpoint(); return clock },
-    async advanceBy(milliseconds) { await clockAct(() => advanceTimers(Number(milliseconds))) },
+    async advanceBy(milliseconds) { await runClockStep(() => advanceTimers(Number(milliseconds))) },
     async advanceTo(value) {
       if (!state.timerState) installFakeTimers()
       const target = value instanceof Date ? value.getTime() : Number(value)
-      await clockAct(() => advanceTimers(Math.max(0, target - state.timerState.clock.now)))
+      await runClockStep(() => advanceTimers(Math.max(0, target - state.timerState.clock.now)))
     },
     async runNext() {
       if (!state.timerState) installFakeTimers()
       const timer = nextTimer()
-      if (timer) await clockAct(async () => {
+      if (timer) await runClockStep(async () => {
         const timerState = state.timerState
         if (!timerState) return
         timerState.clock.now = timer.due
@@ -953,9 +944,9 @@
       else await clockCheckpoint()
       return Boolean(timer)
     },
-    async runAll() { if (!state.timerState) installFakeTimers(); await clockAct(() => advanceTimers()) },
+    async runAll() { if (!state.timerState) installFakeTimers(); await runClockStep(() => advanceTimers()) },
     async flushMicrotasks() {
-      if (state.timerState) await clockAct(() => drainFakeMicrotasks(state.timerState.clock))
+      if (state.timerState) await runClockStep(() => drainFakeMicrotasks(state.timerState.clock))
       else await clockCheckpoint()
     },
   }
@@ -1226,150 +1217,34 @@
     reset() { state.networkRoutes.length = 0; state.networkRequests.length = 0 },
   }
 
-  const reactRoots = new Map()
+  const domRoots = new Map()
 
-  function formatConsoleArguments(values) {
-    if (!values.length) return ''
-    let index = 1
-    let message = String(values[0])
-    message = message.replace(/%[sdifoO]/g, token => {
-      if (index >= values.length) return token
-      const value = values[index++]
-      if (token === '%d' || token === '%i' || token === '%f') return String(Number(value))
-      if ((token === '%o' || token === '%O') && value && typeof value === 'object') {
-        try { return JSON.stringify(value) } catch {}
-      }
-      return String(value)
-    })
-    if (index < values.length) message += ' ' + values.slice(index).map(String).join(' ')
-    return message
+  async function commitDom(callback) {
+    const result = await callback()
+    if (domRoots.size) wakeRequire('@crab-dev/aot-dom').flushSync()
+    await clockCheckpoint()
+    return result
   }
 
-  function isReactActWarning(message) {
-    return message.includes('not wrapped in act(')
-      || message.includes('not configured to support act(')
-      || message.includes('overlapping act() calls')
-      || (message.includes('act(') && message.includes('without await'))
-  }
-
-  function recordReactActWarning(message) {
-    if (state.reactActWarnings === 'off') return
-    const scheduler = state.scheduler
-    const step = scheduler && scheduler.currentStep
-    const identity = `${step ? step.id : 'suite'}\0${message}`
-    if (state.reactActWarningKeys.has(identity)) return
-    state.reactActWarningKeys.add(identity)
-    const stack = step && step.registrationStack ? step.registrationStack : new Error(message).stack || null
-    const diagnostic = {code: 'WAKE_TEST_ACT', message, stack}
-    state.diagnostics.push(diagnostic)
-    if (state.reactActWarnings !== 'error') return
-    const failure = {message, code: 'WAKE_TEST_ACT', stack, diff: null}
-    if (scheduler && step) schedulerRecordFailure(step, failure)
-    else if (scheduler) scheduler.suiteFailures.push(failure)
-    else state.pendingActFailures.push(failure)
-  }
-
-  function installReactActWarningCapture() {
-    if (!globalThis.console || globalThis.console.__wakeActWarningCapture) return
-    const target = globalThis.console
-    for (const method of ['error', 'warn']) {
-      const original = target[method]
-      if (typeof original !== 'function') continue
-      target[method] = function (...values) {
-        const message = formatConsoleArguments(values)
-        if (isReactActWarning(message)) {
-          recordReactActWarning(message)
-          return
-        }
-        return Reflect.apply(original, this, values)
-      }
-    }
-    Object.defineProperty(target, '__wakeActWarningCapture', {value: true})
-  }
-
-  function reactRuntime() {
-    if (state.reactRuntimeOverride) return state.reactRuntimeOverride
-    const React = wakeRequire('react')
-    const ReactDOM = wakeRequire('react-dom/client')
-    if (!React || typeof React.act !== 'function' || !ReactDOM || typeof ReactDOM.createRoot !== 'function') {
-      throw Object.assign(new Error('Supported React and react-dom/client are required by @crab-dev/wake/test/react'), { code: 'WAKE_TEST_REACT_VERSION' })
-    }
-    return { React, ReactDOM }
-  }
-
-  function prepareReactRuntimeRecovery() {
-    const previousCache = state.moduleCache
-    const previousReact = wakeRequire('react', false, true)
-    const isolatedCache = new Map()
-    state.moduleCache = isolatedCache
+  function releaseRoot(view) {
+    const { container, owned } = view
+    if (domRoots.get(container) !== view) return
     try {
-      const React = wakeRequire('react', false, true)
-      const ReactDOM = wakeRequire('react-dom/client', false, true)
-      return {React, ReactDOM, previousReact}
+      view.dispose()
     } finally {
-      state.moduleCache = previousCache
+      domRoots.delete(container)
+      if (owned) container.remove()
     }
   }
 
-  function bridgeInterruptedReactRuntime(recovery) {
-    const key = '__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE'
-    const previous = recovery.previousReact && recovery.previousReact[key]
-    const replacement = recovery.React && recovery.React[key]
-    if (!previous || !replacement) return
-    // User modules retain their original React hook functions for the lifetime of the suite realm.
-    // Point only their dispatcher/context slots at the replacement React 19.2 runtime; the old
-    // act implementation and the interrupted ReactDOM graph are never used again.
-    for (const field of ['H', 'A', 'T', 'S', 'getCurrentStack']) {
-      Object.defineProperty(previous, field, {
-        get() { return replacement[field] },
-        set(value) { replacement[field] = value },
-        configurable: true,
-      })
+  async function cleanup() {
+    const errors = []
+    for (const view of [...domRoots.values()]) {
+      try { releaseRoot(view) } catch (error) { errors.push(error) }
     }
-  }
-
-  async function reactAct(callback) {
-    const { React } = reactRuntime()
-    let value
-    try {
-      await React.act(async () => { value = await callback() })
-    } catch (error) {
-      // React can report an uncaught root error in the checkpoint immediately following act's
-      // rejected Promise. Drain it before preserving the original render failure for the caller.
-      await clockCheckpoint()
-      throw error
-    }
-    return value
-  }
-
-  async function optionalReactAct(callback) {
-    let React
-    try { React = wakeRequire('react') } catch {}
-    if (!React || typeof React.act !== 'function') return callback()
-    let value
-    await React.act(async () => { value = await callback() })
-    return value
-  }
-
-  async function reactCleanup() {
-    if (!state.reactCleanup) return
-    if (reactRoots.size) state.reactRecoveryRuntime = prepareReactRuntimeRecovery()
-    let completed = false
-    try {
-      for (const [container, root] of [...reactRoots]) {
-        await reactAct(async () => root.unmount())
-        reactRoots.delete(container)
-        if (container.parentNode) container.parentNode.removeChild(container)
-      }
-      completed = true
-    } catch (error) {
-      state.reactRecoveryRuntime = null
-      throw error
-    } finally {
-      // V8 termination deliberately bypasses this finally block. The scheduler then activates the
-      // prebuilt ReactDOM graph so later cases never reuse a reconciler interrupted during unmount.
-      if (completed || !reactRoots.size) state.reactRecoveryRuntime = null
-    }
+    await clockCheckpoint()
+    if (errors.length === 1) throw errors[0]
+    if (errors.length) throw new AggregateError(errors, 'DOM cleanup failed')
   }
 
   function textMatches(value, matcher, exact = true) {
@@ -1502,46 +1377,93 @@
 
   const screen = new Proxy({}, { get(_target, key) { return within(document.body)[key] } })
 
-  async function render(ui, options = {}) {
-    const { React, ReactDOM } = reactRuntime()
+  function render(ui, options) {
+    return renderView(ui, options)
+  }
+
+  async function renderView(ui, options = {}, update) {
+    const { mount, flushSync } = wakeRequire('@crab-dev/aot-dom')
+    const { jsx } = wakeRequire('@crab-dev/aot-dom/jsx-runtime')
     const container = options.container || document.body.appendChild(document.createElement('div'))
-    const rootOptions = { ...options }
-    for (const key of ['container', 'baseElement', 'hydrate', 'strict', 'wrapper', 'initialProps']) delete rootOptions[key]
-    const strict = options.strict === undefined ? state.reactStrictMode : Boolean(options.strict)
-    const wrap = next => {
-      const wrapped = options.wrapper ? React.createElement(options.wrapper, null, next) : next
-      return strict ? React.createElement(React.StrictMode, null, wrapped) : wrapped
+    if (domRoots.has(container)) throw new Error('This container is already mounted. Use rerender() or unmount() first.')
+    const view = { container, owned: !options.container, dispose: () => {} }
+    domRoots.set(container, view)
+    async function replace(next) {
+      if (domRoots.get(container) !== view) throw new Error('Cannot rerender an unmounted view')
+      try {
+        const previous = view.dispose
+        view.dispose = () => {}
+        previous()
+        const child = options.wrapper ? jsx(options.wrapper, { children: next }) : next
+        view.dispose = mount(container, child)
+        await commitDom(() => {})
+      } catch (error) {
+        releaseRoot(view)
+        throw error
+      }
     }
-    let root
-    if (options.hydrate) await reactAct(async () => { root = ReactDOM.hydrateRoot(container, wrap(ui), rootOptions) })
-    else root = ReactDOM.createRoot(container, rootOptions)
-    reactRoots.set(container, root)
-    if (!options.hydrate) await reactAct(async () => root.render(wrap(ui)))
+    await replace(ui)
+    async function updateProps(next) {
+      if (domRoots.get(container) !== view) throw new Error('Cannot update an unmounted view')
+      flushSync(() => update(next))
+      await clockCheckpoint()
+    }
     return {
       container,
       baseElement: options.baseElement || document.body,
       ...within(options.baseElement || container),
-      async rerender(next) { await reactAct(async () => root.render(wrap(next))) },
-      async unmount() { await reactAct(async () => root.unmount()); reactRoots.delete(container) },
+      ...(update ? { updateProps } : { rerender: replace }),
+      async unmount() { releaseRoot(view); await clockCheckpoint() },
       asFragment() { const fragment = document.createDocumentFragment(); for (const child of [...container.childNodes]) fragment.appendChild(child.cloneNode(true)); return fragment },
       debug(element = container) { return prettyDOM(element) },
     }
   }
 
+  // Reuse the renderer's keyed reconciliation. Even an equal props object must commit:
+  // the user may have edited a controlled input since the previous render.
+  function renderKeyed(makeChild, initialProps, options) {
+    const { useCell } = wakeRequire('@crab-dev/aot-dom')
+    const { jsx } = wakeRequire('@crab-dev/aot-dom/jsx-runtime')
+    let write
+    function Host() {
+      const [rows, setRows] = useCell([makeChild(initialProps)])
+      write = setRows
+      return rows
+    }
+    return renderView(jsx(Host, {}), options, next => {
+      if (!write) throw new Error('The wrapper did not mount its children')
+      write([makeChild(next)])
+    })
+  }
+
+  function renderComponent(Component, initialProps, options) {
+    const { jsx } = wakeRequire('@crab-dev/aot-dom/jsx-runtime')
+    return renderKeyed(props => jsx(Component, props, 0), initialProps, options)
+  }
+
   async function renderHook(callback, options = {}) {
-    const { React } = reactRuntime()
+    const { jsx } = wakeRequire('@crab-dev/aot-dom/jsx-runtime')
     const result = { current: undefined }
     let props = options.initialProps
-    function Hook() { result.current = callback(props); return null }
-    const rendered = await render(React.createElement(Hook), options)
+    let generation = 0
+    function Hook(input) { result.current = callback(input); return null }
+    function ValueHook(input) { return Hook(input.value) }
+    function child(next) {
+      const prototype = next && typeof next === 'object' ? Object.getPrototypeOf(next) : undefined
+      if (prototype === Object.prototype || prototype === null) return jsx(Hook, next, 0)
+      // A scalar cannot expose live property reads. Preserve the old scalar callback
+      // behavior while keeping a no-argument Hook mounted across rerender() calls.
+      return jsx(ValueHook, { value: next }, next === undefined ? 0 : ++generation)
+    }
+    const rendered = await renderKeyed(child, props, options)
     return {
       result,
-      async rerender(nextProps = props) { props = nextProps; await rendered.rerender(React.createElement(Hook)) },
+      async rerender(nextProps = props) { await rendered.updateProps(nextProps); props = nextProps },
       unmount: rendered.unmount,
     }
   }
 
-  async function dispatch(element, event) { return reactAct(async () => element.dispatchEvent(event)) }
+  async function dispatch(element, event) { return commitDom(() => element.dispatchEvent(event)) }
   const fireEvent = async (element, event) => dispatch(element, event)
   for (const [name, Constructor, type] of [
     ['click', 'MouseEvent', 'click'], ['mouseDown', 'MouseEvent', 'mousedown'], ['mouseUp', 'MouseEvent', 'mouseup'],
@@ -1621,7 +1543,7 @@
   // input/change events in the browser realm.
   function browserUserEvent(options) {
     const delay = () => options.delayMs == null ? Promise.resolve() : new Promise(resolve => setTimeout(resolve, Number(options.delayMs)))
-    const perform = (action, payload, after) => reactAct(async () => {
+    const perform = (action, payload, after) => commitDom(async () => {
       await delay()
       await enqueueBrowserOperation(action, payload)
       if (after) await after()
@@ -1719,7 +1641,7 @@
     return exports
   }
   const api = wakeModule({ test, it, describe, beforeAll, beforeEach, afterEach, afterAll, expect, mock, clock, network })
-  const reactApi = wakeModule({ ...api, render, renderHook, screen, within, prettyDOM, fireEvent, userEvent, waitFor, waitForElementToBeRemoved, act: reactAct, cleanup: reactCleanup })
+  const domApi = wakeModule({ ...api, render, renderComponent, renderHook, screen, within, prettyDOM, fireEvent, userEvent, waitFor, waitForElementToBeRemoved, cleanup })
 
   function normalizeModuleRequest(moduleName, parent = null) {
     const edgeKey = String(moduleName)
@@ -1798,7 +1720,7 @@
   function wakeLoadFrom(moduleName, parent, useMock = true, actual = false) {
     const request = normalizeModuleRequest(moduleName, parent)
     const {specifier} = request
-    if (specifier === '@crab-dev/wake/test/react') return reactApi
+    if (specifier === '@crab-dev/wake/test/dom') return domApi
     if (specifier === '@crab-dev/wake/test') return api
     if (useMock && !actual && state.moduleMocks.has(specifier)) {
       const entry = state.moduleMocks.get(specifier)
@@ -2529,7 +2451,6 @@
       failures: scheduler.suiteFailures.slice(),
       snapshots: state.snapshots.slice(),
       leaks: state.leaks.slice(),
-      diagnostics: state.diagnostics.slice(),
     }
   }
 
@@ -2565,7 +2486,7 @@
       suiteIds: new Map(),
       cases: [],
       results: [],
-      suiteFailures: state.pendingActFailures.splice(0),
+      suiteFailures: [],
       enteredSuites: new Set(),
       blockedSuites: new Set(),
       beforeAllStopped: new Set(),
@@ -2652,7 +2573,7 @@
             timeoutMs: state.defaultTimeout,
             registrationStack: record.registrationStack,
             fn: async () => {
-              await reactCleanup()
+              if (state.domCleanup) await cleanup()
               collectFakeTimerLeaks(plan.fullName)
               await clock.restore()
             },
@@ -2933,18 +2854,12 @@
     pauseRealTimerTracking()
     schedulerRecordFailure(step, schedulerTimeoutFailure(step))
     if (step.kind === 'cleanup') {
-      // V8 termination bypasses React cleanup's finally path. Do not re-enter React after a
-      // timeout. Activate the prebuilt ReactDOM graph before detaching the interrupted roots, so
-      // the suite keeps one realm while never reusing the contaminated reconciler.
-      if (state.reactRecoveryRuntime) {
-        bridgeInterruptedReactRuntime(state.reactRecoveryRuntime)
-        state.reactRuntimeOverride = state.reactRecoveryRuntime
-        state.reactRecoveryRuntime = null
+      // Termination bypasses finally. Detach owned test roots without running interrupted
+      // application callbacks again. Caller-provided containers stay in the document.
+      for (const { container, owned } of domRoots.values()) {
+        if (owned) container.remove()
       }
-      for (const [container] of [...reactRoots]) {
-        reactRoots.delete(container)
-        if (container.parentNode) container.parentNode.removeChild(container)
-      }
+      domRoots.clear()
     }
     return schedulerAcknowledgeStep(step)
   }
@@ -2976,7 +2891,7 @@
           try { await invoke(item.fn, item.timeout || state.defaultTimeout) } catch (error) { failures.push(failureDetails(error)) }
         }
       }
-      try { await reactCleanup() } catch (error) { failures.push(failureDetails(error)) }
+      try { if (state.domCleanup) await cleanup() } catch (error) { failures.push(failureDetails(error)) }
       collectFakeTimerLeaks(fullName)
       await clock.restore()
       collectRealTimerLeaks(fullName)
@@ -3019,7 +2934,7 @@
     await clock.restore()
     collectRealTimerLeaks(null, true)
     const failed = cases.some(value => value.status === 'failed') || failures.length > 0
-    return { schemaVersion: runtimeResultSchema, status: failed ? 'failed' : 'passed', cases, failures, snapshots: state.snapshots, leaks: state.leaks, diagnostics: state.diagnostics }
+    return { schemaVersion: runtimeResultSchema, status: failed ? 'failed' : 'passed', cases, failures, snapshots: state.snapshots, leaks: state.leaks }
   }
 
   const failedRun = error => {
@@ -3033,7 +2948,6 @@
       failures: [failureDetails(error)],
       snapshots: [],
       leaks: state.leaks,
-      diagnostics: state.diagnostics,
     }
   }
 
@@ -3080,11 +2994,7 @@
     state.defaultTimeout = Number(options.timeoutMs || 5000)
     state.defaultRetries = Number(options.retries || 0)
     state.forbidOnly = Boolean(options.forbidOnly)
-    state.reactStrictMode = Boolean(options.reactStrictMode)
-    state.reactCleanup = options.reactCleanup !== false
-    state.reactActWarnings = ['off', 'warn', 'error'].includes(options.reactActWarnings)
-      ? options.reactActWarnings
-      : 'error'
+    state.domCleanup = options.domCleanup !== false
     state.testIdAttribute = String(options.testIdAttribute || 'data-testid')
     state.environment = options.environment === 'browser' ? 'browser' : 'dom'
     state.networkMode = options.networkMode === 'allow' ? 'allow' : 'deny'
@@ -3092,7 +3002,6 @@
     state.namePattern = options.namePattern ? new RegExp(String(options.namePattern), 'u') : null
     state.expectedSnapshots = options.snapshots || Object.create(null)
     state.updateSnapshots = String(options.updateSnapshots || 'new')
-    installReactActWarningCapture()
     installNetworkFetch()
   }
   globalThis.__wakeRunLifecyclePhase = async (callback, timeout) => {

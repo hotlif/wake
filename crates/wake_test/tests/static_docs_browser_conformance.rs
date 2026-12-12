@@ -323,7 +323,7 @@ fn chromium_serves_production_docs_routes_under_a_non_root_base() {
         .tempdir_in(target_dir())
         .unwrap();
     copy_fixture(
-        &workspace_root().join("fixtures/react-docs"),
+        &workspace_root().join("fixtures/aot-dom-docs"),
         fixture.path(),
     );
     let outdir = fixture.path().join("dist");
@@ -529,14 +529,14 @@ fn chromium_docs_demo_interaction_resizes_and_tracks_the_parent_theme() {
         .tempdir_in(target_dir())
         .unwrap();
     copy_fixture(
-        &workspace_root().join("fixtures/react-docs"),
+        &workspace_root().join("fixtures/aot-dom-docs"),
         fixture.path(),
     );
     fs::write(
         fixture
             .path()
             .join("docs/components/demos/interaction.demo.tsx"),
-        r#"import React, {useState} from 'react';
+        r#"import {useState} from '@crab-dev/aot-dom';
 export const meta = {title: '交互验收', order: 1, viewport: 'responsive', height: 'auto'};
 export default function InteractiveDemo() {
   const [count, setCount] = useState(0);

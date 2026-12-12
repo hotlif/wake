@@ -28,7 +28,7 @@ pub(super) fn run(
     let mut result = TestRunResult::empty(
         format!("wake-docs-test-{}-{}", std::process::id(), random_seed()),
         "docs-visual".into(),
-        environment_info(TestEnvironmentKind::Browser, None, None),
+        environment_info(TestEnvironmentKind::Browser, None),
     );
     for theme in &plan.themes {
         for viewport in &plan.viewports {
@@ -44,8 +44,7 @@ pub(super) fn run(
                 wake_config::TestColorScheme::Light
             };
             let browser = launch_browser(&test_config, options)?;
-            result.environment =
-                environment_info(TestEnvironmentKind::Browser, None, Some(&browser));
+            result.environment = environment_info(TestEnvironmentKind::Browser, Some(&browser));
             for demo in &plan.demos {
                 if cancellation.is_cancelled() {
                     break;

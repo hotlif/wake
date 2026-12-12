@@ -15,7 +15,7 @@ struct PackageSpec {
 const PACKAGES: &[PackageSpec] = &[
     PackageSpec {
         name: "happy-dom",
-        version: "20.11.6",
+        version: "21.0.4",
         embedded_roots: &[("lib", "lib")],
     },
     PackageSpec {
@@ -38,7 +38,7 @@ const PACKAGES: &[PackageSpec] = &[
     // so dependency drift cannot silently change the embedded substrate.
     PackageSpec {
         name: "ws",
-        version: "8.21.3",
+        version: "8.23.2",
         embedded_roots: &[],
     },
 ];
@@ -107,7 +107,7 @@ fn generate() -> Result<(), String> {
 }
 
 fn resolve_package_roots(workspace: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
-    let helper = workspace.join("scripts/resolve-embedded-packages.mjs");
+    let helper = workspace.join("scripts/build/resolve-embedded-packages.mjs");
     println!("cargo:rerun-if-changed={}", helper.display());
     println!(
         "cargo:rerun-if-changed={}",

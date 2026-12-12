@@ -99,8 +99,6 @@ fn chromium_tsx_coverage_maps_original_sources_emits_reports_and_enforces_thresh
     fs::write(
         root.join("subject.tsx"),
         r#"
-            import React from 'react'
-
             export function choose(flag: boolean) {
               if (flag) {
                 return <strong>covered branch</strong>
@@ -114,10 +112,12 @@ fn chromium_tsx_coverage_maps_original_sources_emits_reports_and_enforces_thresh
         root.join("subject.browser.test.tsx"),
         r#"
             import {expect, test} from '@crab-dev/wake/test'
+            import {render} from '@crab-dev/wake/test/dom'
             import {choose} from './subject'
 
-            test('covers one TSX branch in Chromium', () => {
-              expect(choose(true).props.children).toBe('covered branch')
+            test('covers one TSX branch in Chromium', async () => {
+              const view = await render(choose(true))
+              expect(view.container.textContent).toBe('covered branch')
             })
         "#,
     )

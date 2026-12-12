@@ -5,7 +5,7 @@ import { installWakeHappyDomAdapter } from './wake-happy-dom-adapter.js';
 const IGNORE = new Set(['constructor', 'undefined', 'NaN', 'global', 'globalThis']);
 let registration = null;
 
-export const happyDomVersion = '20.11.6';
+export const happyDomVersion = '21.0.4';
 
 export function installWakeDom(options = {}) {
     if (registration) {
@@ -75,7 +75,6 @@ export function installWakeDom(options = {}) {
         });
     }
     globalThis.document[PropertySymbol.defaultView] = globalThis;
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
     const deniedNetwork = () => Promise.reject(Object.assign(
         new Error('External network access is denied. Register the request with network.route() or network.allow().'),
         { code: 'WAKE_TEST_NETWORK' }
@@ -96,7 +95,6 @@ export async function closeWakeDom() {
         else Reflect.deleteProperty(globalThis, key);
     }
     registration = null;
-    Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
     if (happyDOM) await happyDOM.close();
 }
 

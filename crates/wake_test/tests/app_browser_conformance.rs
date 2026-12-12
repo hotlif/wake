@@ -1,6 +1,6 @@
 //! Real-browser evidence for the app development server's reload and mount contracts.
 //!
-//! Run explicitly with a system Chromium browser after the Yarn cache is installed:
+//! Run explicitly with a system Chromium browser and the workspace AOT DOM helpers:
 //! `cargo test -p wake_test --test app_browser_conformance -- --ignored`
 
 use std::fs;
@@ -20,10 +20,16 @@ use wake_app::{
     BuildOptions, CancellationToken, DevServer, DevServerEvent, DevServerOptions, ProjectOptions,
     build, start_dev_server,
 };
-use wake_common::zip::ZipArchive;
 use wake_test_browser::{BrowserDriver, BrowserLaunchOptions, BrowserPage};
 
 const WAIT: Duration = Duration::from_secs(25);
+
+#[path = "app_browser_conformance/isolated_chunks.rs"]
+mod isolated_chunks;
+
+#[cfg(feature = "experimental-isolated-chunks")]
+#[path = "app_browser_conformance/delivery.rs"]
+mod delivery;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -39,79 +45,62 @@ fn write(root: &Path, path: &str, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
-fn install_cached_package(root: &Path, name: &str, version: &str) {
-    let prefix = format!("{name}-npm-{version}-");
-    let mut matches = fs::read_dir(workspace_root().join(".yarn/cache"))
-        .expect("Yarn cache is installed; run `corepack yarn install --immutable-cache`")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".zip"))
-        })
-        .collect::<Vec<_>>();
-    matches.sort();
-    assert_eq!(
-        matches.len(),
-        1,
-        "expected one Yarn archive for {name}@{version}"
-    );
-    let archive = ZipArchive::parse(fs::read(&matches[0]).unwrap()).unwrap();
-    extract_zip_tree(
-        &archive,
-        &format!("node_modules/{name}"),
-        &root.join("node_modules").join(name),
-    );
-}
-
-fn extract_zip_tree(archive: &ZipArchive, source: &str, target: &Path) {
-    assert!(archive.is_dir(source), "ZIP directory is missing: {source}");
-    fs::create_dir_all(target).unwrap();
-    for child in archive.read_dir(source) {
-        let name = child.trim_end_matches('/').rsplit('/').next().unwrap();
-        let target = target.join(name);
-        if archive.is_dir(&child) {
-            extract_zip_tree(archive, &child, &target);
-        } else {
-            fs::write(target, archive.read(&child).unwrap().unwrap()).unwrap();
+fn install_aot_dom(root: &Path) {
+    let target = root.join("node_modules/@crab-dev/aot-dom");
+    let source = workspace_root().join("npm/aot-dom");
+    fs::create_dir_all(target.join("dist")).unwrap();
+    fs::copy(source.join("package.json"), target.join("package.json")).unwrap();
+    for entry in fs::read_dir(source.join("dist")).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "mjs") {
+            fs::copy(path, target.join("dist").join(entry.file_name())).unwrap();
         }
     }
 }
 
 fn source(marker: &str, base_path: &str) -> String {
     format!(
-        r#"import * as React from 'react';
-import {{createRoot}} from 'react-dom/client';
+        r#"import {{mount, useState, useEffect}} from '@crab-dev/aot-dom';
 import './style.css';
 
 const marker = {marker:?};
 const basePath = {base_path:?};
 globalThis.__wakeBootId = String(Date.now()) + ':' + String(Math.random());
+globalThis.__mounts = 0;
+globalThis.__cleanups = 0;
 function Counter() {{
-  const [count, setCount] = React.useState(0);
-  const [lazy, setLazy] = React.useState('');
-  React.useEffect(() => {{ import('./lazy.js').then(module => setLazy(module.value)); }}, []);
-  return React.createElement('main', {{className: 'status'}},
-    React.createElement('h1', {{id: 'marker'}}, marker),
-    React.createElement('output', {{id: 'count'}}, String(count)),
-    React.createElement('button', {{id: 'increment', onClick: () => setCount(value => value + 1)}}, 'increment'),
-    React.createElement('img', {{id: 'badge', src: basePath + 'badge.svg'}}),
-    React.createElement('output', {{id: 'lazy'}}, lazy),
-    location.pathname.endsWith('/not-found')
-      ? React.createElement('p', {{id: 'not-found'}}, 'App route not found')
-      : null);
+  const [count, setCount] = useState(0);
+  const [lazy, setLazy] = useState('');
+  useEffect(() => {{
+    globalThis.__mounts++;
+    import('./lazy.js').then(module => setLazy(module.value));
+    return () => {{ globalThis.__cleanups++; }};
+  }}, []);
+  return <main class="status">
+    <h1 id="marker">{{marker}}</h1>
+    <output id="count">{{count}}</output>
+    <button id="increment" onClick={{() => setCount(count + 1)}}>increment</button>
+    <img id="badge" src={{basePath + 'badge.svg'}} />
+    <output id="lazy">{{lazy}}</output>
+    {{location.pathname.endsWith('/not-found') ? <p id="not-found">App route not found</p> : null}}
+  </main>;
 }}
 const container = document.createElement('div');
 container.id = 'app';
 document.body.appendChild(container);
-createRoot(container).render(React.createElement(Counter));
+globalThis.__disposeApp = mount(container, <Counter />);
 "#
     )
 }
 
 fn create_fixture(root: &Path, base_path: &str) {
-    write(root, "package.json", r#"{"type":"module"}"#);
+    write(
+        root,
+        "package.json",
+        &json!({"type": "module", "dependencies": {"@crab-dev/aot-dom": env!("CARGO_PKG_VERSION")}})
+            .to_string(),
+    );
     write(
         root,
         "wake.config.toml",
@@ -133,9 +122,7 @@ fn create_fixture(root: &Path, base_path: &str) {
         "public/badge.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="red"/></svg>"#,
     );
-    install_cached_package(root, "react", "19.3.0");
-    install_cached_package(root, "react-dom", "19.3.0");
-    install_cached_package(root, "scheduler", "0.28.0");
+    install_aot_dom(root);
 }
 
 fn reserve_port() -> u16 {
@@ -335,8 +322,8 @@ fn navigate_ready(page: &BrowserPage, url: &str) -> Value {
 }
 
 #[test]
-#[ignore = "requires an installed system Chromium browser and the immutable Yarn cache"]
-fn chromium_reloads_a_react_app_once_and_resets_state() {
+#[ignore = "requires an installed system Chromium browser"]
+fn chromium_reloads_an_aot_dom_app_once_and_resets_state() {
     let fixture = tempfile::Builder::new()
         .prefix("wake-app-browser-reload-")
         .tempdir()
@@ -356,6 +343,27 @@ fn chromium_reloads_a_react_app_once_and_resets_state() {
             .unwrap();
         let changed = wait_for_page(&page, &url, |state| state["count"] == "1");
         assert_eq!(changed["boot"], initial["boot"]);
+        // Count browser-observed writes, avoiding a machine-dependent timing threshold.
+        let burst = page
+            .evaluate(
+                r#"(async () => {
+                    const output = document.getElementById('count');
+                    const button = document.getElementById('increment');
+                    const text = output.firstChild;
+                    const records = [];
+                    const observer = new MutationObserver(batch => records.push(...batch));
+                    observer.observe(output, { subtree:true, childList:true, characterData:true });
+                    for (let i = 0; i < 512; i++) button.click();
+                    const before = output.textContent;
+                    await Promise.resolve();
+                    records.push(...observer.takeRecords());
+                    observer.disconnect();
+                    return [before, output.textContent, records.length, text === output.firstChild,
+                            button === document.getElementById('increment'), globalThis.__mounts];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(burst, json!(["1", "513", 1, true, true, 1]));
 
         let socket_deadline = Instant::now() + WAIT;
         while Instant::now() < socket_deadline {
@@ -382,7 +390,7 @@ fn chromium_reloads_a_react_app_once_and_resets_state() {
         });
         assert_ne!(
             reloaded["boot"], initial["boot"],
-            "the React page did not reload"
+            "the AOT DOM page did not reload"
         );
         thread::sleep(Duration::from_millis(750));
         evidence.capture(&page);
@@ -391,11 +399,25 @@ fn chromium_reloads_a_react_app_once_and_resets_state() {
             1,
             "one source edit must request exactly one new document"
         );
+        let cleanup = page
+            .evaluate(
+                r#"(async () => {
+                    const button = document.getElementById('increment');
+                    button.click();
+                    globalThis.__disposeApp();
+                    globalThis.__disposeApp();
+                    await Promise.resolve();
+                    return [globalThis.__cleanups, button.isConnected,
+                            document.getElementById('app').childNodes.length];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(cleanup, json!([1, false, 0]));
     });
 }
 
 #[test]
-#[ignore = "requires an installed system Chromium browser and the immutable Yarn cache"]
+#[ignore = "requires an installed system Chromium browser"]
 fn chromium_loads_root_and_nested_app_routes_with_resources_and_404s() {
     for (label, base_path) in [("root", "/"), ("portal", "/portal/")] {
         let fixture = tempfile::Builder::new()
@@ -660,7 +682,12 @@ fn assert_scan_loads_on_call(
     let initial = scan_requests(evidence, page);
     assert_eq!(
         initial.len(),
-        2,
+        if production && cfg!(feature = "experimental-isolated-chunks") {
+            assert!(initial.iter().any(|url| url.contains("/runtime.")));
+            3
+        } else {
+            2
+        },
         "metadata-only entry requested page assets: {initial:?}"
     );
     let initial_files = initial
@@ -841,6 +868,9 @@ impl ScanStaticServer {
                 let found = safe.then(|| fs::read(&file).ok()).flatten();
                 let (status, bytes) = match found {
                     Some(bytes) => ("200 OK", bytes),
+                    None if matches!(relative, "unavailable.css" | "unavailable.js") => {
+                        ("503 Service Unavailable", b"offline".to_vec())
+                    }
                     None => ("404 Not Found", b"not found".to_vec()),
                 };
                 let mime = match file.extension().and_then(|ext| ext.to_str()) {

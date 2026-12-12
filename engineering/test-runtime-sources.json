@@ -2,33 +2,33 @@
   "schemaVersion": 2,
   "contract": "ADR-0020",
   "engine": {
-    "denoRelease": "2.9.5",
-    "v8Version": "15.0.245.2"
+    "denoRelease": "2.9.9",
+    "v8Version": "15.8.62.23"
   },
   "rustCrates": [
     {
       "name": "deno_core",
-      "version": "0.410.0",
+      "version": "0.414.0",
       "registry": "https://crates.io",
-      "checksum": "04d1a43a2716c6818a845f2449ae659da547687c0c4b27c34d242469dd5912bb",
-      "vcsCommit": "5dfadcebf35d86f27e916a25c4109b5aa233ded7",
+      "checksum": "6d4e15856ece38597e21e95e1e4f76e078c01d9e9ea5f20f93c4cdfde8ae8812",
+      "vcsCommit": "093d4e3accc89ed4d0125c724f3c41173db0feaf",
       "license": "MIT",
       "usage": "embedded-v8-runtime"
     },
     {
       "name": "deno_v8",
-      "version": "0.2.0",
+      "version": "0.6.0",
       "registry": "https://crates.io",
-      "checksum": "d6cc60d688463f27ab0ced89e6f22ffd1a41633024c43bc34c93a274f2801037",
-      "vcsCommit": "5dfadcebf35d86f27e916a25c4109b5aa233ded7",
+      "checksum": "e0198c60938e5d4ab69a4fb10089726c5a6a2bfd1160e92322ce400c95fac47c",
+      "vcsCommit": "093d4e3accc89ed4d0125c724f3c41173db0feaf",
       "license": "MIT",
       "usage": "embedded-v8-facade"
     },
     {
       "name": "v8",
-      "version": "150.4.0",
+      "version": "158.1.0",
       "registry": "https://crates.io",
-      "checksum": "42a978ff11f15b24e5c05a7123cf2b68f41e763546699781a924ef4e2cf43a49",
+      "checksum": "9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f",
       "license": "MIT",
       "usage": "embedded-v8-binding"
     }
@@ -36,10 +36,10 @@
   "sources": [
     {
       "name": "happy-dom",
-      "version": "20.11.6",
-      "tarball": "https://registry.npmjs.org/happy-dom/-/happy-dom-20.11.6.tgz",
-      "integrity": "sha512-Hldbg8AdAa5a5oDcZpjqnGitp7JB0hqWmfv/8qr+kft4vzSD8BHsbdRfzYvL/0QcbKcURC/yyoygbeDQarPvYg==",
-      "gitHead": "d43c106591c74fcc63aadeea0673fb53cc15bc65",
+      "version": "21.0.4",
+      "tarball": "https://registry.npmjs.org/happy-dom/-/happy-dom-21.0.4.tgz",
+      "integrity": "sha512-tFm+GaLBgo6o0awHnvHaNoraVo27qJ+2tZEtZ+cIa08hXbeitrxAJajLI05hsUy/2/YTKcUjQYzHe5mCcraLBw==",
+      "gitHead": "fd163520b74d9fa146be91f7b4e4f46d6cccbe13",
       "license": "MIT",
       "usage": "npm-locked-embedded-fast-dom",
       "embedded": true,
@@ -48,6 +48,12 @@
         {
           "id": "html-output-default-value-reset",
           "standard": "https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element",
+          "owner": "Wake",
+          "root": "crates/wake_js_runtime/runtime/happy-dom"
+        },
+        {
+          "id": "css-property-clone",
+          "standard": "https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block",
           "owner": "Wake",
           "root": "crates/wake_js_runtime/runtime/happy-dom"
         }
@@ -85,67 +91,14 @@
     },
     {
       "name": "ws",
-      "version": "8.21.3",
-      "tarball": "https://registry.npmjs.org/ws/-/ws-8.21.3.tgz",
-      "integrity": "sha512-201TZ/kPWxoPr/OKWjquZR1SWKXcvxdH+e1xrx89b3YbmzLMFCLfnaG1HFIgWzJOEWZ7MvpK++odZufgYR50Rw==",
+      "version": "8.23.2",
+      "tarball": "https://registry.npmjs.org/ws/-/ws-8.23.2.tgz",
+      "integrity": "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==",
+      "gitHead": "b83b6fd762fb4069b1bc24f8aadf77224c6fef6a",
       "license": "MIT",
       "licenseFile": "LICENSE",
       "usage": "npm-locked-happy-dom-dependency-replaced-by-wake-network-policy",
       "embedded": false
-    },
-    {
-      "name": "react",
-      "version": "19.2.8",
-      "tarball": "https://registry.npmjs.org/react/-/react-19.2.8.tgz",
-      "integrity": "sha512-PWaYA1L/q9u2u7xYQi+Y3L3Yfnie7XyLeaJICV1MGD6LprsBxcAqGjYyr0eY3p+QdsA+x/Irkt4Qif8D63+Sbw==",
-      "gitHead": "1dd4ecbdabf826f527fc9a58c05ea70375b7d170",
-      "license": "MIT",
-      "usage": "pinned-conformance"
-    },
-    {
-      "name": "react-dom",
-      "version": "19.2.8",
-      "tarball": "https://registry.npmjs.org/react-dom/-/react-dom-19.2.8.tgz",
-      "integrity": "sha512-rVprimfGBG3DR+Tq0IQG2DT5PxKth1WIGDmj5yPmlzr4YBe7uyE+Du4oVqTDXZSHGGGXRtTJEGSSePyQCMBglQ==",
-      "gitHead": "1dd4ecbdabf826f527fc9a58c05ea70375b7d170",
-      "license": "MIT",
-      "usage": "pinned-conformance"
-    },
-    {
-      "name": "@testing-library/react",
-      "version": "16.3.2",
-      "tarball": "https://registry.npmjs.org/@testing-library/react/-/react-16.3.2.tgz",
-      "integrity": "sha512-XU5/SytQM+ykqMnAnvB2umaJNIOsLF3PVv//1Ew4CTcpz0/BRyy/af40qqrt7SjKpDdT1saBMc42CUok5gaw+g==",
-      "gitHead": "f32bd1b033d5e3989ae1cb490d515ce389c54e53",
-      "license": "MIT",
-      "usage": "development-conformance-oracle"
-    },
-    {
-      "name": "@testing-library/dom",
-      "version": "10.4.1",
-      "tarball": "https://registry.npmjs.org/@testing-library/dom/-/dom-10.4.1.tgz",
-      "integrity": "sha512-o4PXJQidqJl82ckFaXUeoAW+XysPLauYI43Abki5hABd853iMhitooc6znOnczgbTYmEP6U6/y1ZyKAIsvMKGg==",
-      "gitHead": "225a3e4cfaa8f8046989d51b9051df507354b644",
-      "license": "MIT",
-      "usage": "development-conformance-oracle"
-    },
-    {
-      "name": "@testing-library/user-event",
-      "version": "14.6.6",
-      "tarball": "https://registry.npmjs.org/@testing-library/user-event/-/user-event-14.6.6.tgz",
-      "integrity": "sha512-Jbs9FpkkIDw8FgSc6kOVsOv8JuuqGAL7J4X1oot77JxAoDlkNn2GRkd0aYRVuQ+pVQAiHWVkE4rX/dkF5fBiCw==",
-      "gitHead": "71a547572e6f7793b925052c71aaabef6a443995",
-      "license": "MIT",
-      "usage": "development-conformance-oracle"
-    },
-    {
-      "name": "@testing-library/jest-dom",
-      "version": "7.0.0",
-      "tarball": "https://registry.npmjs.org/@testing-library/jest-dom/-/jest-dom-7.0.0.tgz",
-      "integrity": "sha512-HKAH9C6mBo5yBG6yRO5i43L2iisencAo5z+o5P/saHUoY+miC5ivXRxHBJcFyB5ypPNxHJdK3BoF/3O4DIptMg==",
-      "gitHead": "1e39089d850408a583c83495d00d8aa27078933f",
-      "license": "MIT",
-      "usage": "development-conformance-oracle"
     }
   ]
 }
