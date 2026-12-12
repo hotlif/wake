@@ -112,4 +112,4 @@ declarations, no runtime dependencies, and is marked side-effect free.
 
 ## License
 
-Licensed under either the MIT License or Apache License 2.0, at your option.
+Licensed under the [MIT License](LICENSE).

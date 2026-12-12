@@ -6,7 +6,7 @@
     "moduleResolution": "NodeNext",
     "target": "ES2024",
     "lib": ["ES2024", "ESNext.Disposable", "DOM"],
-    "types": ["node", "react", "react-dom"],
+    "types": ["node"],
     "skipLibCheck": true
   },
   "include": ["types.ts"]

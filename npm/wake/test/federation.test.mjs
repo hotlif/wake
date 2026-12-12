@@ -13,7 +13,7 @@ import {
   FederationError,
   createFederationRuntime,
   getFederationRuntime,
-} from '../federation.mjs'
+} from '../dist/federation.mjs'
 
 const integrity = 'sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 const rustSharedOnlyRemoteRefFixture = Object.freeze({
@@ -30,7 +30,7 @@ test('runtime and declarations expose exactly the Rust federation error codes', 
       new URL('../../../crates/wake_federation_contract/src/error.rs', import.meta.url),
       'utf8',
     ),
-    readFile(new URL('../federation.d.mts', import.meta.url), 'utf8'),
+    readFile(new URL('../types/federation.d.ts', import.meta.url), 'utf8'),
   ])
   const rustCodes = [...rustSource.matchAll(/#\[serde\(rename = "(FED_[A-Z0-9_]+)"\)\]/g)]
     .map((match) => match[1])
@@ -92,19 +92,9 @@ function requirement(shareKey, requiredVersion, overrides = {}) {
   }
 }
 
-function reactRequirements(scope = 'default', owner = null) {
-  return [
-    'react',
-    'react/jsx-runtime',
-    'react/jsx-dev-runtime',
-    'react-dom',
-    'react-dom/client',
-  ].map((shareKey) => requirement(shareKey, '^18.0.0', {
-    scope,
-    singleton: true,
-    coherenceGroup: 'react18',
-    owner,
-  }))
+function domRequirements(scope = 'default', owner = null) {
+  return ['@crab-dev/aot-dom', '@crab-dev/aot-dom/jsx-runtime', '@crab-dev/aot-dom/jsx-dev-runtime']
+    .map((shareKey) => requirement(shareKey, '^0.1.0', { scope, singleton: true, coherenceGroup: 'dom', owner }))
 }
 
 function manifest(name, buildId, options = {}) {
@@ -266,7 +256,7 @@ test('getFederationRuntime installs one broker at the canonical per-Window symbo
 })
 
 test('importing the runtime does not preempt CSP nonce configuration', () => {
-  const moduleUrl = new URL('../federation.mjs?csp-no-auto-install', import.meta.url).href
+  const moduleUrl = new URL('../dist/federation.mjs?csp-no-auto-install', import.meta.url).href
   const script = [
     'globalThis.window = globalThis;',
     'globalThis.document = {};',
@@ -671,13 +661,13 @@ test('code updates retain accepted old-build lazy JavaScript and isolated CSS cl
     const oldLazyScript = `https://cdn.test/${action}/build-1/chunks/lazy.mjs`
     const oldLazyStyle = `https://cdn.test/${action}/build-1/chunks/lazy.css`
     const oldExpose = expose(`https://cdn.test/${action}/build-1/button.mjs`, 'isolated')
-    oldExpose.scope = 'react18'
+    oldExpose.scope = 'view18'
     oldExpose.asynchronousAssets = [
       asset(oldLazyScript),
       asset(oldLazyStyle, 'css', 'text/css'),
     ]
     const freshExpose = expose(`https://cdn.test/${action}/build-2/button.mjs`, 'isolated')
-    freshExpose.scope = 'react18'
+    freshExpose.scope = 'view18'
     const manifests = new Map([[
       url,
       manifest('catalog', 'build-1', { generation: 1, exposes: { './Button': oldExpose } }),
@@ -1271,7 +1261,7 @@ test('production manifests match locked expose/type presence and declare every s
 
   const ownerless = manifest('ownerless', 'b1', {
     exposes: {},
-    requirements: [requirement('react', '^18.0.0', { singleton: true })],
+    requirements: [requirement('view', '^18.0.0', { singleton: true })],
   })
   const ownerlessRuntime = createProductionRuntime(ownerless, {
     hasExposes: false,
@@ -1435,8 +1425,8 @@ test('browser manifest validation rejects fields outside the versioned schema', 
 test('browser manifest validation accepts Rust Option fields serialized as null', async () => {
   const url = 'https://cdn.test/catalog/manifest.json'
   const remoteManifest = manifest('catalog', 'build-a', {
-    offers: [offer('react', '18.2.0', 'catalog')],
-    requirements: [requirement('react', '^18.0.0')],
+    offers: [offer('view', '18.2.0', 'catalog')],
+    requirements: [requirement('view', '^18.0.0')],
   })
   remoteManifest.remoteEntrySourceMap = null
   remoteManifest.exposes['./Button'].sourceMap = null
@@ -1457,7 +1447,7 @@ test('browser manifest validation enforces Rust-compatible expose scopes', async
   for (const { name, exposed, code } of [
     {
       name: 'invalidscope',
-      exposed: { ...expose('https://cdn.test/invalidscope/b1/button.mjs'), scope: 'react//18' },
+      exposed: { ...expose('https://cdn.test/invalidscope/b1/button.mjs'), scope: 'view//18' },
       code: FEDERATION_ERROR_CODES.MANIFEST_SCHEMA,
     },
     {
@@ -1478,22 +1468,22 @@ test('browser manifest validation enforces Rust-compatible expose scopes', async
   }
 
   const url = 'https://cdn.test/scopes/manifest.json'
-  const react17 = { ...expose('https://cdn.test/scopes/b1/react17.mjs', 'isolated'), scope: 'react17' }
-  const react18 = { ...expose('https://cdn.test/scopes/b1/react18.mjs', 'isolated'), scope: 'react18' }
+  const view17 = { ...expose('https://cdn.test/scopes/b1/view17.mjs', 'isolated'), scope: 'view17' }
+  const view18 = { ...expose('https://cdn.test/scopes/b1/view18.mjs', 'isolated'), scope: 'view18' }
   const remoteManifest = manifest('scopes', 'b1', {
-    exposes: { './React17': react17, './React18': react18 },
+    exposes: { './View17': view17, './View18': view18 },
   })
   const { runtime } = createHarness(new Map([[url, remoteManifest]]), new Map())
   runtime.registerRemote({ name: 'scopes', manifestUrl: url })
-  assert.equal((await runtime.describeRemote('scopes/React17')).scope, 'react17')
-  assert.equal((await runtime.describeRemote('scopes/React18')).scope, 'react18')
+  assert.equal((await runtime.describeRemote('scopes/View17')).scope, 'view17')
+  assert.equal((await runtime.describeRemote('scopes/View18')).scope, 'view18')
 })
 
 test('loadRemote is single-flight and host shared dependencies win over remote fallback', async () => {
   const url = 'https://cdn.test/catalog/manifest.json'
   const manifests = new Map([[url, manifest('catalog', 'build-a', {
-    offers: [offer('react', '18.2.0', 'catalog', { singleton: true, coherenceGroup: 'react18' })],
-    requirements: [requirement('react', '^18.0.0', { singleton: true, coherenceGroup: 'react18' })],
+    offers: [offer('view', '18.2.0', 'catalog', { singleton: true, coherenceGroup: 'view18' })],
+    requirements: [requirement('view', '^18.0.0', { singleton: true, coherenceGroup: 'view18' })],
   })]])
   let initCount = 0
   let getCount = 0
@@ -1519,15 +1509,15 @@ test('loadRemote is single-flight and host shared dependencies win over remote f
     },
   }
   const { runtime, calls } = createHarness(manifests, new Map([['catalog:build-a', container]]))
-  const hostReact = Object.freeze({ source: 'host' })
+  const hostView = Object.freeze({ source: 'host' })
   runtime.registerHostShared({
-    shareKey: 'react',
+    shareKey: 'view',
     version: '18.3.0',
     singleton: true,
-    coherenceGroup: 'react18',
+    coherenceGroup: 'view18',
     packageContext: 'npm:root',
     buildVariant: 'browser',
-    module: hostReact,
+    module: hostView,
   })
   runtime.registerRemote({ name: 'catalog', manifestUrl: url })
 
@@ -1545,13 +1535,37 @@ test('loadRemote is single-flight and host shared dependencies win over remote f
   assert.equal(getCount, 1)
   assert.equal(factoryCount, 1)
   assert.equal(remoteSharedCount, 0)
-  assert.equal(initializedContext.resolved['default:react'], hostReact)
-  assert.equal(initializedContext.getSync('react'), hostReact)
+  assert.equal(initializedContext.resolved['default:view'], hostView)
+  assert.equal(initializedContext.getSync('view'), hostView)
   assert.throws(
     () => initializedContext.getSync('undeclared'),
     (error) => error.code === FEDERATION_ERROR_CODES.SHARE_UNSATISFIABLE,
   )
   assert.equal(runtime.explain('catalog/Button').status, 'loaded')
+})
+
+test('host-rendered scopes accept the AOT DOM singleton group and reject split owners', async () => {
+  const url = 'https://cdn.test/catalog/manifest.json'
+  const remote = expose('https://cdn.test/catalog/build-a/button.mjs', 'host-rendered')
+  const dependencies = ['@crab-dev/aot-dom', '@crab-dev/aot-dom/jsx-runtime', '@crab-dev/aot-dom/jsx-dev-runtime']
+  for (const split of [false, true]) {
+    const requirements = dependencies.map((entry, index) => requirement(entry, '^0.1.0', {
+      singleton: true,
+      coherenceGroup: 'dom',
+      owner: split && index === 1 ? 'catalog' : 'shell',
+    }))
+    const { runtime } = createHarness(
+      new Map([[url, manifest('catalog', 'build-a', { exposes: { './Button': remote }, requirements })]]),
+      new Map(),
+    )
+    runtime.registerRemote({ name: 'catalog', manifestUrl: url })
+    const remoteInfo = runtime.describeRemote('catalog/Button')
+    if (split) {
+      await assert.rejects(remoteInfo, error => error.code === FEDERATION_ERROR_CODES.COHERENCE_CONFLICT)
+    } else {
+      assert.equal((await remoteInfo).mode, 'host-rendered')
+    }
+  }
 })
 
 test('host-rendered CSS starts and resolves strictly in manifest order', async () => {
@@ -1572,7 +1586,7 @@ test('host-rendered CSS starts and resolves strictly in manifest order', async (
   const { runtime } = createHarness(
     new Map([[url, manifest('catalog', 'build-a', {
       exposes: { './Button': remoteExpose },
-      requirements: reactRequirements(),
+      requirements: domRequirements(),
     })]]),
     new Map([['catalog:build-a', { init() {}, get() { return () => ({}) } }]]),
     {
@@ -1586,16 +1600,10 @@ test('host-rendered CSS starts and resolves strictly in manifest order', async (
       },
     },
   )
-  for (const shareKey of ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client']) {
+  for (const { shareKey } of domRequirements()) {
     runtime.registerHostShared({
-      shareKey,
-      version: '18.2.0',
-      scope: 'default',
-      singleton: true,
-      coherenceGroup: 'react18',
-      packageContext: 'npm:root',
-      buildVariant: 'browser',
-      module: { shareKey },
+      shareKey, version: '0.1.0', scope: 'default', singleton: true, coherenceGroup: 'dom',
+      packageContext: 'npm:root', buildVariant: 'browser', module: { shareKey },
     })
   }
   runtime.registerRemote({ name: 'catalog', manifestUrl: url })
@@ -1610,10 +1618,10 @@ test('host-rendered CSS starts and resolves strictly in manifest order', async (
   assert.deepEqual(completed, [firstUrl, secondUrl])
 })
 
-test('host-rendered manifests fail closed unless all five React identities form one singleton group', async () => {
+test('host-rendered manifests fail closed unless all three AOT DOM identities form one singleton group', async () => {
   const url = 'https://cdn.test/catalog/manifest.json'
   const remoteExpose = expose('https://cdn.test/catalog/build-a/button.mjs', 'host-rendered')
-  const incomplete = reactRequirements()
+  const incomplete = domRequirements()
   incomplete.pop()
   const { runtime } = createHarness(
     new Map([[url, manifest('catalog', 'build-a', {
@@ -1627,23 +1635,23 @@ test('host-rendered manifests fail closed unless all five React identities form 
   await assert.rejects(
     runtime.describeRemote('catalog/Button'),
     (error) => error.code === FEDERATION_ERROR_CODES.COHERENCE_CONFLICT &&
-      error.details.missing === 'react-dom/client' && error.retryable === false,
+      error.details.missing === '@crab-dev/aot-dom/jsx-dev-runtime' && error.retryable === false,
   )
 })
 
 test('selected remote fallback asset is integrity-loaded before getShared reads its namespace', async () => {
   const url = 'https://cdn.test/catalog/manifest.json'
   const fallbackAsset = asset('https://cdn.test/catalog/build-a/shared.mjs')
-  const fallbackOffer = offer('react', '18.2.0', 'catalog', { singleton: true })
+  const fallbackOffer = offer('view', '18.2.0', 'catalog', { singleton: true })
   fallbackOffer.asset = fallbackAsset
   const manifests = new Map([[url, manifest('catalog', 'build-a', {
     offers: [fallbackOffer],
-    requirements: [requirement('react', '18.2.0', { singleton: true })],
+    requirements: [requirement('view', '18.2.0', { singleton: true })],
   })]])
   let fallbackLoaded = false
   let selected
   const container = {
-    async init(context) { selected = context.getSync('react') },
+    async init(context) { selected = context.getSync('view') },
     async get() { return () => ({ default: 'button' }) },
     async getShared() {
       assert.equal(fallbackLoaded, true)
@@ -1666,11 +1674,11 @@ test('selected remote fallback asset is integrity-loaded before getShared reads 
 test('a transient shared fallback failure can explicitly retry container initialization', async () => {
   const url = 'https://cdn.test/catalog/manifest.json'
   const fallbackAsset = asset('https://cdn.test/catalog/build-a/shared.mjs')
-  const fallbackOffer = offer('react', '18.2.0', 'catalog', { singleton: true })
+  const fallbackOffer = offer('view', '18.2.0', 'catalog', { singleton: true })
   fallbackOffer.asset = fallbackAsset
   const manifests = new Map([[url, manifest('catalog', 'build-a', {
     offers: [fallbackOffer],
-    requirements: [requirement('react', '18.2.0', { singleton: true })],
+    requirements: [requirement('view', '18.2.0', { singleton: true })],
   })]])
   let fallbackAttempts = 0
   let initCount = 0
@@ -1709,11 +1717,11 @@ test('a transient shared fallback failure can explicitly retry container initial
 test('prepareRemote makes an explicitly-owned remote singleton available without evaluating an expose', async () => {
   const url = 'https://cdn.test/catalog/manifest.json'
   const manifests = new Map([[url, manifest('catalog', 'build-a', {
-    offers: [offer('react', '18.3.1', 'catalog', { singleton: true, owner: 'catalog' })],
+    offers: [offer('view', '18.3.1', 'catalog', { singleton: true, owner: 'catalog' })],
   })]])
   let exposeGets = 0
   let sharedGets = 0
-  const remoteReact = Object.freeze({ source: 'catalog' })
+  const remoteView = Object.freeze({ source: 'catalog' })
   const container = {
     async init() {},
     async get() {
@@ -1722,13 +1730,13 @@ test('prepareRemote makes an explicitly-owned remote singleton available without
     },
     async getShared() {
       sharedGets += 1
-      return remoteReact
+      return remoteView
     },
   }
   const { runtime } = createHarness(manifests, new Map([['catalog:build-a', container]]))
   runtime.registerRemote({ name: 'catalog', manifestUrl: url })
   const request = {
-    shareKey: 'react',
+    shareKey: 'view',
     requiredVersion: '^18.0.0',
     singleton: true,
     owner: 'catalog',
@@ -1743,7 +1751,7 @@ test('prepareRemote makes an explicitly-owned remote singleton available without
     buildId: 'build-a',
     generation: 0,
   })
-  assert.equal(await runtime.resolveShared(request), remoteReact)
+  assert.equal(await runtime.resolveShared(request), remoteView)
   assert.equal(exposeGets, 0)
   assert.equal(sharedGets, 1)
   await assert.rejects(
@@ -1782,7 +1790,7 @@ test('describeRemote returns ordered isolated CSS metadata without loading docum
 test('isolated styles stay root-owned across initial, lazy, multi-root, late attach, and detach lifecycles', async () => {
   const url = 'https://cdn.test/catalog/manifest.json'
   const remoteExpose = expose('https://cdn.test/catalog/build-a/button.mjs', 'isolated')
-  remoteExpose.scope = 'react18'
+  remoteExpose.scope = 'view18'
   remoteExpose.synchronousAssets = [asset('https://cdn.test/catalog/build-a/base.css', 'css', 'text/css')]
   remoteExpose.css = [asset('https://cdn.test/catalog/build-a/button.css', 'css', 'text/css')]
   remoteExpose.asynchronousAssets = [
@@ -1851,7 +1859,7 @@ test('default browser transport appends isolated links to the ShadowRoot and rem
   const initialUrl = 'https://cdn.test/catalog/b1/button.css'
   const lazyUrl = 'https://cdn.test/catalog/b1/chunks/lazy.css'
   const remoteExpose = expose('https://cdn.test/catalog/b1/button.mjs', 'isolated')
-  remoteExpose.scope = 'react18'
+  remoteExpose.scope = 'view18'
   remoteExpose.css = [asset(initialUrl, 'css', 'text/css')]
   remoteExpose.asynchronousAssets = [asset(lazyUrl, 'css', 'text/css')]
   const remoteManifest = manifest('catalog', 'b1', { exposes: { './Button': remoteExpose } })
@@ -2117,21 +2125,21 @@ test('unsatisfied shared errors and explain list every candidate rejection reaso
 test('singleton consumption freezes the provider and reports incompatible later ranges', async () => {
   const runtime = createFederationRuntime({ global: {}, transport: { fetchManifest() {}, loadScript() {} } })
   runtime.registerHostShared([
-    { shareKey: 'react', version: '17.0.2', singleton: true, module: { version: 17 } },
-    { shareKey: 'react', version: '18.3.1', singleton: true, module: { version: 18 } },
+    { shareKey: 'view', version: '17.0.2', singleton: true, module: { version: 17 } },
+    { shareKey: 'view', version: '18.3.1', singleton: true, module: { version: 18 } },
   ])
-  assert.deepEqual(await runtime.resolveShared({ shareKey: 'react', requiredVersion: '^18.0.0', singleton: true }), { version: 18 })
+  assert.deepEqual(await runtime.resolveShared({ shareKey: 'view', requiredVersion: '^18.0.0', singleton: true }), { version: 18 })
   await assert.rejects(
-    runtime.resolveShared({ shareKey: 'react', requiredVersion: '^17.0.0', singleton: true }),
+    runtime.resolveShared({ shareKey: 'view', requiredVersion: '^17.0.0', singleton: true }),
     (error) => error.code === FEDERATION_ERROR_CODES.SHARE_SINGLETON_CONFLICT && error.retryable === false,
   )
   await assert.rejects(
-    runtime.resolveShared({ shareKey: 'react', requiredVersion: '^18.0.0', singleton: true, owner: 'other' }),
+    runtime.resolveShared({ shareKey: 'view', requiredVersion: '^18.0.0', singleton: true, owner: 'other' }),
     (error) => error.code === FEDERATION_ERROR_CODES.SHARE_SINGLETON_CONFLICT &&
       error.details.expectedOwner === 'other',
   )
   await assert.rejects(
-    runtime.resolveShared({ shareKey: 'react', requiredVersion: '^18.0.0', singleton: true, buildVariant: 'worker' }),
+    runtime.resolveShared({ shareKey: 'view', requiredVersion: '^18.0.0', singleton: true, buildVariant: 'worker' }),
     (error) => error.code === FEDERATION_ERROR_CODES.SHARE_SINGLETON_CONFLICT,
   )
 })
@@ -2145,29 +2153,29 @@ test('non-strict shared requests still reject every semver-incompatible provider
   )
 })
 
-test('React 17 and React 18 singletons coexist in independent share scopes', async () => {
+test('View 17 and View 18 singletons coexist in independent share scopes', async () => {
   const runtime = createFederationRuntime({ global: {}, transport: { fetchManifest() {}, loadScript() {} } })
-  const react17 = { version: 17 }
-  const react18 = { version: 18 }
+  const view17 = { version: 17 }
+  const view18 = { version: 18 }
   runtime.registerHostShared([
-    { shareKey: 'react', version: '17.0.2', scope: 'react17', singleton: true, coherenceGroup: 'react', module: react17 },
-    { shareKey: 'react', version: '18.3.1', scope: 'react18', singleton: true, coherenceGroup: 'react', module: react18 },
+    { shareKey: 'view', version: '17.0.2', scope: 'view17', singleton: true, coherenceGroup: 'view', module: view17 },
+    { shareKey: 'view', version: '18.3.1', scope: 'view18', singleton: true, coherenceGroup: 'view', module: view18 },
   ])
   assert.equal(await runtime.resolveShared({
-    shareKey: 'react', requiredVersion: '^17.0.0', scope: 'react17', singleton: true, coherenceGroup: 'react',
-  }), react17)
+    shareKey: 'view', requiredVersion: '^17.0.0', scope: 'view17', singleton: true, coherenceGroup: 'view',
+  }), view17)
   assert.equal(await runtime.resolveShared({
-    shareKey: 'react', requiredVersion: '^18.0.0', scope: 'react18', singleton: true, coherenceGroup: 'react',
-  }), react18)
+    shareKey: 'view', requiredVersion: '^18.0.0', scope: 'view18', singleton: true, coherenceGroup: 'view',
+  }), view18)
 })
 
 test('coherence groups reject mixed owners before executing any shared factory', async () => {
   const url = 'https://cdn.test/mixed/manifest.json'
   const manifests = new Map([[url, manifest('mixed', 'm1', {
-    offers: [offer('react-dom', '18.3.1', 'mixed', { singleton: true, coherenceGroup: 'react18' })],
+    offers: [offer('view-adapter', '18.3.1', 'mixed', { singleton: true, coherenceGroup: 'view18' })],
     requirements: [
-      requirement('react', '^18.0.0', { singleton: true, coherenceGroup: 'react18' }),
-      requirement('react-dom', '^18.0.0', { singleton: true, coherenceGroup: 'react18' }),
+      requirement('view', '^18.0.0', { singleton: true, coherenceGroup: 'view18' }),
+      requirement('view-adapter', '^18.0.0', { singleton: true, coherenceGroup: 'view18' }),
     ],
   })]])
   let fallbackLoads = 0
@@ -2181,11 +2189,11 @@ test('coherence groups reject mixed owners before executing any shared factory',
   }
   const { runtime } = createHarness(manifests, new Map([['mixed:m1', container]]))
   runtime.registerHostShared({
-    shareKey: 'react',
+    shareKey: 'view',
     version: '18.3.1',
     scope: 'default',
     singleton: true,
-    coherenceGroup: 'react18',
+    coherenceGroup: 'view18',
     packageContext: 'npm:root',
     module: {},
   })

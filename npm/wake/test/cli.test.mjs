@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from '@crab-dev/wake/test'
 
-const cli = fileURLToPath(new URL('../bin/wake.mjs', import.meta.url))
+const cli = fileURLToPath(new URL('../dist/bin/wake.mjs', import.meta.url))
 const fixture = fileURLToPath(new URL('../../../fixtures/hello-esm/src/index.js', import.meta.url))
 
 test('docs test validates matrix and reporter arguments', () => {
@@ -134,7 +134,7 @@ test('lint reports project files with consistent exit codes', async () => {
 test('lint explains effective rules without requiring source files', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wake-cli-lint-config-'))
   try {
-    await writeFile(join(root, 'wake.config.toml'), '[lint]\npresets=["react@1"]')
+    await writeFile(join(root, 'wake.config.toml'), '[lint]\npresets=["aot-dom@1"]')
     const result = run(['lint', '--root', root, '--print-config', 'src/missing.tsx', '--format', 'human',
       '--rule', 'js/eqeqeq=off', '--rule', 'js/eqeqeq={"level":"warn","options":{"allow_null":true}}'])
     assert.equal(result.status, 0, result.stderr)
@@ -289,12 +289,26 @@ test('library token generates the configured TypeScript file', async () => {
   await rm(cwd, { recursive: true, force: true })
 })
 
+test('library build --modules preserves the package entry paths', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'wake-cli-modules-'))
+  try {
+    await mkdir(join(cwd, 'src'))
+    await writeFile(join(cwd, 'src/worker.ts'), 'export const ready: boolean = await Promise.resolve(true)')
+    const result = run(['library', 'build', cwd, '--modules'])
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(await readFile(join(cwd, 'worker.mjs'), 'utf8'), /await Promise/)
+    assert.equal(run(['library', 'build', cwd, '--modules', '--entry', 'src/worker.ts']).status, 2)
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
 test('library build emits ESM, CommonJS, and declarations', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'wake-cli-library-'))
   await mkdir(join(cwd, 'src'), { recursive: true })
   await writeFile(join(cwd, 'package.json'), '{"name":"@demo/button","type":"module"}')
   await writeFile(join(cwd, 'src', 'index.ts'), "import Button from './button.js';\nexport type { ButtonProps } from './button.js';\nexport default Button;\n")
-  await writeFile(join(cwd, 'src', 'button.tsx'), "import type { FC } from 'react';\nexport interface ButtonProps { label: string; }\nconst Button: FC<ButtonProps> = (props) => <button>{props.label}</button>;\nexport default Button;\n")
+  await writeFile(join(cwd, 'src', 'button.tsx'), "export interface ButtonProps { label: string; }\nconst Button = (props: ButtonProps) => <button>{props.label}</button>;\nexport default Button;\n")
   const result = run(['--no-color', 'library', 'build', cwd])
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stderr, /LIBRARY BUILD/)
@@ -304,7 +318,7 @@ test('library build emits ESM, CommonJS, and declarations', async () => {
   await rm(cwd, { recursive: true, force: true })
 })
 
-test('library docgen generates the deterministic react-docgen payload', async () => {
+test('library docgen generates the deterministic component metadata', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'wake-cli-docgen-'))
   await mkdir(join(cwd, 'src'), { recursive: true })
   await writeFile(join(cwd, 'package.json'), '{}')
@@ -318,6 +332,25 @@ test('library docgen generates the deterministic react-docgen payload', async ()
   const docgen = JSON.parse(await readFile(join(cwd, 'public/docgen.json'), 'utf8'))
   assert.equal(docgen['./src/button.tsx'][0].displayName, 'Button')
   await rm(cwd, { recursive: true, force: true })
+})
+
+test('federation build emits a standalone container from project configuration', async () => {
+  const parent = fileURLToPath(new URL('../../../.tmp/', import.meta.url))
+  await mkdir(parent, { recursive: true })
+  const cwd = await mkdtemp(join(parent, 'fed-cli-'))
+  try {
+    await writeFile(join(cwd, 'wake.config.toml'),
+      "[federation]\nenabled=true\nname='catalog'\n[federation.exposes.Button]\nentry='button.ts'\nmode='generic'\n")
+    await writeFile(join(cwd, 'button.ts'), "export const text: string = 'button'")
+    const result = run(['federation', 'build', cwd, '--sourcemap', '--cache', '--outdir', 'remote'])
+    assert.equal(result.status, 0, result.stderr)
+    const manifest = JSON.parse(await readFile(join(cwd, 'remote', 'wake-federation.json'), 'utf8'))
+    assert.ok(manifest.remoteEntrySourceMap)
+    assert.equal(manifest.name, 'catalog')
+    assert.equal(run(['federation', 'build', cwd, '--watch']).status, 2)
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
 })
 
 test('federation init and lock use the shared native control-plane services', async () => {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import vm from 'node:vm'
 
-import { defineTokens } from '../index.mjs'
+import { defineTokens } from '../dist/index.mjs'
 
 test('defineTokens accepts plain structures created in another JavaScript realm', () => {
   const tokens = vm.runInNewContext("({ color: { accent: 'rebeccapurple' }, gap: [4, 8] })")

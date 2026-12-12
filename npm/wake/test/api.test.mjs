@@ -12,7 +12,7 @@ import { runInNewContext } from 'node:vm'
 import { after, test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
-import { assertComponentsRuntime } from '../../../scripts/components-runtime-smoke.mjs'
+import { assertComponentsRuntime } from '../../../scripts/conformance/components-runtime-smoke.mjs'
 import {
   WakeError,
   build,
@@ -30,17 +30,17 @@ import {
   startDevServer,
   startDocsDevServer,
   version,
-} from '../index.mjs'
-import * as esmApi from '../index.mjs'
-import { analyze, parse, tokenize, transform } from '../experimental.mjs'
+} from '../dist/index.mjs'
+import * as esmApi from '../dist/index.mjs'
+import { analyze, parse, tokenize, transform } from '../dist/experimental.mjs'
 
 const require = createRequire(import.meta.url)
-const commonjs = require('../index.cjs')
-const { splitOptions } = require('../errors.cjs')
+const commonjs = require('../dist/index.cjs')
+const { splitOptions } = require('../dist/errors.cjs')
 const {
   getTestContextFatalError,
   sendTestWatchControl,
-} = require('../test-context-internal.cjs')
+} = require('../dist/test-context-internal.cjs')
 const packageVersion = JSON.parse(
   await readFile(new URL('../package.json', import.meta.url), 'utf8'),
 ).version
@@ -196,11 +196,11 @@ test('native lint environments provide versioned browser and Node globals', asyn
 
 test('native lint undefined values and JSX roots use globals across disk and overlays', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wake-native-undefined-'))
-  const rules = { 'js/no-undef': 'error', 'react/jsx-no-undef': 'error' }
+  const rules = { 'js/no-undef': 'error', 'aot-dom/jsx-no-undef': 'error' }
   try {
     await writeFile(join(root, 'a.tsx'), 'const node=<External value={injected}/>;')
     const cold = await esmApi.lint({ root, rules, cache: true })
-    assert.deepEqual(cold.files[0].diagnostics.map(d => d.code), ['react/jsx-no-undef', 'js/no-undef'])
+    assert.deepEqual(cold.files[0].diagnostics.map(d => d.code), ['aot-dom/jsx-no-undef', 'js/no-undef'])
     const globals = { External: 'readonly', injected: 'writable' }
     const context = await esmApi.createLintContext({ root, rules, globals, cache: true })
     try {
@@ -244,7 +244,7 @@ test('native lint unused binding filters and JSX usage are shared by CJS ESM and
     const rules = { 'js/no-unused-vars': { level: 'error', options: { vars_ignore_pattern: '^_' } } }
     const cold = await esmApi.lint({ root, rules, cache: true })
     assert.equal(cold.errorCount, 2)
-    const jsxRules = { ...rules, 'react/jsx-uses-vars': 'warn' }
+    const jsxRules = { ...rules, 'aot-dom/jsx-uses-vars': 'warn' }
     const warm = await commonjs.lint({ root, rules: jsxRules, cache: true })
     assert.equal(warm.errorCount, 1)
     assert.equal(warm.cache.misses, 1)
@@ -346,6 +346,8 @@ async function assertSameExistingPath(actual, expected) {
 }
 
 function loadBuiltNative() {
+  // Mock the same binding as the public API when using an independently built addon.
+  if (process.env.WAKE_NATIVE_PATH) return require('../dist/loader.cjs').loadNative()
   const nativeSuffixes = {
     'win32-x64': 'win32-x64-msvc',
     'linux-x64': 'linux-x64-gnu',
@@ -355,7 +357,7 @@ function loadBuiltNative() {
   }
   const suffix = nativeSuffixes[`${process.platform}-${process.arch}`]
   assert.ok(suffix, 'the native ABI gate only runs on a supported release target')
-  return require(join(dirname(fileURLToPath(import.meta.url)), '..', `wake.${suffix}.node`))
+  return require(join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', `wake.${suffix}.node`))
 }
 
 async function withNativeFactory(name, factory, create) {
@@ -376,13 +378,13 @@ after(async () => {
 test('native lint explains virtual configuration and applies request parameters', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wake-lint-config-'))
   try {
-    await writeFile(join(root, 'wake.config.toml'), '[lint]\npresets=["react@1"]')
+    await writeFile(join(root, 'wake.config.toml'), '[lint]\npresets=["aot-dom@1"]')
     const explained = await esmApi.lint({ root, printConfig: 'src/virtual.tsx',
       rules: { 'js/eqeqeq': { level: 'error', options: { allow_null: true } } } })
     assert.equal(explained.config.schema, 'wake.lint.config.v1')
     assert.equal(explained.config.rules['js/eqeqeq'].source, 'request')
     assert.equal(explained.config.rules['js/eqeqeq'].options.allow_null, true)
-    assert.equal(explained.config.rules['react/no-danger'].source, 'preset:react@1')
+    assert.equal(explained.config.rules['aot-dom/no-danger'].source, 'preset:aot-dom@1')
     assert.equal(explained.files.length, 0)
     await assert.rejects(access(join(root, 'src')), { code: 'ENOENT' })
     const result = await esmApi.lint({ root, stdin: { filename: 'x.js', text: 'x == null;' },
@@ -426,11 +428,11 @@ test('native lint exposes one project-independent rule catalog', async () => {
 
 test('native lint checks Hooks identities and propagates analysis limits', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wake-lint-hooks-'))
-  const rules = { 'react-hooks/rules-of-hooks': 'error' }
+  const rules = { 'aot-dom/rules-of-hooks': 'error' }
   try {
     const catalog = (await esmApi.lint({ listRules: true })).catalog
-    assert.equal(catalog.rules.find((r) => r.id === 'react-hooks/rules-of-hooks').analysis, 'scope-control-flow')
-    const text = "import {useState as h} from 'react'; function App(x) { if(x) h(0); }"
+    assert.equal(catalog.rules.find((r) => r.id === 'aot-dom/rules-of-hooks').analysis, 'scope-control-flow')
+    const text = "import {useState as h} from '@crab-dev/aot-dom'; function App(x) { if(x) h(0); }"
     const options = { root, stdin: { filename: 'app.tsx', text }, rules }
     const result = await esmApi.lint(options)
     assert.deepEqual(result.files[0].diagnostics.map((d) => d.messageId), ['conditional'])
@@ -444,8 +446,8 @@ test('native lint checks Hooks identities and propagates analysis limits', async
 test('native lint checks original Hook dependencies and custom effect aliases', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wake-lint-dependencies-'))
   try {
-    const rules = { 'react-hooks/exhaustive-deps': { level: 'error', options: { additional_effect_hooks: '^useObserve$' } } }
-    const text = "import {useEffect, useState} from 'react'; import {useObserve as observe} from 'store'; function App(props) { const [value,set] = useState(0); useEffect(() => { set(1); consume(props.name); }, []); observe(() => consume(value), []); }"
+    const rules = { 'aot-dom/exhaustive-deps': { level: 'error', options: { additional_effect_hooks: '^useObserve$' } } }
+    const text = "import {useLayoutEffect, useState} from '@crab-dev/aot-dom'; import {useObserve as observe} from 'store'; function App(props) { const [value,set] = useState(0); useLayoutEffect(() => { set(1); consume(props.name); }, []); observe(() => consume(value), []); }"
     const options = { root, rules, stdin: { filename: 'app.tsx', text } }
     const result = await esmApi.lint(options)
     assert.equal(result.errorCount, 2)
@@ -455,7 +457,7 @@ test('native lint checks original Hook dependencies and custom effect aliases', 
     try {
       await context.updateDocument({ filename: 'app.tsx', version: 1, text })
       assert.equal((await context.check()).result.errorCount, 2)
-      await context.updateDocument({ filename: 'app.tsx', version: 2, text: "import {useEffect} from 'react'; function App(p) { useEffect(() => consume(p), [p]); }" })
+      await context.updateDocument({ filename: 'app.tsx', version: 2, text: "import {useLayoutEffect} from '@crab-dev/aot-dom'; function App(p) { useLayoutEffect(() => consume(p), [p]); }" })
       assert.equal((await context.check()).result.errorCount, 0)
     } finally { await context.close() }
   } finally { await rm(root, { recursive: true, force: true }) }
@@ -481,7 +483,7 @@ test('native lint exposes the accessibility catalog and checks original JSX valu
 
 test('native lint checks JSX list keys and callback index bindings', async () => {
   const catalog = (await esmApi.lint({ listRules: true })).catalog.rules
-  for (const id of ['react/jsx-key', 'react/no-array-index-key']) {
+  for (const id of ['aot-dom/jsx-key', 'aot-dom/no-array-index-key']) {
     const rule = catalog.find((rule) => rule.id === id)
     assert.equal(rule.defaultLevel, 'off')
     assert.equal(rule.fixable, false)
@@ -490,9 +492,9 @@ test('native lint checks JSX list keys and callback index bindings', async () =>
   const result = await esmApi.lint({
     root: fileURLToPath(new URL('../../../', import.meta.url)),
     stdin: { filename: 'lists.tsx', text: 'const items=[<Row/>]; items.map((item,index)=><Row key={index}/>);' },
-    rules: { 'react/jsx-key': 'error', 'react/no-array-index-key': 'error' },
+    rules: { 'aot-dom/jsx-key': 'error', 'aot-dom/no-array-index-key': 'error' },
   })
-  assert.deepEqual(result.files[0].diagnostics.map((diagnostic) => diagnostic.code), ['react/jsx-key', 'react/no-array-index-key'])
+  assert.deepEqual(result.files[0].diagnostics.map((diagnostic) => diagnostic.code), ['aot-dom/jsx-key', 'aot-dom/no-array-index-key'])
   assert.equal(result.errorCount, 2)
 })
 
@@ -620,7 +622,7 @@ test('native lint context cleanup cancels work when its Worker is terminated', a
       globalThis.pending = context.check().catch(() => {})
       parentPort.postMessage('admitted')
     })().catch((error) => { throw error })
-  `, { eval: true, workerData: { root, api: fileURLToPath(new URL('../index.cjs', import.meta.url)) } })
+  `, { eval: true, workerData: { root, api: fileURLToPath(new URL('../dist/index.cjs', import.meta.url)) } })
   try {
     assert.deepEqual(await once(worker, 'message'), ['admitted'])
     assert.equal(await worker.terminate(), 1)
@@ -638,7 +640,7 @@ test('native lint one-shot cleanup survives Worker termination during analysis',
     const wake = require(workerData.api)
     globalThis.pending = wake.lint({ root: workerData.root, stdin: { filename: 'large.js', text: 'debugger;\\n'.repeat(30000) } }).catch(() => {})
     parentPort.postMessage('admitted')
-  `, { eval: true, workerData: { root, api: fileURLToPath(new URL('../index.cjs', import.meta.url)) } })
+  `, { eval: true, workerData: { root, api: fileURLToPath(new URL('../dist/index.cjs', import.meta.url)) } })
   try {
     assert.deepEqual(await once(worker, 'message'), ['admitted'])
     assert.equal(await worker.terminate(), 1)
@@ -777,7 +779,7 @@ test('Docs visual API runs the matching host and returns screenshot artifacts', 
   const root = await mkdtemp(join(parent, 'wake-node-docs-visual-'))
   try {
     await mkdir(join(root, 'docs'))
-    await writeFile(join(root, 'package.json'), JSON.stringify({ dependencies: { react: '19.2.8', 'react-dom': '19.2.8' } }))
+    await writeFile(join(root, 'package.json'), JSON.stringify({ dependencies: { '@crab-dev/aot-dom': '0.1.58' } }))
     await writeFile(join(root, 'wake.config.toml'), '[test]\ntimeout_ms = 15000\n')
     await writeFile(join(root, 'docs/navigation.toml'), "[[group]]\nid = 'start'\ntitle = 'Start'\npages = ['index']\n")
     await writeFile(join(root, 'docs/index.mdx'), '# Demos\n<Demo src="./button.demo.tsx" />\n')
@@ -785,7 +787,7 @@ test('Docs visual API runs the matching host and returns screenshot artifacts', 
     const options = { root, themes: ['light'], viewports: [{ width: 390, height: 844 }] }
     const missing = await testDocs(options)
     assert.equal(missing.success, false)
-    assert.equal(missing.snapshot.unmatched, 1)
+    assert.equal(missing.snapshot.unmatched, 1, JSON.stringify(missing))
     assert.equal(missing.suites[0].path, 'docs/button.demo.tsx')
     const updated = await testDocs({ ...options, updateSnapshots: true })
     assert.equal(updated.success, true, JSON.stringify(updated))
@@ -795,7 +797,7 @@ test('Docs visual API runs the matching host and returns screenshot artifacts', 
     assert.equal(matched.snapshot.matched, 1)
     assert.equal(matched.environment.kind, 'browser')
     assert.ok(matched.artifacts.some(artifact => artifact.kind === 'screenshot-baseline'))
-    const cli = fileURLToPath(new URL('../bin/wake.mjs', import.meta.url))
+    const cli = fileURLToPath(new URL('../dist/bin/wake.mjs', import.meta.url))
     const result = spawnSync(process.execPath, [cli, 'docs', 'test', root, '--theme', 'light', '--viewport', '390x844', '--reporter', 'json'], { encoding: 'utf8', env: process.env, timeout: 30000 })
     assert.equal(result.status, 0, result.stderr)
     assert.equal(JSON.parse(result.stdout).snapshot.matched, 1)
@@ -829,6 +831,7 @@ test('loads the same API from ESM and CommonJS', () => {
     'WakeError',
     'build',
     'buildDocs',
+    'buildFederation',
     'buildLibrary',
     'bundle',
     'createBuildContext',
@@ -870,6 +873,7 @@ test('loads the exact freshly built native addon ABI', () => {
     'NativeTestContext',
     'build',
     'buildDocs',
+    'buildFederation',
     'buildLibrary',
     'bundle',
     'createBuildContext',
@@ -1027,7 +1031,7 @@ test('rejects Node contract drift before starting product work', async () => {
     {
       enabled: true,
       name: 'shell',
-      shared: { react: { required_version: '^19' } },
+      shared: { '@crab-dev/aot-dom': { required_version: '^0.1.58' } },
     },
     {
       enabled: true,
@@ -1057,17 +1061,17 @@ test('rejects Node contract drift before starting product work', async () => {
     {
       enabled: true,
       name: 'shell',
-      shared: { react: { requiredVersion: null } },
+      shared: { '@crab-dev/aot-dom': { requiredVersion: null } },
     },
     {
       enabled: true,
       name: 'shell',
-      shared: { react: { coherenceGroup: null } },
+      shared: { '@crab-dev/aot-dom': { coherenceGroup: null } },
     },
     {
       enabled: true,
       name: 'shell',
-      shared: { react: { owner: null } },
+      shared: { '@crab-dev/aot-dom': { owner: null } },
     },
   ]) {
     assert.throws(() => rawNative.createBuildContext(JSON.stringify({ federation })))
@@ -1141,7 +1145,7 @@ test('reuses one real native test context across runs and watch control', async 
   )
 })
 
-test('publishes strict Wake test and React entrypoints outside the test realm', async () => {
+test('publishes strict Wake test and DOM entrypoints outside the test realm', async () => {
   const testExports = [
     'afterAll',
     'afterEach',
@@ -1155,12 +1159,12 @@ test('publishes strict Wake test and React entrypoints outside the test realm', 
     'network',
     'test',
   ]
-  const reactExports = [...testExports, ...[
-    'act',
+  const domExports = [...testExports, ...[
     'cleanup',
     'fireEvent',
     'prettyDOM',
     'render',
+    'renderComponent',
     'renderHook',
     'screen',
     'userEvent',
@@ -1168,15 +1172,15 @@ test('publishes strict Wake test and React entrypoints outside the test realm', 
     'waitForElementToBeRemoved',
     'within',
   ]].sort()
-  const esmTest = await import('../test.mjs')
-  const commonjsTest = require('../test.cjs')
-  const esmReact = await import('../test-react.mjs')
-  const commonjsReact = require('../test-react.cjs')
+  const esmTest = await import('../dist/test.mjs')
+  const commonjsTest = require('../dist/test.cjs')
+  const esmDom = await import('../dist/test-dom.mjs')
+  const commonjsDom = require('../dist/test-dom.cjs')
 
   assert.deepEqual(Object.keys(esmTest).sort(), testExports)
   assert.deepEqual(Object.keys(commonjsTest).sort(), testExports)
-  assert.deepEqual(Object.keys(esmReact).sort(), reactExports)
-  assert.deepEqual(Object.keys(commonjsReact).sort(), reactExports)
+  assert.deepEqual(Object.keys(esmDom).sort(), domExports)
+  assert.deepEqual(Object.keys(commonjsDom).sort(), domExports)
   assert.deepEqual(Object.keys(esmTest.mock).sort(), [
     'actual',
     'clearAll',
@@ -1206,8 +1210,8 @@ test('publishes strict Wake test and React entrypoints outside the test realm', 
   ])
   assert.equal(esmTest.it, esmTest.test)
   assert.equal(commonjsTest.it, commonjsTest.test)
-  assert.equal(esmReact.test, esmTest.test)
-  assert.equal(commonjsReact.test, commonjsTest.test)
+  assert.equal(esmDom.test, esmTest.test)
+  assert.equal(commonjsDom.test, commonjsTest.test)
   assert.equal('concurrent' in esmTest.test, false)
   assert.equal('concurrent' in commonjsTest.test, false)
 
@@ -1221,9 +1225,11 @@ test('publishes strict Wake test and React entrypoints outside the test realm', 
     () => esmTest.mock.fn(),
     () => commonjsTest.clock.fake(),
     () => esmTest.network.route('/api', () => ({ status: 200 })),
-    () => esmReact.render(null),
-    () => commonjsReact.screen.getByRole('button'),
-    () => esmReact.prettyDOM(),
+    () => esmDom.render(null),
+    () => esmDom.renderComponent(() => null, {}),
+    () => commonjsDom.renderComponent(() => null, {}),
+    () => commonjsDom.screen.getByRole('button'),
+    () => esmDom.prettyDOM(),
   ]) {
     assert.throws(
       invoke,
@@ -1247,7 +1253,7 @@ test('publishes strict Wake test and React entrypoints outside the test realm', 
     seed: 'seed-contract-test',
     durationMs: 1,
     terminationReason: 'completed',
-    environment: { kind: 'dom', react: null, reactDom: null, v8: 'test', browser: null },
+    environment: { kind: 'dom', v8: 'test', browser: null },
     suites: [],
     counts: {
       suites: { total: 0, passed: 0, failed: 0, skipped: 0 },
@@ -1384,12 +1390,25 @@ test('generates native component docgen with deterministic output', async () => 
   await rm(cwd, { recursive: true, force: true })
 })
 
+test('buildLibrary compiles a package of shared ES modules', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'wake-library-modules-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  await mkdir(join(cwd, 'src'))
+  await writeFile(join(cwd, 'src/shared.ts'), 'export const value: number = 42')
+  await writeFile(join(cwd, 'src/index.ts'), "export { value } from './shared.js'")
+  const result = await buildLibrary({ cwd, modules: true })
+  assert.equal(result.moduleCount, 2)
+  assert.equal(result.files.length, 2)
+  assert.match(await readFile(join(cwd, 'index.mjs'), 'utf8'), /shared\.mjs/)
+  await assert.rejects(buildLibrary({ cwd, modules: true, entry: 'src/index.ts' }), { code: 'WAKE_CONFIG' })
+})
+
 test('builds native component-library entry contracts', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'wake-library-'))
   await mkdir(join(cwd, 'src'), { recursive: true })
   await writeFile(join(cwd, 'package.json'), '{"name":"@demo/button","type":"module"}')
   await writeFile(join(cwd, 'src', 'index.ts'), "import Button from './button.js';\nexport type { ButtonProps } from './button.js';\nexport default Button;\n")
-  await writeFile(join(cwd, 'src', 'button.tsx'), "import type { FC } from 'react';\nexport interface ButtonProps { label: string; }\nconst Button: FC<ButtonProps> = (props) => <button>{props.label}</button>;\nexport default Button;\n")
+  await writeFile(join(cwd, 'src', 'button.tsx'), "export interface ButtonProps { label: string; }\nconst Button = (props: ButtonProps) => <button>{props.label}</button>;\nexport default Button;\n")
   const result = await buildLibrary({ cwd })
   assert.equal(result.success, true)
   await assertSameExistingPath(result.esmEntry, join(cwd, 'esm', 'index.mjs'))
@@ -1426,7 +1445,7 @@ test('reports platform details when the optional native package is missing', () 
       }
       return load.apply(this, arguments)
     }
-    try { require('./npm/wake/index.cjs') }
+    try { require('./npm/wake/dist/index.cjs') }
     catch (error) { console.log(error.code); console.log(error.message) }
   `
   const result = spawnSync(process.execPath, ['-e', script], {
@@ -1484,6 +1503,168 @@ test('exposes disposable experimental compiler handles', async () => {
   module.dispose()
   assert.equal(module.disposed, true)
   assert.throws(() => module.summary)
+})
+
+test('standalone Federation preserves remote bytes without copying public releases', async (t) => {
+  // Keep the nested buildId paths short on Windows and stop config discovery at this fixture.
+  const parent = fileURLToPath(new URL('../../../.tmp/', import.meta.url))
+  await mkdir(parent, { recursive: true })
+  const cwd = await mkdtemp(join(parent, 'fed-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  await writeFile(join(cwd, 'wake.config.toml'), '')
+  const outdir = join(cwd, '.tmp', 'federated-demos')
+  const remote = join(cwd, 'remote')
+  await mkdir(remote)
+  const federation = {
+    enabled: true,
+    name: 'docs_demos',
+    exposes: {
+      './demo': { entry: 'remote/demo.ts', mode: 'isolated', scope: 'docs-demos', shadow: 'open' },
+    },
+  }
+  const buildDemo = () => build({ cwd, entry: 'remote/entry.ts', outdir, federation })
+  // WAKE_PROGRESS=1 WAKE_FEDERATION_STRESS=1 exercises the 375-loader Crab workload shape.
+  const demoCount = process.env.WAKE_FEDERATION_STRESS === '1' ? 375 : 1
+  const loaders = []
+  await writeFile(join(remote, 'entry.ts'), 'export {}')
+  for (let id = 0; id < demoCount; id++) {
+    await writeFile(join(remote, `lazy-${id}.ts`), `export const label = 'demo-${id}'`)
+    loaders.push(`() => import('./lazy-${id}')`)
+  }
+  await writeFile(
+    join(remote, 'demo.ts'),
+    `const loaders = [${loaders.join(',')}]
+     export function load(id: number): Promise<unknown> { return loaders[id]() }`,
+  )
+
+  const first = await buildDemo()
+  const manifestPath = join(outdir, 'wake-federation.json')
+  const manifest = await readFile(manifestPath, 'utf8')
+  const { buildId, exposes } = JSON.parse(manifest)
+  const chunks = exposes['./demo'].asynchronousAssets.filter(({ kind }) => kind === 'javascript')
+  assert.equal(chunks.length, demoCount)
+  t.diagnostic(`before deployment: lazy chunks=${demoCount}, ${first.durationMs.toFixed(1)} ms`)
+
+  // Model the site's public release with the manifest and its lazy chunks.
+  const release = join(cwd, 'public', 'federated-demos', buildId)
+  for (const chunk of chunks) {
+    await mkdir(dirname(join(release, chunk.url)), { recursive: true })
+    await cp(join(outdir, chunk.url), join(release, chunk.url))
+  }
+  await writeFile(join(release, 'wake-federation.json'), manifest)
+
+  // Measure both the first copy and an unchanged restart with an existing output tree.
+  for (const phase of ['after deployment', 'unchanged restart']) {
+    const rebuilt = await buildDemo()
+    assert.equal(await readFile(manifestPath, 'utf8'), manifest)
+    assert.equal(rebuilt.moduleCount, first.moduleCount)
+    const copies = rebuilt.files.filter(({ path }) => path.startsWith('federated-demos/'))
+    assert.equal(copies.length, chunks.length + 1)
+    assert.equal(rebuilt.files.length, first.files.length + copies.length)
+    for (const file of copies) {
+      assert.equal(file.kind, 'asset')
+      const [output, source] = await Promise.all([
+        readFile(join(outdir, file.path)),
+        readFile(join(cwd, 'public', file.path)),
+      ])
+      assert.deepEqual(output, source)
+    }
+    t.diagnostic(
+      `${phase}: ${rebuilt.moduleCount} modules, ${copies.length} public copies, ${rebuilt.durationMs.toFixed(1)} ms`,
+    )
+  }
+
+  // A broken host template and a reserved public filename would each fail an application build.
+  await writeFile(join(cwd, 'wake.config.toml'), "[html]\ntemplate = 'absent.html'\n")
+  await writeFile(join(cwd, 'public', '.wake-output.json'), 'site-owned')
+  const isolated = await esmApi.buildFederation({ cwd, federation })
+  const remoteOutput = join(cwd, 'dist-federation')
+  await assertSameExistingPath(isolated.outputDir, remoteOutput)
+  assert.equal(isolated.moduleCount, first.moduleCount - 1)
+  const expected = first.files.filter(({ path }) =>
+    path === 'wake-federation.json' || path.startsWith('federation/'))
+  assert.deepEqual(isolated.files, expected)
+  for (const { path } of expected) {
+    const [standalone, combined] = await Promise.all([
+      readFile(join(remoteOutput, path)), readFile(join(outdir, path)),
+    ])
+    assert.deepEqual(standalone, combined, path)
+  }
+  const marker = JSON.parse(await readFile(join(remoteOutput, '.wake-output.json'), 'utf8'))
+  assert.equal(marker.product, 'federation')
+  assert.deepEqual((await readdir(remoteOutput)).sort(), ['.wake-output.json', 'federation', 'wake-federation.json'])
+  t.diagnostic(`standalone: ${isolated.moduleCount} modules, ${isolated.files.length} files, ${isolated.durationMs.toFixed(1)} ms`)
+  assert.equal(await readFile(join(release, 'wake-federation.json'), 'utf8'), manifest)
+  await assert.rejects(commonjs.buildFederation({ cwd, federation, outdir }), { code: 'WAKE_CONFIG' })
+  assert.equal(await readFile(manifestPath, 'utf8'), manifest)
+})
+
+test('standalone Federation validates options and preserves the previous generation on failure', async (t) => {
+  const parent = fileURLToPath(new URL('../../../.tmp/', import.meta.url))
+  await mkdir(parent, { recursive: true })
+  const cwd = await mkdtemp(join(parent, 'fed-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const config = join(cwd, 'wake.config.toml')
+  await writeFile(config, '')
+  await assert.rejects(esmApi.buildFederation({ cwd }), { code: 'FED_CONFIG_INVALID' })
+  await assert.rejects(esmApi.buildFederation({ cwd, entry: 'app.ts' }), { code: 'WAKE_CONFIG' })
+  await assert.rejects(esmApi.buildFederation({ cwd, watch: true }), { code: 'WAKE_CONFIG' })
+  await writeFile(config, "[federation]\nenabled=true\nname='catalog'\n[federation.exposes.Button]\nentry='button.ts'\nmode='generic'\n")
+  await writeFile(join(cwd, 'button.ts'), 'export const label: string = LABEL')
+  const options = { cwd, outdir: 'remote', define: { LABEL: '"defined-label"' }, sourceMap: true }
+  const built = await commonjs.buildFederation(options)
+  const file = join(cwd, 'remote', 'wake-federation.json')
+  const original = await readFile(file, 'utf8')
+  const manifest = JSON.parse(original)
+  assert.equal(manifest.types.buildId, manifest.buildId)
+  assert.ok(built.files.some(({ kind }) => kind === 'map'))
+  const chunk = join(cwd, 'remote', manifest.exposes['./Button'].entry.url)
+  assert.match(await readFile(chunk, 'utf8'), /defined-label/)
+  await assert.rejects(esmApi.buildFederation({ ...options, signal: AbortSignal.abort() }), { code: 'WAKE_CANCELLED' })
+  await appendFile(config, "\n[federation.remotes.other]\nmanifest_url='https://other.test/wake-federation.json'\n")
+  await assert.rejects(esmApi.buildFederation(options), { code: 'FED_LOCK_REQUIRED' })
+  assert.equal(await readFile(file, 'utf8'), original)
+  assert.match(await readFile(chunk, 'utf8'), /defined-label/)
+})
+
+test('persistent builds preserve an unrelated JS dependency with and without Crab CSS', async (t) => {
+  for (const styled of [false, true]) {
+    const cwd = await mkdtemp(join(tmpdir(), 'wake-css-cache-'))
+    t.after(() => rm(cwd, { recursive: true, force: true }))
+    await writeFile(join(cwd, 'wake.config.toml'), '')
+    await writeFile(join(cwd, 'plain.js'), 'export const label = "plain-dependency"')
+    const style = styled
+      ? "import { css } from '@crab-dev/css'; export const box = css`color: rebeccapurple;`"
+      : "export const box = 'unmodified'"
+    if (styled) {
+      const pkg = join(cwd, 'node_modules', '@crab-dev', 'css')
+      await mkdir(pkg, { recursive: true })
+      await writeFile(join(pkg, 'package.json'), '{"name":"@crab-dev/css","main":"index.js"}')
+      await writeFile(join(pkg, 'index.js'), "export function css() { throw Error('uncompiled') }")
+    }
+    await writeFile(join(cwd, 'style.js'), style)
+    await writeFile(
+      join(cwd, 'main.js'),
+      "import { label } from './plain.js'; import { box } from './style.js'; globalThis.result = [label, box]",
+    )
+    const options = { cwd, entry: 'main.js', outdir: join(cwd, 'dist'), cache: true }
+    const cold = await build(options)
+    const bundle = join(options.outdir, 'bundle.js')
+    const original = await readFile(bundle, 'utf8')
+    assert.match(original, /plain-dependency/)
+    const css = cold.files.find(({ kind }) => kind === 'css')
+    assert.equal(Boolean(css), styled)
+    const cssText = css && await readFile(join(options.outdir, css.path), 'utf8')
+    const warm = await build(options)
+    assert.equal(await readFile(bundle, 'utf8'), original)
+    if (css) assert.equal(await readFile(join(options.outdir, css.path), 'utf8'), cssText)
+    assert.equal(warm.moduleCount, cold.moduleCount)
+    assert.equal(warm.cachedModuleCount, cold.moduleCount - (styled ? 1 : 0))
+    assert.equal(warm.updatedModuleCount, styled ? 1 : 0)
+    t.diagnostic(
+      `Crab CSS ${styled ? 'on' : 'off'}: ${warm.cachedModuleCount}/${warm.moduleCount} cached, ${warm.updatedModuleCount} regenerated`,
+    )
+  }
 })
 
 test('builds, bundles, and serializes context rebuilds', async () => {
@@ -1565,7 +1746,7 @@ test('bundle ESM and affixes cross Node and npm CLI boundaries', async () => {
     assert.equal(globalThis.__wakeFooter, 2)
     assert.equal(await readFile(outfile, 'utf8'), result.code)
     assert.equal(await readFile(`${outfile}.map`, 'utf8'), result.sourceMap)
-    const cli = fileURLToPath(new URL('../bin/wake.mjs', import.meta.url))
+    const cli = fileURLToPath(new URL('../dist/bin/wake.mjs', import.meta.url))
     const cliFile = join(cwd, 'cli.mjs')
     const child = spawnSync(process.execPath, [cli, 'bundle', join(cwd, 'entry.ts'), '--outfile', cliFile, '--platform', 'node', '--format', 'esm', '--banner', '// CLI banner', '--footer', '// CLI footer', '--sourcemap'], { encoding: 'utf8', env: process.env })
     assert.equal(child.status, 0, child.stderr)
@@ -1805,7 +1986,7 @@ test('application dev persists Worker artifacts only when explicitly enabled', a
     }
 
     await rm(cache, { recursive: true })
-    const cli = fileURLToPath(new URL('../bin/wake.mjs', import.meta.url))
+    const cli = fileURLToPath(new URL('../dist/bin/wake.mjs', import.meta.url))
     const child = spawn(process.execPath, [cli, 'dev', cwd, '--port', '0', '--worker-cache', '--ui', 'plain'], {
       stdio: ['ignore', 'ignore', 'pipe'], timeout: 30_000,
     })
@@ -1947,7 +2128,7 @@ test('addon cleanup releases native resources when a Worker exits', async () => 
   `, {
     eval: true,
     workerData: {
-      api: fileURLToPath(new URL('../index.cjs', import.meta.url)),
+      api: fileURLToPath(new URL('../dist/index.cjs', import.meta.url)),
       cwd,
       port,
     },
@@ -2013,7 +2194,7 @@ test('builds docs and controls the docs dev server lifecycle', async () => {
   const cwd = fileURLToPath(new URL('../../../', import.meta.url))
   const docsOutputRoot = await mkdtemp(join(tmpdir(), 'wake-node-docs-api-'))
   const componentsRuntime = await readFile(
-    fileURLToPath(new URL('../internal/components-runtime.mjs', import.meta.url)),
+    fileURLToPath(new URL('../dist/internal/components-runtime.mjs', import.meta.url)),
     'utf8',
   )
   assert.doesNotMatch(
@@ -2060,7 +2241,7 @@ test('builds docs and controls the docs dev server lifecycle', async () => {
     assert.deepEqual(Object.keys(result.routes[0].headings[0]).sort(), ['depth', 'id', 'title'])
   }
   assert.deepEqual(Object.keys(result.files[0]).sort(), ['bytes', 'kind', 'path'])
-  const componentsCwd = fileURLToPath(new URL('../../../fixtures/react-docs/', import.meta.url))
+  const componentsCwd = fileURLToPath(new URL('../../../fixtures/aot-dom-docs/', import.meta.url))
   const componentsRoot = await mkdtemp(join(tmpdir(), 'wake-components-api-'))
   const componentsOutdir = join(componentsRoot, 'dist')
   const workbench = await buildDocs({
@@ -2110,31 +2291,12 @@ test('builds docs and controls the docs dev server lifecycle', async () => {
     'index.html must link the emitted hashed CSS asset',
   )
   const componentCss = await readFile(join(componentsOutdir, componentCssFile), 'utf8')
-  for (const prefix of [
-    'rc-checkbox-',
-    'rc-dropdown-container-',
-    'rc-spin-',
-    'rc-virtual-',
-    'rc-alert-',
-    'rc-button-',
-    'rc-dialog-',
-    'rc-drawer-',
-    'rc-empty-',
-    'rc-line-edit-',
-    'rc-number-edit-',
-    'rc-segmented-',
-    'rc-select-',
-    'rc-switch-',
-    'rc-tag-',
-    'rc-text-edit-',
-    'rc-tooltip-',
-    'rc-tree-',
-  ]) {
+  for (const prefix of ['workbench-shell', 'workbench-embedded', 'workbench-sidebar']) {
     assert.match(componentCss, new RegExp(prefix), `Components CSS must include ${prefix}`)
   }
 
   const aggregateCwd = fileURLToPath(
-    new URL('../../../fixtures/react-docs-workspaces/', import.meta.url),
+    new URL('../../../fixtures/aot-dom-docs-workspaces/', import.meta.url),
   )
   const aggregateOutdir = join(docsOutputRoot, 'workspaces')
   const aggregate = await buildDocs({ cwd: aggregateCwd, outdir: aggregateOutdir })

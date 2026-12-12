@@ -1,0 +1,13 @@
+{
+  "outDir": "dist",
+  "format": "esm",
+  "overrides": {
+    "index.ts": "node-default",
+    "experimental.ts": "node-default",
+    "test.ts": "node",
+    "test-dom.ts": "node",
+    "loader.ts": "cjs",
+    "errors.ts": "cjs",
+    "test-context-internal.ts": "cjs"
+  }
+}

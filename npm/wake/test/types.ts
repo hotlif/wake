@@ -3,6 +3,7 @@ import {
   DevServer,
   WakeError,
   build,
+  buildFederation,
   buildLibrary,
   buildDocs,
   bundle,
@@ -31,6 +32,15 @@ import {
 import * as wakeContract from '@crab-dev/wake'
 
 void build({ define: { __EDITOR_TYPES__: JSON.stringify({}) } })
+void buildFederation()
+void buildFederation({
+  cwd: '.', outdir: 'remote', sourceMap: true, cache: true, define: { DEBUG: 'false' },
+  federation: { enabled: true, name: 'catalog', exposes: { './demo': { mode: 'generic', entry: 'demo.ts' } } },
+})
+// @ts-expect-error Standalone remote builds have no host entry.
+void buildFederation({ entry: 'app.ts' })
+// @ts-expect-error Standalone remote builds require enabled Federation.
+void buildFederation({ federation: { enabled: false } })
 void createBuildContext({ define: { __BUILD_ID__: '"dev"' } })
 void bundle({ define: { __FEATURE__: 'true' } })
 void bundle({ format: 'esm', banner: '// generated', footer: '// end' })
@@ -75,19 +85,19 @@ import {
 } from '@crab-dev/wake/test'
 import * as wakeTestContract from '@crab-dev/wake/test'
 import {
-  act,
   cleanup,
   fireEvent,
   prettyDOM,
   render,
+  renderComponent,
   renderHook,
   screen,
   userEvent,
   waitFor,
   waitForElementToBeRemoved,
   within,
-} from '@crab-dev/wake/test/react'
-import type { ReactElement, ReactNode } from 'react'
+} from '@crab-dev/wake/test/dom'
+import type { Child } from '@crab-dev/aot-dom'
 import {
   Button,
   Tree,
@@ -106,7 +116,7 @@ import {
   type HostSharedProvider,
   type SharedRequest,
 } from '@crab-dev/wake/federation'
-import { createFederatedIsolatedBridge } from '@crab-dev/wake/federation/react'
+import { createFederatedIsolatedBridge } from '@crab-dev/wake/federation/dom'
 
 const outputFileKinds: Record<OutputFileKind, true> = {
   asset: true,
@@ -251,8 +261,8 @@ async function api() {
   const lintCode: string | undefined = lintResult.files[0]?.diagnostics[0]?.code
   const lintFailureCode: WakeErrorCode = 'WAKE_LINT_CONFIG'
   const lintAnalysisCode: WakeErrorCode = 'WAKE_LINT_ANALYSIS'
-  const lintCombinedAnalysis: import('../index.js').LintRuleInfo['analysis'] = 'scope-control-flow'
-  const lintModuleAnalysis: import('../index.js').LintRuleInfo['analysis'] = 'module-graph'
+  const lintCombinedAnalysis: import('../types/index.js').LintRuleInfo['analysis'] = 'scope-control-flow'
+  const lintModuleAnalysis: import('../types/index.js').LintRuleInfo['analysis'] = 'module-graph'
   void lintModuleAnalysis
   void lintAnalysisCode
   void lintCombinedAnalysis
@@ -286,24 +296,24 @@ async function api() {
       Button: {
         entry: 'src/button.tsx',
         mode: 'host-rendered',
-        scope: 'react18',
+        scope: 'app',
         shadow: 'none',
         allowGlobalCss: false,
       },
       LegacyCard: {
         entry: 'src/legacy-card.tsx',
         mode: 'isolated',
-        scope: 'react17',
+        scope: 'isolated',
       },
     },
     shared: {
-      react: {
-        scope: 'react18',
-        requiredVersion: '^18.3.0',
+      '@crab-dev/aot-dom': {
+        scope: 'app',
+        requiredVersion: '^0.1.58',
         singleton: true,
         strict: true,
         fallback: false,
-        coherenceGroup: 'react18',
+        coherenceGroup: 'app',
         owner: 'shell',
       },
     },
@@ -372,10 +382,14 @@ async function api() {
   // @ts-expect-error Nested Federation request fields never accept explicit null.
   await build({ federation: { enabled: true, name: 'shell', remotes: { catalog: { manifestUrl: null } } } })
   // @ts-expect-error Nested Federation shared fields never accept explicit null.
-  await build({ federation: { enabled: true, name: 'shell', shared: { react: { requiredVersion: null } } } })
+  await build({ federation: { enabled: true, name: 'shell', shared: { '@crab-dev/aot-dom': { requiredVersion: null } } } })
   result.files.forEach((file) => console.log(file.path))
   const library = await buildLibrary({ entry: 'src/index.ts' })
   library.declarationEntry.toUpperCase()
+  const modules = await buildLibrary({ modules: true, cwd: '.' })
+  modules.files.map(file => file.path)
+  // @ts-expect-error A module tree and a single entry are mutually exclusive.
+  await buildLibrary({ modules: true, entry: 'src/index.ts' })
   const initialized = await initializeFederation({ cwd: '.', signal: AbortSignal.timeout(1_000) })
   initialized.projectRoot.toUpperCase()
   const initStatus: 'created' | 'unchanged' = initialized.declaration
@@ -562,9 +576,19 @@ async function api() {
   network.allow(/\/assets\//)
   network.requests()
 
-  const ui = null as unknown as ReactElement
-  const Wrapper = ({ children }: { children: ReactNode }) => children as ReactElement
-  const rendered = await render(ui, { strict: true, wrapper: Wrapper })
+  const ui: Child = 'Save'
+  const Wrapper = ({ children }: { children?: Child }) => children
+  const rendered = await render(ui, { wrapper: Wrapper })
+  const instance = await renderComponent(({ label }: { label: string; disabled?: boolean }) => label, {
+    label: 'Save',
+  }, { wrapper: Wrapper })
+  await instance.updateProps({ label: 'Submit', disabled: true })
+  instance.getByText('Submit')
+  // @ts-expect-error Updates supply the complete set of required props.
+  await instance.updateProps({ disabled: false })
+  // @ts-expect-error A component instance cannot accept arbitrary replacement markup.
+  await instance.rerender('different')
+  await instance.unmount()
   await expect(rendered.container).toMatchScreenshot('rendered component')
   await rendered.rerender(ui)
   within(rendered.container).getByText('Save')
@@ -573,7 +597,6 @@ async function api() {
   await fireEvent.click(rendered.container)
   const hook = await renderHook(() => 42)
   hook.result.current.toFixed()
-  await act(async () => undefined)
   await waitFor(() => screen.getByText('Saved'))
   await waitForElementToBeRemoved(() => screen.queryByText('Saving'))
   prettyDOM(rendered.container).toUpperCase()
@@ -601,7 +624,6 @@ const applicationBoundaryCodes: WakeErrorCode[] = [
 ]
 void applicationBoundaryCodes
 const testRuntimeCodes: WakeErrorCode[] = [
-  'WAKE_TEST_REACT_VERSION',
   'WAKE_TEST_BUSY',
   'WAKE_TEST_UNKNOWN_RUN',
   'WAKE_TEST_UNKNOWN_WATCH',
@@ -620,7 +642,7 @@ const workerOverrides: TestWorkers[] = ['auto', '50%', 2]
 void workerOverrides
 const genericExpose: FederationExposeOptions = { entry: 'src/value.ts' }
 void genericExpose
-const sharedRequestWithFallback: SharedRequest = { shareKey: 'react', fallback: false }
+const sharedRequestWithFallback: SharedRequest = { shareKey: '@crab-dev/aot-dom', fallback: false }
 void sharedRequestWithFallback
 const devLeaseMessage: FederationDevLeaseMessage = {
   type: 'lease',
@@ -643,7 +665,7 @@ const invalidDevReload: FederationDevLeaseMessage = {
 }
 void invalidDevReload
 const hostProviderWithFallback: HostSharedProvider = {
-  shareKey: 'react',
+  shareKey: '@crab-dev/aot-dom',
   version: '18.2.0',
   fallback: false,
   module: {},
@@ -693,11 +715,11 @@ void manifestExposeShadow
 // @ts-expect-error Disabled federation options cannot retain active container configuration.
 const disabledFederation: FederationOptions = { enabled: false, name: 'shell' }
 void disabledFederation
-// @ts-expect-error A host-rendered React expose never owns a shadow root.
+// @ts-expect-error A host-rendered AOT DOM expose never owns a shadow root.
 const invalidHostExpose: FederationExposeOptions = {
   entry: 'src/button.tsx',
   mode: 'host-rendered',
-  scope: 'react18',
+  scope: 'app',
   shadow: 'open',
 }
 void invalidHostExpose
@@ -719,7 +741,7 @@ void wakeContract.initTestConfig
 // @ts-expect-error Seeds cross the wire as deterministic strings.
 const numericSeedOptions: TestOptions = { seed: 42 }
 void numericSeedOptions
-// @ts-expect-error The React-first runner only accepts auto, dom, or browser.
+// @ts-expect-error The Wake Test runner only accepts auto, dom, or browser.
 const nodeEnvironmentOptions: TestOptions = { environment: 'node' }
 void nodeEnvironmentOptions
 // @ts-expect-error Wake's test API intentionally has no compatibility namespace.

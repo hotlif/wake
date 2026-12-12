@@ -2,13 +2,16 @@
   "name": "@crab-dev/wake-lint-sdk",
   "version": "0.1.58",
   "description": "Versioned, isolated SDK for Wake native lint extensions",
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hotlif/wake.git",
     "directory": "npm/wake-lint-sdk"
   },
   "type": "module",
+  "scripts": {
+    "test": "node --test test/index.test.mjs"
+  },
   "main": "./index.mjs",
   "module": "./index.mjs",
   "types": "./index.d.ts",
@@ -23,8 +26,7 @@
     "index.mjs",
     "index.d.ts",
     "README.md",
-    "LICENSE-MIT",
-    "LICENSE-APACHE"
+    "LICENSE"
   ],
   "publishConfig": {
     "access": "public",

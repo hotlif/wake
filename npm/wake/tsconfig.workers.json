@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "lib": ["ES2024", "WebWorker"]
+  },
+  "include": ["src/browser-worker.ts", "src/browser-service-worker*.ts"],
+  "exclude": []
+}

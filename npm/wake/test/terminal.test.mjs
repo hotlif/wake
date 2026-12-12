@@ -18,7 +18,7 @@ import {
   stripAnsi,
   supportsColor,
   supportsTui,
-} from '../bin/terminal.mjs'
+} from '../dist/bin/terminal.mjs'
 
 const diagnosticContract = JSON.parse(readFileSync(
   new URL('../../../fixtures/terminal-diagnostic-contract.json', import.meta.url),

@@ -8,45 +8,45 @@
     "wake",
     "zero-runtime"
   ],
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hotlif/wake.git",
     "directory": "npm/css"
   },
   "type": "module",
-  "main": "./index.cjs",
-  "module": "./index.mjs",
-  "types": "./index.d.ts",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./index.d.ts",
-      "import": "./index.mjs",
-      "require": "./index.cjs",
-      "default": "./index.mjs"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs",
+      "default": "./dist/index.mjs"
     },
     "./package.json": "./package.json"
   },
   "files": [
-    "index.cjs",
-    "index.mjs",
-    "index.d.ts",
+    "dist/index.cjs",
+    "dist/index.mjs",
+    "dist/index.d.ts",
     "README.md",
-    "LICENSE-MIT",
-    "LICENSE-APACHE"
+    "LICENSE"
   ],
   "sideEffects": false,
   "engines": {
     "node": ">=22.14 <27"
   },
   "scripts": {
-    "test": "wake test test/runtime.test.mjs",
+    "build": "node ../../scripts/build/build-libraries.mjs css",
+    "test": "node ../wake/test/run.mjs test/runtime.test.mjs && node --test test/realm.node.mjs",
     "typecheck": "yarn exec pnpify tsc -p test/tsconfig.json",
     "pack:check": "npm pack --dry-run"
   },
   "devDependencies": {
-    "@yarnpkg/pnpify": "4.1.7",
-    "typescript": "6.0.2"
+    "@yarnpkg/pnpify": "4.1.8",
+    "typescript": "7.0.2"
   },
   "publishConfig": {
     "access": "public",

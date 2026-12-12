@@ -8,7 +8,7 @@ import {
   extractSelection,
   lineToCells,
   parseConsoleCommand,
-} from '../bin/console.mjs'
+} from '../dist/bin/console.mjs'
 
 test('shared console command contract is implemented', () => {
   const contract = JSON.parse(readFileSync(

@@ -3,10 +3,10 @@ import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
 import { test } from '@crab-dev/wake/test'
 
-import * as esm from '../index.mjs'
+import * as esm from '../dist/index.mjs'
 
 const require = createRequire(import.meta.url)
-const cjs = require('../index.cjs')
+const cjs = require('../dist/index.cjs')
 
 function errorMessageIncludes(fragment) {
   return (error) => error instanceof Error && error.message.includes(fragment)
@@ -156,14 +156,14 @@ test('package metadata has no runtime dependencies and publishes only artifacts'
     await readFile(new URL('../../../package.json', import.meta.url), 'utf8'),
   )
   assert.equal(packageJson.version, workspaceJson.version)
+  assert.equal(packageJson.license, 'MIT')
   assert.equal(packageJson.sideEffects, false)
   assert.equal(packageJson.dependencies, undefined)
   assert.deepEqual(packageJson.files, [
-    'index.cjs',
-    'index.mjs',
-    'index.d.ts',
+    'dist/index.cjs',
+    'dist/index.mjs',
+    'dist/index.d.ts',
     'README.md',
-    'LICENSE-MIT',
-    'LICENSE-APACHE',
+    'LICENSE',
   ])
 })

@@ -1,5 +1,5 @@
 import { test, expect } from '@crab-dev/wake/test';
-import { defineDocsUI } from '../docs.mjs';
+import { defineDocsUI } from '../dist/docs.mjs';
 
 test('UI registration preserves component identity and only defaults omitted slots', () => {
   const Header = () => null;
@@ -16,9 +16,8 @@ test('invalid UI registrations fail explicitly', () => {
   expect(() => defineDocsUI({ get Header() { throw new Error('getter executed'); } })).toThrow(/Wake Docs UI/);
 });
 
-test('React memo, forwardRef and lazy components are valid registrations', () => {
-  for (const kind of ['react.memo', 'react.forward_ref', 'react.lazy']) {
-    const component = { $$typeof: Symbol.for(kind) };
-    expect(defineDocsUI({ Header: component }).Header).toBe(component);
+test('only functions can supply UI slots, including for branded objects', () => {
+  for (const component of [{ [Symbol('component')]: true }, { render() {} }, { default: () => null }]) {
+    expect(() => defineDocsUI({ Header: component })).toThrow(/AOT DOM/);
   }
 });

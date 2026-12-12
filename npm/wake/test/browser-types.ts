@@ -10,4 +10,4 @@ void process
 // @ts-expect-error Isolated exposes need a separate mounting lifecycle.
 options.federation.exposes['./legacy'] = { entry: 'legacy.ts', mode: 'isolated', scope: 'legacy' }
 // @ts-expect-error Browser shared modules must use registered host providers.
-options.federation.shared = { react: { fallback: true } }
+options.federation.shared = { '@crab-dev/aot-dom': { fallback: true } }
