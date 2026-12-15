@@ -624,6 +624,84 @@ fn federation_fixture(name: &str) -> PathBuf {
 }
 
 #[test]
+fn federation_component_build_binds_split_factories_and_preserves_previous_generation() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let write = |name: &str, source: &str| std::fs::write(root.join(name), source).unwrap();
+    write(
+        "wake.config.toml",
+        "[federation]\nenabled=true\nname='orders'\n[federation.exposes.Card]\nentry='card.ts'\nmode='isolated'\nscope='cards'\n",
+    );
+    write(
+        "card.ts",
+        "import './card.css'; export default { mount(){return import('./detail')}, update(){}, unmount(){} }",
+    );
+    write("card.css", ".card { color: red }");
+    write("detail.ts", "export const state = new Map()");
+    write(
+        "components.json",
+        r#"{"publisher":"acme","components":{"./Card":{"path":"orders/v1/Card","apiMajor":1,"adapter":"lifecycle","props":{"id":"string"}}}}"#,
+    );
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_wake"))
+            .args(["federation", "build"])
+            .arg(root)
+            .args(["--components", "components.json", "--sourcemap"])
+            .output()
+            .unwrap()
+    };
+    let result = build();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = root.join("dist-federation");
+    let read = |name: &str| std::fs::read_to_string(output.join(name)).unwrap();
+    let descriptor = read("orders/v1/Card");
+    let desc: serde_json::Value = serde_json::from_str(&descriptor).unwrap();
+    let dir = format!("releases/{}", desc["buildId"].as_str().unwrap());
+    let manifest: serde_json::Value =
+        serde_json::from_str(&read(&format!("{dir}/manifest.json"))).unwrap();
+    assert_eq!(manifest["runtimeAbi"], "wake.federation.v2");
+    let chunks = manifest["exposes"]["./Card"]["graph"].as_array().unwrap();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0]["css"].as_array().unwrap().len(), 1);
+    for chunk in chunks {
+        let script = read(&format!(
+            "{dir}/{}",
+            chunk["script"]["url"].as_str().unwrap()
+        ));
+        assert!(script.contains("wake.federation.factories.v2"));
+        assert!(!script.contains("wake.federation.exposes.v1"));
+        assert!(script.contains("sourceMappingURL="));
+    }
+    assert!(build().status.success());
+    assert_eq!(read("orders/v1/Card"), descriptor);
+    write("detail.ts", "export const state = new Set()");
+    assert!(build().status.success());
+    let next = read("orders/v1/Card");
+    assert_ne!(next, descriptor);
+    write(
+        "detail.ts",
+        "export function load(path) { return import(path) }",
+    );
+    assert!(!build().status.success());
+    write("detail.ts", "export const state = new Set()");
+    write(
+        "components.json",
+        r#"{"publisher":"acme","components":{"./Card":{"path":"Card","apiMajor":1,"adapter":"lifecycle","props":{"view?":[]}}}}"#,
+    );
+    assert!(!build().status.success());
+    write(
+        "components.json",
+        r#"{"publisher":"acme","components":{"./Card":{"path":"../Card","apiMajor":1,"adapter":"lifecycle"}}}"#,
+    );
+    assert!(!build().status.success());
+    assert_eq!(read("orders/v1/Card"), next);
+}
+
+#[test]
 fn federation_build_publishes_a_remote_without_a_host() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();

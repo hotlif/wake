@@ -461,6 +461,9 @@ enum FederationCommand {
         /// Publish source maps alongside remote assets.
         #[arg(long)]
         sourcemap: bool,
+        /// Build v2 URL components from this project-relative publication JSON.
+        #[arg(long)]
+        components: Option<PathBuf>,
     },
     /// Create the stable TypeScript entry used by federation type synchronization.
     Init {
@@ -714,6 +717,7 @@ fn main() -> ExitCode {
                 outdir,
                 cache,
                 sourcemap,
+                components,
             } => ensure_static_mode(cli.ui).and_then(|()| {
                 ui.header("federation build");
                 let options = wake_app::FederationBuildOptions {
@@ -726,8 +730,13 @@ fn main() -> ExitCode {
                     source_map: sourcemap,
                     ..Default::default()
                 };
-                let result =
-                    wake_app::build_federation(options, &wake_app::CancellationToken::default());
+                let cancellation = wake_app::CancellationToken::default();
+                let result = match components {
+                    Some(path) => {
+                        wake_app::build_federation_components(options, &path, &cancellation)
+                    }
+                    None => wake_app::build_federation(options, &cancellation),
+                };
                 report_build_result(result, ui)
             }),
             FederationCommand::Init { root } => {

@@ -662,6 +662,7 @@ fn css_policy_container(
     BuiltContainer {
         directory: "federation/catalog/container".to_owned(),
         output: BuildOutput {
+            component_plan: None,
             browser_startup: None,
             bundle: entry.code.clone(),
             module_count: 3,

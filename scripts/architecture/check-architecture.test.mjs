@@ -738,6 +738,7 @@ test('Node owns exact closed request and Docs response DTOs', () => {
   }
   const expectedRustFields = new Map([
     ['RawBuildOptions', ['cache', 'config_path', 'cwd', 'define', 'entry', 'federation', 'outdir', 'source_map']],
+    ['RawFederationBuildOptions', ['cache', 'components', 'config_path', 'cwd', 'define', 'federation', 'outdir', 'source_map']],
     ['RawBundleOptions', ['banner', 'cache', 'config_path', 'cwd', 'define', 'entry', 'external', 'footer', 'format', 'minify', 'outfile', 'platform', 'source_map', 'target']],
     ['RawGenerateCssTokenOptions', ['config_path', 'cwd']],
     ['RawGenerateDocgenOptions', ['cwd', 'entry']],
@@ -905,6 +906,7 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
   )
   for (const owner of [
     'RawFederationProjectOptions',
+    'RawFederationBuildOptions',
     'RawBuildOptions',
     'RawGenerateCssTokenOptions',
     'RawGenerateDocgenOptions',

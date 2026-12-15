@@ -4,6 +4,8 @@
 //! building one multi-root container graph, binding immutable assets into a manifest, installing the
 //! browser broker, and translating the production lock into host registrations.
 
+pub(super) mod component;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

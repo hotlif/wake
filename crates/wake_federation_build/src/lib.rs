@@ -2,6 +2,8 @@
 //!
 //! This layer owns no filesystem, configuration discovery, network, or session lifetime.
 
+pub mod component;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha384};

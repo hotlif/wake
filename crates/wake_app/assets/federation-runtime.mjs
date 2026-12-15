@@ -2480,4 +2480,4 @@ export function getFederationRuntime(options = {}) {
   return runtime;
 }
 export const getFederationBroker = getFederationRuntime;
-export { diagnoseNativeAssetFailure as __diagnoseFederatedAssetFailure, FEDERATION_DEV_LEASE_SCHEMA, FEDERATION_DEV_MAX_BUILD_LEASES, FEDERATION_DEV_UPDATE_SCHEMA, FEDERATION_ERROR_CODES, FEDERATION_ISOLATED_REMOUNT_EVENT, FEDERATION_MANIFEST_SCHEMA, FEDERATION_RUNTIME_ABI, preflightAsset as __preflightFederatedAsset };
+export { createAssetPreflightQueue as __createAssetPreflightQueue, readBoundedResponseBytes as __readBoundedResponseBytes, satisfiesRange as __satisfiesRange, sha384Digest as __sha384Digest, verifyIntegrity as __verifyIntegrity, waitWithSignal as __waitWithSignal, diagnoseNativeAssetFailure as __diagnoseFederatedAssetFailure, FEDERATION_DEV_LEASE_SCHEMA, FEDERATION_DEV_MAX_BUILD_LEASES, FEDERATION_DEV_UPDATE_SCHEMA, FEDERATION_ERROR_CODES, FEDERATION_ISOLATED_REMOUNT_EVENT, FEDERATION_MANIFEST_SCHEMA, FEDERATION_RUNTIME_ABI, preflightAsset as __preflightFederatedAsset };

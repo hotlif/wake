@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod component;
 mod config;
 mod dev;
 mod error;

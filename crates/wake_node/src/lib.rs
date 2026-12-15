@@ -955,6 +955,25 @@ struct RawBuildOptions {
     federation: Option<RawNodeFederationOptions>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct RawFederationBuildOptions {
+    components: Option<PathBuf>,
+    define: std::collections::BTreeMap<String, String>,
+    cwd: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    outdir: Option<PathBuf>,
+    cache: bool,
+    source_map: bool,
+    federation: Option<RawNodeFederationOptions>,
+}
+
+impl RawFederationBuildOptions {
+    fn parse(value: Option<String>) -> Result<Self, WakeError> {
+        parse_optional_node_request(value, "WAKE_CONFIG")
+    }
+}
+
 #[cfg(test)]
 mod define_option_tests {
     use super::*;
@@ -1581,24 +1600,24 @@ pub fn native_build_federation(
     }
     async_json(
         JsonTask::new(move || {
-            let options = RawBuildOptions::parse(options_json)?.into_app(true);
-            if options.entry.is_some() {
-                return Err(WakeError::new(
-                    "WAKE_CONFIG",
-                    "buildFederation does not accept a host entry",
-                ));
-            }
-            let result = wake_app::build_federation(
-                wake_app::FederationBuildOptions {
-                    project: options.project,
-                    define: options.define,
-                    outdir: options.outdir,
-                    cache: options.cache,
-                    source_map: options.source_map,
-                    federation: options.federation,
+            let request = RawFederationBuildOptions::parse(options_json)?;
+            let options = wake_app::FederationBuildOptions {
+                project: wake_app::ProjectOptions {
+                    cwd: request.cwd,
+                    config_path: request.config_path,
                 },
-                &cancellation,
-            )?;
+                define: request.define,
+                outdir: request.outdir,
+                cache: request.cache,
+                source_map: request.source_map,
+                federation: request
+                    .federation
+                    .map(RawNodeFederationOptions::into_contract),
+            };
+            let result = match request.components {
+                Some(path) => wake_app::build_federation_components(options, &path, &cancellation),
+                None => wake_app::build_federation(options, &cancellation),
+            }?;
             node_result_value(&result, &result.files)
         }),
         signal,

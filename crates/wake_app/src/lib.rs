@@ -851,6 +851,23 @@ pub fn build_federation(
     options: FederationBuildOptions,
     cancellation: &CancellationToken,
 ) -> Result<BuildResult, WakeError> {
+    build_federation_product(options, None, cancellation)
+}
+
+/// Build URL components from an explicit publication spec and the project's isolated exposes.
+pub fn build_federation_components(
+    options: FederationBuildOptions,
+    publication: &Path,
+    cancellation: &CancellationToken,
+) -> Result<BuildResult, WakeError> {
+    build_federation_product(options, Some(publication), cancellation)
+}
+
+fn build_federation_product(
+    options: FederationBuildOptions,
+    publication: Option<&Path>,
+    cancellation: &CancellationToken,
+) -> Result<BuildResult, WakeError> {
     let options = BuildOptions {
         project: options.project,
         define: options.define,
@@ -876,7 +893,7 @@ pub fn build_federation(
     });
     cancellation.check()?;
     let mut prepared = prepare_build(&options)?;
-    if !prepared.config.federation.enabled {
+    if publication.is_none() && !prepared.config.federation.enabled {
         return Err(WakeError::new(
             "FED_CONFIG_INVALID",
             "standalone Federation build requires enabled=true",
@@ -884,18 +901,26 @@ pub fn build_federation(
     }
     validate_not_reserved(&prepared.root, "Federation output", &prepared.outdir)?;
     cancellation.check()?;
-    let inputs = federation::render_production_inputs(&prepared, &options)?;
-    prepared.install_product_inputs(inputs.files())?;
+    let inputs = publication
+        .is_none()
+        .then(|| federation::render_production_inputs(&prepared, &options))
+        .transpose()?;
+    if let Some(inputs) = &inputs {
+        prepared.install_product_inputs(inputs.files())?;
+    }
     let observations = RecordingFileSystem::new(prepared.generation.file_system());
     let mut generation = BuildGeneration::new(Arc::new(observations.clone()));
-    let bound = federation::bind_production_generation(
-        &prepared,
-        &options,
-        &inputs,
-        generation.file_system_view(),
-    )?;
-    let artifacts =
-        federation::build_artifacts(&prepared, None, bound, &mut generation, cancellation)?;
+    let artifacts = if let Some(path) = publication {
+        federation::component::build(&prepared, &options, path, &mut generation, cancellation)?
+    } else {
+        let bound = federation::bind_production_generation(
+            &prepared,
+            &options,
+            inputs.as_ref().expect("v1 production inputs"),
+            generation.file_system_view(),
+        )?;
+        federation::build_artifacts(&prepared, None, bound, &mut generation, cancellation)?
+    };
     cancellation.check()?;
     let mut protected = observations.inputs();
     protected.push(prepared.config_dir.join(wake_config::CONFIG_FILE));
