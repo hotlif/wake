@@ -1,7 +1,7 @@
 import type { Root, Job, Observer } from './reactivity.js'
 import type { Cleanup, Ref, Setter } from '../types/index.js'
 type Commit = Partial<Record<'handles' | 'layout' | 'effects', [Root, Cleanup][]>> & { failed?: Map<Root, unknown> }
-import { cell, createEffect, createMemo, createRoot, createSignal, emptySet, untrack, writeSignal } from './reactivity.js'
+import { cell, createDirectEffect, createEffect, createMemo, createRoot, createSignal, emptySet, untrack, writeSignal } from './reactivity.js'
 
 export { cell }
 
@@ -11,6 +11,7 @@ let scheduled = false
 let batchDepth = 0
 let nextOrder = 0
 let pending = work()
+let pendingText: Observer[] | undefined
 let writing
 
 export function scope(parent?: Root) {
@@ -34,11 +35,15 @@ function owner() {
 export function release(instance, collect) {
   if (!instance.active) return
   instance.active = false
+  if (pendingText?.[0].root === instance) pendingText = undefined
   discard(pending, instance)
   if (writing) discard(writing, instance)
   while (instance.observers) instance.observers.dispose()
-  instance.fallback.clear()
-  updateFallback(instance)
+  // An empty scope cannot be registered in its parent's fallback set.
+  if (hasFallback(instance)) {
+    if (instance.fallback.size) instance.fallback.clear()
+    updateFallback(instance)
+  }
   instance.parent?.children.delete(instance)
   collect?.(instance)
   // Always run all cleanups, including when a user callback throws.
@@ -111,6 +116,13 @@ function measure(instance) {
 function work() { return { entries: new Map(), roots: new Set<Root>(), dirty: new Set<Root>() } }
 
 function entry(work, instance) {
+  // Preserve first-scheduled root order when a text batch becomes mixed.
+  if (pendingText && work === pending) {
+    const batch = pendingText
+    pendingText = undefined
+    const jobs = entry(work, batch[0].root).jobs
+    for (const job of batch) jobs.add(job)
+  }
   let item = work.entries.get(instance)
   if (!item) {
     if (instance.parent) entry(work, instance.parent).children.add(instance)
@@ -153,6 +165,21 @@ function setFallback(instance, job, enabled) {
 
 const byOrder = (left, right) => left.order - right.order
 
+// Both inputs are already unique. Use the live queue for membership tests,
+// then run the sorted snapshot so callbacks can enqueue more work safely.
+function ordered<T extends { order: number }>(
+  queued: Set<T> | undefined, inherited: Set<T> | undefined, mountedBefore: number,
+) {
+  const items = queued?.size ? [...queued] : []
+  if (inherited?.size) for (const item of inherited) {
+    if (item.order < mountedBefore && !queued?.has(item)) items.push(item)
+  }
+  for (let i = 1; i < items.length; i++) {
+    if (items[i].order < items[i - 1].order) return items.sort(byOrder)
+  }
+  return items
+}
+
 function runJob(job, force) {
   job.run(force)
   if (job.root && job.active) updateObserverFallback(job)
@@ -162,24 +189,22 @@ function refresh(work, instance, inherited, mountedBefore) {
   if (!instance.active) { discard(work, instance); return }
   const item = work.entries.get(instance)
   const refreshFallback = work.dirty.delete(instance) || (inherited && !instance.skipInheritedRefresh)
-  const jobs = new Set<Job>(item?.jobs)
-  if (refreshFallback) for (const job of instance.fallback) {
-    if (job.order < mountedBefore) jobs.add(job)
-  }
+  const jobs = ordered<Job>(item?.jobs, refreshFallback ? instance.fallback : undefined, mountedBefore)
   item?.jobs.clear()
   guarded(instance, () => {
     const afterChildren = []
-    for (const job of [...jobs].sort(byOrder)) {
+    for (const job of jobs) {
       if (!instance.active) break
-      item?.jobs.delete(job)
-      if (job.afterChildren) afterChildren.push(job)
+      if (item?.jobs.size) item.jobs.delete(job)
+      // Direct bindings cannot lose their dependency during a read. Their
+      // own run method still checks for disposal by an earlier job.
+      if (job.fixedSource) job.run()
+      else if (job.afterChildren) afterChildren.push(job)
       else runJob(job, refreshFallback && instance.fallback.has(job))
     }
-    const children = new Set(work.entries.get(instance)?.children)
-    if (refreshFallback) for (const child of instance.fallbackChildren) {
-      if (child.order < mountedBefore) children.add(child)
-    }
-    for (const child of [...children].sort(byOrder)) refresh(work, child, refreshFallback, mountedBefore)
+    const children = ordered(work.entries.get(instance)?.children,
+      refreshFallback ? instance.fallbackChildren : undefined, mountedBefore)
+    for (const child of children) refresh(work, child, refreshFallback, mountedBefore)
     for (const job of afterChildren) {
       if (instance.active) job.run(refreshFallback && instance.fallback.has(job))
     }
@@ -190,7 +215,19 @@ function refresh(work, instance, inherited, mountedBefore) {
 
 export function flushSync(fn?: () => unknown) {
   const result = fn && batch(fn)
-  if (pending.roots.size) {
+  if (pendingText) {
+    const jobs = pendingText
+    pendingText = undefined
+    const instance = jobs[0].root
+    commit(() => {
+      if (committed.failed?.has(rootOf(instance))) return
+      try {
+        guarded(instance, () => {
+          for (const job of jobs) if (job.active) job.run()
+        })
+      } catch (error) { failCommit(instance, error) }
+    })
+  } else if (pending.roots.size) {
     const next = pending
     pending = work()
     const mountedBefore = nextOrder
@@ -226,7 +263,7 @@ function flush() {
 }
 
 function requestFlush() {
-  if (!scheduled && !batchDepth && pending.roots.size) {
+  if (!scheduled && !batchDepth && (pendingText || pending.roots.size)) {
     scheduled = true
     queueMicrotask(flush)
   }
@@ -253,6 +290,38 @@ function scheduleObserver(observer, immediate) {
   requestFlush()
 }
 
+// A rising sequence of direct writes in one scope is already unique and
+// ordered. Repair small inversions at the tail with bounded work per write.
+function scheduleText(job: Observer, immediate: boolean) {
+  // entry() promotes the text batch before adding any pending root, so
+  // only the first write needs to check for an existing mixed queue.
+  if (!immediate && pendingText) {
+    const last = pendingText[pendingText.length - 1]
+    if (last === job) return
+    if (last.root === job.root) {
+      if (last.order < job.order) {
+        pendingText.push(job)
+        return
+      }
+      // Search before moving anything. A distant inversion still promotes
+      // the intact sequence to the normal deduplicating scheduler.
+      let i = pendingText.length - 1
+      const limit = Math.max(0, pendingText.length - 8)
+      while (i > limit && pendingText[i - 1].order > job.order) i--
+      if (pendingText[i - 1] === job) return
+      if (!i || pendingText[i - 1].order < job.order) {
+        pendingText.splice(i, 0, job)
+        return
+      }
+    }
+  } else if (!immediate && !pending.roots.size) {
+    pendingText = [job]
+    requestFlush()
+    return
+  }
+  scheduleObserver(job, immediate)
+}
+
 function updateObserverFallback(observer) {
   setFallback(observer.root, observer.job ?? observer,
     observer.always || (!observer.source && !observer.dependencies?.size))
@@ -266,6 +335,10 @@ export function observe(instance, read, apply, always = false) {
   const observer = subscription(instance, read, apply, always)
   runJob(observer, true)
   return observer
+}
+
+export function observeDirect(instance, source, target, run) {
+  return createDirectEffect(instance, source, target, run, scheduleText, nextOrder++)
 }
 
 // The queue owns the callback only until commit. Idle effects retain the
@@ -315,6 +388,29 @@ function updateCell(instance, source, next) {
 export function useCell<T>(initial: T | (() => T)): [() => T, Setter<T>] {
   const instance = owner()
   return createSignal(typeof initial === 'function' ? (initial as () => T)() : initial, updateCell, instance)
+}
+
+export function useList<T>(initial: readonly T[]) {
+  const [read, write] = useCell(initial)
+  const source = read[cell]
+  // Keep only the uninterrupted run of one transposition. Each mount
+  // can compute its own parity without retaining old arrays or an edit log.
+  const swap = source.swap = { since: 0, version: -1, first: 0, last: 0 }
+  function exchange(a: number, b: number) {
+    if (a === b || !Number.isInteger(a) || !Number.isInteger(b)) return
+    const first = Math.min(a, b), last = Math.max(a, b)
+    const items = source.value
+    if (first < 0 || last >= items.length) return
+    const next = items.slice()
+    next[first] = items[last]
+    next[last] = items[first]
+    if (swap.version !== source.version || swap.first !== first || swap.last !== last) swap.since = source.version
+    swap.first = first
+    swap.last = last
+    swap.version = source.version + 1
+    write(next)
+  }
+  return [read, write, exchange] as const
 }
 
 export function useRef<T>(current: T): Ref<T> { return { current } }

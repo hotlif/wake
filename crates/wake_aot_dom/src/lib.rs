@@ -38,7 +38,7 @@ fn core_api(name: &str) -> Option<Api> {
     Some(match name {
         "useState" => Api::State,
         "useEffect" => Api::AutoEffect,
-        "useCell" => Api::Cell,
+        "useCell" | "useList" => Api::Cell,
         "useLayoutEffect" | "useBeforeUpdate" => Api::Effect,
         "useImperativeHandle" => Api::Handle,
         "useContext" => Api::Context,
@@ -104,6 +104,8 @@ pub struct Plan<'a> {
     pub rest_helpers: FxHashSet<Span>,
     pub tuples: FxHashMap<Span, Vec<usize>>,
     pub context_readers: FxHashSet<Span>,
+    /// Synthetic host calls whose slot object has only own data properties.
+    pub data_templates: FxHashSet<Span>,
     pub reader_exports: FxHashMap<Span, &'static str>,
     pub branch_tails: FxHashMap<Span, Vec<Span>>,
     pub branch_values: FxHashSet<Span>,
@@ -474,6 +476,7 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
         for name in [
             "useState",
             "useCell",
+            "useList",
             "useEffect",
             "useLayoutEffect",
             "useBeforeUpdate",
@@ -1387,6 +1390,16 @@ impl<'a> Builder<'_, 'a> {
                 if let Some(Expression::Object(o)) = call.arguments.get(1) {
                     if api == Api::Template {
                         self.host_template_props(o);
+                        if call.arguments.len() == 2
+                            && matches!(call.callee, Expression::Identifier(id) if id.span == call.span)
+                            && o.properties.iter().all(|member| {
+                                matches!(member, ObjectMember::Property(p)
+                                    if p.kind == PropertyKind::Init && !p.computed
+                                    && !p.prototype_setter && !self.plan.getters.contains(&p.value.span()))
+                            })
+                        {
+                            self.plan.data_templates.insert(call.span);
+                        }
                     } else {
                         self.props(o, true);
                     }

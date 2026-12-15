@@ -5,7 +5,7 @@
 
 use super::*;
 use wake_common::{FxHashMap, FxHashSet};
-use wake_ecma_ast::{Class, Function, walk_function};
+use wake_ecma_ast::{ArrowBody, Class, Function, walk_function};
 
 struct Rows<'s> {
     atoms: crate::JsxAtoms,
@@ -14,7 +14,50 @@ struct Rows<'s> {
     keyed: FxHashSet<Atom>,
     unkeyed: FxHashSet<Atom>,
     other: FxHashSet<Atom>,
+    list: Option<Atom>,
+    template: Atom,
+    has_list: bool,
     valid: bool,
+}
+
+impl Rows<'_> {
+    // Only direct, closed template views can avoid the ordinary row writer.
+    // Reject aliases, overrides and expressions that may return other JSX.
+    fn template_list(&self, args: &[Expression<'_>]) -> bool {
+        let [_, Expression::Object(options)] = args else {
+            return false;
+        };
+        let mut found = false;
+        for member in &options.properties {
+            let ObjectMember::Property(property) = member else {
+                return false;
+            };
+            let PropertyKey::Ident(key) = property.key else {
+                return false;
+            };
+            if property.computed || property.kind != PropertyKind::Init || property.prototype_setter
+            {
+                return false;
+            }
+            if self.interner.with_resolved(key.name, |s| s == "render") {
+                let Expression::Arrow(arrow) = property.value else {
+                    return false;
+                };
+                let ArrowBody::Expression(Expression::Call(call)) = arrow.body else {
+                    return false;
+                };
+                if found
+                    || arrow.is_async
+                    || !matches!(call.callee, Expression::Identifier(id)
+                    if id.span == call.span && id.name == self.template)
+                {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
 }
 
 impl<'a> Visit<'a> for Rows<'_> {
@@ -22,7 +65,7 @@ impl<'a> Visit<'a> for Rows<'_> {
         if self.functions.contains_key(&id.name) {
             self.other.insert(id.name);
         }
-        if self.interner.with_resolved(id.name, |s| s == "eval") {
+        if self.list == Some(id.name) || self.interner.with_resolved(id.name, |s| s == "eval") {
             self.valid = false;
         }
     }
@@ -42,6 +85,16 @@ impl<'a> Visit<'a> for Rows<'_> {
 
     fn visit_expression(&mut self, node: &Expression<'a>) {
         if !self.valid {
+            return;
+        }
+        if let Expression::Call(call) = node
+            && matches!(call.callee, Expression::Identifier(id) if self.list == Some(id.name))
+        {
+            self.valid = self.template_list(&call.arguments);
+            self.has_list = true;
+            for arg in &call.arguments {
+                self.visit_expression(arg);
+            }
             return;
         }
         if let Expression::Call(call) = node
@@ -83,7 +136,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     pub(super) fn has_fixed_rows(&self, body: &[Statement<'a>]) -> bool {
         // jsx_full_attributes has already excluded spreads, refs, controlled
         // properties, computed keys and namespaced attributes.
-        if !self.jsx_keyed_component || self.dependencies.len() != 1 {
+        if self.dependencies.len() != 1 {
             return false;
         }
         // Host-template hoists are synthesized before the first import.
@@ -99,10 +152,23 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         else {
             return false;
         };
-        if !import.specifiers.iter().all(|spec| matches!(spec,
-            ImportSpecifier::Named { imported: ModuleExportName::Ident(name), .. }
-                if self.interner.with_resolved(name.name, |s| matches!(s, "mount" | "useState" | "useCell" | "useEffect"))))
-        {
+        let mut list = None;
+        for spec in &import.specifiers {
+            let ImportSpecifier::Named {
+                imported: ModuleExportName::Ident(name),
+                local,
+                ..
+            } = spec
+            else {
+                return false;
+            };
+            match self.interner.resolve(name.name).as_ref() {
+                "mount" | "useState" | "useCell" | "useList" | "useEffect" | "createTextCell" => {}
+                "keyed" if list.is_none() => list = Some(local.name),
+                _ => return false,
+            }
+        }
+        if !self.jsx_keyed_component && list.is_none() {
             return false;
         }
         let mut rows = Rows {
@@ -112,6 +178,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             keyed: Default::default(),
             unkeyed: Default::default(),
             other: Default::default(),
+            list,
+            template: self.automatic_jsx_alias(AutomaticJsxBinding::JsxTemplate),
+            has_list: false,
             valid: true,
         };
         for declaration in declarations {
@@ -132,7 +201,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 return false;
             }
         }
-        !rows.keyed.is_empty()
+        (!rows.keyed.is_empty() || rows.has_list)
             && rows.keyed.is_disjoint(&rows.other)
             && rows.unkeyed.is_disjoint(&rows.other)
             && rows.unkeyed.is_disjoint(&rows.keyed)

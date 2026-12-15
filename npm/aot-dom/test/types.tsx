@@ -1,5 +1,5 @@
-import { createContext, createPortal, ErrorBoundary, type Child, type Component, type JSX,
-  mount, useCell, useContext, useEffect, useRef, useState } from '@crab-dev/aot-dom'
+import { createContext, createPortal, createTextCell, ErrorBoundary, type Child, type Component, type JSX, type TextCell,
+  keyed, mount, useCell, useContext, useEffect, useList, useRef, useState } from '@crab-dev/aot-dom'
 import { jsxStatic, jsxStaticAttrs, jsxText, mountStatic, mountText, textState } from '@crab-dev/aot-dom/static'
 import { jsxBasicAttrs } from '@crab-dev/aot-dom/jsx-runtime'
 
@@ -23,6 +23,28 @@ jsxStatic('p', { children: () => 'text' })
 mountStatic(document.body, <span />)
 
 const theme = createContext('light')
+const caption: TextCell = createTextCell('first')
+caption.set(caption() + '!')
+const heading = <h1>{caption}</h1>
+// @ts-expect-error A text cell cannot replace its node with a subtree.
+caption.set(heading)
+const rows = () => [{ id: 1, label: 'first' }] as const
+const [readList, writeList, swapList] = useList<number>([1, 2])
+writeList(previous => previous.concat(3))
+swapList(0, 1)
+// @ts-expect-error List snapshots are read-only.
+readList()[1] = 3
+// @ts-expect-error A swap takes two numeric positions.
+swapList('0', 1)
+const list: JSX.Element = keyed(rows, {
+  key: row => row.id,
+  selected: () => 1 as const,
+  render: (row, selected) => <li className={selected ? 'active' : ''}>{row.label}</li>,
+})
+// @ts-expect-error Row keys must be stable scalar values.
+keyed(rows, { key: row => row, render: row => <li>{row.label}</li> })
+// @ts-expect-error Row views must return JSX.
+keyed(rows, { key: row => row.id, render: row => row.label })
 const Badge: Component<{ text: string }> = props => <b>{props.text}</b>
 function Counter({ children }: { children?: Child }) {
   const [value, set] = useState(0)

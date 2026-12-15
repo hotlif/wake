@@ -6,6 +6,36 @@ import { cell } from '../dist/scope.mjs'
 
 const countSubscribers = read => read[cell].subscribers ? Array.from(read[cell].subscribers).length : Number(!!read[cell].subscriber)
 
+test('a commit merges pending and inherited work in order without copying queue sets', () => {
+  const root = document.createElement('main')
+  const calls = []
+  let read, write
+  function Child() {
+    return [() => { calls.push('static'); return '-' }, () => { calls.push('child'); return read() }]
+  }
+  function App() {
+    ;[read, write] = useCell('a')
+    return [() => { calls.push('parent'); return read() }, jsx(Child, {})]
+  }
+  const stop = mount(root, jsx(App, {}))
+  const NativeSet = globalThis.Set
+  let copies = 0
+  try {
+    calls.length = 0
+    globalThis.Set = class extends NativeSet {
+      constructor(input) {
+        super(input)
+        if (input instanceof NativeSet) copies++
+      }
+    }
+    flushSync(() => { write('b'); write('c') })
+    globalThis.Set = NativeSet
+    assert.deepEqual(calls, ['parent', 'static', 'child'])
+    assert.equal(root.textContent, 'c-c')
+    assert.equal(copies, 0)
+  } finally { globalThis.Set = NativeSet; stop() }
+})
+
 test('plain keyed text skips row subscriptions and promotes in place when bindings appear', () => {
   const root = document.createElement('ul')
   let rows, replace, notify, clicks = 0
@@ -129,8 +159,11 @@ test('appending preserves the existing keyed index without computing move positi
     assert.equal(retainedWrites, 0)
     assert.deepEqual([...root.children].slice(0, 2), previous)
     flushSync(() => update(['b', 'a', 'c', 'd']))
-    assert.equal(positionScans, 1)
+    assert.equal(positionScans, 0)
     assert.deepEqual([...root.children].slice(0, 2), [previous[1], previous[0]])
+    flushSync(() => update(['a', 'c', 'b', 'd']))
+    assert.equal(positionScans, 1)
+    assert.equal(root.textContent, 'acbd')
   } finally {
     Map.prototype.set = mapSet
     dispose()
@@ -275,6 +308,181 @@ test('swapping two nonadjacent rows moves only their ranges and retains row iden
     observer.disconnect()
     try { dispose() } finally { root.remove() }
   }
+})
+
+test('every permutation of five rows preserves identity with the minimum number of moves', () => {
+  function* permutations(keys) {
+    if (!keys.length) yield []
+    for (const key of keys) {
+      for (const rest of permutations(keys.filter(id => id !== key))) yield [key, ...rest]
+    }
+  }
+  // Enumerate all subsets that could stay in order, independently of the runtime's LIS.
+  function minimumMoves(order) {
+    let keep = 0
+    for (let mask = 0; mask < 1 << order.length; mask++) {
+      const subset = order.filter((_, i) => mask & (1 << i))
+      if (subset.every((id, i) => !i || id > subset[i - 1])) keep = Math.max(keep, subset.length)
+    }
+    return order.length - keep
+  }
+  const root = document.body.appendChild(document.createElement('main'))
+  const keys = [0, 1, 2, 3, 4]
+  let write
+  function Grid() {
+    const [read, set] = useCell(keys)
+    write = set
+    return () => read().map(id => jsx('article', { children: id }, id))
+  }
+  const dispose = mount(root, jsx(Grid, {}))
+  const original = [...root.children]
+  const observer = new MutationObserver(() => {})
+  observer.observe(root, { childList: true })
+  try {
+    for (const order of permutations(keys)) {
+      const minimum = minimumMoves(order)
+      // A permutation and its inverse have the same minimum.
+      for (const target of [order, keys]) {
+        flushSync(() => write(target))
+        assert.deepEqual([...root.children], target.map(id => original[id]))
+        assert.equal(observer.takeRecords().reduce((n, record) => n + record.addedNodes.length, 0), minimum)
+      }
+    }
+  } finally {
+    observer.disconnect()
+    try { dispose() } finally { root.remove() }
+  }
+})
+
+test('a transposition refreshes props in order without a positions array, including an adjacent swap', () => {
+  const root = document.createElement('main')
+  let write, scans = 0, version = 0
+  const released = []
+  function Row(props) {
+    useEffect(() => () => released.push(props.id), [])
+    return jsx('article', { children: () => props.label })
+  }
+  function Grid() {
+    const [read, set] = useCell(['a', 'b', 'c', 'd'])
+    write = set
+    return () => {
+      const items = read().map(id => jsx(Row, { id, label: id + version }, id))
+      items.map = function (fn) { scans++; return Array.prototype.map.call(this, fn) }
+      return items
+    }
+  }
+  const stop = mount(root, jsx(Grid, {}))
+  const original = [...root.children]
+  const observer = new MutationObserver(() => {})
+  observer.observe(root, { childList: true })
+  try {
+    for (const [order, moves] of [['dbca', 2], ['dcba', 1], ['acbd', 2]]) {
+      version++
+      flushSync(() => write([...order]))
+      assert.deepEqual([...root.children], [...order].map(id => original['abcd'.indexOf(id)]))
+      assert.equal(root.textContent, [...order].map(id => id + version).join(''))
+      assert.equal(observer.takeRecords().flatMap(record => [...record.addedNodes]).length, moves)
+    }
+    assert.equal(scans, 0)
+    assert.throws(() => flushSync(() => write(['c', 'c', 'b', 'd'])), /Duplicate key/)
+    assert.deepEqual(released, [])
+    flushSync(() => write([]))
+    assert.deepEqual(released, ['a', 'c', 'b', 'd'])
+  } finally { observer.disconnect(); stop() }
+})
+
+test('entirely new keys and clearing an exclusive list detach its roots in one batch', () => {
+  const root = document.createElement('main')
+  let write, batches = 0, clicks = 0
+  const released = []
+  function Row({ id }) {
+    useEffect(() => () => released.push(id), [])
+    return jsx('button', { children: id, onClick: () => clicks++ })
+  }
+  function Grid() {
+    const [read, set] = useCell([1, 2, 3])
+    write = set
+    return () => read().map(id => jsx(Row, { id }, id))
+  }
+  const stop = mount(root, jsx(Grid, {}))
+  const marker = root.lastChild
+  const original = root.replaceChildren
+  root.replaceChildren = function (...nodes) {
+    batches++
+    assert.equal(released.length, batches * 3)
+    return original.apply(this, nodes)
+  }
+  try {
+    const buttons = [...root.children]
+    flushSync(() => write([4, 5, 6]))
+    assert.equal(root.textContent, '456')
+    assert.equal(root.lastChild, marker)
+    assert.equal(batches, 1)
+    buttons.push(...root.children)
+    flushSync(() => write([]))
+    assert.equal(batches, 2)
+    assert.deepEqual(released, [1, 2, 3, 4, 5, 6])
+    assert.deepEqual([...root.childNodes], [marker])
+    for (const button of buttons) button.click()
+    assert.equal(clicks, 0)
+  } finally { stop() }
+})
+
+test('batch removal rechecks sibling ownership after cleanup and preserves partial overlap', () => {
+  const root = document.createElement('main')
+  const outside = document.createElement('aside')
+  const keep = document.createElement('footer')
+  let write
+  function Row({ id }) {
+    useEffect(() => () => {
+      if (id === 2) {
+        outside.appendChild(root.querySelector('b'))
+        root.insertBefore(keep, root.lastChild)
+      }
+    }, [])
+    return jsx('article', { children: jsx('b', { children: id }) })
+  }
+  function Grid() {
+    const [read, set] = useCell([1, 2, 3])
+    write = set
+    return () => read().map(id => jsx(Row, { id }, id))
+  }
+  const stop = mount(root, jsx(Grid, {}))
+  try {
+    const second = root.children[1]
+    flushSync(() => write([2, 4, 5]))
+    assert.equal(root.firstChild, second)
+    flushSync(() => write([]))
+    assert.equal(outside.childNodes.length, 0)
+    assert.deepEqual([...root.children], [keep])
+  } finally { stop() }
+  assert.equal(root.firstChild, keep)
+})
+
+test('later cleanups cannot strand nodes from earlier rows during a bulk release', () => {
+  const root = document.createElement('main')
+  const outside = document.createElement('aside')
+  let write
+  function Row({ id }) {
+    useEffect(() => () => {
+      if (id === 2) {
+        const first = root.querySelector('b')
+        if (first) outside.appendChild(first)
+      }
+    }, [])
+    return jsx('article', { children: jsx('b', { children: id }) })
+  }
+  function Grid() {
+    const [read, set] = useCell([1, 2])
+    write = set
+    return () => read().map(id => jsx(Row, { id }, id))
+  }
+  const stop = mount(root, jsx(Grid, {}))
+  try {
+    flushSync(() => write([]))
+    assert.equal(root.children.length, 0)
+    assert.equal(outside.childNodes.length, 0)
+  } finally { stop() }
 })
 
 test('a node moved out during cleanup still detaches from its new container', () => {

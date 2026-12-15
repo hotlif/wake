@@ -586,6 +586,66 @@ fn production_hosts_select_a_writer_only_when_all_names_are_known() {
 }
 
 #[test]
+fn immutable_host_rows_select_a_fixed_writer_only_for_closed_template_views() {
+    let source = r#"import {mount, keyed as byId, useCell} from '@crab-dev/aot-dom'
+    function App() {
+      const [items] = useCell([])
+      const list = byId(items, {key: item => item.id, render: item =>
+        <article className="entry"><p className="title">{item.id}</p>
+          <section className="body"><span className="icon"/><a>{item.name}</a></section>
+          <footer className="actions"/></article>})
+      return <main>{list}</main>
+    }
+    mount(root, <App/>)"#;
+    let code = compile(source);
+    assert!(
+        code.contains("jsxRows as ") && code.contains("jsxTemplate as "),
+        "{code}"
+    );
+    let cells = source
+        .replace("byId, useCell", "byId, useCell, createTextCell as label")
+        .replace("useCell([])", "useCell([{id: 1, name: label('ready')}])");
+    let text = compile(&cells);
+    assert!(
+        text.contains("jsxRows as ") && text.contains("jsxTemplate as "),
+        "{text}"
+    );
+    assert!(text.contains("s3: item.name }, true)"), "{text}");
+    let list = cells
+        .replace("byId, useCell", "byId, useList as records")
+        .replace("[items] = useCell(", "[items, set, swap] = records(");
+    let typed = compile(&list);
+    assert!(
+        typed.contains("jsxRows as ") && typed.contains("s3: item.name }, true)"),
+        "{typed}"
+    );
+    let observed = compile(&list.replace("<main>", "<main title={items().length}>"));
+    assert!(observed.contains("get title()"), "{observed}");
+    let live = compile(&source.replace(
+        "className=\"entry\"",
+        "className={items().length ? 'entry' : ''}",
+    ));
+    assert!(
+        live.contains("get s0()") && !live.contains("}, true)"),
+        "{live}"
+    );
+    let manual = compile(
+        "import {jsxTemplate} from '@crab-dev/aot-dom/jsx-runtime'; export const view = jsxTemplate(spec, {s1: item.name})",
+    );
+    assert!(!manual.contains("}, true)"), "{manual}");
+    for ambiguous in [
+        source.replace("function App()", "function App(byId)"),
+        source.replace("const list =", "const other = byId; const list ="),
+        source.replace("render: item =>", "render: item => item.alt ? <p/> :"),
+        source.replace("<main>", "<main ref={ref}>"),
+        source.replace("item.id, render", "item.id, ...overrides, render"),
+    ] {
+        let output = compile(&ambiguous);
+        assert!(!output.contains("jsxRows as "), "{output}");
+    }
+}
+
+#[test]
 fn production_jsx_carries_a_clone_plan_for_fixed_html_hosts_with_live_content() {
     let source = r#"
     import { useState } from "@crab-dev/aot-dom";

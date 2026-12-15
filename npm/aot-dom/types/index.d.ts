@@ -14,6 +14,18 @@ export type Child = Mountable | Node | string | number | bigint | boolean | null
   | readonly Child[] | (() => Child)
 export type DOMChild = Child
 export type Key = string | number | bigint
+/** A string reader that can update its text nodes without changing the surrounding record. */
+export interface TextCell {
+  (): string
+  set(value: string): void
+}
+export function createTextCell(initial: string): TextCell
+/** Render immutable records. The view depends only on the record and its selection state. */
+export function keyed<T, K extends Key>(read: () => readonly T[], options: {
+  key: (item: T) => K
+  render: (item: T, selected: boolean) => Mountable
+  selected?: () => K | null | undefined
+}): Mountable
 export type Component<P = {}> = (props: P) => Child
 export type ComponentType<P = {}> = Component<P>
 export function memo<P>(component: Component<P>, equal: (previous: Readonly<P>, next: Readonly<P>) => boolean): Component<P>
@@ -49,6 +61,10 @@ export function useState<T = undefined>(): [T | undefined, Setter<T | undefined>
 /** Explicit getter form, also available to code that has not gone through Wake. */
 export function useCell<T>(initial: T | (() => T)): [() => T, Setter<T>]
 export function useCell<T = undefined>(): [() => T | undefined, Setter<T | undefined>]
+/** Immutable list snapshots. Swapping equal or out-of-range positions has no effect. */
+export function useList<T>(initial: readonly T[]): [
+  read: () => readonly T[], write: Setter<readonly T[]>, swap: (a: number, b: number) => void,
+]
 export function useRef<T>(initial: T): Ref<T>
 export function useRef<T>(initial: T | null): Ref<T | null>
 export function useRef<T = undefined>(): Ref<T | undefined>

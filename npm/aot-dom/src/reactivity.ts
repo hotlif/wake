@@ -16,6 +16,7 @@ export interface Root {
 export interface Job {
   order: number
   afterChildren?: boolean
+  fixedSource?: boolean
   run(force?: boolean): void
 }
 interface Inputs {
@@ -246,12 +247,18 @@ export function writeSignal<T>(source: Signal<T>, next: T, immediate = false) {
   return true
 }
 
-export function createSignal<T>(
-  value?: T, update?: (owner: Root, source: Signal<T>, next: T) => void, owner?: Root,
-): [() => T, Writer<T>] {
+export function signalReader<T>(value: T) {
   const source = { value, version: 0, subscriber: undefined, subscribers: undefined }
   const read = () => { track(source); return source.value }
   read[cell] = source
+  return read
+}
+
+export function createSignal<T>(
+  value?: T, update?: (owner: Root, source: Signal<T>, next: T) => void, owner?: Root,
+): [() => T, Writer<T>] {
+  const read = signalReader(value)
+  const source = read[cell]
   directReads.set(read, source)
   const write = update
     ? next => update(owner, source, next)
@@ -341,6 +348,26 @@ const effect = {
   },
 }
 
+function attachEffect(node: Observer) {
+  if (node.nextObserver) node.nextObserver.previousObserver = node
+  node.root.observers = node
+  return node
+}
+
+// A direct binding has one permanent source. It shares disposal and
+// notification with effects without collecting dependencies on every read.
+export function createDirectEffect(root, source, target, run, schedule, order) {
+  const node = {
+    notify: effect.notify, dispose: effect.dispose, root, source, target, run, schedule, order,
+    active: true, always: false, fixedSource: true,
+    previousObserver: undefined, nextObserver: root.observers,
+    nextText: undefined, last: undefined,
+  }
+  subscribe(source, node)
+  attachEffect(node)
+  return node
+}
+
 export function createEffect<T>(
   root: Root, read: () => T, apply: (value: T) => void,
   notify: (observer: Observer, immediate: boolean) => void, order = 0, always = false,
@@ -350,9 +377,7 @@ export function createEffect<T>(
     source: undefined, sourceVersion: 0, dependencies: undefined,
     order, always, job: undefined, previousObserver: undefined, nextObserver: root.observers,
   } as unknown as Observer
-  if (root.observers) root.observers.previousObserver = node
-  root.observers = node
-  return node
+  return attachEffect(node)
 }
 
 export function createRoot(parent: Root | undefined, order: number): Root {

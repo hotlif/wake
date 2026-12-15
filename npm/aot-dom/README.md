@@ -33,6 +33,59 @@ Wake 会为 JSX 中读取的状态和 props 生成更新逻辑。上例的按钮
 
 ## 挂载与更新
 
+### 不可变列表
+
+`keyed` 用每项的稳定标识保留行。数组顺序变化时直接移动原有行。更新内容时，给变化的条目
+创建新对象，其他条目沿用原引用。可以传入一个选中项读取器，让选中状态变化只刷新相关行。
+
+```tsx
+import { keyed, useCell, useList } from '@crab-dev/aot-dom'
+
+function Tasks() {
+  const [items, setItems, swap] = useList([{ id: 1, title: '整理笔记' }, { id: 2, title: '归档' }])
+  const [selected, select] = useCell<number>()
+  const rows = keyed(items, {
+    key: task => task.id,
+    selected,
+    render: (task, active) => <li className={active ? 'active' : ''}>
+      <button onClick={() => select(task.id)}>{task.title}</button>
+    </li>,
+  })
+  return <section>
+    <button onClick={() => swap(0, 1)}>交换前两项</button>
+    <button onClick={() => setItems([])}>清空</button>
+    <ul>{rows}</ul>
+  </section>
+}
+```
+
+只在 `render` 中读取条目与选中状态。需要局部状态、其他响应式读取或生命周期时，返回一个
+组件并在该组件中使用 Hook。详见[分支与列表](./DOM.md#分支与列表)。
+
+### 单独更新一段文字
+
+如果列表的顺序和条目都没变，只有状态文字频繁变化，可以在创建条目时用 `createTextCell` 保存这段文字。
+把读取器直接放进 JSX 子节点。在事件里用 `status()` 读取当前值，用 `status.set(value)` 写入字符串。
+
+```tsx
+import { createTextCell, keyed } from '@crab-dev/aot-dom'
+
+function Transfers() {
+  const files = [{ id: 1, status: createTextCell('等待上传') }]
+  const rows = keyed(() => files, {
+    key: file => file.id,
+    render: file => <li>{file.status}</li>,
+  })
+  return <section>
+    <button onClick={() => files[0].status.set('上传中')}>开始</button>
+    <ul>{rows}</ul>
+  </section>
+}
+```
+
+在组件中为每个实例分别创建数据。多处显示同一个读取器时，写入一次会更新所有仍挂载的文本节点。
+每处绑定都需要一个订阅。对只在替换整行时变化的文字，直接使用字符串即可。
+
 ### 组件库的动态输入
 
 Wake 为函数组件的单个参数保留动态读取。支持标识符、对象字段别名、简单默认值和
