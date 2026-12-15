@@ -1,6 +1,6 @@
 {
   "name": "@crab-dev/wake-lint-sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Versioned, isolated SDK for Wake native lint extensions",
   "license": "MIT",
   "repository": {
