@@ -4738,7 +4738,8 @@ impl IncrementalBundler {
         }
         // Single-package minify can omit the ESM marker. A split runtime needs it for ESM/CJS
         // interop; this final-layout fact is intentionally downstream of optimization.
-        let no_esmodule = self.minify && !portable && !self.component_factories && chunk_graph.is_none();
+        let no_esmodule =
+            self.minify && !portable && !self.component_factories && chunk_graph.is_none();
         let mut live_ids: Vec<u32> = ordered.iter().copied().filter(is_live).collect();
         if self.component_factories {
             self.validate_component_modules(&modules, &live_ids, &mut diagnostics);
@@ -5092,7 +5093,8 @@ impl IncrementalBundler {
         let runtime_capabilities = union_runtime_capabilities(runtime_names_of.values());
         let has_runtime_imports = runtime_capabilities.runtime_import;
         let has_shared_imports = runtime_capabilities.shared;
-        if has_shared_imports && self.federation_entry_export.is_none() && !self.component_factories {
+        if has_shared_imports && self.federation_entry_export.is_none() && !self.component_factories
+        {
             diagnostics.push(
                 Diagnostic::error("shared runtime imports require a federation expose identity")
                     .with_code(FederationErrorCode::ConfigInvalid.as_str()),
@@ -5252,7 +5254,9 @@ impl IncrementalBundler {
                 BuildOutput {
                     component_plan: self.component_factories.then(|| {
                         crate::ComponentPlan::Shares(federation_factories::shared_requirements(
-                            &chunks, &modules, &runtime_names_of,
+                            &chunks,
+                            &modules,
+                            &runtime_names_of,
                         ))
                     }),
                     browser_startup: delivery.as_mut().map(|d| std::mem::take(&mut d.startup)),
