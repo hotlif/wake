@@ -4,7 +4,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { installDOMCounter } from './counter.mjs'
+import { checkSnapshotWork, installDOMCounter } from './counter.mjs'
+import { productionScript } from './bundle.mjs'
 
 const [checkout, wakePath, summaryPath, beforeMap] = process.argv.slice(2)
 if (!checkout || !wakePath || !summaryPath) {
@@ -27,7 +28,7 @@ if (execFileSync('git', ['rev-parse', 'HEAD'], { cwd: upstream, encoding: 'utf8'
   throw new Error('Upstream checkout differs from the measured runner')
 }
 for (const build of measured.builds) {
-  const deployed = readFileSync(join(frameworksDir, build.framework, 'dist/main.js'))
+  const deployed = readFileSync(productionScript(frameworksDir, build.framework))
   if (hash(deployed) !== build.bundleSha256) throw new Error('Measured bundle changed for ' + build.framework)
 }
 
@@ -41,10 +42,13 @@ const trace = requireFrom(join(frameworksDir, 'react-hooks'))('@jridgewell/trace
 const trackedFunctions = {
   'scope.mjs': ['scope', 'release', 'refresh', 'observe'],
   'reactivity.mjs': ['createSignal', 'createEffect', 'evaluate', 'track', 'unlink', 'publish'],
-  'dom.mjs': ['anchor', 'attributes', 'propsFor', 'rowSources', 'reconcile', 'moveBefore', 'dynamic', 'createFactory'],
+  'dom.mjs': ['anchor', 'reconcile', 'moveBefore', 'dynamic'],
 }
+// Fixed-shape production builds tree-shake the generic JSX helpers.
+const generic = ['attributes', 'propsFor', 'rowSources', 'createFactory']
+const fixed = ['jsxRows', 'fixedRow', 'jsxTemplate']
+const snapshots = ['bindSnapshot', 'refreshSnapshot', 'releaseRow', 'releaseSnapshots']
 const functionName = (file, name) => file.replace('.mjs', '') + '.' + name
-const targets = Object.entries(trackedFunctions).flatMap(([file, names]) => names.map(name => functionName(file, name)))
 const counterName = '__wakeJsfbRuntimeCounts'
 
 function instrument(path, framework) {
@@ -61,8 +65,10 @@ function instrument(path, framework) {
     const index = map.sources.findIndex(path => path?.endsWith('/npm/aot-dom/dist/' + file))
     if (index < 0) throw new Error('Source map has no runtime source for ' + file)
     const lines = map.sourcesContent[index].split('\n')
-    for (const name of names) {
+    const optional = [...generic, ...fixed, ...snapshots, 'writeCellText', 'moveRecords', 'swapRecords']
+    for (const name of file === 'dom.mjs' ? [...names, ...optional] : names) {
       const line = lines.findIndex(text => new RegExp('^(export )?function ' + name + '\\(').test(text))
+      if (line < 0 && !names.includes(name)) continue
       if (line < 0) throw new Error('Missing runtime function ' + functionName(file, name))
       namesByLocation.set(file + ':' + (line + 1), functionName(file, name))
     }
@@ -77,7 +83,13 @@ function instrument(path, framework) {
     const name = namesByLocation.get(file + ':' + location.line)
     if (name) namesByOffset.set(declaration.index, name)
   }
-  if (namesByOffset.size !== targets.length || new Set(namesByOffset.values()).size !== targets.length) {
+  const targets = [...namesByOffset.values()]
+  const required = Object.entries(trackedFunctions).flatMap(([file, names]) => names.map(name => functionName(file, name)))
+  const complete = names => names.every(name => targets.includes('dom.' + name))
+  if (new Set(targets).size !== targets.length || !required.every(name => targets.includes(name))
+    || !(complete(generic) || complete(fixed))
+    || (targets.includes('dom.bindSnapshot') && !complete(snapshots))
+    || (targets.includes('dom.moveRecords') && !targets.includes('dom.swapRecords'))) {
     throw new Error('Could not identify a unique generated declaration for every runtime counter in ' + framework)
   }
   if (code.includes(counterName)) throw new Error('Diagnostic global collides with the measured app')
@@ -90,7 +102,7 @@ function instrument(path, framework) {
     const probe = 'if(' + counter + ')' + counter + '[' + JSON.stringify(name) + ']++;'
     instrumented = instrumented.slice(0, body) + probe + instrumented.slice(body)
   }
-  return instrumented
+  return { code: instrumented, targets }
 }
 const instruments = new Map([['aot-dom', instrument(mapped, 'aot-dom')]])
 if (beforeMap) instruments.set('aot-dom-before', instrument(resolve(beforeMap), 'aot-dom-before'))
@@ -131,22 +143,22 @@ try {
           const bundleUrl = new URL(framework.uri + '/dist/main.js', url).href
           await page.setRequestInterception(true)
           page.on('request', request => request.url() === bundleUrl
-            ? request.respond({ contentType: 'application/javascript', body: instrumented })
+            ? request.respond({ contentType: 'application/javascript', body: instrumented.code })
             : request.continue())
         }
         await page.goto(new URL(framework.uri + '/index.html', url).href, { waitUntil: 'networkidle0' })
         await benchmark.init(page, framework)
         if (test.throttle > 1) await page.emulateCPUThrottling(test.throttle)
-        const mount = await page.$('#main')
+        const mount = await page.$('body')
         await page.evaluate(installDOMCounter, mount)
         if (instrumented) {
           await page.evaluate((key, names) => {
             globalThis[key] = Object.fromEntries(names.map(name => [name, 0]))
-          }, counterName, targets)
+          }, counterName, instrumented.targets)
         }
         await benchmark.run(page, framework)
         const dom = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => {
-          resolve(document.querySelector('#main')[Symbol.for('wake.js-framework-benchmark.counter')]())
+          resolve(document.body[Symbol.for('wake.js-framework-benchmark.counter')]())
         })))
         const runtime = instrumented && await page.evaluate(key => {
           const counts = globalThis[key]
@@ -160,20 +172,24 @@ try {
       }
     }
   }
-  const create = results.find(entry => entry.case === '01_run1k' && entry.runtime)
-  const clear = results.find(entry => entry.case === '09_clear1k_x8' && entry.runtime)
-  if (create && (!create.runtime['dom.reconcile']
-    || create.runtime['scope.scope'] < create.dom.connected.rowsInserted)
-    || clear && (clear.runtime['scope.release'] < clear.dom.connected.rowsRemoved
-      || !clear.runtime['reactivity.unlink'])) {
-    throw new Error('Runtime counts disagreed with the DOM sanity checks ' + JSON.stringify({
-      create: create?.runtime, clear: clear?.runtime,
-    }))
-  }
   const report = { upstream: measured.upstream, chrome: version, builds: measured.builds, results }
   const path = join(output, 'counts.json')
   writeFileSync(path, JSON.stringify(report, null, 2) + '\n')
   console.log('Count report:', path)
+  // Retain the raw counts even if a regression trips a work budget.
+  for (const result of results) {
+    if (result.framework !== 'aot-dom') continue
+    const { dom, runtime } = result
+    if ('dom.bindSnapshot' in runtime) checkSnapshotWork(result)
+    else if (result.case === '01_run1k' && (!runtime['dom.reconcile']
+      || runtime['scope.scope'] < dom.connected.rowsInserted
+      || dom.connected.rowsInserted !== dom.mutations.addedRows || !dom.connected.rowsInserted)
+      || result.case === '09_clear1k_x8' && (!runtime['reactivity.unlink']
+        || runtime['scope.release'] < dom.connected.rowsRemoved
+        || dom.connected.rowsRemoved !== dom.mutations.removedRows || !dom.connected.rowsRemoved)) {
+      throw new Error('Runtime counts disagreed with the DOM sanity checks ' + JSON.stringify(result))
+    }
+  }
 } finally {
   try {
     await browser?.close()

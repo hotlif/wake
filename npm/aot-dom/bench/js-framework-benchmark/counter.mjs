@@ -1,3 +1,46 @@
+// Only the five homepage actions have fixed budgets. A move is both an
+// addition and a removal in MutationObserver, but retains the original row.
+const snapshotWork = {
+  '01_run1k': { insert: 1000 },
+  '02_replace1k': { insert: 1000, remove: 1000 },
+  '03_update10th1k_x16': { retain: 1000, update: 100 },
+  '05_swap1k': { retain: 1000, move: 2 },
+  '09_clear1k_x8': { remove: 1000 },
+}
+
+export function checkSnapshotWork({ case: id, dom, runtime }) {
+  if (!Object.hasOwn(snapshotWork, id)) return
+  const { insert = 0, remove = 0, retain = 0, update = 0, move = 0 } = snapshotWork[id]
+  function check(actual, expected) {
+    for (const [key, count] of Object.entries(expected)) {
+      if (actual[key] !== count) throw new Error(id + ' expected ' + key + ' = ' + count + ', got ' + actual[key])
+    }
+  }
+  check(dom.rows, { before: retain + remove, after: retain + insert, retained: retain })
+  check(dom.connected, { rowsInserted: insert, rowsRemoved: remove, rowsMoved: move })
+  check(dom.connectedCalls, { inserted: insert ? 1 : 0 })
+  check(dom.mutations, {
+    addedRows: insert + move, removedRows: remove + move, movedRows: move, characterData: update, attributes: 0,
+  })
+  // Newly cloned rows receive both ID and label before they are connected.
+  check({ data: 0, replaceChildren: 0, ...dom.calls }, { data: 2 * insert + update, replaceChildren: remove ? 1 : 0 })
+  const textCells = 'dom.writeCellText' in runtime
+  if (textCells) check(runtime, {
+    'dom.writeCellText': insert + update, 'dom.jsxTemplate': insert, 'reactivity.unlink': remove,
+  })
+  if (textCells && update) check(runtime, { 'scope.refresh': 0 })
+  if ('dom.moveRecords' in runtime) check(runtime, {
+    'dom.moveRecords': move ? 1 : 0, 'dom.swapRecords': 0,
+  })
+  // Only the list depends on this swap. Static controls must stay idle.
+  if (move && 'dom.moveRecords' in runtime) check(runtime, { 'reactivity.evaluate': 1 })
+  check(runtime, {
+    'dom.bindSnapshot': insert, 'dom.refreshSnapshot': textCells ? 0 : update, 'dom.moveBefore': move,
+    'dom.reconcile': retain ? 0 : 1, 'dom.releaseSnapshots': remove ? 1 : 0,
+    'dom.releaseRow': 0, 'scope.release': 0,
+  })
+}
+
 // Serialized into the page by Puppeteer after the official warmup.
 export function installDOMCounter(root) {
   const key = Symbol.for('wake.js-framework-benchmark.counter')
@@ -77,6 +120,15 @@ export function installDOMCounter(root) {
     return { fragment, nodes: nodes.map(node => ({ wasConnected: node.isConnected, row: isRow(node) })) }
   }
 
+  function incomingNodes(children) {
+    const incoming = children.flatMap(child => child?.nodeType === 11 ? [...child.childNodes] : [child])
+    return {
+      incoming,
+      nodes: incoming.map(node => ({ wasConnected: node?.isConnected, row: isRow(node) })),
+      fragment: children.some(child => child?.nodeType === 11),
+    }
+  }
+
   function afterInsert(insertion) {
     if (!insertion) return
     let inserted = false
@@ -143,8 +195,22 @@ export function installDOMCounter(root) {
     patchMethod(Node.prototype, 'appendChild', beforeInsert, afterInsert)
     patchMethod(Node.prototype, 'insertBefore', beforeInsert, afterInsert)
     patchMethod(Element.prototype, 'moveBefore', beforeInsert, afterInsert)
+    patchMethod(Element.prototype, 'replaceChildren', (parent, children) => {
+      if (!parent.isConnected) return
+      const { incoming, nodes, fragment } = incomingNodes(children)
+      const keep = new Set(incoming)
+      return {
+        nodes, fragment,
+        removed: [...parent.childNodes].filter(node => !keep.has(node)).map(beforeRemove),
+      }
+    }, change => {
+      if (!change) return
+      for (const node of change.removed) afterRemove(node)
+      afterInsert(change)
+    })
     patchMethod(Node.prototype, 'removeChild', (_, [node]) => beforeRemove(node), afterRemove)
     for (const prototype of [Element.prototype, CharacterData.prototype]) {
+      patchMethod(prototype, 'before', (node, children) => node.isConnected && incomingNodes(children), afterInsert)
       patchMethod(prototype, 'remove', beforeRemove, afterRemove)
     }
     for (const method of ['setAttribute', 'setAttributeNS']) {

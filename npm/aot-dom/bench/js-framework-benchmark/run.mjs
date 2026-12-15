@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
+import { comparisonEntries, productionScript } from './bundle.mjs'
 import { runInterleaved } from './interleave.mjs'
 
 const revision = 'e18468299ade0fee7724ca2bc807faf7a191084e'
@@ -16,14 +17,14 @@ const { positionals, values: options } = parseArgs({
   allowPositionals: true,
   options: {
     before: { type: 'string' }, case: { type: 'string', multiple: true },
-    react: { type: 'boolean' }, interleave: { type: 'string' },
+    react: { type: 'boolean' }, frameworks: { type: 'boolean' }, interleave: { type: 'string' },
   },
 })
 const [upstreamArg, wakeArg, chromeArg, requested = '20'] = positionals
 const smoke = requested === 'smoke'
 const count = smoke ? 1 : Number(requested)
 if (!upstreamArg || !wakeArg || !chromeArg || !Number.isSafeInteger(count) || count < 1) {
-  throw new Error('Usage: node run.mjs <upstream> <wake> <chrome> [count|smoke] [--before <bundle>] [--react] [--case <id> ...] [--interleave <batch-size>]')
+  throw new Error('Usage: node run.mjs <upstream> <wake> <chrome> [count|smoke] [--before <bundle>] [--react] [--frameworks] [--case <id> ...] [--interleave <batch-size>]')
 }
 const batchSize = options.interleave === undefined ? undefined : Number(options.interleave)
 if (batchSize !== undefined && (smoke || !Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize >= count)) {
@@ -38,8 +39,11 @@ const react = join(upstream, 'frameworks/keyed/react-hooks')
 const aot = join(upstream, 'frameworks/keyed/aot-dom')
 const before = options.before && resolve(options.before)
 const reference = before ? 'aot-dom-before' : 'react-hooks'
-const platforms = ['keyed/aot-dom', 'keyed/' + reference]
-if (before && options.react) platforms.push('keyed/react-hooks')
+const includeReact = !before || options.react || options.frameworks
+const platforms = options.frameworks
+  ? Object.keys(comparisonEntries).map(name => 'keyed/' + name)
+  : ['keyed/aot-dom', ...(includeReact ? ['keyed/react-hooks'] : [])]
+if (before) platforms.splice(1, 0, 'keyed/' + reference)
 const scratch = join(root, '.tmp/aot-dom-js-framework-benchmark')
 mkdirSync(scratch, { recursive: true })
 const output = mkdtempSync(join(scratch, smoke ? 'smoke-' : 'run-'))
@@ -48,6 +52,8 @@ console.log('Benchmark artifacts:', output)
 const json = path => JSON.parse(readFileSync(path, 'utf8'))
 const save = (path, data) => writeFileSync(path, JSON.stringify(data, null, 2) + '\n')
 const gitHead = cwd => execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim()
+const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex')
+
 if (gitHead(upstream) !== revision) throw new Error('Check out upstream tag chrome158 at ' + revision)
 const runtime = json(join(root, 'npm/aot-dom/package.json'))
 const entry = join(output, 'app.tsx')
@@ -138,7 +144,7 @@ if (before) {
 await run(wake, ['bundle', entry, '--outfile', aotBundle, '--platform', 'browser', '--format', 'iife', '--minify'], {
   cwd: output, name: 'build-aot-dom',
 })
-if (!before || options.react) {
+if (includeReact) {
   await run(process.execPath, ['node_modules/webpack/bin/webpack.js'], { cwd: react, name: 'build-react-hooks' })
 }
 await run(process.execPath, ['node_modules/typescript/lib/tsc.js'], { cwd: webdriver, name: 'build-runner' })
@@ -165,8 +171,12 @@ const server = launch(process.execPath, ['--import', 'tsx', 'index.ts'], {
 try {
   const selected = await frameworksAt(port, server)
   if (selected.length !== platforms.length || selected.some(item => !item.frameworkVersionString)) {
-    throw new Error('The upstream server must recognize both keyed entries')
+    throw new Error('The upstream server must recognize all selected keyed entries')
   }
+  const builds = selected.map(item => ({
+    framework: item.directory, id: item.frameworkVersionString,
+    bundleSha256: hash(productionScript(join(upstream, 'frameworks/keyed'), item.directory)),
+  }))
   const flags = ['--framework', ...platforms, '--chromeBinary', chrome, '--headless']
   const keyedLog = await run(process.execPath, ['dist/isKeyed.js', ...flags], { cwd: webdriver, env, name: 'keyed' })
   const verdicts = readFileSync(keyedLog, 'utf8')
@@ -178,7 +188,7 @@ try {
   const started = new Date()
   let resultsDirectory = join(webdriver, 'results')
   if (batchSize) {
-    const order = before && options.react
+    const order = before && options.react && !options.frameworks
       ? ['keyed/aot-dom', 'keyed/react-hooks', 'keyed/aot-dom-before'] : platforms
     resultsDirectory = await runInterleaved({
       webdriver, output, port, env, chrome, cases, platforms: order, count, batchSize,
@@ -217,15 +227,10 @@ try {
         results.push({ framework: framework.directory, case: benchmark.id, metrics, raw: 'raw/' + file })
       }
     }
-    const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex')
     save(join(output, 'summary.json'), {
       upstream: revision,
       wake: { revision: gitHead(root), cliSha256: hash(wake) },
-      builds: selected.map(item => ({
-        framework: item.directory,
-        id: item.frameworkVersionString,
-        bundleSha256: hash(join(upstream, 'frameworks/keyed', item.directory, 'dist/main.js')),
-      })),
+      builds,
       machine: { os: platform(), release: release(), cpu: cpus()[0]?.model, cores: cpus().length, ramBytes: totalmem() },
       node: process.version,
       chrome: { version: chromeVersion, executable: chrome, headless: true },
