@@ -9,8 +9,8 @@ import { NextActions, NextLink, ResultPanel, Step, StepFlow, VisualFigure } from
 
 # 动态样式
 
-<ResultPanel title="随状态变化的颜色与进度" label="完成效果">
-  AOT DOM 只更新元素上的自定义属性；生成类名与抽取样式表保持稳定。
+<ResultPanel>
+让颜色和进度随状态变化。AOT DOM 只更新元素上的 CSS 自定义属性，生成的类名和样式表保持不变。
 </ResultPanel>
 
 <VisualFigure visual="dynamic-css" alt="AOT DOM 运行时数值通过 CSS 自定义属性进入静态样式" caption="类名和样式表保持稳定，只有元素上的自定义属性变化。" />

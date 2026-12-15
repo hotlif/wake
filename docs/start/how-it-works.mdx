@@ -1,13 +1,26 @@
 +++
-title = "Wake 的工作方式"
-description = "从一份入口文件出发，了解开发、构建和发布分别做什么。"
+title = "什么是 Wake"
+description = "Wake 是一套面向 JavaScript 和 TypeScript 项目的前端工具链，涵盖本地开发、组件测试、生产构建和文档发布。"
 kind = "guide"
 status = "stable"
 +++
 
-# Wake 的工作方式
+# 什么是 Wake
 
-Wake 是项目中的开发和构建工具。安装后，你可以用命令行操作整个项目，也可以在 Node.js 脚本中调用同一组能力。AOT DOM 是主要使用场景之一，普通 JavaScript 和 TypeScript 模块也可以编译与打包。
+你可以用 Wake 创建浏览器应用，也可以在现有项目中单独打包一个脚本、测试一个函数，或为组件库建立文档站。Wake 的编译和构建核心用 Rust 编写。安装 `@crab-dev/wake` 后，就可以通过命令行或 [Node.js API](/integration/overview) 使用它，无需另装 Rust。
+
+## 从组件到应用
+
+以首页的计数器为例。开发时，点击按钮就能看到数字增加。提交代码前，可以让测试自动验证这次点击。发布时，浏览器需要一份可以直接加载的 HTML、JavaScript 和 CSS。
+
+| 阶段 | 你要做的事 | Wake 做什么 |
+| --- | --- | --- |
+| 写界面 | 用 [AOT DOM](/app/aot-dom-intro) 写出按钮和计数状态 | 将 TSX 编译成创建和更新 DOM 的代码 |
+| 本地开发 | 用 [开发服务器](/app/dev-server) 查看页面，修改样式 | 沿导入关系重建受影响的模块，成功后通知浏览器刷新 |
+| 验证交互 | 用 [Wake Test](/testing/overview) 点击按钮并检查文字 | 运行测试，报告未通过的断言和位置 |
+| 发布应用 | 执行[生产构建](/app/production-build)，检查输出 | 从入口生成可部署的静态文件 |
+
+**Wake 和 AOT DOM 各自负责什么？** Wake 在开发机或 CI 中编译项目。使用 AOT DOM 时，浏览器还会加载组件需要的运行时代码，处理事件和状态变化。只打包普通 JavaScript 或 TypeScript 模块时，无需创建组件。
 
 ## 从入口开始
 
@@ -22,30 +35,42 @@ enabled = true
 jsx_import_source = "@crab-dev/aot-dom"
 ```
 
-配置文件使用 TOML。安装依赖仍由 npm 或 Yarn 负责；Wake 读取已有依赖布局，不代替包管理器。TypeScript 转换负责去除类型语法，类型正确性另用 `tsc --noEmit` 检查。
+依赖由 npm 或 Yarn 安装。Wake 读取已有依赖，处理模块、[样式](/styles/overview)和[静态资源](/app/assets)。编译 TypeScript 时，Wake 会去除类型语法。类型正确性另用 `tsc --noEmit` 检查。
 
-## 开发与构建
+## 验证完整流程
+
+完成[应用入门](/start/create-aot-dom-app)并按[组件测试](/testing/dom)创建测试文件后，可以在项目根目录执行以下命令。
+
+```bash
+npx wake dev .
+```
 
 `wake dev .` 启动持续运行的服务，监听参与构建的文件。成功修改触发整页 Live Reload，页面内存状态会重建。构建失败时展示错误，修复后恢复。
 
-`wake build --outdir dist` 执行一次生产构建并结束进程。输出供静态服务器读取，不要求线上继续运行 Wake。部署平台仍需要负责 HTTPS、应用路由回退和 API 转发。
+在另一个终端先检查类型，再运行测试。两项都通过后，生成发布文件。
+
+```bash
+npx tsc --noEmit
+npx wake test src/Counter.test.tsx --environment dom
+npx wake build --outdir dist
+```
+
+测试从组件文件导入 `Counter`，可以独立运行。构建从应用入口出发，未被应用导入的测试文件不会进入页面。最后用静态服务器打开 `dist`，再点击一次按钮确认交互正常。部署平台负责 HTTPS、路由回退和 API 转发，线上无需运行 Wake。
 
 ## 根据产物选择命令
 
 | 目标 | 入口 | 产物或结果 |
 | --- | --- | --- |
 | 浏览器应用 | `wake build` | HTML、JavaScript、CSS、资源清单 |
-| 单个脚本 | `wake bundle` | 独立 bundle，可选 Source Map |
-| 组件或工具包 | `wake library build` | 模块、声明与可选样式目录 |
-| 技术文档站 | `wake docs build` | 文档页面、搜索数据和示例资源 |
-| 验证代码 | `wake test` | 测试结果与按需生成的报告 |
+| [单个脚本](/reference/cli/bundle) | `wake bundle` | 独立 bundle，可选 Source Map |
+| [组件或工具包](/app/library) | `wake library build` | 模块、声明与可选样式目录 |
+| [技术文档站](/wake-docs/overview) | `wake docs build` | 文档页面、搜索数据和示例资源 |
+| [验证代码](/testing/overview) | `wake test` | 测试结果与按需生成的报告 |
 
-CLI 与 Node API 面向相同任务；只有需要组合多步自动化时才必需编写调用脚本。不要通过内部生成目录导入能力，公共入口以[参考区](/reference/node-api/build)为准。
+Wake 整体处于 Beta 阶段。Wake Test、库构建和部分样式能力仍处于实验阶段，接入现有项目时请先核对[支持范围](/start/support)。
 
-## 验证理解
-
-打开一个项目，找到配置中的入口，再沿导入确认组件和样式来源。分别执行类型检查和生产构建：前者检查类型，后者确认 Wake 能够生成产物，两者不能互相替代。
+需要比较构建器时，可查看[构建器 Benchmark](/start/benchmark)，了解同一组 JavaScript 模块的打包时间和文件大小。
 
 ## 下一步
 
-从[安装](/start/install)开始，或先阅读[支持范围](/start/support)评估现有项目。
+从零开始可以先[安装 Wake](/start/install)。已有源码时，按[接入已有项目](/start/existing-project)选择一个真实入口验证开发和构建流程。查询参数和默认值时，打开[参考手册](/reference/overview)。

@@ -1,29 +1,44 @@
 +++
-title = "选择下一步"
-description = "应用跑起来后，按你现在要做的事情继续。"
+title = "文档导览"
+description = "从新建应用、接入项目或评估构建器开始，按任务找到开发、测试、发布和排错文档。"
 kind = "overview"
 status = "stable"
 +++
 
-# 选择下一步
+import { OverviewLead, FeatureGrid, FeatureCard } from "../site/components.tsx"
 
-import { OverviewLead, TaskGrid, TaskCard } from "../site/components.tsx"
+# 文档导览
 
-<OverviewLead primaryHref="/app/dev-server" primaryLabel="继续开发" secondaryHref="/testing/first-test" secondaryLabel="添加测试">应用跑起来后，按当前任务继续，不必按顺序阅读全部参考页。</OverviewLead>
+<OverviewLead primaryHref="/start/install" primaryLabel="安装 Wake" secondaryHref="/start/existing-project" secondaryLabel="接入已有项目">用一个计数器学会编写、测试和发布组件。已有项目可以从需要的步骤开始。</OverviewLead>
 
-## 按目标继续
+## 选择起点
 
-<TaskGrid>
-  <TaskCard href="/app/dev-server" title="继续开发应用" description="启动服务，整理组件和依赖，接入资源与本地 API。" />
-  <TaskCard href="/styles/overview" title="编写组件样式" description="选择普通 CSS 或构建期样式，处理状态和主题。" />
-  <TaskCard href="/testing/first-test" title="添加一个测试" description="先验证一项行为，再扩展到组件和浏览器交互。" />
-  <TaskCard href="/app/production-build" title="准备构建与发布" description="检查完整产物，把部署验证加入 CI。" />
-  <TaskCard href="/integration/remote-components" title="使用远程组件" description="让独立部署的组件进入当前应用。" />
-  <TaskCard href="/wake-docs/create-site" title="建立项目文档" description="把说明、Demo 和 Props 表放到一起。" />
-</TaskGrid>
+- 想先了解 Wake，阅读[工具链简介](/start/how-it-works)、[支持范围](/start/support)和[构建性能对比](/start/benchmark)。
+- 想动手写代码，先[创建 AOT DOM 应用](/start/create-aot-dom-app)，再对照[项目结构](/app/project-structure)找到入口和配置文件。
 
-需要编写工具脚本时，使用[Node.js API](/integration/node-api)。
+## 开发、测试与发布
 
-## 推荐顺序
+<FeatureGrid>
+  <FeatureCard icon="preview" href="/app/dev-server" title="本地开发" description="启动开发服务器，配置依赖、资源和代理。" />
+  <FeatureCard icon="app" href="/app/aot-dom-intro" title="AOT DOM 与样式" description="从一次点击了解组件挂载和状态更新。" />
+  <FeatureCard icon="demo" href="/testing/overview" title="测试与验证" description="测试函数和组件，在浏览器里验证交互。" />
+  <FeatureCard icon="deploy" href="/app/production-build" title="构建与发布" description="生成并检查生产文件，部署后验证应用。" />
+</FeatureGrid>
 
-每增加一项能力，都保留一个可重复验证的例子。先让本地流程可运行，再把相同命令放进 CI；遇到错误时，从[症状排查](/reference/troubleshooting)定位，再查询对应参考。完整配置不是入门前提。
+已有组件时可以直接[编写局部样式](/styles/local-styles)或[测试组件交互](/testing/dom)。发布 npm 包时，请走[组件库构建流程](/app/library)。
+
+## 集成与自动化
+
+| 目标 | 从这里开始 | 继续阅读 |
+| --- | --- | --- |
+| 用脚本组织构建 | [调用 Node.js API](/integration/node-api) | [组合开发与构建流程](/integration/build-pipeline) |
+| 使用独立发布的组件 | [理解远程组件](/integration/remote-components) | [加载远程模块](/integration/federation) |
+| 在浏览器中预览代码 | [构建虚拟项目](/integration/browser-preview) | [挂载隔离的远程组件](/integration/remote-isolated) |
+
+## 文档站
+
+从[创建站点](/wake-docs/create-site)开始，依次[组织导航](/wake-docs/pages-and-navigation)、[编写交互示例](/wake-docs/demos)和[部署站点](/wake-docs/deployment)。如果正在定制已有站点，可以直接[调整主题](/wake-docs/theming)或[替换界面组件](/wake-docs/ui)。
+
+## 参考与排错
+
+在[参考手册](/reference/overview)按命令、配置和 API 查参数。遇到问题时，有诊断编号就[查错误码](/reference/errors)，只有现象就从[排错指南](/reference/troubleshooting)开始。遇到陌生概念可以查[术语表](/reference/glossary)。

@@ -1,6 +1,6 @@
 import type { DOMChild } from "@crab-dev/aot-dom";
 
-export type VisualName = "home" | "live-reload" | "build" | "dynamic-css";
+export type VisualName = "live-reload" | "build" | "dynamic-css";
 export type FeatureIconName =
   | "app"
   | "style"
@@ -36,16 +36,6 @@ function TechnicalVisual({ name, alt, decorative = false }: { name: VisualName; 
   let content: DOMChild;
 
   switch (name) {
-    case "home":
-      content = <>
-        <Arrow d="M138 57H236" /><Arrow d="M138 143H236" /><Arrow d="M404 57H502" /><Arrow d="M404 143H502" />
-        <Node x={34} y={38} width={104} label="AOT DOM" />
-        <Node x={34} y={124} width={104} label="TypeScript" />
-        <Node x={236} y={76} width={168} label="Wake" accent />
-        <Node x={502} y={38} width={104} label="CSS" />
-        <Node x={502} y={124} width={104} label="Assets" />
-      </>;
-      break;
     case "live-reload":
       content = <>
         <Node x={28} y={76} width={136} label="File change" />
@@ -153,36 +143,6 @@ export function FeatureCard({ icon, href, title, description, label }: {
   </a>;
 }
 
-export function HomeLead({
-  title,
-  description,
-  status,
-  primaryHref,
-  primaryLabel,
-  secondaryHref,
-  secondaryLabel,
-  children,
-}: Children & {
-  title: string;
-  description: string;
-  status?: string;
-  primaryHref: string;
-  primaryLabel: string;
-  secondaryHref?: string;
-  secondaryLabel?: string;
-}) {
-  return <section className="wake-home-lead">
-    <div className="wake-home-copy">
-      {status && <small className="wake-home-status">{status}</small>}
-      <h1>{title}</h1>
-      <p className="wake-home-description">{description}</p>
-      <div className="wake-home-message">{children}</div>
-      <Actions primaryHref={primaryHref} primaryLabel={primaryLabel} secondaryHref={secondaryHref} secondaryLabel={secondaryLabel} />
-    </div>
-    <div className="wake-home-diagram"><TechnicalVisual name="home" decorative /></div>
-  </section>;
-}
-
 export function OverviewLead({
   primaryHref,
   primaryLabel,
@@ -220,14 +180,11 @@ export function Step({ number, title, children }: Children & { number: string; t
   return <li><span>{number}</span><div><strong>{title}</strong><div>{children}</div></div></li>;
 }
 
-export function ResultPanel({ title, label = "EXPECTED", children }: Children & { title: string; label?: string }) {
-  return <aside className="wake-result-panel" aria-label={`${label}: ${title}`}>
-    <div><small>{label}</small><strong>{title}</strong></div>
-    <div>{children}</div>
-  </aside>;
+export function ResultPanel({ children }: Children) {
+  return <div className="wake-result-panel">{children}</div>;
 }
 
-export function VisualFigure({ visual, alt, caption }: { visual: Exclude<VisualName, "home">; alt: string; caption?: string }) {
+export function VisualFigure({ visual, alt, caption }: { visual: VisualName; alt: string; caption?: string }) {
   return <figure className="wake-visual-figure"><TechnicalVisual name={visual} alt={alt} />{caption && <figcaption>{caption}</figcaption>}</figure>;
 }
 

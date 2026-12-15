@@ -1,134 +1,119 @@
 [[group]]
-id = "introduction"
-title = "认识 Wake"
-pages = ["index"]
-
-[[group.section]]
-id = "understand"
-title = "了解 Wake"
-pages = ["start/how-it-works", "start/support"]
-
-[[group]]
 id = "start"
-title = "快速开始"
-pages = ["start/install", "start/create-aot-dom-app"]
-
-[[group.section]]
-id = "start-more"
-title = "已有项目与下一步"
-pages = ["start/existing-project", "app/project-structure", "start/next-steps"]
+title = "开始使用"
+pages = ["index", "start/next-steps", "start/how-it-works", "start/install", "start/create-aot-dom-app", "start/existing-project", "start/support"]
 
 [[group]]
 id = "app"
 title = "开发应用"
-pages = ["app/dev-server"]
-
-[[group.section]]
-id = "app-guides"
-title = "组件、依赖与资源"
-pages = ["app/aot-dom", "app/aot-dom-typescript", "app/aot-dom-scope", "app/live-reload", "app/modules", "app/aliases-and-proxy", "app/assets"]
-
-[[group]]
-id = "styles"
-title = "编写样式"
-pages = ["styles/overview"]
-
-[[group.section]]
-id = "style-guides"
-title = "组件样式教程"
-pages = ["styles/local-styles", "styles/composition", "styles/dynamic-values", "styles/global-styles", "styles/animation", "styles/static-boundary"]
-
-[[group]]
-id = "testing"
-title = "测试代码"
-pages = ["testing/overview"]
-
-[[group.section]]
-id = "test-basics"
-title = "开始写测试"
-pages = ["testing/first-test", "testing/configuration", "testing/assertions", "testing/mocks", "testing/time-and-network"]
-
-[[group.section]]
-id = "test-browser"
-title = "组件、浏览器与 CI"
-pages = ["testing/dom", "testing/environments", "testing/snapshots", "testing/ci"]
+pages = ["app/project-structure", "app/dev-server", "app/live-reload", "app/modules", "app/aliases-and-proxy", "app/assets"]
 
 [[group]]
 id = "build"
 title = "构建与发布"
-pages = ["app/production-build"]
-
-[[group.section]]
-id = "build-guides"
-title = "产物、优化与部署"
-pages = ["app/output", "app/performance", "app/library", "app/deployment", "app/ci"]
+pages = ["app/production-build", "app/output", "app/performance", "app/deployment", "app/library", "app/ci"]
 
 [[group]]
-id = "remote-components"
-title = "远程组件"
-pages = ["integration/remote-components"]
+id = "integration"
+title = "集成与自动化"
+pages = ["integration/overview", "integration/remote-components"]
+
+[[group.section]]
+id = "automation-guides"
+title = "Node.js 脚本与流水线"
+pages = ["integration/node-api", "integration/build-pipeline"]
 
 [[group.section]]
 id = "remote-guides"
-title = "接入与发布"
+title = "远程模块与组件"
 pages = ["integration/federation", "integration/remote-aot-dom", "integration/remote-isolated", "integration/remote-delivery", "integration/browser-preview"]
 
 [[group]]
 id = "wake-docs"
-title = "建设文档站"
-pages = ["wake-docs/overview"]
+title = "文档站"
+pages = ["wake-docs/overview", "wake-docs/create-site"]
 
 [[group.section]]
 id = "content"
-title = "写页面和示例"
-pages = ["wake-docs/create-site", "wake-docs/mdx", "wake-docs/pages-and-navigation", "wake-docs/demos", "wake-docs/props-api"]
+title = "页面与交互示例"
+pages = ["wake-docs/mdx", "wake-docs/pages-and-navigation", "wake-docs/demos", "wake-docs/props-api", "wake-docs/preview"]
 
 [[group.section]]
 id = "presentation"
-title = "定制站点界面"
-pages = ["wake-docs/preview", "wake-docs/theming", "wake-docs/ui", "wake-docs/ui-layout", "wake-docs/ui-navigation", "wake-docs/ui-content", "wake-docs/crab-ui"]
+title = "主题与界面定制"
+pages = ["wake-docs/theming", "wake-docs/ui", "wake-docs/ui-layout", "wake-docs/ui-navigation", "wake-docs/ui-content", "wake-docs/crab-ui"]
 
 [[group.section]]
 id = "release"
-title = "聚合与发布"
+title = "工作台与部署"
 pages = ["wake-docs/workspaces", "wake-docs/deployment"]
 
 [[group]]
-id = "integration"
-title = "脚本与自动化"
-pages = ["integration/overview"]
+id = "aot-dom"
+title = "AOT DOM 与样式"
+pages = ["app/aot-dom-intro"]
 
 [[group.section]]
-id = "automation-guides"
-title = "调用 Node.js API"
-pages = ["integration/node-api", "integration/build-pipeline", "reference/experimental"]
+id = "aot-dom-guides"
+title = "类型、状态与作用域"
+pages = ["app/aot-dom-typescript", "app/aot-dom", "app/aot-dom-scope"]
+
+[[group.section]]
+id = "style-guides"
+title = "样式与动画"
+pages = ["styles/overview", "styles/local-styles", "styles/composition", "styles/dynamic-values", "styles/global-styles", "styles/animation", "styles/static-boundary"]
+
+[[group]]
+id = "testing"
+title = "测试与验证"
+pages = ["testing/overview", "testing/first-test"]
+
+[[group.section]]
+id = "test-basics"
+title = "配置、断言与模拟"
+pages = ["testing/configuration", "testing/assertions", "testing/mocks", "testing/time-and-network"]
+
+[[group.section]]
+id = "test-browser"
+title = "组件与浏览器测试"
+pages = ["testing/dom", "testing/environments"]
+
+[[group.section]]
+id = "test-ci"
+title = "覆盖率与持续集成"
+pages = ["testing/snapshots", "testing/ci"]
 
 [[group]]
 id = "reference"
 title = "参考与排错"
-pages = ["reference/troubleshooting"]
-
-[[group.section]]
-id = "configuration"
-title = "配置"
-pages = ["reference/configuration/project", "reference/configuration/dev-server", "reference/configuration/test", "reference/configuration/docs"]
+pages = ["reference/overview", "reference/troubleshooting"]
 
 [[group.section]]
 id = "cli"
 title = "命令行"
-pages = ["reference/cli/build", "reference/cli/dev", "reference/cli/bundle", "reference/cli/library", "reference/cli/test", "reference/cli/lint", "reference/cli/docs", "reference/cli/federation"]
+pages = ["reference/cli/dev", "reference/cli/test", "reference/cli/lint", "reference/cli/build", "reference/cli/bundle", "reference/cli/library", "reference/cli/federation", "reference/cli/docs"]
+
+[[group.section]]
+id = "configuration"
+title = "配置文件"
+pages = ["reference/configuration/project", "reference/configuration/dev-server", "reference/configuration/test", "reference/configuration/docs"]
 
 [[group.section]]
 id = "node-api"
 title = "Node.js API"
-pages = ["reference/node-api/build", "reference/node-api/dev-server", "reference/node-api/test", "reference/node-api/docs", "reference/node-api/federation"]
+pages = ["reference/node-api/dev-server", "reference/node-api/test", "reference/node-api/build", "reference/node-api/federation", "reference/node-api/docs"]
 
 [[group.section]]
 id = "api"
-title = "专用 API"
+title = "样式、测试与文档 API"
 pages = ["reference/css-api", "reference/test-api", "reference/docs-ui"]
 
 [[group.section]]
 id = "help"
-title = "排错与支持范围"
-pages = ["reference/errors", "reference/compatibility", "reference/glossary"]
+title = "错误码、兼容性与术语"
+pages = ["reference/errors", "reference/compatibility", "reference/experimental", "reference/glossary"]
+
+[[group]]
+id = "benchmark"
+title = "性能评估"
+pages = ["start/benchmark", "start/dom-benchmark"]

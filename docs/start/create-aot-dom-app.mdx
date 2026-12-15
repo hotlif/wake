@@ -9,13 +9,13 @@ import { ResultPanel } from "../site/components.tsx"
 
 # 创建 AOT DOM 应用
 
-<ResultPanel title="一个可以点击的 AOT DOM 计数器" label="完成效果">
-浏览器显示一个可以点击的计数器。修改源码后页面自动刷新，并可以生成生产目录。
+<ResultPanel>
+用 TSX 写一个计数器。每点击一次按钮，数字就增加 1。你还会看到保存后的自动刷新，并生成可部署的生产目录。
 </ResultPanel>
 
 ## 准备项目
 
-按[安装 Wake](/start/install)准备依赖。以下命令和路径都相对于项目根；不依赖脚手架生成器。
+先[安装 Wake](/start/install)，然后在项目根目录创建以下文件。所有命令都在这个目录下运行。
 
 ## 创建三个文件
 
@@ -110,4 +110,4 @@ npm run dev
 
 ## 下一步
 
-阅读[项目结构](/app/project-structure)拆出可复用组件，再进入[AOT DOM 与 TypeScript](/app/aot-dom-typescript)。
+想知道点击后发生了什么，先读[认识 AOT DOM](/app/aot-dom-intro)。接着按[项目结构](/app/project-structure)拆出可复用的计数器，用 [Wake Test](/testing/dom) 自动验证点击行为。

@@ -36,9 +36,17 @@ export function Navigation({ groups, current, toggleSection, onNavigate }: Navig
 
 保留 href 和修饰键行为，使用者仍能在新标签页打开链接。桌面和移动导航使用同一组展开状态，存储与恢复交给 Wake。
 
+切换页面时，`route.page` 先提供目标页的标题、路径和发布状态。正文分块加载前，`route.page.description` 是空字符串，`route.page.headings` 是空数组。加载完成后，简介和目录一起更新。自定义组件应在绑定中读取这两个字段，避免在挂载时只读一次。
+
 ## 搜索数据和操作
 
 SearchDialog 接收 `search.open/query/results/activeIndex/loading/error`。输入变化调用 `setQuery`，方向键选择调用 `setActiveIndex`，确认结果调用 `select(result.slug)`。`select` 负责 Wake 路由和关闭状态；界面负责结果行、加载提示与错误提示。
+
+首次打开搜索时，Wake 并行加载搜索算法和全文索引。算法就绪后就能用已有的页面标题和导航分组匹配，索引到达后自动加入简介、正文、章节和 API 属性。即使读者尚未访问某页，也能搜到该页的章节并跳到对应锚点。搜索本身不会下载各页正文。
+
+默认搜索弹层和样式也在首次打开时加载。注册自定义 `SearchDialog` 后，Wake 只加载搜索所需的数据和算法，弹层样式由自定义组件提供。
+
+索引加载期间，显示“正在加载搜索索引…”，并保留可选择的标题匹配。加载失败时显示错误。只有索引加载成功且当前查询没有匹配项时，才显示“没有找到”。
 
 键盘移动时把 activeIndex 限制在实际结果范围，空结果不执行选择。若使用 combobox 模式，需要 aria-controls、aria-activedescendant 和实际结果 ID 对齐；原生按钮列表则按其自身键盘模型实现，不混用不完整的 ARIA 属性。
 
@@ -72,6 +80,9 @@ export function SearchDialog({ search, route }: SearchDialogProps) {
         if (event.key === "ArrowUp") search.setActiveIndex(Math.max(search.activeIndex - 1, 0));
         if (event.key === "Enter" && search.results[search.activeIndex]) select(search.results[search.activeIndex].slug);
       }} />
+    {() => search.error ? <p role="alert">{search.error}</p>
+      : search.loading ? <p role="status">正在加载搜索索引…</p>
+      : !search.results.length && <p role="status">没有找到“{search.query}”</p>}
     <ul>{search.results.map((result, index) => <li key={result.slug + index}>
       <button aria-pressed={index === search.activeIndex} onClick={() => select(result.slug)}>{result.title}</button>
     </li>)}</ul>

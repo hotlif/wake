@@ -40,7 +40,23 @@ export function Counter() {
 }
 ```
 
-在入口中导入 `Counter` 并渲染。组件模块不调用 `mount`，使它可以同时被应用、测试和文档 Demo 使用。配置中的相对路径以有效项目根为基准；使用 `root_dir` 调整根时，所有相关路径都需要一起核对。
+把入门项目的入口改成下面这样。组件模块只导出 `Counter`，把 `mount` 留给入口，这样测试也可以独立挂载它。
+
+```tsx title="src/entry.tsx"
+import { mount } from "@crab-dev/aot-dom";
+import { Counter } from "./Counter";
+import "./style.css";
+
+const container = document.getElementById("root");
+if (!container) throw new Error("缺少 #root 容器");
+const dispose = mount(container, <main>
+  <h1>我的第一个 Wake 应用</h1>
+  <Counter />
+</main>);
+// 宿主移除这块界面时调用 dispose()。
+```
+
+配置中的相对路径以有效项目根为基准。使用 `root_dir` 调整根时，所有相关路径都需要一起核对。
 
 ## 源码和产物
 
@@ -54,4 +70,4 @@ export function Counter() {
 
 ## 下一步
 
-阅读[AOT DOM 与 TypeScript](/app/aot-dom-typescript)或[开发服务器](/app/dev-server)。
+继续[给计数器写测试](/testing/dom)，或深入了解 [AOT DOM 如何更新界面](/app/aot-dom-intro)。

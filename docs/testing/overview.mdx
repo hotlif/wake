@@ -1,17 +1,66 @@
 +++
-title = "编写和运行测试"
-description = "从一个断言开始，逐步验证组件交互和浏览器中的真实表现。"
+title = "认识 Wake Test"
+description = "在同一个项目里验证函数、组件交互和真实浏览器中的页面表现。"
 kind = "overview"
 status = "experimental"
 +++
 
-# 编写和运行测试
-
 import { OverviewLead, TaskGrid, TaskCard } from "../site/components.tsx"
 
-<OverviewLead primaryHref="/testing/first-test" primaryLabel="编写第一个测试" secondaryHref="/testing/dom" secondaryLabel="测试 AOT DOM 组件">Wake Test 提供显式导入的测试 API，以及 DOM 和系统 Chromium 两种执行环境。当前仍为 experimental。</OverviewLead>
+# 认识 Wake Test
 
-## 从要证明的行为开始
+<OverviewLead primaryHref="/testing/first-test" primaryLabel="编写第一个测试" secondaryHref="/testing/dom" secondaryLabel="测试 AOT DOM 组件">
+Wake Test 是 Wake 内置的测试工具。把测试写在源码旁边，用 `wake test` 运行。Wake 会沿用项目的编译配置来加载 TypeScript 和 TSX。
+</OverviewLead>
+
+## 从一次点击开始
+
+[首页](/)的计数器第一次被点击时，按钮上的数字从 0 变成 1。下面的测试模拟这次点击，再检查更新后的按钮。
+
+```tsx title="src/Counter.test.tsx"
+import { expect, test } from "@crab-dev/wake/test";
+import { render, screen, userEvent } from "@crab-dev/wake/test/dom";
+import { Counter } from "./Counter";
+
+test("点击后显示新计数", async () => {
+  await render(<Counter />);
+  const user = userEvent.setup();
+  const button = screen.getByRole("button", { name: "点击次数：0" });
+  await user.click(button);
+  const updated = screen.getByRole("button", { name: "点击次数：1" });
+  expect(updated).toBeInTheDocument();
+});
+```
+
+先按[项目结构](/app/project-structure)拆出 `src/Counter.tsx`。把测试保存在它旁边，然后从项目根目录运行。
+
+```bash
+npx wake test src/Counter.test.tsx --environment dom --serial
+```
+
+看到一个用例通过后，试着把预期次数改为 2。测试会在查找按钮时失败，因为用户只点了一次。把预期值改回 1，再运行一次。如果组件还要保留原来的按钮，可以像 [AOT DOM 入门](/app/aot-dom-intro)那样比较两次查询得到的节点。
+
+## 选择合适的环境
+
+| 想验证什么 | 从哪里开始 |
+| --- | --- |
+| 计算结果、异常和异步返回值 | 在 `dom` 环境中直接[测试函数](/testing/first-test)，无需挂载界面 |
+| 输入、点击和条件显示 | 用 `render` 挂载组件，通过可访问名称[查询页面](/testing/dom) |
+| 焦点、布局、样式和截图 | 选择 [`browser` 环境](/testing/environments)，用本机安装的 Chrome、Edge 或 Chromium 验证 |
+
+测试用的 `test`、`expect` 和 `describe` 需要从 `@crab-dev/wake/test` 显式导入。组件辅助函数来自 `@crab-dev/wake/test/dom`。迁移其他测试框架时，先核对[配置](/testing/configuration)、[模拟依赖](/testing/mocks)和[断言](/testing/assertions)的支持范围。
+
+## 开发时监听，发布前检查
+
+本地可以启动监听模式，修改组件或测试后查看新结果。
+
+```bash
+npx wake test --watch
+```
+
+在 CI 中运行一次 `npx wake test`，根据退出码决定能否继续构建。需要给代码评审提供证据时，可以保存 [JUnit 报告](/testing/ci)或[截图与覆盖率](/testing/snapshots)。类型检查仍然单独执行。
+
+## 继续学习
 
 <TaskGrid>
   <TaskCard href="/testing/first-test" title="第一个逻辑测试" description="从输入和返回值开始，理解断言、异常与异步结果。" />
@@ -21,11 +70,3 @@ import { OverviewLead, TaskGrid, TaskCard } from "../site/components.tsx"
   <TaskCard href="/testing/environments" title="检查真实界面" description="需要布局、焦点和截图时，使用系统浏览器。" />
   <TaskCard href="/testing/ci" title="每次提交自动运行" description="配置测试选择、失败报告和 CI 退出行为。" />
 </TaskGrid>
-
-优先测试用户可观察的行为。断言按钮点击后显示的结果，比断言组件内部调用了哪一个 state setter 更能保护后续重构。
-
-## 先记住这两点
-
-`describe`、`test`、`expect` 等名称需要从 `@crab-dev/wake/test` 导入；AOT DOM 辅助工具来自 `@crab-dev/wake/test/dom`。API 具有熟悉的写法，但第三方测试框架的配置、插件、Mock 提升或结果格式不能直接迁移。
-
-DOM 环境适合快速交互测试，真实样式、布局、截图和浏览器敏感行为使用 browser 环境。不要用 DOM 模拟环境的结果推断实际像素位置。升级 Wake、AOT DOM 或浏览器后重新运行项目代表性测试。

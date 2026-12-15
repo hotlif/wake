@@ -1,0 +1,106 @@
++++
+title = "构建器 Benchmark"
+description = "用 Northstar 的 2,000 个 JavaScript 模块对比十款构建器的生产构建耗时、峰值内存和产物大小，另测 Next.js 的 Turbopack 和 webpack。"
+kind = "guide"
+status = "beta"
++++
+
+import { BenchmarkTimes, BenchmarkMemory, BenchmarkSizes, FrameworkBenchmark } from "../site/Benchmark.tsx"
+
+# 构建器 Benchmark
+
+[首页对比表](/)的前十行比较 Wake、esbuild、Bun、Rolldown、Vite、Rspack、Rsbuild、Parcel、Rollup 和 webpack 打包浏览器脚本的成本。最后两行是 Next.js + webpack 和 Next.js + Turbopack。两组的工作范围不同，表中分别标出组内最低值。
+
+在独立打包组中，Bun 的首次构建和修改后重建耗时中位数最低，分别为 202.7 ms 和 185.0 ms。Wake 两项均排第二，分别为 294.1 ms 和 242.2 ms。Rspack 生成的 JS 文件最小，经过 gzip 或 Brotli 压缩后，Wake 的文件最小。
+
+使用 Next.js 的项目可以直接查看下方的框架构建结果。它包含服务端编译和静态预渲染，单独比较 Turbopack 和 webpack。
+
+想比较 AOT DOM、React、Vue 3、Vue Vapor Mode、Angular、Svelte 和 Solid 在浏览器中更新表格的速度，请看[框架交互 Benchmark](/start/dom-benchmark)。
+
+## 怎样测量构建时间
+
+Northstar 是按固定规则生成的电商管理应用。12 个业务域包含 1,912 个 API 客户端、模型、规则、指标、组件、本地化包和页面。加上 63 个分组、7 个索引、16 个核心模块和 2 个应用根模块，共有 2,000 个独立的 JavaScript 源文件。独立打包组另有一个入口文件，合计 2,001 个文件。
+
+脚本生成两次项目，核对源码树摘要，再解析静态导入。全部 2,000 个源模块都能从 `application.js` 到达，共有 5,072 条静态依赖。每次构建都运行产物，核对业务结果。独立打包组输出单个经过生产压缩的浏览器脚本，关闭 Source Map。Parcel 使用 global 格式，其余工具使用 IIFE。
+
+入口会向控制台输出业务结果。为避免打包时删掉这次调用，十款工具共用临时项目中的同一份 `sideEffects: ["entry.js"]` 声明。入口和业务模块的源码保持一致。
+
+| 场景 | 构建前的操作 | 计时范围 |
+| --- | --- | --- |
+| 首次构建 | 清空产物和构建缓存，保留操作系统文件缓存 | 启动新进程到进程退出，包括写入缓存的时间 |
+| 修改后重建 | 保留已有产物和缓存，把 `src/core/config.js` 中的版本从 `2026.8` 改为 `2026.9` | 再启动新进程到进程退出，包括读取缓存的时间 |
+
+Wake、Rspack、Rsbuild、Parcel 和 webpack 在两次构建之间保留磁盘构建缓存。esbuild、Bun、Rolldown、Vite 和 Rollup 在这套配置下重新打包。两次计时都包含进程启动成本。生成项目、编辑源码、执行产物并逐字核对业务输出、统计压缩体积都在计时之外。
+
+Wake 使用 release CLI，Bun 使用 `bun build`，其余工具使用各自的 Node.js API。Bun 指定 browser，其余工具的目标浏览器为 Chrome 和 Edge 120、Firefox 121、Safari 和 iOS Safari 17.2。Vite 使用 Rolldown，Rsbuild 使用 Rspack，表中分别列出直接调用引擎和使用上层工具的结果。
+
+Rollup 和独立 webpack 均由 esbuild 0.28.2 压缩最终脚本，压缩耗时计入构建。表中的结果仅适用于这些配置。
+
+## 逐轮耗时
+
+构建器串行执行，每轮轮换起始顺序。预热一轮后记录六轮，每轮先首次构建再修改重建。首页以秒显示耗时，下表以毫秒（ms）显示。中位数用原始计时计算，再保留一位小数。
+
+Wake 第三轮首次构建耗时 19.91 秒，其余五轮为 209.7–355.6 ms。六轮首次构建的产物哈希一致。表中保留这次异常耗时，中位数也按全部六轮计算。桌面后台负载有波动，单次测量无法确定异常原因。
+
+<BenchmarkTimes />
+
+这里的重建需要重新启动构建器。要评估开发时保存文件到页面刷新的延迟，请保持[开发服务器](/app/dev-server)运行，另行[测量开发性能](/app/performance)。这组时间也不包含 HTML、样式、服务端渲染或静态预渲染。
+
+## 峰值内存
+
+六轮计时结束后，独立打包组另跑三轮构建，单独采集内存。下表列出两种场景的逐轮峰值，首页采用首次构建的峰值中位数。单位为 MiB，1 MiB 等于 1,048,576 字节。
+
+采样器约每 20 ms 统计一次构建进程及其子进程的常驻内存（Windows 工作集），把同一时刻的读数相加，取整轮的最大值。短暂的峰值可能漏采，进程间共享的内存页可能重复计入。
+
+<BenchmarkMemory />
+
+## 产物体积
+
+下表统计首次构建的单个 JS 文件。JS 列为文件本身的大小，后两列分别用 gzip 级别 9 和 Brotli 级别 11 压缩同一文件。各列取六轮中位数。首页使用 MiB，下表使用 KiB，1 KiB 等于 1,024 字节。模块结构会影响压缩效果，选型时请用自己的项目复测。
+
+<BenchmarkSizes />
+
+## Next.js 框架构建
+
+同一个 Pages Router 首页调用 Northstar 的业务入口，分别运行 `next build --webpack` 和 `next build --turbopack`。两者都保留磁盘缓存，沿用上面的单文件修改和计时方式。每次构建后，脚本核对预渲染首页中的完整业务结果。Next.js 16.5.1 内置的 webpack 为 5.98.0，和独立打包组的版本不同。
+
+内置 webpack 保留构建 Worker，并用 gzip 压缩磁盘缓存。Turbopack 启用文件系统缓存。两者都使用各自内置的 JS 压缩器。缓存读写和压缩都在计时范围内。
+
+两个入口各预热一轮后，每轮交换执行顺序，记录六轮首次构建和修改后重建的耗时。所有轮次均通过预渲染结果校验。首次构建中位数为 webpack 33.97 秒、Turbopack 12.72 秒。峰值内存另测三轮，采样方式与独立打包组相同。
+
+体积表统计首次构建时 `.next/static` 中的所有 JS，逐文件压缩后求和，单位为 KiB。该目录还包含框架和其他路由的代码，无法据此推断首页实际下载量。
+
+<FrameworkBenchmark />
+
+## 测试环境
+
+本次测量于 2026 年 12 月 14 日在一台 Windows x64 桌面机上完成。电源方案为 GameTurbo 高性能，桌面后台活动未隔离。测量期间有两个文档开发服务在运行。
+
+| 项目 | 本次运行 |
+| --- | --- |
+| 机器 | Intel Core i9-10900K，20 个逻辑处理器，15.9 GiB 内存 |
+| 系统 | Windows 10.0.26300 x64 |
+| 工具 | Node.js 22.15.0、npm 10.9.2、Rust 1.100.0、Python 3.13.3 |
+| 源码 | Wake 仓库提交 `260cafd3a413`，本地另有 CLI、缓存、基准脚本和文档等改动。独立组固定使用同一份 release CLI，SHA-256 前 12 位为 `cf57ae190d09` |
+| 输入 | Northstar 源文件树 SHA-256 前 12 位为 `6ef55f8f9906`，依赖锁文件为 `a423a3094637` |
+
+## 复现与验证
+
+在包含本次基准脚本的 Wake 仓库根目录中运行以下命令。需要 Rust 工具链、Node.js 22.12 或更高版本，以及用于脚本测试和资源采样的 Python 3.10 或更高版本。请为系统分页文件和构建缓存预留磁盘空间。以下命令按表中实际展示的轮数复测。
+
+```bash
+cargo build --release --locked -p wake_cli
+npm ci --prefix benchmarks/bundlers --ignore-scripts
+npm test --prefix benchmarks/bundlers
+NODE_OPTIONS=--max-old-space-size=10240 node benchmarks/bundlers/run.mjs --suite bundle --warmups 1 --runs 6 --resource-runs 3
+NODE_OPTIONS=--max-old-space-size=10240 node benchmarks/bundlers/run.mjs --suite next --warmups 1 --runs 6 --resource-runs 0
+NODE_OPTIONS=--max-old-space-size=10240 node benchmarks/bundlers/run.mjs --suite next --warmups 0 --runs 1 --resource-runs 3
+```
+
+确认终端报告 `2000/2000 reachable modules` 和 `5072 static edges`，每轮输出均通过校验。三份报告位于 `.tmp/bundlers/northstar-*.json`。用 `metadata` 核对工具版本、二进制和锁文件摘要，用 `input` 核对源码和依赖图。
+
+耗时和体积取前两份报告的 `samples`，排除预热。峰值内存取第一份和第三份报告的 `resourceSamples` 中的 `peakRssBytes`。第三份报告只用于补测 Next.js 内存，其中的一轮计时不计入表格。按构建器和阶段分别计算中位数，与相应报告的 `summary` 对照。
+
+## 下一步
+
+打包独立脚本时查看 [bundle 命令](/reference/cli/bundle)。要构建包含 HTML、CSS 和静态资源的应用，请从[生产构建](/app/production-build)开始。

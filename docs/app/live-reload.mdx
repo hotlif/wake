@@ -9,8 +9,8 @@ import { NextActions, NextLink, ResultPanel, Step, StepFlow, VisualFigure } from
 
 # 保存后自动刷新
 
-<ResultPanel title="这一页做出来的结果" label="动手之前">
-  源码修改成功重建后，浏览器刷新整个页面并加载最新产物；页面内存状态会重新创建。
+<ResultPanel>
+修改源码后，Wake 会重新构建应用。构建成功时浏览器会刷新整个页面，页面内存中的状态也会重置。
 </ResultPanel>
 
 <VisualFigure visual="live-reload" alt="文件变化触发增量重建，然后浏览器刷新整个文档" caption="Wake 在服务端复用增量构建，但浏览器端执行整页刷新。" />

@@ -1,0 +1,75 @@
++++
+title = "认识 AOT DOM"
+description = "AOT DOM 是 Wake 的客户端组件模型。你用 JSX 或 TSX 描述界面，Wake 在构建时生成创建和更新 DOM 的代码。"
+kind = "guide"
+status = "experimental"
++++
+
+import { CounterPreview } from "../site/home.tsx"
+
+# 认识 AOT DOM
+
+## 先点击，再看代码
+
+<CounterPreview />
+
+每点击一次，按钮上的数字就增加 1。试着用 Tab 键选中按钮，再按两次空格。焦点会留在按钮上，因为这两次更新只改动了计数文本。
+
+```tsx title="src/Counter.tsx"
+import { useState } from "@crab-dev/aot-dom";
+
+export function Counter() {
+  const [count, setCount] = useState(0);
+  return (
+    <button onClick={() => setCount(count + 1)}>
+      点击次数：{count}
+    </button>
+  );
+}
+```
+
+将这段代码保存到[入门应用](/start/create-aot-dom-app)的 `src/Counter.tsx`，再按[项目结构](/app/project-structure)在入口挂载它。编译设置见 [AOT DOM 与 TypeScript](/app/aot-dom-typescript)。
+
+## 从 TSX 到一次更新
+
+AOT 是 Ahead of Time 的缩写，指提前编译。Wake 在构建时分析哪些表达式依赖状态。浏览器中的 `@crab-dev/aot-dom` 负责挂载组件、跟踪读取、调度更新和释放资源。
+
+1. **编译时**，Wake 识别组件顶层的 `useState`，找出 JSX 中读取 `count` 的表达式。按钮的标签、固定文字和事件处理函数都可以在挂载时创建。
+2. **挂载时**，每个 `Counter` 实例运行一次组件函数，建立自己的状态和文字绑定。并排放两个计数器，点击一个，另一个仍保留自己的值。
+3. **点击时**，回调读取当前计数，`setCount` 同步写入新值。运行时将同一轮的 DOM 更新合并到微任务中提交。这个例子会更新文字，保留原有按钮，无需重新执行整个组件函数。
+
+如果再给按钮加上 `disabled={count >= 10}`，就多了一个依赖计数的属性。点击十次后，文字显示 10，按钮也变为禁用。更改源码触发的[整页刷新](/app/live-reload)会重新挂载整个应用，计数从 0 开始。
+
+## 什么时候读取状态
+
+组件顶层的 `const double = count * 2` 是纯派生值。在 JSX 中读取 `double` 时，结果会随计数更新。事件函数里的 `const before = count` 则记录这次点击时的数值，后续写入不会改变它。
+
+需要在提交后同步页面标题，或在卸载时取消订阅，可以使用 `useEffect`。在组件顶层调用 Hook，把请求、计时器等副作用留给事件处理函数或 Effect。详见[组件与 Hook](/app/aot-dom)。
+
+## 用测试验证
+
+先获取初始按钮，点击后按新的可访问名称查询，再比较两次得到的节点。这样即使某次改动让页面看起来完全一样，测试也能发现按钮被替换的情况。
+
+```tsx title="src/Counter.test.tsx"
+import { expect, test } from "@crab-dev/wake/test";
+import { render, screen, userEvent } from "@crab-dev/wake/test/dom";
+import { Counter } from "./Counter";
+
+test("点击一次，更新原按钮上的计数", async () => {
+  await render(<Counter />);
+  const button = screen.getByRole("button", { name: "点击次数：0" });
+  await userEvent.setup().click(button);
+  const updated = screen.getByRole("button", { name: "点击次数：1" });
+  expect(updated).toBe(button);
+});
+```
+
+```bash
+npx wake test src/Counter.test.tsx --environment dom --serial
+```
+
+测试通过说明文字和节点身份符合预期。若要验证键盘焦点和样式，请切换到[浏览器环境](/testing/environments)。
+
+## 下一步
+
+继续阅读 [Wake Test](/testing/overview)，了解如何测试普通函数、异步逻辑与组件。要在多个组件之间共享状态，可以阅读 [Context 与组件作用域](/app/aot-dom-scope)。

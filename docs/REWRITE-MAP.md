@@ -4,94 +4,103 @@
 
 | 页面 URL | 章节 | 处理 |
 | --- | --- | --- |
-| `/` | 认识 Wake | 保留 URL，重写或补全内容 |
-| `/start/how-it-works` | 认识 Wake | 新增 |
-| `/start/support` | 认识 Wake | 新增 |
-| `/start/install` | 快速开始 | 保留 URL，重写或补全内容 |
-| `/start/create-aot-dom-app` | 快速开始 | 保留 URL，重写或补全内容 |
-| `/start/existing-project` | 快速开始 | 保留 URL，重写或补全内容 |
-| `/app/project-structure` | 快速开始 | 保留 URL，重写或补全内容 |
-| `/start/next-steps` | 快速开始 | 保留 URL，重写或补全内容 |
-| `/app/aot-dom-typescript` | 开发应用 | 保留 URL，重写或补全内容 |
+| `/` | 开始使用 | 保留 URL，重写或补全内容 |
+| `/start/next-steps` | 开始使用 | 保留 URL，按任务重组为文档导览 |
+| `/start/how-it-works` | 开始使用 | 新增 |
+| `/start/benchmark` | 性能评估 | 新增实测数据、测量条件与复现步骤 |
+| `/start/dom-benchmark` | 性能评估 | 七种实现的表格交互耗时、测量条件与复现步骤 |
+| `/start/support` | 开始使用 | 新增 |
+| `/start/install` | 开始使用 | 保留 URL，重写或补全内容 |
+| `/start/create-aot-dom-app` | 开始使用 | 保留 URL，重写或补全内容 |
+| `/start/existing-project` | 开始使用 | 保留 URL，重写或补全内容 |
+| `/app/project-structure` | 开发应用 | 保留 URL，重写或补全内容 |
 | `/app/dev-server` | 开发应用 | 保留 URL，重写或补全内容 |
 | `/app/live-reload` | 开发应用 | 保留 URL，重写或补全内容 |
 | `/app/modules` | 开发应用 | 新增 |
 | `/app/aliases-and-proxy` | 开发应用 | 保留 URL，重写或补全内容 |
 | `/app/assets` | 开发应用 | 保留 URL，重写或补全内容 |
-| `/styles/overview` | 编写样式 | 保留 URL，重写或补全内容 |
-| `/styles/local-styles` | 编写样式 | 保留 URL，重写或补全内容 |
-| `/styles/composition` | 编写样式 | 保留 URL，重写或补全内容 |
-| `/styles/dynamic-values` | 编写样式 | 保留 URL，重写或补全内容 |
-| `/styles/global-styles` | 编写样式 | 保留 URL，重写或补全内容 |
-| `/styles/animation` | 编写样式 | 保留 URL，重写或补全内容 |
-| `/styles/static-boundary` | 编写样式 | 保留 URL，重写或补全内容 |
-| `/testing/overview` | 测试代码 | 新增 |
-| `/testing/first-test` | 测试代码 | 新增 |
-| `/testing/configuration` | 测试代码 | 新增 |
-| `/testing/assertions` | 测试代码 | 新增 |
-| `/testing/mocks` | 测试代码 | 新增 |
-| `/testing/time-and-network` | 测试代码 | 新增 |
-| `/testing/dom` | 测试代码 | 新增 |
-| `/testing/environments` | 测试代码 | 新增 |
-| `/testing/snapshots` | 测试代码 | 新增 |
-| `/testing/ci` | 测试代码 | 新增 |
+| `/app/aot-dom-intro` | AOT DOM 与样式 | 新增编译、挂载与更新示例 |
+| `/app/aot-dom-typescript` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
+| `/app/aot-dom` | AOT DOM 与样式 | 保留组件与加载成本指南 |
+| `/app/aot-dom-scope` | AOT DOM 与样式 | 保留 Context 与组件作用域指南 |
+| `/styles/overview` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
+| `/styles/local-styles` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
+| `/styles/composition` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
+| `/styles/dynamic-values` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
+| `/styles/global-styles` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
+| `/styles/animation` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
+| `/styles/static-boundary` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
+| `/testing/overview` | 测试与验证 | 新增 |
+| `/testing/first-test` | 测试与验证 | 新增 |
+| `/testing/configuration` | 测试与验证 | 新增 |
+| `/testing/assertions` | 测试与验证 | 新增 |
+| `/testing/mocks` | 测试与验证 | 新增 |
+| `/testing/time-and-network` | 测试与验证 | 新增 |
+| `/testing/dom` | 测试与验证 | 新增 |
+| `/testing/environments` | 测试与验证 | 新增 |
+| `/testing/snapshots` | 测试与验证 | 新增 |
+| `/testing/ci` | 测试与验证 | 新增 |
 | `/app/production-build` | 构建与发布 | 保留 URL，重写或补全内容 |
+| `/app/library` | 构建与发布 | 新增 |
 | `/app/output` | 构建与发布 | 新增 |
 | `/app/performance` | 构建与发布 | 保留 URL，重写或补全内容 |
-| `/app/library` | 构建与发布 | 新增 |
 | `/app/deployment` | 构建与发布 | 保留 URL，重写或补全内容 |
 | `/app/ci` | 构建与发布 | 新增 |
-| `/wake-docs/overview` | 建设文档站 | 保留 URL，重写或补全内容 |
-| `/wake-docs/create-site` | 建设文档站 | 保留 URL，重写或补全内容 |
-| `/wake-docs/mdx` | 建设文档站 | 保留 URL，重写或补全内容 |
-| `/wake-docs/pages-and-navigation` | 建设文档站 | 保留 URL，重写或补全内容 |
-| `/wake-docs/demos` | 建设文档站 | 保留 URL，重写或补全内容 |
-| `/wake-docs/props-api` | 建设文档站 | 保留 URL，重写或补全内容 |
-| `/wake-docs/preview` | 建设文档站 | 保留 URL，重写或补全内容 |
-| `/wake-docs/theming` | 建设文档站 | 保留 URL，重写或补全内容 |
-| `/wake-docs/ui` | 建设文档站 | 新增 |
-| `/wake-docs/ui-layout` | 建设文档站 | 新增 |
-| `/wake-docs/ui-navigation` | 建设文档站 | 新增 |
-| `/wake-docs/ui-content` | 建设文档站 | 新增 |
-| `/wake-docs/crab-ui` | 建设文档站 | 新增 |
-| `/wake-docs/workspaces` | 建设文档站 | 新增 |
-| `/wake-docs/deployment` | 建设文档站 | 保留 URL，重写或补全内容 |
-| `/integration/overview` | 脚本与自动化 | 新增 |
-| `/integration/node-api` | 脚本与自动化 | 新增 |
-| `/integration/build-pipeline` | 脚本与自动化 | 新增 |
-| `/integration/federation` | 远程组件 | 保留 URL，作为最小远程模块入门 |
-| `/integration/remote-components` | 远程组件 | 新增概览与模式选择 |
-| `/integration/remote-aot-dom` | 远程组件 | AOT DOM 宿主渲染教程，保留原隔离方案入口 |
-| `/integration/remote-isolated` | 远程组件 | 独立的隔离组件教程，包含完整生命周期示例 |
-| `/integration/remote-delivery` | 远程组件 | 新增类型同步、开发更新和生产发布指南 |
-| `/reference/experimental` | 脚本与自动化 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/integration/overview` | 集成与自动化 | 新增 |
+| `/integration/remote-components` | 集成与自动化 | 新增概览与模式选择 |
+| `/integration/node-api` | 集成与自动化 | 新增 |
+| `/integration/build-pipeline` | 集成与自动化 | 新增 |
+| `/integration/federation` | 集成与自动化 | 保留 URL，作为最小远程模块入门 |
+| `/integration/remote-aot-dom` | 集成与自动化 | AOT DOM 宿主渲染教程，保留原隔离方案入口 |
+| `/integration/remote-isolated` | 集成与自动化 | 独立的隔离组件教程，包含完整生命周期示例 |
+| `/integration/remote-delivery` | 集成与自动化 | 新增类型同步、开发更新和生产发布指南 |
+| `/integration/browser-preview` | 集成与自动化 | 浏览器内构建与预览 |
+| `/wake-docs/overview` | 文档站 | 保留 URL，重写或补全内容 |
+| `/wake-docs/create-site` | 文档站 | 保留 URL，重写或补全内容 |
+| `/wake-docs/mdx` | 文档站 | 保留 URL，重写或补全内容 |
+| `/wake-docs/pages-and-navigation` | 文档站 | 保留 URL，重写或补全内容 |
+| `/wake-docs/demos` | 文档站 | 保留 URL，重写或补全内容 |
+| `/wake-docs/props-api` | 文档站 | 保留 URL，重写或补全内容 |
+| `/wake-docs/preview` | 文档站 | 保留 URL，重写或补全内容 |
+| `/wake-docs/theming` | 文档站 | 保留 URL，重写或补全内容 |
+| `/wake-docs/ui` | 文档站 | 新增 |
+| `/wake-docs/ui-layout` | 文档站 | 新增 |
+| `/wake-docs/ui-navigation` | 文档站 | 新增 |
+| `/wake-docs/ui-content` | 文档站 | 新增 |
+| `/wake-docs/crab-ui` | 文档站 | 新增 |
+| `/wake-docs/workspaces` | 文档站 | 新增 |
+| `/wake-docs/deployment` | 文档站 | 保留 URL，重写或补全内容 |
+| `/reference/overview` | 参考与排错 | 新增命令、配置与 API 索引 |
+| `/reference/troubleshooting` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/cli/dev` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/cli/test` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/cli/lint` | 参考与排错 | 代码检查命令与规则 |
+| `/reference/cli/build` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/cli/bundle` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/cli/library` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/cli/federation` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/cli/docs` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/configuration/project` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/configuration/dev-server` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/configuration/test` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/configuration/docs` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
-| `/reference/cli/build` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
-| `/reference/cli/dev` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
-| `/reference/cli/bundle` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
-| `/reference/cli/library` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
-| `/reference/cli/test` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
-| `/reference/cli/docs` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
-| `/reference/cli/federation` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
-| `/reference/node-api/build` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/node-api/dev-server` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/node-api/test` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
-| `/reference/node-api/docs` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/node-api/build` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/node-api/federation` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/node-api/docs` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/css-api` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/test-api` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/docs-ui` | 参考与排错 | 新增 |
-| `/reference/troubleshooting` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/errors` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/compatibility` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/experimental` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/glossary` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 
 ## 本轮阅读体验调整
 
-逐页复核原有 83 个页面的用途描述与正文，统一教程的完成效果、操作、验证和排错顺序。
-新增隔离组件独立教程后，共有 84 个公开页面；原有页面 URL 保留。
-首页、章节入口和导航按任务重新组织，长参考示例可展开，精确 API、默认值和错误码继续保留。
-本站阅读样式集中在 `site/reading.css`，覆盖桌面、手机和明暗主题，并排除自定义 UI 与 Demo 边界。
+保留已有页面 URL。顶栏提供学习、AOT DOM、测试、API 参考和 Benchmark 五个栏目，侧栏只显示当前栏目的内容。
+首页先介绍工具链，再用一个计数器串联组件开发和测试。框架交互和构建器对比表位于测试示例与生产发布之间。
+新读者可以从 AOT DOM 入门理解一次点击，从 Wake Test 入门验证交互。参考手册按任务关联命令与 API。
+本站通过 `site/ui.tsx` 定制顶栏与分栏目录，首页和正文分别使用 `site/home.css` 与 `site/reading.css`。
+阅读样式覆盖桌面、手机和明暗主题，并排除自定义 UI 与 Demo 边界。

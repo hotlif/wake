@@ -9,7 +9,7 @@ import { ResultPanel } from "../site/components.tsx"
 
 # 测试 AOT DOM 组件
 
-<ResultPanel title="一个验证点击计数的组件测试" label="完成效果">
+<ResultPanel>
 测试会渲染 Counter、点击按钮并验证计数变化。先在测试项目安装 `@crab-dev/aot-dom`，再使用[项目结构](/app/project-structure)中的独立 Counter 组件。
 </ResultPanel>
 
@@ -23,8 +23,10 @@ import { Counter } from "./Counter";
 test("点击后显示新计数", async () => {
   const user = userEvent.setup();
   await render(<Counter />);
-  await user.click(screen.getByRole("button", { name: "点击次数：0" }));
-  expect(screen.getByRole("button", { name: "点击次数：1" })).toBeInTheDocument();
+  const button = screen.getByRole("button", { name: "点击次数：0" });
+  await user.click(button);
+  const updated = screen.getByRole("button", { name: "点击次数：1" });
+  expect(updated).toBeInTheDocument();
 });
 ```
 

@@ -1,0 +1,48 @@
++++
+title = "Wake 参考手册"
+description = "按任务查找 CLI 命令、wake.config.toml 配置字段和 Node.js API。"
+kind = "overview"
+status = "beta"
++++
+
+import { PageActions } from "../site/components.tsx"
+
+# Wake 参考手册
+
+<PageActions primaryHref="/reference/configuration/project" primaryLabel="查看项目配置" secondaryHref="/reference/troubleshooting" secondaryLabel="排查问题" />
+
+## 命令行与 Node.js API
+
+在终端里直接运行命令。在脚本里组合多个步骤、读取结果或管理开发服务器时，使用对应的 Node.js API。
+
+| 任务 | CLI | Node.js API |
+| --- | --- | --- |
+| 启动开发服务器 | [`wake dev`](/reference/cli/dev) | [开发服务器](/reference/node-api/dev-server) |
+| 运行测试 | [`wake test`](/reference/cli/test) | [测试和监听](/reference/node-api/test) |
+| 构建应用 | [`wake build`](/reference/cli/build) | [应用构建](/reference/node-api/build) |
+| 打包脚本 | [`wake bundle`](/reference/cli/bundle) | [脚本打包](/reference/node-api/build) |
+| 构建组件库 | [`wake library build`](/reference/cli/library) | [库构建](/reference/node-api/build) |
+| 生成文档站 | [`wake docs`](/reference/cli/docs) | [文档构建](/reference/node-api/docs) |
+| 接入远程组件 | [`wake federation`](/reference/cli/federation) | [模块联邦](/reference/node-api/federation) |
+
+代码检查的规则、文件筛选和退出码见 [lint 命令](/reference/cli/lint)。
+
+## 项目配置
+
+以下设置都写在项目的 `wake.config.toml` 中。点击对应的配置表名称可查默认值和约束。
+
+- [项目配置](/reference/configuration/project)涵盖入口、模块别名、资源、TypeScript 与 AOT DOM。
+- [开发服务器](/reference/configuration/dev-server)控制端口、主机、代理和是否自动打开浏览器。
+- [测试配置](/reference/configuration/test)决定测试发现范围、运行环境、并发和报告。
+- [文档配置](/reference/configuration/docs)指定内容目录、主题和展示组件。
+
+## 组件、样式与测试
+
+- [AOT DOM 组件与 Hook](/app/aot-dom)介绍状态、派生值、副作用和组件迁移。
+- [CSS API](/reference/css-api)列出组件样式、变量和动画接口。
+- [测试 API](/reference/test-api)列出断言、模拟依赖和 DOM 交互工具。
+- [Docs UI API](/reference/docs-ui)列出可替换的站点组件与参数。
+
+## 兼容性与排错
+
+升级前先核对[兼容性](/reference/compatibility)和[实验性接口](/reference/experimental)。遇到报错时，可以按[错误码](/reference/errors)定位原因，或从[排错指南](/reference/troubleshooting)按现象查找。

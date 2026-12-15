@@ -9,15 +9,17 @@ import { ResultPanel } from "../site/components.tsx"
 
 # 编写第一个测试
 
-<ResultPanel title="两个能运行的逻辑测试" label="完成效果">
-你会测试一个带参数校验的加法函数，看到成功、失败和修复后的结果。先按[安装](/start/install)把 Wake 加入项目。
+<ResultPanel>
+[安装 Wake](/start/install) 后，用两个测试检查加法结果和无效输入，再试着修复一次失败的断言。
 </ResultPanel>
 
 ## 创建源码和测试
 
 ```ts title="src/add.ts"
 export function add(a: number, b: number): number {
-  if (!Number.isFinite(a) || !Number.isFinite(b)) throw new Error("请输入有限数字");
+  if (!Number.isFinite(a) || !Number.isFinite(b)) {
+    throw new Error("请输入有限数字");
+  }
   return a + b;
 }
 ```
@@ -41,11 +43,13 @@ test("拒绝无限值", () => {
 npx wake test src/add.test.ts --serial
 ```
 
-路径筛选使本次只运行目标文件，`--serial` 便于入门时阅读输出。没有筛选时，Wake 按项目发现规则收集 suite；如何组织多项目见[配置](/testing/configuration)。
+指定文件路径后，Wake 只运行这个文件中的测试。`--serial` 让多个测试文件依次运行。省略路径时，Wake 按[项目配置](/testing/configuration)查找测试文件。
 
 ## 验证方式
 
-输出应有两个通过的测试。将第一个预期值暂时改为 6，重跑后应显示断言失败和非零退出码；恢复为 5 后再次通过。异常断言必须传函数，避免在 `expect` 执行前就抛出。
+第一次运行应显示两个测试通过。把第一个断言中的 `5` 改为 `6`，再运行一次。你会看到一条失败信息，进程会返回非零退出码。把 `6` 改回 `5`，两个测试应再次通过。
+
+第二个断言把函数传给 `expect`，这样 `toThrow` 才能捕获调用时抛出的错误。
 
 ## 常见错误
 

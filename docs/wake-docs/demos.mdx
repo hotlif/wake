@@ -9,8 +9,8 @@ import { NextActions, NextLink, ResultPanel, Step, StepFlow } from "../site/comp
 
 # 交互 Demo
 
-<ResultPanel title="可以点击并查看源码的示例" label="完成效果">
-  页面内出现可运行预览、源码切换和多视口工具，示例错误不会拖垮整页。
+<ResultPanel>
+在文档里加入一个可以点击、查看源码和切换视口的示例。即使示例出错，读者也能继续浏览正文。
 </ResultPanel>
 
 ## 创建一个示例
@@ -51,6 +51,8 @@ export default function CounterDemo() {
 ## 视口与展示定制
 
 一个示例默认导出 AOT DOM 组件，可选 meta 描述标题、说明和初始视口。先让示例在最小环境中运行，再通过 Preview 添加共同 Provider。视口按钮改变预览容器，不能代替真实手机浏览器验证。
+
+默认卡片接近可视区域时加载预览，首次展开源码或进入全屏时才加载高亮源码。收起再展开会复用已加载的源码。自定义 Demo 卡片可以直接显示源码，因此仍在预览加载时一并获取源码。
 
 源码展示来自 Demo 源文件，修改示例后不需要在 MDX 复制第二份代码。全屏展示可能重建 iframe，因此不要承诺所有切换都保持示例内部状态。需要替换卡片与工具栏时使用 [Demo 展示接口](/wake-docs/ui-content)。
 

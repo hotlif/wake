@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { canonicalRoutePath, routePathFromDecoded } from '../../crates/wake_docs/runtime/routes.mjs'
+import { canonicalRoutePath, findPageForPath, routePathFromDecoded } from '../../crates/wake_docs/runtime/routes.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const docsRoot = join(repoRoot, 'docs')
@@ -42,8 +42,13 @@ function validateDocsCompilerArchitecture() {
   for (const retired of ['page.slug.replace(/\\/$/', 'window.location.pathname.replace(/\\/$/']) {
     if (runtime.includes(retired)) errors.push(`crates/wake_docs/runtime/app.tsx: retired local route normalization returned: ${retired}`)
   }
-  for (const required of ['canonicalRoutePath', 'routePathFromDecoded', 'routePathFromLocation', 'docsRouteHref', 'page.routePath.encoded']) {
+  for (const required of ['canonicalRoutePath', 'routePathFromDecoded', 'routePathFromLocation', 'docsRouteHref']) {
     if (!routeRuntime.includes(required)) errors.push(`crates/wake_docs/runtime/routes.mjs: canonical route contract missing: ${required}`)
+  }
+  const page = { slug: '/100%25%20%23%20%E6%96%87' }
+  if (findPageForPath([page], '/100%25%20%23%20%e6%96%87/') !== page ||
+      findPageForPath([page], '/100%2525%20%23%20%E6%96%87') !== undefined) {
+    errors.push('crates/wake_docs/runtime/routes.mjs: page lookup must use the canonical encoded slug')
   }
 }
 

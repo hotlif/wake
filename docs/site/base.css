@@ -1,0 +1,34 @@
+@font-face {
+  font-family: Inter;
+  src: url("/fonts/inter/inter-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/jetbrains-mono/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+/* Shared by the reading area and the isolated header and navigation slots. */
+:root {
+  --wake-site-sans: Inter, "Source Han Sans SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --wake-site-mono: "JetBrains Mono", Consolas, var(--wake-site-sans);
+  --wake-site-ink: #20242d;
+  --wake-site-copy: #333b49;
+  --wake-site-muted: #606a79;
+  --wake-site-line: #e4e7ed;
+  --wake-site-paper: #fff;
+  --wake-site-tint: #f5f7fa;
+  --wake-site-link: #1b5ccf;
+}
+:root[data-theme="dark"] {
+  --wake-site-ink: #eef1f6;
+  --wake-site-copy: #ced5df;
+  --wake-site-muted: #a6b0bf;
+  --wake-site-line: #303846;
+  --wake-site-paper: #14181f;
+  --wake-site-tint: #202630;
+  --wake-site-link: #86b7ff;
+}
