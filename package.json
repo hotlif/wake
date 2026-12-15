@@ -47,10 +47,10 @@
     "buffer-image-size": "0.6.4",
     "corepack": "0.37.0",
     "csstype": "3.2.4",
-    "entities": "9.0.0",
+    "entities": "7.0.1",
     "happy-dom": "21.0.4",
-    "typescript": "7.0.2",
-    "whatwg-mimetype": "5.0.0",
+    "typescript": "6.0.3",
+    "whatwg-mimetype": "3.0.0",
     "ws": "8.23.2"
   },
   "dependenciesMeta": {
