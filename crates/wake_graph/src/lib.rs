@@ -493,16 +493,43 @@ pub enum LiveResult {
     },
 }
 
+/// Short declarations and exports already live in contiguous storage.
+/// Reverse lookup agrees with collecting into a map when a name repeats.
+enum BindingIndex<'a, V> {
+    Slice(&'a [(Atom, V)]),
+    Table(FxHashMap<Atom, &'a V>),
+}
+
+impl<'a, V> BindingIndex<'a, V> {
+    fn new(rows: &'a [(Atom, V)]) -> Self {
+        if rows.len() <= 8 {
+            Self::Slice(rows)
+        } else {
+            Self::Table(rows.iter().map(|(key, value)| (*key, value)).collect())
+        }
+    }
+
+    fn get(&self, name: &Atom) -> Option<&'a V> {
+        match self {
+            Self::Slice(rows) => rows
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value),
+            Self::Table(table) => table.get(name).copied(),
+        }
+    }
+}
+
 /// 每模块的活跃性索引（mark-sweep 的工作视图，借用 [`ModuleLiveness`]）。
 struct LiveIdx<'a> {
-    decl_names: FxHashSet<Atom>,
-    decl_refs: FxHashMap<Atom, &'a FxHashSet<Atom>>,
+    decl_refs: BindingIndex<'a, FxHashSet<Atom>>,
     named: FxHashMap<Atom, (&'a str, Atom)>,
     namespace: FxHashMap<Atom, &'a str>,
-    local_exports: FxHashMap<Atom, Option<Atom>>,
+    local_exports: BindingIndex<'a, Option<Atom>>,
     reexport_named: FxHashMap<Atom, (&'a str, Atom)>,
     ns_reexports: FxHashMap<Atom, &'a str>,
-    /// 本模块直接提供的所有具名导出（local ∪ reexport_named ∪ ns）——resolves_export 用。
+    /// Only star traversal needs a combined set of all explicit names.
     provides: FxHashSet<Atom>,
     /// `export * from` 已解析的目标模块 id。
     splat_targets: Vec<u32>,
@@ -617,14 +644,10 @@ fn liveness_index<'a>(
     mods: &'a FxHashMap<u32, &ModuleLiveness>,
     resolve: &dyn Fn(u32, &str) -> Option<u32>,
 ) -> FxHashMap<u32, LiveIdx<'a>> {
-    let mut idx = FxHashMap::default();
+    let mut idx = FxHashMap::with_capacity_and_hasher(mods.len(), Default::default());
+    let has_stars = mods.values().any(|module| !module.reexport_star.is_empty());
     for (&module, &liveness) in mods {
-        let decl_names = liveness.decls.iter().map(|(name, _)| *name).collect();
-        let decl_refs = liveness
-            .decls
-            .iter()
-            .map(|(name, refs)| (*name, refs))
-            .collect();
+        let decl_refs = BindingIndex::new(&liveness.decls);
         let named = liveness
             .named_imports
             .iter()
@@ -635,7 +658,7 @@ fn liveness_index<'a>(
             .iter()
             .map(|(local, specifier)| (*local, specifier.as_str()))
             .collect();
-        let local_exports = liveness.exports.iter().copied().collect();
+        let local_exports = BindingIndex::new(&liveness.exports);
         let reexport_named = liveness
             .reexport_named
             .iter()
@@ -647,9 +670,11 @@ fn liveness_index<'a>(
             .map(|(name, specifier)| (*name, specifier.as_str()))
             .collect();
         let mut provides = FxHashSet::default();
-        provides.extend(liveness.exports.iter().map(|(name, _)| *name));
-        provides.extend(liveness.reexport_named.iter().map(|(name, _, _)| *name));
-        provides.extend(liveness.ns_reexports.iter().map(|(name, _)| *name));
+        if has_stars {
+            provides.extend(liveness.exports.iter().map(|(name, _)| *name));
+            provides.extend(liveness.reexport_named.iter().map(|(name, _, _)| *name));
+            provides.extend(liveness.ns_reexports.iter().map(|(name, _)| *name));
+        }
         let splat_targets = liveness
             .reexport_star
             .iter()
@@ -658,7 +683,6 @@ fn liveness_index<'a>(
         idx.insert(
             module,
             LiveIdx {
-                decl_names,
                 decl_refs,
                 named,
                 namespace,
@@ -790,6 +814,20 @@ pub fn compute_live_keep(
     entry_id: u32,
     force_all: &FxHashSet<u32>,
 ) -> FxHashMap<u32, LiveResult> {
+    if let Some(keep) = direct::compute(mods, resolve, entry_id, force_all) {
+        return keep;
+    }
+    general_live_keep(mods, resolve, entry_id, force_all)
+}
+
+mod direct;
+
+fn general_live_keep(
+    mods: &FxHashMap<u32, &ModuleLiveness>,
+    resolve: &dyn Fn(u32, &str) -> Option<u32>,
+    entry_id: u32,
+    force_all: &FxHashSet<u32>,
+) -> FxHashMap<u32, LiveResult> {
     let idx = liveness_index(mods, resolve);
 
     let mut all_used: FxHashSet<u32> = FxHashSet::default();
@@ -812,7 +850,7 @@ pub fn compute_live_keep(
         match ev {
             Ev::Ref(m, r) => {
                 let Some(mi) = idx.get(&m) else { continue };
-                if mi.decl_names.contains(&r) {
+                if mi.decl_refs.get(&r).is_some() {
                     wl.push(Ev::Live(m, r));
                 } else if let Some((spec, imported)) = mi.named.get(&r).copied() {
                     if let Some(t) = resolve(m, spec) {
@@ -852,7 +890,11 @@ pub fn compute_live_keep(
                 }
             }
             Ev::Export(m, name) => {
-                consumed.entry(m).or_default().insert(name);
+                // Resolution is fixed for this graph. Every public name needs
+                // one propagation, including in diamonds and re-export cycles.
+                if !consumed.entry(m).or_default().insert(name) {
+                    continue;
+                }
                 let Some(mi) = idx.get(&m) else { continue };
                 if let Some(spec) = mi.ns_reexports.get(&name).copied() {
                     // `export * as name from spec` 被消费 → 目标全保留。
@@ -929,16 +971,15 @@ pub fn compute_live_keep(
     }
 
     // 汇总：每模块的活导出。
-    let mut out: FxHashMap<u32, LiveResult> = FxHashMap::default();
+    let mut out = FxHashMap::with_capacity_and_hasher(mods.len(), Default::default());
     for (&m, &ml) in mods.iter() {
         if all_used.contains(&m) {
             out.insert(m, LiveResult::All);
             continue;
         }
         let live_m = live.get(&m);
-        let consumed_m = consumed.get(&m);
         let mut names: FxHashSet<Atom> = FxHashSet::default();
-        let observed = consumed_m.cloned().unwrap_or_default();
+        let observed = consumed.remove(&m).unwrap_or_default();
         // 本地导出：局部绑定活 → 保留导出行；非门控恒保留。
         for (name, local) in &ml.exports {
             let keep = match local {
@@ -951,12 +992,12 @@ pub fn compute_live_keep(
         }
         // re-export：被具名消费才保留（否则该导出行是死的）。
         for (exported, _, _) in &ml.reexport_named {
-            if consumed_m.is_some_and(|s| s.contains(exported)) {
+            if observed.contains(exported) {
                 names.insert(*exported);
             }
         }
         for (exported, _) in &ml.ns_reexports {
-            if consumed_m.is_some_and(|s| s.contains(exported)) {
+            if observed.contains(exported) {
                 names.insert(*exported);
             }
         }
@@ -964,8 +1005,10 @@ pub fn compute_live_keep(
         // even though the public name has no module-local declaration SymbolId. Preserve that name
         // in the module-boundary proof; otherwise an empty local keep set is indistinguishable from
         // a side-effect-only barrel and codegen may erase the forwarding object.
-        if let (Some(mi), Some(consumed_m)) = (idx.get(&m), consumed_m) {
-            for &name in consumed_m {
+        if let Some(mi) = idx.get(&m)
+            && !mi.splat_targets.is_empty()
+        {
+            for &name in &observed {
                 if mi.provides.contains(&name) {
                     continue;
                 }

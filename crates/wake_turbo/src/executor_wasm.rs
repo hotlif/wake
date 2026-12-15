@@ -19,6 +19,15 @@ impl Executor {
     pub fn num_threads(&self) -> usize {
         1
     }
+    pub fn parallel_produced<T, F>(&self, produce: impl FnOnce(&mut dyn FnMut(F))) -> Vec<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let mut out = Vec::new();
+        produce(&mut |job: F| out.push(job()));
+        out
+    }
     pub fn parallel<T, F>(&self, jobs: Vec<F>) -> Vec<T>
     where
         T: Send + 'static,

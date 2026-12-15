@@ -9,8 +9,7 @@
 //! `exports` 与 `imports` 的活动条件命中 null 时停止，不继续选择后面的 default。
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use wake_common::{FileSystem, FxHashMap, fs::normalize};
@@ -304,6 +303,11 @@ impl std::fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
+struct PackageOwner {
+    root: PathBuf,
+    key: PackageKey,
+}
+
 /// 模块解析器。结果缓存降低重复解析成本（DESIGN §5.1）。
 pub struct Resolver {
     fs: Arc<dyn FileSystem>,
@@ -314,15 +318,10 @@ pub struct Resolver {
     cache: Mutex<ResolutionCache>,
     /// package.json 路径 → 入口与 exports。失败也缓存，避免不同 issuer 重复读取清单。
     package_configs: Mutex<FxHashMap<PathBuf, Option<PackageConfig>>>,
-    /// 物理文件路径 → 扁平逻辑模块身份。
-    module_identities: Mutex<FxHashMap<PathBuf, ModuleIdentity>>,
+    /// 规范化目录 → 最近包的完整身份。无包或最近包缺少名称、版本时均使用文件身份。
+    module_identities: RwLock<FxHashMap<PathBuf, Option<Arc<PackageOwner>>>>,
     /// package root → 部署无关的 peer/PnP/pnpm context。
     package_contexts: Mutex<FxHashMap<PathBuf, Option<String>>>,
-    /// 文件所在目录 → 最近的 package root；`None` 表示祖先链上没有。
-    ///
-    /// 模块身份是按文件路径缓存的，冷构建中每个文件仍是唯一 miss。这个目录级
-    /// 路径压缩缓存使同目录与相邻目录的文件共用一次向上 `package.json` 探测。
-    package_owners: Mutex<FxHashMap<PathBuf, Option<PathBuf>>>,
     /// issuer 目录 → 包名 → 向上搜索到的全部 package root。
     package_roots: Mutex<PackageRootCache>,
     /// Yarn PnP 清单。`Some` 时裸说明符走 PnP 依赖图（不走 `node_modules` 上溯）。
@@ -342,9 +341,8 @@ impl Resolver {
             options,
             cache: Mutex::new(FxHashMap::default()),
             package_configs: Mutex::new(FxHashMap::default()),
-            module_identities: Mutex::new(FxHashMap::default()),
+            module_identities: RwLock::default(),
             package_contexts: Mutex::new(FxHashMap::default()),
-            package_owners: Mutex::new(FxHashMap::default()),
             package_roots: Mutex::new(FxHashMap::default()),
             pnp: None,
             pnp_registry: None,
@@ -371,9 +369,8 @@ impl Resolver {
             options,
             cache: Mutex::new(FxHashMap::default()),
             package_configs: Mutex::new(FxHashMap::default()),
-            module_identities: Mutex::new(FxHashMap::default()),
+            module_identities: RwLock::default(),
             package_contexts: Mutex::new(FxHashMap::default()),
-            package_owners: Mutex::new(FxHashMap::default()),
             package_roots: Mutex::new(FxHashMap::default()),
             pnp: Some(manifest),
             pnp_registry: None,
@@ -390,9 +387,8 @@ impl Resolver {
             options,
             cache: Mutex::new(FxHashMap::default()),
             package_configs: Mutex::new(FxHashMap::default()),
-            module_identities: Mutex::new(FxHashMap::default()),
+            module_identities: RwLock::default(),
             package_contexts: Mutex::new(FxHashMap::default()),
-            package_owners: Mutex::new(FxHashMap::default()),
             package_roots: Mutex::new(FxHashMap::default()),
             pnp: None,
             pnp_registry: Some(registry),
@@ -596,39 +592,16 @@ impl Resolver {
     /// 将一个已解析文件归一为逻辑模块身份。
     pub fn module_identity(&self, path: &Path) -> ModuleIdentity {
         let path = normalize(path);
-        if let Some(identity) = self.module_identities.lock().unwrap().get(&path).cloned() {
-            return identity;
-        }
-        let identity = self.module_identity_uncached(&path);
-        self.module_identities
-            .lock()
-            .unwrap()
-            .insert(path, identity.clone());
-        identity
-    }
-
-    fn module_identity_uncached(&self, path: &Path) -> ModuleIdentity {
-        let Some(root) = self.find_package_root(path) else {
-            return ModuleIdentity::File(path.to_path_buf());
-        };
-        let Some(config) = self.read_package_config(&root.join("package.json")) else {
-            return ModuleIdentity::File(path.to_path_buf());
-        };
-        let (Some(name), Some(version)) = (&config.name, &config.version) else {
-            return ModuleIdentity::File(path.to_path_buf());
+        let Some(owner) = self.find_package_owner(&path) else {
+            return ModuleIdentity::File(path);
         };
         let subpath = path
-            .strip_prefix(&root)
+            .strip_prefix(&owner.root)
             .ok()
             .map(Self::path_to_logical_string)
-            .unwrap_or_else(|| Self::path_to_logical_string(path));
-        let context = self.package_context(&root, &config);
+            .unwrap_or_else(|| Self::path_to_logical_string(&path));
         ModuleIdentity::Package {
-            package: PackageKey {
-                name: name.clone(),
-                version: version.clone(),
-                context,
-            },
+            package: owner.key.clone(),
             subpath,
         }
     }
@@ -639,9 +612,8 @@ impl Resolver {
     pub fn clear_cache(&self) {
         self.cache.lock().unwrap().clear();
         self.package_configs.lock().unwrap().clear();
-        self.module_identities.lock().unwrap().clear();
+        self.module_identities.write().unwrap().clear();
         self.package_contexts.lock().unwrap().clear();
-        self.package_owners.lock().unwrap().clear();
         self.package_roots.lock().unwrap().clear();
     }
 
@@ -1033,7 +1005,7 @@ impl Resolver {
         None
     }
 
-    fn find_package_root(&self, path: &Path) -> Option<PathBuf> {
+    fn find_package_owner(&self, path: &Path) -> Option<Arc<PackageOwner>> {
         // `module_identity` already normalized `path`, so cache hits can probe the borrowed parent
         // directly without allocating another normalized `PathBuf` per module.
         let start = path.parent()?;
@@ -1041,10 +1013,10 @@ impl Resolver {
         for dir in start.ancestors() {
             // 只在短临界区读缓存；真实 FS 探测始终在锁外，保持并行 resolver
             // 的锁粒度。同 key 首次竞争时可能重复少量幂等探测，结果一致。
-            let cached = self.package_owners.lock().unwrap().get(dir).cloned();
-            if let Some(root) = cached {
-                self.remember_package_owner(&visited, root.clone());
-                return root;
+            let cached = self.module_identities.read().unwrap().get(dir).cloned();
+            if let Some(owner) = cached {
+                self.remember_package_owner(&visited, owner.clone());
+                return owner;
             }
             visited.push(dir.to_path_buf());
 
@@ -1060,28 +1032,38 @@ impl Resolver {
                     .and_then(Path::parent)
                     .and_then(Path::file_name)
                     .is_some_and(|name| name == "node_modules");
-            if direct || scoped {
-                let root = Some(dir.to_path_buf());
-                self.remember_package_owner(&visited, root.clone());
-                return root;
-            }
-            if self.fs.is_file(&dir.join("package.json")) {
-                let root = Some(dir.to_path_buf());
-                self.remember_package_owner(&visited, root.clone());
-                return root;
+            let manifest = dir.join("package.json");
+            if direct || scoped || self.fs.is_file(&manifest) {
+                // Stop at the nearest boundary even if it has no usable
+                // package key. Peer resolution can perform I/O, outside the lock.
+                let owner = self.read_package_config(&manifest).and_then(|config| {
+                    let name = config.name.clone()?;
+                    let version = config.version.clone()?;
+                    let context = self.package_context(dir, &config);
+                    Some(Arc::new(PackageOwner {
+                        root: dir.to_owned(),
+                        key: PackageKey {
+                            name,
+                            version,
+                            context,
+                        },
+                    }))
+                });
+                self.remember_package_owner(&visited, owner.clone());
+                return owner;
             }
         }
         self.remember_package_owner(&visited, None);
         None
     }
 
-    fn remember_package_owner(&self, directories: &[PathBuf], root: Option<PathBuf>) {
+    fn remember_package_owner(&self, directories: &[PathBuf], owner: Option<Arc<PackageOwner>>) {
         if directories.is_empty() {
             return;
         }
-        let mut owners = self.package_owners.lock().unwrap();
+        let mut owners = self.module_identities.write().unwrap();
         for directory in directories {
-            owners.insert(directory.clone(), root.clone());
+            owners.insert(directory.clone(), owner.clone());
         }
     }
 

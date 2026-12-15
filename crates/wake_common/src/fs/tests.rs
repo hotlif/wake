@@ -750,6 +750,59 @@ fn exact_file_projection_reads_an_os_file_without_a_directory_suffix() {
 }
 
 #[test]
+#[cfg(windows)]
+fn drive_normalization_matches_component_spelling_and_defers_special_paths() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    // Path equality treats alternate separators as equal. Check the exact bytes
+    // carried across the resolver, cache and publication boundaries instead.
+    let parts = [
+        "",
+        ".",
+        "..",
+        "...",
+        "dir",
+        "sp ace",
+        "😀",
+        "分/支",
+        r"deep\path",
+        "a..",
+    ];
+    for root in [r"c:\", "D:/", r"e:\\/"] {
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    let path = PathBuf::from(format!(r"{root}{a}/{b}\{c}"));
+                    let expected = normalize_components(&path);
+                    let disk = normalize_disk_path(&path).expect("ordinary absolute drive");
+                    assert_eq!(disk.as_os_str(), expected.as_os_str(), "{path:?}");
+                }
+            }
+        }
+    }
+    for name in [
+        r"C:local",
+        r"\\server\share\p",
+        r"\\?\C:\a\..\b",
+        r"\\.\pipe\p",
+        r"C:\p\D:target",
+        "a.js",
+    ] {
+        let path = Path::new(name);
+        assert!(normalize_disk_path(path).is_none());
+        assert_eq!(
+            normalize(path).as_os_str(),
+            normalize_components(path).as_os_str()
+        );
+    }
+    let wide = OsString::from_wide(&[67, 58, 92, 0xd800]);
+    let path = Path::new(&wide);
+    assert!(normalize_disk_path(path).is_none());
+    assert_eq!(normalize(path).as_os_str(), wide);
+}
+
+#[test]
 fn normalize_cases() {
     assert_eq!(normalize(Path::new("a/./b")), PathBuf::from("a/b"));
     assert_eq!(normalize(Path::new("a/b/../c")), PathBuf::from("a/c"));

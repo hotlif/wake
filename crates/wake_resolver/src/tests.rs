@@ -297,6 +297,37 @@ fn module_identity_flattens_equivalent_peer_graphs_across_project_roots() {
 }
 
 #[test]
+fn module_identity_storage_scales_with_directories_and_resets_with_package_ownership() {
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.insert("app/package.json", r#"{"name":"app","version":"1"}"#);
+    fs.insert("app/child/package.json", r#"{"name":"child"}"#);
+    let resolver = Resolver::new(fs.clone());
+    for index in 0..256 {
+        let path = PathBuf::from(format!("app/child/src/file-{index}.js"));
+        assert_eq!(
+            resolver.module_identity(&path),
+            ModuleIdentity::File(normalize(&path))
+        );
+    }
+    assert_eq!(resolver.module_identities.read().unwrap().len(), 2);
+    fs.insert(
+        "app/child/package.json",
+        r#"{"name":"child","version":"2"}"#,
+    );
+    resolver.clear_cache();
+    assert!(resolver.module_identities.read().unwrap().is_empty());
+    for name in ["a", "b"] {
+        let path = format!("app/child/src/../src/{name}.js");
+        assert!(matches!(
+            resolver.module_identity(Path::new(&path)),
+            ModuleIdentity::Package { package, subpath }
+                if package.name == "child" && package.version == "2"
+                    && subpath == format!("src/{name}.js")
+        ));
+    }
+}
+
+#[test]
 fn module_identity_compresses_package_root_lookups_by_directory() {
     let fs = Arc::new(CountingFileSystem::default());
     fs.insert(

@@ -36,6 +36,214 @@ fn named(local: Atom, spec: &str, imported: Atom) -> NamedImport {
 }
 
 #[test]
+fn direct_worklist_matches_general_marking_for_cycles_aliases_and_unknown_exports() {
+    let it = Interner::new();
+    let [x, y, alias, imported, other, missing] =
+        ["x", "y", "alias", "imported", "other", "missing"].map(|s| it.intern(s));
+    // Each of three modules may import from any module, including itself.
+    for graph in 0..27usize {
+        let resolve =
+            |id: u32, spec: &str| (spec == "source").then_some((graph / 3usize.pow(id) % 3) as u32);
+        for bits in 0..256 {
+            let modules: [_; 3] = std::array::from_fn(|id| ModuleLiveness {
+                decls: vec![
+                    (x, [y].into_iter().collect()),
+                    (y, [x, imported].into_iter().collect()),
+                ],
+                named_imports: vec![
+                    named(imported, "shadowed", missing),
+                    named(
+                        imported,
+                        "source",
+                        if bits & (1 << id) == 0 { x } else { alias },
+                    ),
+                    named(
+                        other,
+                        "source",
+                        if bits & 64 == 0 { alias } else { missing },
+                    ),
+                ],
+                root_refs: if bits & (8 << id) == 0 {
+                    [y].into_iter().collect()
+                } else {
+                    [other].into_iter().collect()
+                },
+                exports: vec![
+                    (x, Some(x)),
+                    (y, Some(x)),
+                    (alias, Some(imported)),
+                    (other, None),
+                ],
+                ..Default::default()
+            });
+            let facts = modules
+                .iter()
+                .enumerate()
+                .map(|(id, m)| (id as u32, m))
+                .collect();
+            let force = if bits & 128 == 0 {
+                FxHashSet::default()
+            } else {
+                FxHashSet::from_iter([2])
+            };
+            assert_eq!(
+                direct::compute(&facts, &resolve, 0, &force),
+                Some(general_live_keep(&facts, &resolve, 0, &force)),
+                "graph={graph} bits={bits}"
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_worklist_handles_wide_imports_and_declines_unindexed_graphs() {
+    let it = Interner::new();
+    let x = it.intern("x");
+    let mut entry = ModuleLiveness {
+        named_imports: (0..512)
+            .map(|i| named(it.intern(&format!("v{i}")), "ok", x))
+            .collect(),
+        ..Default::default()
+    };
+    entry
+        .named_imports
+        .push(named(it.intern("v0"), "outside", x));
+    let mut leaf = ModuleLiveness {
+        exports: vec![(x, Some(x))],
+        ..Default::default()
+    };
+    let force = FxHashSet::default();
+    let resolve = |_: u32, s: &str| if s == "ok" { Some(1) } else { Some(u32::MAX) };
+    let facts = [(0, &entry), (1, &leaf)].into_iter().collect();
+    assert_eq!(
+        direct::compute(&facts, &resolve, 0, &force),
+        Some(general_live_keep(&facts, &resolve, 0, &force))
+    );
+    let sparse = [(0, &entry), (u32::MAX, &leaf)].into_iter().collect();
+    assert!(direct::compute(&sparse, &resolve, 0, &force).is_none());
+    leaf.reexport_star.push("ok".into());
+    let facts = [(0, &entry), (1, &leaf)].into_iter().collect();
+    assert!(direct::compute(&facts, &resolve, 0, &force).is_none());
+}
+
+#[test]
+fn repeated_public_names_traverse_each_named_reexport_once() {
+    let it = Interner::new();
+    let x = it.intern("x");
+    let y = it.intern("y");
+    let entry = ModuleLiveness {
+        named_imports: (0..32)
+            .map(|i| named(it.intern(&format!("binding{i}")), "barrel", x))
+            .collect(),
+        ..Default::default()
+    };
+    let barrel = ModuleLiveness {
+        reexport_named: vec![(x, "source".into(), y)],
+        ..Default::default()
+    };
+    let source = ModuleLiveness {
+        exports: vec![(y, Some(y))],
+        ..Default::default()
+    };
+    let modules = [(0, &entry), (1, &barrel), (2, &source)]
+        .into_iter()
+        .collect();
+    let traversals = std::cell::Cell::new(0);
+    let resolve = |module, spec: &str| match (module, spec) {
+        (0, "barrel") => Some(1),
+        (1, "source") => {
+            traversals.set(traversals.get() + 1);
+            Some(2)
+        }
+        _ => None,
+    };
+    let keep = compute_live_keep(&modules, &resolve, 0, &FxHashSet::default());
+    for (module, name) in [(1, x), (2, y)] {
+        assert_eq!(
+            keep[&module],
+            LiveResult::Names {
+                retained: [name].into_iter().collect(),
+                observed: [name].into_iter().collect(),
+            }
+        );
+    }
+    assert_eq!(traversals.get(), 1);
+}
+
+#[test]
+fn cyclic_named_reexports_terminate_and_observe_both_aliases() {
+    let it = Interner::new();
+    let x = it.intern("x");
+    let y = it.intern("y");
+    let entry = ModuleLiveness {
+        named_imports: vec![named(x, "left", x)],
+        ..Default::default()
+    };
+    let left = ModuleLiveness {
+        reexport_named: vec![(x, "right".into(), y)],
+        ..Default::default()
+    };
+    let right = ModuleLiveness {
+        reexport_named: vec![(y, "left".into(), x)],
+        ..Default::default()
+    };
+    let modules = [(0, &entry), (1, &left), (2, &right)].into_iter().collect();
+    let calls = std::cell::Cell::new(0);
+    let resolve = |_, spec: &str| {
+        calls.set(calls.get() + 1);
+        assert!(calls.get() <= 3, "repeated a resolved edge");
+        match spec {
+            "left" => Some(1),
+            "right" => Some(2),
+            _ => None,
+        }
+    };
+    let keep = compute_live_keep(&modules, &resolve, 0, &FxHashSet::default());
+    for (id, alias) in [(1, x), (2, y)] {
+        assert_eq!(
+            keep[&id],
+            LiveResult::Names {
+                observed: [alias].into_iter().collect(),
+                retained: [alias].into_iter().collect(),
+            }
+        );
+    }
+}
+
+#[test]
+fn live_indexes_borrow_short_lists_and_keep_last_declaration_wins() {
+    let it = Interner::new();
+    let x = it.intern("x");
+    let y = it.intern("y");
+    for width in [0, 32] {
+        let mut facts = ModuleLiveness::default();
+        for i in 0..width {
+            let name = it.intern(&format!("f{i}"));
+            facts.decls.push((name, FxHashSet::default()));
+            facts.exports.push((name, Some(name)));
+        }
+        facts.decls.push((x, FxHashSet::default()));
+        facts.decls.push((x, [y].into_iter().collect()));
+        facts.exports.push((x, Some(x)));
+        facts.exports.push((x, None));
+        let modules = [(0, &facts)].into_iter().collect();
+        let indexes = liveness_index(&modules, &|_, _| None);
+        let index = &indexes[&0];
+        assert!(index.decl_refs.get(&x).unwrap().contains(&y));
+        assert_eq!(index.local_exports.get(&x), Some(&None));
+        assert_eq!(
+            matches!(index.decl_refs, BindingIndex::Slice(_)),
+            width == 0
+        );
+        assert_eq!(
+            matches!(index.local_exports, BindingIndex::Slice(_)),
+            width == 0
+        );
+        assert_eq!(index.provides.capacity(), 0);
+    }
+}
+
+#[test]
 fn liveness_drops_unreferenced_import_and_unused_export() {
     // m1(runtime): export function createElement(){}
     // m2(hooks):   import {createElement}; export function useState(){}  ← 不引用 createElement

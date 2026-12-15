@@ -8,14 +8,14 @@
 //!
 //! - 每 worker 一个 [`Worker`] 本地 **LIFO** 队列（新派生任务优先本核执行，吃热缓存）；
 //! - 跨核 **FIFO** 窃取（[`Stealer`]，保证扇出广度）；
-//! - 全局 [`Injector`] 承接外部提交，worker 批量搬运到本地以降争用；
+//! - 全局 [`Injector`] 承接外部提交，普通批量任务可搬运到本地，流水线在途时逐项领取；
 //! - 空闲 worker 等待提交代次变化或关闭，不定时轮询空队列。
 //!
 //! **尚未做**（下一轮，与引擎并发整合一起）：优先级车道、generation 取消、依赖阻塞续体、
 //! 绑核。`parallel` 要求任务 `'static`
 //! （借用栈数据的 `scope` API 待后续）。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -28,12 +28,31 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 /// 线程池共享状态（worker 与提交方共同持有）。
 struct Shared {
     injector: Injector<Job>,
+    streams: AtomicUsize,
     stealers: Vec<Stealer<Job>>,
     shutdown: AtomicBool,
     /// Incremented after every submitted batch. A worker can only sleep if
     /// its empty search saw the most recent submission.
     submission: Mutex<u64>,
     idle_cv: Condvar,
+}
+
+// A producer can wait for an earlier batch before submitting its next one.
+// Leave later batches in the shared FIFO until a worker can run them. This
+// hint affects load balance only, never which jobs execute or their results.
+struct Stream<'a>(&'a AtomicUsize);
+
+impl<'a> Stream<'a> {
+    fn start(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Stream<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Shared {
@@ -43,7 +62,12 @@ impl Shared {
             return Some(job);
         }
         loop {
-            match self.injector.steal_batch_and_pop(local) {
+            let task = if self.streams.load(Ordering::Relaxed) != 0 {
+                self.injector.steal()
+            } else {
+                self.injector.steal_batch_and_pop(local)
+            };
+            match task {
                 Steal::Success(job) => return Some(job),
                 Steal::Empty => break,
                 Steal::Retry => continue,
@@ -122,6 +146,7 @@ impl Executor {
         let stealers = workers.iter().map(|w| w.stealer()).collect();
         let shared = Arc::new(Shared {
             injector: Injector::new(),
+            streams: AtomicUsize::new(0),
             stealers,
             shutdown: AtomicBool::new(false),
             submission: Mutex::new(0),
@@ -161,13 +186,39 @@ impl Executor {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let n = jobs.len();
-        if n == 0 {
+        if jobs.is_empty() {
             return Vec::new();
         }
+        self.collect_produced(false, |submit| jobs.into_iter().for_each(submit))
+    }
+
+    /// Start independent batches as the caller discovers them. Only owned jobs
+    /// enter the pool. The producer stays on the calling thread and may borrow
+    /// local state. Results retain submission order.
+    pub fn parallel_produced<T, F>(&self, produce: impl FnOnce(&mut dyn FnMut(F))) -> Vec<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let _stream = Stream::start(&self.shared.streams);
+        self.collect_produced(true, produce)
+    }
+
+    fn collect_produced<T, F>(
+        &self,
+        streaming: bool,
+        produce: impl FnOnce(&mut dyn FnMut(F)),
+    ) -> Vec<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let mut n = 0;
         let (tx, rx) = mpsc::channel::<(usize, T)>();
         let context = wake_common::progress::ProgressContext::capture();
-        for (i, job) in jobs.into_iter().enumerate() {
+        let mut submit = |job: F| {
+            let i = n;
+            n += 1;
             let tx = tx.clone();
             let context = context.clone();
             self.shared.injector.push(Box::new(move || {
@@ -179,9 +230,25 @@ impl Executor {
                 // 接收端存活期间发送必成功；失败仅当提交方已放弃（进程退出），忽略。
                 let _ = tx.send((i, result));
             }));
+            if streaming {
+                self.shared.notify_submission(1);
+            }
+        };
+        if streaming {
+            // A producer may fail after handing off work. Do not leave
+            // outstanding reads running beyond the caller's unwind boundary.
+            if let Err(panic) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| produce(&mut submit)))
+            {
+                drop(tx);
+                rx.into_iter().for_each(drop);
+                std::panic::resume_unwind(panic);
+            }
+        } else {
+            produce(&mut submit);
+            self.shared.notify_submission(n);
         }
         drop(tx);
-        self.shared.notify_submission(n);
 
         // 主线程休眠收集 n 个结果，按索引归位。
         let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
@@ -211,7 +278,79 @@ impl Drop for Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "crossbeam deque")]
+    fn streaming_workers_leave_the_remaining_batches_available_in_submission_order() {
+        let exec = Executor::new(1);
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let remaining = exec.parallel_produced(|submit| {
+            for index in 0..24 {
+                // Confirm the worker has started the first job before queuing the rest.
+                let ready = gate.clone();
+                let shared = exec.shared.clone();
+                let gate = gate.clone();
+                submit(move || {
+                    if index == 0 {
+                        gate.wait();
+                        gate.wait();
+                    }
+                    shared.injector.len()
+                });
+                if index == 0 {
+                    ready.wait();
+                }
+            }
+            // Every batch is queued before the first observation. There is
+            // exactly one consumer, so the remaining sizes are deterministic.
+            gate.wait();
+        });
+        assert_eq!(remaining, (0..24).rev().collect::<Vec<_>>());
+        assert_eq!(exec.shared.streams.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "crossbeam deque")]
+    fn unwinding_producer_releases_only_its_own_stream_after_jobs_finish() {
+        let exec = Executor::new(2);
+        let done = Arc::new(AtomicBool::new(false));
+        exec.parallel_produced::<(), fn()>(|_| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                exec.parallel_produced(|submit| {
+                    let done = done.clone();
+                    submit(move || done.store(true, Ordering::Release));
+                    panic!("stop producing");
+                });
+            }));
+            assert!(result.is_err());
+            assert!(done.load(Ordering::Acquire));
+            assert_eq!(exec.shared.streams.load(Ordering::Relaxed), 1);
+        });
+        assert_eq!(exec.shared.streams.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "crossbeam deque")]
+    fn jobs_can_finish_while_the_producer_is_still_gathering_work() {
+        let exec = Executor::new(2);
+        let (tx, rx) = mpsc::channel();
+        let job = |index, tx: mpsc::Sender<_>| {
+            move || {
+                tx.send(index).unwrap();
+                index
+            }
+        };
+        let output = exec.parallel_produced(|submit| {
+            submit(job(5, tx.clone()));
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+                5
+            );
+            submit(job(3, tx.clone()));
+            submit(job(1, tx));
+        });
+        assert_eq!(output, [5, 3, 1]);
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "crossbeam deque")]

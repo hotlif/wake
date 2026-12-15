@@ -1110,6 +1110,49 @@ impl FileSystem for MemoryFileSystem {
 /// **不** 触碰文件系统（不解析 symlink，不判大小写）——真正的规范化在 resolver
 /// （DESIGN §5.1）里做，这里只为内存 FS 的键稳定。
 pub fn normalize(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(disk) = normalize_disk_path(path) {
+        return disk;
+    }
+    normalize_components(path)
+}
+
+/// For an ordinary rooted drive path, build the full spelling in one allocation.
+/// Pushing each component onto a Windows PathBuf repeatedly parses the growing
+/// prefix. Keep the component implementation for device paths, UNC, embedded
+/// drive prefixes, drive-relative paths and names which are not Unicode.
+#[cfg(windows)]
+fn normalize_disk_path(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    let &[drive, b':', b'\\' | b'/', ..] = text.as_bytes() else {
+        return None;
+    };
+    if !drive.is_ascii_alphabetic() || text[3..].contains(':') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push(char::from(drive.to_ascii_uppercase()));
+    out.push_str(":\\");
+    for part in text[3..].split(['\\', '/']) {
+        match part {
+            "" | "." => continue,
+            // Only a normal directory cancels "..". Preserve leading parents
+            // even at a drive root, exactly as in normalize_components.
+            ".." if out.len() > 3 && !out.ends_with("\\..") => {
+                out.truncate(out.rfind('\\')?.max(3));
+                continue;
+            }
+            _ => {}
+        }
+        if out.len() > 3 {
+            out.push('\\');
+        }
+        out.push_str(part);
+    }
+    Some(PathBuf::from(out))
+}
+
+fn normalize_components(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
