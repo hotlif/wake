@@ -924,6 +924,7 @@ fn mount_watch_plan_unions_default_source_entry_public_and_extra_roots() {
     let entry = root.path().join("entry.tsx");
     std::fs::write(&entry, "export default 1").unwrap();
     let spec = MountSpec {
+        entry_options: EntryOptions::default(),
         worker_cache_dir: None,
         name: None,
         root: root.path().to_path_buf(),
@@ -1016,6 +1017,7 @@ fn publication_snapshot(
         module_count: 1,
         updated_module_count: 1,
         cached_module_count: 0,
+        component_plan: None,
         browser_startup: None,
         diagnostics: Vec::new(),
         chunks: vec![OutputChunk {
@@ -1273,6 +1275,7 @@ fn federation_build_options_reach_the_single_mount_session() {
         )
         .unwrap();
     let spec = MountSpec {
+        entry_options: EntryOptions::default(),
         worker_cache_dir: None,
         name: None,
         root: root.path().to_path_buf(),
@@ -1343,6 +1346,7 @@ fn host_only_synthetic_container_publishes_its_application_loader() {
     )
     .unwrap();
     let spec = MountSpec {
+        entry_options: EntryOptions::default(),
         worker_cache_dir: None,
         name: None,
         root: root.path().to_path_buf(),
@@ -1394,6 +1398,7 @@ fn federation_runtime_and_types_share_one_mount_generation_snapshot() {
         later_source,
     ));
     let spec = MountSpec {
+        entry_options: EntryOptions::default(),
         worker_cache_dir: None,
         name: None,
         root: root.path().to_path_buf(),

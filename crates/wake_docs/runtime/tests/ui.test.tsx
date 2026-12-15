@@ -2,7 +2,7 @@ import { bind, createContext, flushSync, useCell, useContext } from '@crab-dev/a
 import { test, expect, afterEach } from '@crab-dev/wake/test';
 import { render, screen } from '@crab-dev/wake/test/dom';
 import type { CommonProps, HeaderProps } from '@crab-dev/wake/docs';
-import { Slot, UIProvider, UIErrorBoundary } from '../ui';
+import { deferredComponent, Slot, UIProvider, UIErrorBoundary } from '../ui';
 import { ui } from './config';
 
 const common: CommonProps = {
@@ -11,6 +11,25 @@ const common: CommonProps = {
   route: { path: '/', page: null, navigate() {}, href: slug => slug, focusContent() {} },
 };
 afterEach(() => { for (const key of Object.keys(ui)) delete ui[key as keyof typeof ui]; });
+
+test('a closed lazy slot ignores late completion and reuses the component with fresh props', async () => {
+  const Loaded = ({ title }: { title: string }) => <h2>{title}</h2>;
+  let resolve!: (value: { default: typeof Loaded }) => void;
+  const pending = new Promise<{ default: typeof Loaded }>(done => { resolve = done; });
+  let calls = 0;
+  const Panel = deferredComponent(() => { calls++; return pending; }, () => <p role="status">Loading</p>);
+  expect(calls).toBe(0);
+  const view = await render(<Panel title="Previous" />);
+  expect(screen.getByRole('status').textContent).toBe('Loading');
+  await view.rerender(<div />);
+  resolve({ default: Loaded });
+  await pending;
+  flushSync(() => {});
+  expect(screen.queryByRole('heading')).toBeNull();
+  await view.rerender(<Panel title="Current" />);
+  expect(screen.getByRole('heading').textContent).toBe('Current');
+  expect(calls).toBe(1);
+});
 
 test('omitted, overridden and deliberately hidden slots use one controller value', async () => {
   const seen: unknown[] = [];

@@ -3,6 +3,11 @@ use std::sync::{Arc, Barrier};
 
 static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn search_data(module: &str) -> serde_json::Value {
+    let (_, data) = module.split_once("export const searchBySlug = ").unwrap();
+    serde_json::from_str(data.trim().strip_suffix(" as const;").unwrap()).unwrap()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DecodedMapping {
     generated_column: i64,
@@ -96,10 +101,18 @@ fn docs_ui_is_an_explicit_site_input_and_preserves_preview() {
 
 #[test]
 fn docs_theme_boundaries_keep_custom_styles_and_inline_components_authoritative() {
-    assert!(
-        RUNTIME_STYLE
-            .contains("@scope ([data-wake-default]) to ([data-wake-custom], [data-wake-demo])")
-    );
+    for style in [
+        RUNTIME_STYLE,
+        include_str!("../runtime/demo.css"),
+        include_str!("../runtime/search-dialog.css"),
+        include_str!("../runtime/api.css"),
+    ] {
+        assert!(style.contains("@layer wake-docs-defaults {"));
+        assert!(
+            style
+                .contains("@scope ([data-wake-default]) to ([data-wake-custom], [data-wake-demo])")
+        );
+    }
     assert!(!RUNTIME_STYLE.contains(":root"));
     assert!(!RUNTIME_STYLE.contains("--token-semantic-"));
     assert!(!RUNTIME_SITE_ENTRY.contains("styles.css"));
@@ -111,7 +124,7 @@ fn docs_theme_boundaries_keep_custom_styles_and_inline_components_authoritative(
 fn workbench_theme_keeps_its_existing_component_defaults() {
     assert!(RUNTIME_WORKBENCH_STYLE.contains("@layer wake-theme-fallback"));
     assert!(RUNTIME_WORKBENCH_STYLE.contains(":not(:where([data-wake-demo], [data-wake-demo] *))"));
-    assert!(RUNTIME_APP.contains("data-wake-demo"));
+    assert!(include_str!("../runtime/demo-frame.tsx").contains("data-wake-demo"));
     let fallback_root = RUNTIME_WORKBENCH_STYLE
         .split_once(":root {")
         .unwrap()
@@ -1297,10 +1310,11 @@ fn unicode_space_hash_and_percent_routes_have_one_canonical_identity() {
     let encoded = "/100%25%20%23%20%E4%B8%AD%E6%96%87";
     assert_eq!(route.slug, encoded);
     let registry = fs::read_to_string(generated.generated_dir.join("registry.ts")).unwrap();
-    assert!(registry.contains(&format!(r#""encoded":"{encoded}""#)));
-    assert!(registry.contains(r#""decoded":"/100% # 中文""#));
+    assert_eq!(registry.matches(encoded).count(), 1);
+    assert!(!registry.contains("routePath"));
+    let corpus = fs::read_to_string(generated.generated_dir.join("search-corpus.ts")).unwrap();
+    assert!(search_data(&corpus).get(encoded).is_some());
     assert!(RUNTIME_APP.contains("routePathFromLocation"));
-    assert!(RUNTIME_ROUTES.contains("page.routePath.encoded"));
 
     let outdir = root.join("dist");
     fs::create_dir_all(&outdir).unwrap();
@@ -1601,6 +1615,8 @@ wake build --release
     let corpus = fs::read_to_string(generated.generated_dir.join("search-corpus.ts")).unwrap();
     assert!(!registry.contains("searchText:"));
     assert!(!registry.contains("--minify"));
+    assert!(!registry.contains("frontmatter-only-marker"));
+    assert!(corpus.contains("frontmatter-only-marker"));
     assert!(corpus.contains("--minify"));
     assert_eq!(
         fs::read_to_string(generated.generated_dir.join("runtime/search.mjs")).unwrap(),
@@ -1646,6 +1662,75 @@ fn aot_dom_is_the_only_docs_renderer() {
 }
 
 #[test]
+fn only_demo_pages_import_the_card_runtime() {
+    let root = fixture();
+    for (name, body) in [
+        (
+            "index",
+            "```mdx\n<Demo src=\"./demos/basic.demo.tsx\" />\n```",
+        ),
+        (
+            "single",
+            "<div>\n<Demo src=\"./demos/basic.demo.tsx\" />\n</div>",
+        ),
+        ("multiple", "<Demos glob=\"./demos/*.demo.tsx\" />"),
+    ] {
+        fs::write(
+            root.join(format!("docs/{name}.mdx")),
+            format!("# {name}\n\n{body}\n"),
+        )
+        .unwrap();
+    }
+    write_fixture_navigation(&root);
+    let options = DocsOptions::default();
+    for project in [
+        render_for_dev_server(&root, &options, None).unwrap(),
+        render_with_mode(&root, &options, BuildMode::Production, DocsMode::Site).unwrap(),
+    ] {
+        let files = rendered_file_snapshot(&project);
+        let text = |name: &str| std::str::from_utf8(&files[name]).unwrap();
+        for name in ["pages/single.tsx", "pages/multiple.tsx"] {
+            assert!(
+                text(name).contains("@@wake/docs/runtime/demo.tsx"),
+                "{name}"
+            );
+        }
+        for name in [
+            "pages/index.tsx",
+            "runtime/app.tsx",
+            "runtime/site-entry.tsx",
+        ] {
+            assert!(!text(name).contains("runtime/demo.tsx"), "{name}");
+        }
+        assert!(text("runtime/demo.tsx").contains("function DemoCard("));
+        assert!(!text("runtime/app.tsx").contains("function DemoCard("));
+        assert!(!text("pages/index.tsx").contains("runtime/api.tsx"));
+    }
+}
+
+#[test]
+fn site_and_workbench_supply_the_lazy_modules_used_by_the_shared_app() {
+    let root = fixture();
+    fs::write(root.join("docs/index.mdx"), "# Home\n").unwrap();
+    write_fixture_navigation(&root);
+    for mode in [DocsMode::Site, DocsMode::Components] {
+        let project =
+            render_with_mode(&root, &DocsOptions::default(), BuildMode::Production, mode).unwrap();
+        let files = rendered_file_snapshot(&project);
+        let text = |name: &str| std::str::from_utf8(&files[name]).unwrap();
+        for name in ["demo-frame.tsx", "search-dialog.tsx", "search.mjs"] {
+            assert!(text("runtime/app.tsx").contains(&format!("import(\"./{name}\")")));
+            assert!(!text(&format!("runtime/{name}")).is_empty());
+        }
+        assert!(text("search-corpus.ts").contains("./api-data.ts"));
+        assert!(text("api-data.ts").contains("apiDocs"));
+        assert!(!text("runtime/app.tsx").contains("function DemoFrame("));
+        assert!(!text("runtime/defaults.tsx").contains("function DefaultApiTable("));
+        assert!(!text("runtime/defaults.tsx").contains("wake-search-results"));
+    }
+}
+
+#[test]
 fn compiles_gfm_mdx_esm_macros_and_frontmatter() {
     let root = fixture();
     fs::write(
@@ -1685,7 +1770,12 @@ import Badge from "../src/badge.tsx"
     assert!(page.contains("sourceMappingURL=button.tsx.map"));
     let registry = fs::read_to_string(generated.generated_dir.join("registry.ts")).unwrap();
     assert!(registry.contains("basic.demo.tsx"));
-    assert!(registry.contains("ButtonProps"));
+    assert!(page.contains("@@wake/docs/runtime/api.tsx"));
+    assert!(!registry.contains("ButtonProps"));
+    let api = fs::read_to_string(generated.generated_dir.join("api-data.ts")).unwrap();
+    assert!(api.contains("ButtonProps"));
+    let corpus = fs::read_to_string(generated.generated_dir.join("search-corpus.ts")).unwrap();
+    assert_eq!(search_data(&corpus)["/button"]["file"], "docs/button.mdx");
     assert!(!registry.contains(&root.to_string_lossy().to_string()));
 }
 
@@ -1881,6 +1971,8 @@ fn derives_routes_from_paths_and_excludes_production_drafts() {
     fs::write(root.join("docs/b.mdx"), "+++\ndraft = true\n+++\n# B").unwrap();
     let development =
         generate_fixture(&root, &DocsOptions::default(), BuildMode::Development).unwrap();
+    let registry = fs::read_to_string(development.generated_dir.join("registry.ts")).unwrap();
+    assert_eq!(registry.matches("draft: true").count(), 1);
     assert_eq!(
         development
             .routes
@@ -1961,7 +2053,7 @@ fn compiled_page_defers_module_render_until_navigation_is_final() {
     apply_navigation(&root.join("docs"), &mut pages).unwrap();
     let final_route = pages[0].1.route.clone();
     let rendered = pages[0].1.render_module();
-    let registry = render_registry(&pages, &[], &[]);
+    let registry = render_registry(&pages, &[], DocsMode::Site, None);
     let routes = pages
         .iter()
         .map(|(_, page)| page.route.clone())
@@ -1977,8 +2069,87 @@ fn compiled_page_defers_module_render_until_navigation_is_final() {
     assert!(!rendered.code.contains(&format!(
         "export const __wakeMeta = {pre_navigation_metadata};"
     )));
-    assert!(registry.contains(&format!("{{ ...{metadata}, routePath:")));
+    assert!(registry.contains("最终导航"));
+    assert!(registry.contains("首页"));
+    assert!(!registry.contains("docs/index.mdx"));
     assert!(metadata.contains(r#""group":"最终导航""#));
+}
+
+#[test]
+fn registry_shares_navigation_and_keeps_only_non_default_flags() {
+    let root = fixture();
+    for name in ["a", "b", "c", "d"] {
+        fs::write(root.join(format!("docs/{name}.mdx")), format!("# {name}\n")).unwrap();
+    }
+    fs::write(
+        root.join("docs/b.mdx"),
+        "+++\nstatus = 'experimental'\nkind = 'tutorial'\n+++\n# b\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("docs/navigation.toml"),
+        r#"
+[[group]]
+id = "one"
+title = "First group"
+pages = ["a"]
+[[group.section]]
+id = "same"
+title = "Shared section"
+pages = ["b", "c"]
+[[group]]
+id = "two"
+title = "Second group"
+[[group.section]]
+id = "same"
+title = "Other section"
+pages = ["d"]
+"#,
+    )
+    .unwrap();
+    let generated = generate(&root, &DocsOptions::default(), BuildMode::Production).unwrap();
+    let registry = fs::read_to_string(generated.generated_dir.join("registry.ts")).unwrap();
+    let (header, items) = registry.split_once("export const pages = [").unwrap();
+    let entries = items.split_once("] as const;").unwrap().0;
+    for label in [
+        "First group",
+        "Shared section",
+        "Second group",
+        "Other section",
+    ] {
+        assert_eq!(header.matches(label).count(), 1);
+        assert!(!entries.contains(label));
+    }
+    assert_eq!(header.matches("function page(").count(), 1);
+    assert_eq!(entries.matches("page(").count(), 4);
+    assert!(entries.contains(r#"page("/a", "a", g0, () => import("@@wake/docs/pages/a.tsx"))"#));
+    assert!(entries.contains(
+        r#"page("/b", "b", s0, () => import("@@wake/docs/pages/b.tsx"), "experimental")"#
+    ));
+    assert!(entries.contains(r#"page("/c", "c", s0,"#));
+    assert!(entries.contains(r#"page("/d", "d", s1,"#));
+    for marker in [
+        "nav:",
+        "status:",
+        "stable",
+        "draft",
+        "hidden",
+        "tutorial",
+        "kind",
+        "section_id",
+        "description",
+        "routePath",
+        "docs/a.mdx",
+        "id:",
+        "\"id\"",
+    ] {
+        assert!(
+            !entries.contains(marker),
+            "unexpected {marker} in {entries}"
+        );
+    }
+    assert_eq!(generated.routes[1].kind, "tutorial");
+    assert_eq!(generated.routes[3].group_id, "two");
 }
 
 #[test]
@@ -2058,7 +2229,7 @@ fn hidden_pages_do_not_need_navigation_entries() {
     fs::write(root.join("docs/a.mdx"), "# A").unwrap();
     fs::write(
         root.join("docs/hidden.mdx"),
-        "+++\nhidden = true\n+++\n# Hidden\n",
+        "+++\nhidden = true\n+++\n# Hidden\n\n## Private section\n",
     )
     .unwrap();
     fs::write(
@@ -2069,8 +2240,11 @@ fn hidden_pages_do_not_need_navigation_entries() {
     let generated = generate(&root, &DocsOptions::default(), BuildMode::Development).unwrap();
     assert_eq!(generated.routes.len(), 2);
     assert!(generated.routes.iter().any(|route| route.hidden));
+    let registry = fs::read_to_string(generated.generated_dir.join("registry.ts")).unwrap();
+    assert_eq!(registry.matches("hidden: true").count(), 1);
     let corpus = fs::read_to_string(generated.generated_dir.join("search-corpus.ts")).unwrap();
     assert!(!corpus.contains("Hidden"));
+    assert!(!corpus.contains("Private section"));
 }
 
 #[test]
@@ -2095,15 +2269,35 @@ fn sidebar_keeps_status_in_the_page_header_instead_of_navigation_items() {
 
 #[test]
 fn page_edit_rewrites_the_page_source_map_and_lazy_search_corpus() {
+    check_page_edit(
+        "# Home\n\nFirst paragraph.\n",
+        "# Home\n\nSecond paragraph.\n",
+    );
+}
+
+#[test]
+fn section_edit_does_not_rewrite_the_registry() {
+    check_page_edit("# Home\n\n## First section\n", "# Home\n\n## New section\n");
+}
+
+#[test]
+fn description_edit_does_not_rewrite_the_registry() {
+    check_page_edit(
+        "+++\ndescription = 'First'\n+++\n# Home\n",
+        "+++\ndescription = 'Other'\n+++\n# Home\n",
+    );
+}
+
+fn check_page_edit(before: &str, after: &str) {
     let root = fixture();
     let page = root.join("docs/index.mdx");
-    fs::write(&page, "# Home\n\nFirst paragraph.\n").unwrap();
+    fs::write(&page, before).unwrap();
     let first = generate_fixture(&root, &DocsOptions::default(), BuildMode::Development).unwrap();
     let unchanged =
         generate_fixture(&root, &DocsOptions::default(), BuildMode::Development).unwrap();
     assert!(unchanged.changed_files.is_empty());
 
-    fs::write(&page, "# Home\n\nSecond paragraph.\n").unwrap();
+    fs::write(&page, after).unwrap();
     let changed = generate_fixture(&root, &DocsOptions::default(), BuildMode::Development).unwrap();
     let relative: BTreeSet<_> = changed
         .changed_files

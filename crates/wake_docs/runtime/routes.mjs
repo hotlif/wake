@@ -76,5 +76,5 @@ export function docsRouteHref(basePath, route) {
 export function findPageForPath(pages, pathname) {
   const routePath = canonicalRoutePath(pathname);
   if (!routePath) return undefined;
-  return pages.find((page) => page.routePath.encoded === routePath.encoded);
+  return pages.find((page) => page.slug === routePath.encoded);
 }

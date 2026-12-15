@@ -1,0 +1,17 @@
+@layer wake-docs-defaults {
+@scope ([data-wake-default]) to ([data-wake-custom], [data-wake-demo]) {
+.search-backdrop { position: fixed; z-index: 80; inset: 0; padding-top: 12vh; background: rgba(8, 8, 10, .52); backdrop-filter: blur(4px); animation: fade-in 140ms ease; }
+.search-dialog { width: min(620px, calc(100vw - 32px)); margin: auto; overflow: hidden; border: 1px solid var(--wake-docs-border-strong); border-radius: 14px; background: var(--wake-docs-surface-raised); box-shadow: var(--wake-docs-shadow); animation: dialog-in 160ms ease; }
+.search-input { display: flex; align-items: center; gap: 11px; height: 58px; padding: 0 14px; border-bottom: 1px solid var(--wake-docs-border); }
+.search-input input { flex: 1; min-width: 0; color: var(--wake-docs-text); border: 0; outline: 0; background: transparent; }
+.search-message { margin: 0; padding: 12px 16px 4px; color: var(--wake-docs-text-soft); font-size: 13px; overflow-wrap: anywhere; }
+.search-results { max-height: 430px; padding: 7px; overflow: auto; }
+.search-result { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px; color: var(--wake-docs-text); border: 0; border-radius: 8px; background: transparent; text-align: left; cursor: pointer; }
+.search-result:hover, .search-result.active { background: var(--wake-docs-surface-muted); }
+.search-result span { display: flex; flex-direction: column; min-width: 0; }
+.search-results small { overflow: hidden; color: var(--wake-docs-text-faint); text-overflow: ellipsis; white-space: nowrap; }
+.search-results em { color: var(--wake-docs-text-faint); font-size: 10px; font-style: normal; text-transform: uppercase; }
+.empty-search { padding: 28px; color: var(--wake-docs-text-faint); text-align: center; }
+@keyframes dialog-in { from { opacity: 0; transform: translateY(-8px) scale(.985); } }
+}
+}

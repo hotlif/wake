@@ -5452,6 +5452,13 @@ pub fn start_docs_dev_server_with_mode(
     start_docs_dev_server_leaf(options, docs_mode)
 }
 
+// The primary shell owns HTML. Deferred page and demo scripts must keep
+// injecting their own styles, and share the host's full AOT DOM namespace.
+const DOCS_ENTRY_OPTIONS: wake_dev_server::EntryOptions = wake_dev_server::EntryOptions {
+    extract_css: true,
+    tree_shaking: true,
+};
+
 fn start_docs_dev_server_leaf(
     options: DevServerOptions,
     docs_mode: DocsMode,
@@ -5559,8 +5566,13 @@ fn start_docs_dev_server_leaf(
         deferred_mounts,
         federation: wake_dev_server::FederationBuildOptions::default(),
     };
-    let handle = wake_dev_server::start(&prepared.root, port, serve_options)
-        .map_err(|error| WakeError::new("WAKE_IO", error.to_string()))?;
+    let handle = wake_dev_server::start_with_entry_options(
+        &prepared.root,
+        port,
+        serve_options,
+        DOCS_ENTRY_OPTIONS,
+    )
+    .map_err(|error| WakeError::new("WAKE_IO", error.to_string()))?;
     Ok(DevServer {
         handle,
         events: Arc::new(Mutex::new(event_rx)),
@@ -5781,8 +5793,13 @@ fn start_aggregated_docs_dev_server(
         deferred_mounts,
         federation: wake_dev_server::FederationBuildOptions::default(),
     };
-    let handle = wake_dev_server::start(&prepared.root, port, serve_options)
-        .map_err(|error| WakeError::new("WAKE_IO", error.to_string()))?;
+    let handle = wake_dev_server::start_with_entry_options(
+        &prepared.root,
+        port,
+        serve_options,
+        DOCS_ENTRY_OPTIONS,
+    )
+    .map_err(|error| WakeError::new("WAKE_IO", error.to_string()))?;
     Ok(DevServer {
         handle,
         events: Arc::new(Mutex::new(event_rx)),

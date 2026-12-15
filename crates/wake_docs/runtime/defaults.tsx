@@ -1,5 +1,5 @@
 import "./styles.css";
-import { bind, Fragment, useCell, useEffect, useId, useRef, type DOMChild } from "@crab-dev/aot-dom";
+import { bind, Fragment, useCell, useEffect, useId, useRef } from "@crab-dev/aot-dom";
 import type * as UI from "@crab-dev/wake/docs";
 import { siteConfig } from "@@wake/docs/config.tsx";
 import { docsRouteHref } from "./routes.mjs";
@@ -67,7 +67,7 @@ export function DefaultTableOfContents({ headings, activeId, variant }: UI.Table
 export function DefaultPageLoading() { return <div className="page-loading" role="status"><span aria-hidden="true" /><span className="sr-only">{text('Loading page…', '正在加载页面…')}</span></div>; }
 export function DefaultPageError({ error, retry }: UI.PageErrorProps) { return <div className="frame-error" role="alert"><h1>{text('Page compilation failed', '页面编译失败')}</h1><pre>{error}</pre><button type="button" onClick={retry}>{text('Retry', '重试')}</button></div>; }
 type Theme = UI.Theme;
-const text = (en: string, zh: string) => siteConfig.locale.toLowerCase().startsWith('zh') ? zh : en;
+export const text = (en: string, zh: string) => siteConfig.locale.toLowerCase().startsWith('zh') ? zh : en;
 const isChinese = siteConfig.locale.toLowerCase().startsWith('zh');
 const docsHref = (slug: string) => docsRouteHref(siteConfig.basePath, slug) || '/';
 function focusableElements(container: HTMLElement) {
@@ -76,7 +76,7 @@ function focusableElements(container: HTMLElement) {
   )).filter((element) => element.getAttribute("aria-hidden") !== "true" && element.getClientRects().length > 0) as HTMLElement[];
 }
 
-function trapDialogFocus(event: KeyboardEvent & {currentTarget: HTMLElement}) {
+export function trapDialogFocus(event: KeyboardEvent & {currentTarget: HTMLElement}) {
   if (event.key !== "Tab") return;
   const focusable = focusableElements(event.currentTarget);
   if (!focusable.length) {
@@ -95,7 +95,7 @@ function trapDialogFocus(event: KeyboardEvent & {currentTarget: HTMLElement}) {
   }
 }
 
-function useDialogFocus(open: () => boolean, initialFocus: { current: HTMLElement | null }) {
+export function useDialogFocus(open: () => boolean, initialFocus: { current: HTMLElement | null }) {
   const returnFocus = useRef<HTMLElement | null>(null);
   const shouldRestore = useRef(true);
   useEffect(() => {
@@ -173,12 +173,6 @@ function ReadingProgress() {
   </>;
 }
 
-function DemoSource({ source, highlighted, language, id, labelledBy, panel = false }: { source: string; highlighted: DOMChild; language: string; id?: string; labelledBy?: string; panel?: boolean }) {
-  const rendered = highlighted || source || text("Loading source…", "正在加载源码…");
-  const lineCount = Math.max(1, source.split(/\r?\n/).length);
-  return <pre id={id} className={"demo-code" + (panel ? " demo-panel" : "")} role={panel ? "region" : undefined} aria-labelledby={labelledBy} tabIndex={0} data-language={language} data-line-numbers={lineCount > 1 ? "true" : "false"}><code>{rendered}</code></pre>;
-}
-
 export function DefaultCodeBlock({ language, code, title, children, copyStatus, copy }: UI.CodeBlockProps) {
   const lineCount = Math.max(1, code.split(/\r?\n/).length);
   const copyLabel = copyStatus === "copied" ? text("Copied", "已复制") : copyStatus === "error" ? text("Copy failed", "复制失败") : text("Copy", "复制");
@@ -208,120 +202,6 @@ export function DefaultPage({ page: meta, children, breadcrumbs: crumbs, previou
 }
 
 function StatusBadge({ status }: { status: string }) { return <span className={"status status-" + status}>{statusText(status)}</span>; }
-export function DefaultDemo(props: UI.DemoProps) {
-  const { preview: suppliedPreview, setCodeOpen, setFullscreen, setViewport, copy } = props;
-  const fullscreenClose = useRef<HTMLButtonElement>(null);
-  const domId = 'wake-demo-' + useId().replace(/:/g, '');
-  const titleId = domId + '-title', previewPanelId = domId + '-preview', codeToggleId = domId + '-toggle', codePanelId = domId + '-code', playgroundTitleId = domId + '-playground';
-  useDialogFocus(() => props.fullscreen, fullscreenClose);
-  useEffect(() => {
-    if (!props.fullscreen) return;
-    const close = (event: KeyboardEvent) => { if (event.key === 'Escape') setFullscreen(false); };
-    window.addEventListener('keydown', close);
-    return () => window.removeEventListener('keydown', close);
-  });
-  const viewportOptions: Array<{ id: UI.Viewport; label: string; size: string }> = [
-    { id: 'responsive', label: text('Desktop', '电脑'), size: text('Responsive', '自适应') },
-    { id: 'tablet', label: text('Tablet', '平板'), size: '768 × 540' },
-    { id: 'mobile', label: text('Mobile', '手机'), size: '390 × 700' },
-  ];
-  const preview = <div className={bind(() => "demo-stage demo-bg-" + props.background)} style={bind(() => ({ padding: props.padding === "none" ? 0 : props.padding === "sm" ? "12px" : props.padding === "lg" ? "32px" : "20px" }))}>
-    <div className={bind(() => "demo-viewport demo-viewport-" + props.viewport)} data-viewport={bind(() => props.viewport)}>
-      {() => props.viewport === "responsive" && <div className="demo-browser-chrome" aria-hidden="true"><span className="demo-window-dots"><i /><i /><i /></span><span className="demo-address-bar">localhost / preview</span><span className="demo-browser-menu">•••</span></div>}
-      {() => props.viewport === "tablet" && <div className="demo-tablet-details" aria-hidden="true"><span className="demo-tablet-camera" /><span className="demo-tablet-button" /><span className="demo-tablet-port" /></div>}
-      {() => props.viewport === "mobile" && <div className="demo-phone-details" aria-hidden="true"><span className="demo-phone-island" /><span className="demo-phone-volume-one" /><span className="demo-phone-volume-two" /><span className="demo-phone-power" /><span className="demo-phone-home" /></div>}
-      <div className="demo-screen">
-        {suppliedPreview}
-        {() => props.loading && <div className="demo-skeleton" />}
-        {() => props.error && <div className="demo-error" role="alert"><strong>{text("Demo error", "演示错误")}</strong><span>{props.error}</span></div>}
-      </div>
-    </div>
-  </div>;
-  return <div className="demo-card">
-    <div id={previewPanelId} className="demo-panel" role="region" aria-label={text("Demo preview", "组件预览")} tabIndex={0}>
-      {bind(() => !props.fullscreen && preview, () => [props.fullscreen])}
-    </div>
-    <div className="demo-titlebar">
-      <div><strong id={titleId}>{() => props.title}</strong>{() => props.description && <span>{props.description}</span>}</div>
-    </div>
-    <div className="demo-toolbar">
-      <div className="demo-device-tools" role="group" aria-label={text("Preview device", "预览设备")}>
-        {viewportOptions.map((option) => <button className="demo-icon-button" aria-pressed={bind(() => props.viewport === option.id)} aria-label={option.label + " · " + option.size} data-tooltip={option.label + " · " + option.size} type="button" key={option.id} onClick={() => setViewport(option.id)}><i className={"viewport-icon viewport-icon-" + option.id} aria-hidden="true" /></button>)}
-      </div>
-      <div className="demo-toolbar-actions">
-        <button className="demo-icon-button" id={codeToggleId} type="button" aria-label={bind(() => props.codeOpen ? text("Collapse source", "收起源码") : text("Expand source", "展开源码"))} aria-expanded={bind(() => props.codeOpen)} aria-controls={codePanelId} data-tooltip={bind(() => props.codeOpen ? text("Collapse source", "收起源码") : text("Expand source", "展开源码"))} onClick={() => setCodeOpen(!props.codeOpen)}><i className="demo-tool-icon demo-tool-icon-code" aria-hidden="true" /></button>
-        {() => props.codeOpen && <button className="demo-icon-button" type="button" onClick={copy} aria-label={text("Copy demo source", "复制演示源码")} data-tooltip={props.copied ? text("Copied", "已复制") : text("Copy", "复制")}><i className="demo-tool-icon demo-tool-icon-copy" aria-hidden="true" /></button>}
-        <button className="demo-icon-button" type="button" aria-label={text("Open playground", "全屏预览")} data-tooltip={text("Open playground", "全屏预览")} aria-haspopup="dialog" onClick={() => setFullscreen(true)}><i className="demo-tool-icon demo-tool-icon-fullscreen" aria-hidden="true" /></button>
-      </div>
-    </div>
-    {() => props.codeOpen && <DemoSource id={codePanelId} labelledBy={codeToggleId} panel source={props.source} highlighted={props.highlightedSource} language={props.sourceLanguage} />}
-    {bind(() => props.fullscreen && <div className="playground-backdrop" onMouseDown={() => setFullscreen(false)}>
-      <div className="playground" role="dialog" aria-modal="true" aria-labelledby={playgroundTitleId} onKeyDown={trapDialogFocus} onMouseDown={(event) => event.stopPropagation()}>
-        <div className="playground-bar"><strong id={playgroundTitleId}>{() => props.title}</strong><span>{text("Device preview and highlighted source", "设备预览与高亮源码")}</span><button ref={fullscreenClose} type="button" onClick={() => setFullscreen(false)}>{text("Close", "关闭")}</button></div>
-        <div className="playground-body">{preview}<DemoSource source={props.source} highlighted={props.highlightedSource} language={props.sourceLanguage} /></div>
-      </div>
-    </div>, () => [props.fullscreen])}
-  </div>;
-}
-
-export function DefaultApiTable(state: UI.ApiTableProps) {
-  const { symbol, description, total, setFilter, error, inherited, warnings } = state;
-  const statusId = 'api-status-' + useId().replace(/:/g, '');
-  const doc = { description, props: { length: total }, inherited, warnings };
-  if (error) return <div className="callout error" role="alert">{error}</div>;
-  return <section className="api-section" aria-labelledby={"api-" + symbol}>
-    <div className="api-heading">
-      <div><span className="eyebrow">{text("Props", "属性")}</span><h2 id={"api-" + symbol}>{symbol}</h2></div>
-      <div className="api-filter"><span aria-hidden="true">⌕</span><input aria-label={text("Filter properties", "筛选属性")} aria-describedby={statusId} placeholder={text("Filter by name or type…", "按名称或类型筛选…")} value={bind(() => state.filter)} onInput={(event) => setFilter(event.currentTarget.value)} /></div>
-    </div>
-    {doc.description && <p>{doc.description}</p>}
-    <p className="api-filter-status" id={statusId} role="status" aria-live="polite">{() => state.filter ? text(state.properties.length + " of " + doc.props.length + " properties", "找到 " + state.properties.length + " / " + doc.props.length + " 个属性") : text(doc.props.length + " properties", "共 " + doc.props.length + " 个属性")}</p>
-    {bind(() => state.properties.length > 0 ? <div className="api-table-wrap"><table className="api-table"><caption className="sr-only">{symbol} {text("properties", "属性")}</caption><thead><tr><th>{text("Property", "属性")}</th><th>{text("Type", "类型")}</th><th>{text("Default", "默认值")}</th><th>{text("Description", "说明")}</th></tr></thead><tbody>
-      {state.properties.map((prop: any) => <tr key={prop.name} className={prop.deprecated ? "deprecated" : ""}>
-        <td data-label={text("Property", "属性")}><code>{prop.name}</code>{prop.required && <span className="required">{text("required", "必填")}</span>}{prop.deprecated && <span className="deprecated-badge">{text("deprecated", "已废弃")}</span>}</td>
-        <td data-label={text("Type", "类型")}><code className="type-code">{prop.type_text}</code></td>
-        <td data-label={text("Default", "默认值")}><code>{prop.default_value || "—"}</code></td>
-        <td data-label={text("Description", "说明")}>{prop.description || "—"}{prop.since && <small>{text("Since", "始于")} {prop.since}</small>}</td>
-      </tr>)}
-    </tbody></table></div> : <div className="api-empty"><strong>{text("No matching properties", "没有匹配的属性")}</strong><span>{text("Try another name or type keyword.", "请尝试其他属性名或类型关键词。")}</span><button type="button" onClick={() => setFilter("")}>{text("Clear filter", "清除筛选")}</button></div>, () => [state.filter])}
-    {doc.inherited.map((group: any) => <details className="inherited" key={group.name + group.source}><summary>{text("Inherited from", "继承自")} <code>{group.name}</code></summary><p>{group.type_text} · {group.source}</p></details>)}
-    {doc.warnings.map((warning: string) => <div className="callout warning" key={warning}>{warning}</div>)}
-  </section>;
-}
-
-export function DefaultSearchDialog({ search }: UI.SearchDialogProps) {
-  const { open, setQuery, setActiveIndex: setActive } = search;
-  const close = () => search.setOpen(false);
-  const input = useRef<HTMLInputElement>(null);
-  const suppressFocusRestore = useDialogFocus(() => open, input);
-  useEffect(() => { void search.query; if (open) document.getElementById('wake-search-result-' + search.activeIndex)?.scrollIntoView({ block: 'nearest' }); });
-  const choose = (slug: string) => { suppressFocusRestore(); search.select(slug); };
-  const onKeyDown = (event: KeyboardEvent) => {
-    const { results, activeIndex: active } = search;
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      setActive(Math.min(active + 1, Math.max(0, results.length - 1)));
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setActive(Math.max(0, active - 1));
-    } else if (event.key === "Enter" && results[active]) {
-      event.preventDefault();
-      choose(results[active].slug);
-    }
-  };
-  if (!open) return null;
-  return <div className="search-backdrop" role="presentation" onMouseDown={close}>
-    <div id="wake-search-dialog" className="search-dialog" role="dialog" aria-modal="true" aria-label={text("Search documentation", "搜索文档")} onKeyDown={trapDialogFocus} onMouseDown={(event) => event.stopPropagation()}>
-      <div className="search-input"><span aria-hidden="true">⌕</span><input ref={input} value={bind(() => search.query)} onInput={(event) => { setQuery(event.currentTarget.value); setActive(0); }} onKeyDown={onKeyDown} role="combobox" aria-label={text("Search documentation", "搜索文档")} aria-autocomplete="list" aria-expanded={open} aria-controls="wake-search-results" aria-activedescendant={bind(() => search.results[search.activeIndex] ? "wake-search-result-" + search.activeIndex : undefined)} placeholder={text("Search pages, headings, commands, and props…", "搜索页面、章节、命令和属性…")} /><kbd>Esc</kbd></div>
-      {() => search.error && <p role="alert">{search.error}</p>}
-      <div className="search-results" id="wake-search-results" role="listbox" aria-label={text("Search results", "搜索结果")}>
-        {bind(() => search.results.map((item: any, index: number) => <div id={"wake-search-result-" + index} className={bind(() => "search-result " + (index === search.activeIndex ? "active" : ""))} role="option" aria-selected={bind(() => index === search.activeIndex)} key={item.slug + index} onMouseMove={() => setActive(index)} onMouseDown={(event) => event.preventDefault()} onClick={() => choose(item.slug)}><span><strong>{item.title}</strong><small>{item.detail}</small></span><em>{item.kind}</em></div>), () => [search.results])}
-        {() => !search.results.length && <p className="empty-search">{text("No results for", "没有找到")} “{search.query}”</p>}
-      </div>
-    </div>
-  </div>;
-}
-
 export function DefaultNotFound() {
   const description = text("The requested documentation page could not be found.", "找不到请求的文档页面。");
   const title = text("Page not found", "页面不存在");

@@ -29,6 +29,7 @@ fn output(expose_code: &str, map_source: &str) -> BuildOutput {
         module_count: 3,
         updated_module_count: 3,
         cached_module_count: 0,
+        component_plan: None,
         browser_startup: None,
         diagnostics: Vec::new(),
         chunks: vec![
@@ -126,6 +127,7 @@ fn two_expose_output() -> BuildOutput {
         module_count: 6,
         updated_module_count: 6,
         cached_module_count: 0,
+        component_plan: None,
         browser_startup: None,
         diagnostics: Vec::new(),
         chunks: vec![

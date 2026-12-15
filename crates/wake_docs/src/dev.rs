@@ -53,32 +53,34 @@ pub(super) fn render_dev_entries(
     selected: Option<&BTreeSet<String>>,
 ) -> Result<Vec<DevModule>, DocsError> {
     let mut entries = Vec::new();
-    for (_, page) in pages {
-        let key = dev_module_key("page", &page.route.id);
+    // Keep the same import boundary as production, including source-only requests.
+    let mut register = |kind: &str, id: &str, request: &str| -> Result<(), DocsError> {
+        let key = dev_module_key(kind, id);
         if selected.is_some_and(|selected| !selected.contains(&key)) {
-            continue;
+            return Ok(());
         }
         let source = format!(
             "import * as value from {};\nimport {{ publishDevModule }} from '@@wake/docs/runtime/dev-loader.mjs';\npublishDevModule({}, {}, value);\n",
-            js_string(&format!("@@wake/docs/{}", page.identity.generated_module)),
+            js_string(request),
             js_string(base_path),
             js_string(&key),
         );
-        insert_entry(generation, &mut entries, base_path, key, source)?;
+        insert_entry(generation, &mut entries, base_path, key, source)
+    };
+    for (_, page) in pages {
+        register(
+            "page",
+            &page.route.id,
+            &format!("@@wake/docs/{}", page.identity.generated_module),
+        )?;
     }
     for demo in demos {
-        let key = dev_module_key("demo", &demo.id);
-        if selected.is_some_and(|selected| !selected.contains(&key)) {
-            continue;
-        }
-        let source = format!(
-            "import * as demo from {};\nimport * as source from {};\nimport {{ publishDevModule }} from '@@wake/docs/runtime/dev-loader.mjs';\npublishDevModule({}, {}, {{ demo, source }});\n",
-            js_string(&demo.import_path),
-            js_string(&format!("@@wake/docs/demo-source/{}", demo.source_module)),
-            js_string(base_path),
-            js_string(&key),
-        );
-        insert_entry(generation, &mut entries, base_path, key, source)?;
+        register("demo", &demo.id, &demo.import_path)?;
+        register(
+            "source",
+            &demo.id,
+            &format!("@@wake/docs/demo-source/{}", demo.source_module),
+        )?;
     }
     insert_generation_file(
         generation,
@@ -137,6 +139,113 @@ fn insert_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headings_travel_with_the_page_and_search_does_not_import_pages() {
+        let root = crate::tests::fixture();
+        fs::write(
+            root.join("docs/index.mdx"),
+            "+++\ndescription = 'Lazy summary'\n+++\n# Home\n\n## Repeat\n\n#### Repeat\n",
+        )
+        .unwrap();
+        fs::write(root.join("docs/other.mdx"), "# Other\n\n## Elsewhere\n").unwrap();
+        crate::tests::write_fixture_navigation(&root);
+        let options = DocsOptions::default();
+        for project in [
+            render_for_dev_server(&root, &options, None).unwrap(),
+            render_with_mode(&root, &options, BuildMode::Development, DocsMode::Site).unwrap(),
+            render_with_mode(&root, &options, BuildMode::Production, DocsMode::Site).unwrap(),
+        ] {
+            let snapshot = crate::tests::rendered_file_snapshot(&project);
+            let text = |path: &str| std::str::from_utf8(&snapshot[path]).unwrap();
+            let registry = text("registry.ts");
+            assert!(!registry.contains(r#""headings""#));
+            assert!(!registry.contains("Repeat"));
+            assert!(!registry.contains("Lazy summary"));
+            assert!(!registry.contains("docs/index.mdx"));
+            assert!(!registry.contains("routePath"));
+            let page = text("pages/index.tsx");
+            let route = project.routes.iter().find(|r| r.id == "index").unwrap();
+            assert_eq!(route.headings[2].id, "repeat-1");
+            let meta = serde_json::to_string(route).unwrap();
+            assert!(page.contains(&format!("export const __wakeMeta = {meta};")));
+            assert!(!page.contains("Elsewhere"));
+            let search = text("search-corpus.ts");
+            let data = crate::tests::search_data(search);
+            assert_eq!(data["/"]["description"], "Lazy summary");
+            assert_eq!(
+                data["/"]["sections"],
+                json!([["Repeat", "repeat"], ["Repeat", "repeat-1"]])
+            );
+            assert_eq!(
+                data["/other"]["sections"],
+                json!([["Elsewhere", "elsewhere"]])
+            );
+            assert!(data["/"].get("file").is_none());
+            assert!(!search.contains("import("));
+        }
+    }
+
+    #[test]
+    fn site_demos_keep_preview_and_source_independent_in_every_inventory() {
+        let root = crate::tests::fixture();
+        fs::write(
+            root.join("docs/index.mdx"),
+            "# Home\n\n<Demo src=\"./demos/basic.demo.tsx\" />\n",
+        )
+        .unwrap();
+        crate::tests::write_fixture_navigation(&root);
+        let options = DocsOptions::default();
+        let id = "docs/demos/basic.demo.tsx";
+        let preview = dev_module_key("demo", id);
+        let source = dev_module_key("source", id);
+        let partial = BTreeSet::from([preview.clone()]);
+        let full = render_for_dev_server(&root, &options, None).unwrap();
+        let snapshot = crate::tests::rendered_file_snapshot(&full);
+        let preview_entry =
+            std::str::from_utf8(&snapshot[&format!("dev/entries/{preview}.ts")]).unwrap();
+        assert!(!preview_entry.contains("demo-source/"));
+        let source_entry =
+            std::str::from_utf8(&snapshot[&format!("dev/entries/{source}.ts")]).unwrap();
+        assert!(source_entry.contains("demo-source/docs/demos/basic.demo.source.tsx"));
+        assert!(!source_entry.contains("basic.demo.tsx"));
+        for (project, lazy_preview, lazy_source) in [
+            (full, true, true),
+            (
+                render_for_dev_server(&root, &options, Some(&partial)).unwrap(),
+                true,
+                false,
+            ),
+            (
+                render_with_mode(&root, &options, BuildMode::Development, DocsMode::Site).unwrap(),
+                false,
+                false,
+            ),
+            (
+                render_with_mode(&root, &options, BuildMode::Production, DocsMode::Site).unwrap(),
+                false,
+                false,
+            ),
+        ] {
+            let files = crate::tests::rendered_file_snapshot(&project);
+            let registry = std::str::from_utf8(&files["registry.ts"]).unwrap();
+            let demos = registry
+                .split_once("export const demos = [")
+                .unwrap()
+                .1
+                .split_once("] as const;")
+                .unwrap()
+                .0;
+            assert!(demos.contains(id) && demos.contains("Basic"));
+            for field in ["group", "component", "controls", "warnings", "order"] {
+                assert!(!demos.contains(field), "{demos}");
+            }
+            assert_eq!(demos.contains(&preview), lazy_preview);
+            assert_eq!(demos.contains(&source), lazy_source);
+            assert_eq!(demos.contains("basic.demo.source.tsx"), !lazy_source);
+            assert_eq!(demos.contains("load: () => import("), !lazy_preview);
+        }
+    }
 
     #[test]
     fn demand_inventory_keeps_new_entries_eager_and_production_self_contained() {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createSearchIndex, searchDocs } from "./search.mjs";
+import { createMatcher, createSearchIndex, searchDocs } from "./search.mjs";
 import {
   canonicalRoutePath,
   docsRouteHref,
@@ -26,6 +26,22 @@ function page(overrides = {}) {
   };
 }
 
+test("the first search can select titles before full text and API props arrive", () => {
+  const pages = [{ title: "Install", slug: "/setup", load() { assert.fail("loaded a page"); } }];
+  const href = slug => "/docs" + slug;
+  const titles = createMatcher(pages, {}, href);
+  assert.equal(titles.complete, false);
+  assert.equal(titles.find("install")[0].href, "/docs/setup");
+  assert.deepEqual(titles.find("download"), []);
+  const full = createMatcher(pages, {}, href, {
+    searchBySlug: { "/setup": { text: "download", file: "setup.mdx" } },
+    apiDocs: { "setup.mdx|./src.ts|Options": { symbol: "Options", props: [{ name: "cacheDir" }] } },
+  });
+  assert.equal(full.complete, true);
+  assert.equal(full.find("download")[0].href, "/docs/setup");
+  assert.equal(full.find("cacheDir")[0].href, "/docs/setup#api-Options");
+});
+
 test("search keeps CLI flags such as --minify searchable and trims the query", () => {
   const index = createSearchIndex([
     page({ searchText: "wake build --minify for production" }),
@@ -41,10 +57,52 @@ test("a separately loaded corpus makes body text searchable without bloating pag
   assert.deepEqual(searchDocs(index, "public_path").map((item) => item.slug), ["/"]);
 });
 
+test("lazy section results keep duplicate anchors, ranking and hidden pages without loading content", () => {
+  const route = page({ headings: undefined, load() { assert.fail("search loaded a page"); } });
+  const hidden = page({ id: "secret", hidden: true });
+  const sections = { index: [["Repeat", "repeat"], ["Repeat", "repeat-1"]], secret: [["Repeat", "private"]] };
+  assert.deepEqual(searchDocs(createSearchIndex([route]), "Repeat"), []);
+  const index = createSearchIndex([route, hidden], {}, { section: "章节" }, { index: "Repeat" }, sections);
+  assert.deepEqual(searchDocs(index, "Repeat").map(({ slug, kind }) => [slug, kind]), [
+    ["/#repeat", "章节"], ["/#repeat-1", "章节"], ["/", "Start"],
+  ]);
+  const legacy = page({ headings: [{ depth: 1, title: "Repeat", id: "top" }, { depth: 2, title: "Repeat", id: "repeat" }] });
+  assert.deepEqual(searchDocs(createSearchIndex([legacy]), "Repeat").map(item => item.slug), ["/#repeat"]);
+});
+
 test("search applies NFKC normalization and lowercase matching", () => {
   const index = createSearchIndex([page({ title: "Wake CLI" })]);
 
   assert.deepEqual(searchDocs(index, "ＷＡＫＥ").map((item) => item.slug), ["/"]);
+});
+
+test("compact routes join summaries, body, headings and API props by canonical slug", () => {
+  const slug = "/guide/%E6%96%87";
+  const nav = { group: "Guide", section: "Reference" };
+  const routes = [
+    { title: "Welcome", slug: "/", nav },
+    { title: "Widget", slug, nav, load() { assert.fail("search loaded the page"); } },
+    { title: "Secret", slug: "/hidden", hidden: true },
+  ];
+  const apiDocs = {
+    "manual/guide/文/index.mdx|../src/test.ts|Props": { symbol: "Props", props: [{ name: "uniqueProp" }] },
+  };
+  const corpus = {
+    "/": { text: "Welcome" },
+    [slug]: { description: "uniqueSummary", text: "uniqueBody", file: "manual/guide/文/index.mdx",
+      sections: [["uniqueSection", "unique-1"]] },
+    "/hidden": { description: "neverShown" },
+  };
+  const initial = createSearchIndex(routes, apiDocs);
+  assert.deepEqual(searchDocs(initial, "").map(item => item.title), ["Welcome", "Widget"]);
+  assert.equal(searchDocs(initial, "Widget")[0].kind, "Guide / Reference");
+  assert.deepEqual(searchDocs(initial, "uniqueBody"), []);
+  const index = createSearchIndex(routes, apiDocs, {}, corpus);
+  assert.equal(searchDocs(index, "uniqueSummary")[0].slug, slug);
+  assert.equal(searchDocs(index, "uniqueBody")[0].detail, "uniqueSummary");
+  assert.equal(searchDocs(index, "uniqueSection")[0].slug, slug + "#unique-1");
+  assert.equal(searchDocs(index, "uniqueProp")[0].slug, slug + "#api-Props");
+  assert.deepEqual(searchDocs(index, "neverShown"), []);
 });
 
 test("multiple query words use AND matching across fields", () => {
@@ -144,6 +202,10 @@ test("route identity is canonical across direct refresh and client navigation", 
   assert.equal(docsRouteHref("/docs/", "/"), "/docs/");
   assert.equal(findPageForPath([routePage], encoded), routePage);
   assert.equal(findPageForPath([routePage], "/100%25%20%23%20%e4%b8%ad%e6%96%87"), routePage);
+  const compact = { slug: encoded };
+  assert.equal(findPageForPath([compact], "/100%25%20%23%20%e4%b8%ad%e6%96%87/"), compact);
+  assert.equal(findPageForPath([compact], "/100%2525%20%23%20%E4%B8%AD%E6%96%87"), undefined);
+  assert.equal(findPageForPath([{ slug: "/nested" }], "/nested/").slug, "/nested");
 
   assert.equal(canonicalRoutePath("/%"), null);
   assert.equal(canonicalRoutePath("/%2F"), null);

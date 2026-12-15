@@ -2,6 +2,13 @@
 //!
 //! MDX is parsed to markdown-rs mdast, rendered to TSX, and then handed to Wake's existing
 //! compiler. Generated modules live under .wake/docs/generated for dev and production parity.
+//! The browser registry carries canonical slugs, titles, shared navigation, non-default
+//! flags and loaders. Page modules and public build results retain the full [`RouteInfo`].
+//! Search joins its lazy data by canonical slug, independently of which pages have loaded.
+//! Site registries share the page record constructor and expose only the demo ID, title
+//! and independent preview/source loaders. Component workbenches retain the full catalog.
+//! Only pages rendering a Demo or Demos macro import the card UI. The iframe entry
+//! remains independently addressable even before any page has been visited.
 
 mod demos;
 mod dev;
@@ -36,6 +43,8 @@ use wake_ecma_lexer::{Keyword, Lexer, Token, TokenKind, tokenize};
 use wake_ecma_parser::parse;
 
 const RUNTIME_DEFAULTS: &str = include_str!("../runtime/defaults.tsx");
+const RUNTIME_DEMO: &str = include_str!("../runtime/demo.tsx");
+const RUNTIME_DEMO_SOURCE: &str = include_str!("../runtime/demo-source.ts");
 const RUNTIME_UI: &str = include_str!("../runtime/ui.tsx");
 const RUNTIME_STATE: &str = include_str!("../runtime/state.mjs");
 const RUNTIME_APP: &str = include_str!("../runtime/app.tsx");
@@ -316,6 +325,7 @@ struct CompiledPage {
 struct PageModulePlan {
     source: String,
     rewritten_esm: RewrittenEsm,
+    uses_demos: bool,
     body: Vec<RenderedNode>,
 }
 
@@ -777,10 +787,15 @@ fn render_prepared(
     }
 
     let routes: Vec<_> = pages.iter().map(|(_, page)| page.route.clone()).collect();
-    let api_entries: Vec<_> = pages
+    let api_entries: BTreeMap<_, _> = pages
         .iter()
         .flat_map(|(_, page)| page.api_entries.iter())
+        .map(|entry| (entry.key.as_str(), &entry.value))
         .collect();
+    let api_data = format!(
+        "export const apiDocs = {} as const;\n",
+        serde_json::to_string(&api_entries).expect("serializable API docs"),
+    );
     let dev_modules = if let Some(selected) = demand {
         dev::render_dev_entries(
             &mut generation,
@@ -792,16 +807,12 @@ fn render_prepared(
     } else {
         Vec::new()
     };
-    let registry = if demand.is_some() {
-        render_registry_with_dev(
-            &pages,
-            &demos,
-            &api_entries,
-            Some((&options.base_path, &dev_modules)),
-        )
-    } else {
-        render_registry(&pages, &demos, &api_entries)
-    };
+    let registry = render_registry(
+        &pages,
+        &demos,
+        docs_mode,
+        demand.map(|_| (options.base_path.as_str(), dev_modules.as_slice())),
+    );
     let site_entry = if demand.is_some() {
         format!("import '@@wake/docs/dev/host.ts';\n{RUNTIME_SITE_ENTRY}")
     } else {
@@ -814,6 +825,21 @@ fn render_prepared(
         ("search-corpus.ts", search_corpus.as_str()),
         ("config.tsx", config.as_str()),
         ("runtime/app.tsx", RUNTIME_APP),
+        ("api-data.ts", api_data.as_str()),
+        ("runtime/api.tsx", include_str!("../runtime/api.tsx")),
+        ("runtime/api.css", include_str!("../runtime/api.css")),
+        (
+            "runtime/search-dialog.tsx",
+            include_str!("../runtime/search-dialog.tsx"),
+        ),
+        (
+            "runtime/search-dialog.css",
+            include_str!("../runtime/search-dialog.css"),
+        ),
+        (
+            "runtime/demo-frame.tsx",
+            include_str!("../runtime/demo-frame.tsx"),
+        ),
         ("runtime/defaults.tsx", RUNTIME_DEFAULTS),
         ("runtime/ui.tsx", RUNTIME_UI),
         ("runtime/state.mjs", RUNTIME_STATE),
@@ -824,6 +850,9 @@ fn render_prepared(
     ];
     let entry_relative = match docs_mode {
         DocsMode::Site => {
+            fixed.push(("runtime/demo.css", include_str!("../runtime/demo.css")));
+            fixed.push(("runtime/demo.tsx", RUNTIME_DEMO));
+            fixed.push(("runtime/demo-source.ts", RUNTIME_DEMO_SOURCE));
             fixed.push(("runtime/site-entry.tsx", site_entry.as_str()));
             "runtime/site-entry.tsx"
         }
@@ -962,6 +991,7 @@ fn compile_page(root: &Path, source_dir: &Path, path: &Path) -> Result<CompiledP
 
     let mut renderer = Renderer::new(&route.file, &route.headings);
     let body = renderer.render_root(&ast);
+    let uses_demos = renderer.uses_demos;
     let rewritten_esm = rewrite_mdx_esm(root, path, &ast)?;
     let api_entries = collect_api_entries(root, path, &route.file, &ast)?;
     Ok(CompiledPage {
@@ -971,6 +1001,7 @@ fn compile_page(root: &Path, source_dir: &Path, path: &Path) -> Result<CompiledP
         module_plan: PageModulePlan {
             source,
             rewritten_esm,
+            uses_demos,
             body,
         },
         api_entries,
@@ -979,17 +1010,30 @@ fn compile_page(root: &Path, source_dir: &Path, path: &Path) -> Result<CompiledP
 
 impl CompiledPage {
     fn render_module(&self) -> RenderedPageModule {
-        self.module_plan.render(&self.identity, &self.route)
+        self.module_plan
+            .render(&self.identity, &self.route, !self.api_entries.is_empty())
     }
 }
 
 impl PageModulePlan {
-    fn render(&self, identity: &PageIdentity, route: &RouteInfo) -> RenderedPageModule {
+    fn render(
+        &self,
+        identity: &PageIdentity,
+        route: &RouteInfo,
+        uses_api: bool,
+    ) -> RenderedPageModule {
         let meta_json = serde_json::to_string(route).expect("serializable route");
         let mut writer = ModuleWriter::new(&self.source);
         writer.push_synthetic(
-            "import { MdxPage, Demo, Demos, API, CodeBlock } from \"@@wake/docs/runtime/app.tsx\";\n",
+            "import { MdxPage, CodeBlock } from \"@@wake/docs/runtime/app.tsx\";\n",
         );
+        if uses_api {
+            writer.push_synthetic("import { API } from \"@@wake/docs/runtime/api.tsx\";\n");
+        }
+        if self.uses_demos {
+            writer
+                .push_synthetic("import { Demo, Demos } from \"@@wake/docs/runtime/demo.tsx\";\n");
+        }
         for fragment in &self.rewritten_esm.fragments {
             match (fragment.source_offset, fragment.kind) {
                 (Some(offset), SourceFragmentKind::Exact) => {
@@ -1385,70 +1429,135 @@ fn relativize_api_sources(root: &Path, doc: &mut wake_tsdoc::ApiDoc) {
     }
 }
 
+// Declare each group once and each section once within its group. First use follows the
+// final manifest order, even when a group's first visible page belongs to a section.
+#[derive(Default)]
+struct RegistryNavigation<'a> {
+    groups: BTreeMap<&'a str, usize>,
+    sections: BTreeMap<(&'a str, &'a str), usize>,
+    declarations: String,
+}
+
+impl<'a> RegistryNavigation<'a> {
+    fn reference(&mut self, route: &'a RouteInfo) -> String {
+        let next = self.groups.len();
+        let group = *self.groups.entry(&route.group_id).or_insert_with(|| {
+            self.declarations.push_str(&format!(
+                "const g{next} = {{ group_id: {}, group: {} }};\n",
+                js_string(&route.group_id),
+                js_string(&route.group),
+            ));
+            next
+        });
+        if route.section_id.is_empty() {
+            return format!("g{group}");
+        }
+        let next = self.sections.len();
+        let section = self
+            .sections
+            .entry((&route.group_id, &route.section_id))
+            .or_insert_with(|| {
+                self.declarations.push_str(&format!(
+                    "const s{next} = {{ ...g{group}, section_id: {}, section: {} }};\n",
+                    js_string(&route.section_id),
+                    js_string(&route.section),
+                ));
+                next
+            });
+        format!("s{section}")
+    }
+}
+
 fn render_registry(
     pages: &[(PathBuf, CompiledPage)],
     demos: &[DemoInfo],
-    api_entries: &[&ApiEntry],
-) -> String {
-    render_registry_with_dev(pages, demos, api_entries, None)
-}
-
-fn render_registry_with_dev(
-    pages: &[(PathBuf, CompiledPage)],
-    demos: &[DemoInfo],
-    api_entries: &[&ApiEntry],
+    mode: DocsMode,
     demand: Option<(&str, &[DevModule])>,
 ) -> String {
-    let mut output = String::from("// Generated by Wake. Do not edit.\nexport const pages = [\n");
-    let load_dev = |kind: &str, id: &str| {
-        let key = dev_module_key(kind, id);
-        demand
-            .filter(|(_, modules)| modules.iter().any(|module| module.key == key))
-            .map(|(base, _)| format!("loadDevModule({}, {})", js_string(base), js_string(&key)))
+    let mut navigation = RegistryNavigation::default();
+    let mut records = String::new();
+    let loader = |kind: &str, id: &str, request: &str| {
+        if let Some((base, modules)) = demand {
+            let key = dev_module_key(kind, id);
+            if modules.iter().any(|module| module.key == key) {
+                return format!("loadDevModule({}, {})", js_string(base), js_string(&key));
+            }
+        }
+        format!("import({})", js_string(request))
     };
     for (_, page) in pages {
-        let meta = serde_json::to_string(&page.route).expect("serializable route");
-        let route_path =
-            serde_json::to_string(&page.identity.route_path).expect("serializable route path");
-        let load = load_dev("page", &page.route.id).unwrap_or_else(|| {
-            format!(
-                "import({})",
-                js_string(&format!("@@wake/docs/{}", page.identity.generated_module))
-            )
+        let route = &page.route;
+        let load = loader(
+            "page",
+            &route.id,
+            &format!("@@wake/docs/{}", page.identity.generated_module),
+        );
+        let nav = if route.hidden {
+            "undefined".to_string()
+        } else {
+            navigation.reference(route)
+        };
+        records.push_str(if route.hidden || route.draft {
+            "  { ...page("
+        } else {
+            "  page("
         });
-        output.push_str(&format!(
-            "  {{ ...{meta}, routePath: {route_path}, load: () => {load} }},\n"
+        records.push_str(&format!(
+            "{}, {}, {nav}, () => {load}",
+            js_string(&route.slug),
+            js_string(&route.title),
         ));
+        if route.status != "stable" {
+            records.push_str(&format!(", {}", js_string(&route.status)));
+        }
+        records.push(')');
+        if route.hidden {
+            records.push_str(", hidden: true");
+        }
+        if route.draft {
+            records.push_str(", draft: true");
+        }
+        records.push_str(if route.hidden || route.draft {
+            " },\n"
+        } else {
+            ",\n"
+        });
     }
+    let mut output = String::from("// Generated by Wake. Do not edit.\n");
+    if !pages.is_empty() {
+        output.push_str("function page(slug: string, title: string, nav: object | undefined, load: () => Promise<unknown>, status?: string) { return { slug, title, nav, load, status }; }\n");
+    }
+    output.push_str(&navigation.declarations);
+    output.push_str("export const pages = [\n");
+    output.push_str(&records);
     output.push_str("] as const;\nexport const demos = [\n");
     for demo in demos {
-        let metadata = serde_json::to_string(&json!({
-            "id": demo.id,
-            "title": demo.title,
-            "group": demo.group,
-            "component": demo.component,
-            "order": demo.order,
-            "controls": demo.controls,
-            "warnings": demo.warnings,
-        }))
-        .expect("serializable demo metadata");
-        if let Some(load) = load_dev("demo", &demo.id) {
-            output.push_str(&format!("  {{ ...{metadata}, load: () => {load}.then(value => value.demo), loadSource: () => {load}.then(value => value.source) }},\n"));
-        } else {
-            output.push_str(&format!(
-            "  {{ ...{metadata}, load: () => import({}), loadSource: () => import(\"@@wake/docs/demo-source/{}\") }},\n",
-            js_string(&demo.import_path),
-            demo.source_module
+        let metadata = match mode {
+            DocsMode::Site => format!(
+                "id: {}, title: {}",
+                js_string(&demo.id),
+                js_string(&demo.title)
+            ),
+            DocsMode::Components => format!(
+                "...{}",
+                json!({
+                    "id": demo.id, "title": demo.title, "group": demo.group,
+                    "component": demo.component, "order": demo.order,
+                    "controls": demo.controls, "warnings": demo.warnings,
+                })
+            ),
+        };
+        let load = loader("demo", &demo.id, &demo.import_path);
+        let source = loader(
+            "source",
+            &demo.id,
+            &format!("@@wake/docs/demo-source/{}", demo.source_module),
+        );
+        output.push_str(&format!(
+            "  {{ {metadata}, load: () => {load}, loadSource: () => {source} }},\n"
         ));
-        }
     }
-    output.push_str("] as const;\nexport const apiDocs = ");
-    let map: BTreeMap<_, _> = api_entries
-        .iter()
-        .map(|entry| (entry.key.as_str(), &entry.value))
-        .collect();
-    output.push_str(&serde_json::to_string(&map).expect("serializable API docs"));
-    output.push_str(" as const;\n");
+    output.push_str("] as const;\n");
     output.push_str(if demand.is_some() {
         "export const developmentDemand = true;\n"
     } else {
@@ -1461,14 +1570,40 @@ fn render_registry_with_dev(
 }
 
 fn render_search_corpus(pages: &[(PathBuf, CompiledPage)]) -> String {
-    let corpus: BTreeMap<_, _> = pages
-        .iter()
-        .filter(|(_, page)| !page.route.hidden)
-        .map(|(_, page)| (page.route.id.as_str(), page.search_text.as_str()))
-        .collect();
+    #[derive(Serialize)]
+    struct SearchPage<'a> {
+        text: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        description: &'a str,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        sections: Vec<(&'a str, &'a str)>,
+        // Only API results join the file-based keys used by the MDX API macro.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file: Option<&'a str>,
+    }
+
+    let mut corpus = BTreeMap::new();
+    for (_, page) in pages.iter().filter(|(_, page)| !page.route.hidden) {
+        let route = &page.route;
+        let sections = route
+            .headings
+            .iter()
+            .filter(|heading| heading.depth > 1)
+            .map(|heading| (heading.title.as_str(), heading.id.as_str()))
+            .collect();
+        corpus.insert(
+            route.slug.as_str(),
+            SearchPage {
+                text: &page.search_text,
+                description: &route.description,
+                sections,
+                file: (!page.api_entries.is_empty()).then_some(route.file.as_str()),
+            },
+        );
+    }
     format!(
-        "// Generated by Wake. Do not edit.\nexport const searchTextByPage = {} as const;\n",
-        serde_json::to_string(&corpus).expect("serializable search corpus")
+        "// Generated by Wake. Do not edit.\nexport {{ apiDocs }} from \"./api-data.ts\";\nexport const searchBySlug = {} as const;\n",
+        serde_json::to_string(&corpus).expect("serializable search corpus"),
     )
 }
 
@@ -1553,6 +1688,7 @@ struct Renderer<'a> {
     page_file: &'a str,
     headings: &'a [HeadingInfo],
     heading_index: usize,
+    uses_demos: bool,
 }
 
 #[derive(Debug)]
@@ -1567,6 +1703,7 @@ impl<'a> Renderer<'a> {
             page_file,
             headings,
             heading_index: 0,
+            uses_demos: false,
         }
     }
 
@@ -1808,6 +1945,7 @@ impl<'a> Renderer<'a> {
             return format!("<>{}</>", self.render_children(children));
         };
         let mut attrs = render_attributes(attributes);
+        self.uses_demos |= matches!(name, "Demo" | "Demos");
         if matches!(name, "Demo" | "Demos" | "API") {
             attrs.push_str(&format!(" __wakePage={}", js_braced(self.page_file)));
         }

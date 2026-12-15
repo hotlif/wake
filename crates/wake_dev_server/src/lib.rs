@@ -1281,8 +1281,17 @@ pub fn serve(root: &Path, port: u16, options: ServeOptions) -> std::io::Result<(
     start(root, port, options)?.wait()
 }
 
+/// Build choices for the primary HTML entry. Script-only mounts keep their own
+/// styles since their consumer loads bundle.js without a document shell.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EntryOptions {
+    pub extract_css: bool,
+    pub tree_shaking: bool,
+}
+
 #[derive(Clone)]
 struct MountSpec {
+    entry_options: EntryOptions,
     worker_cache_dir: Option<PathBuf>,
     name: Option<String>,
     root: PathBuf,
@@ -1333,6 +1342,7 @@ fn run_server(
     root: &Path,
     port: u16,
     options: ServeOptions,
+    entry_options: EntryOptions,
     started_tx: mpsc::Sender<Result<StartedServer, String>>,
     stop: Arc<StopSignal>,
 ) -> std::io::Result<()> {
@@ -1372,6 +1382,7 @@ fn run_server(
         String::new()
     };
     let mut specs = vec![MountSpec {
+        entry_options,
         worker_cache_dir: worker_cache_dir.clone(),
         name: None,
         root: root.clone(),
@@ -1416,6 +1427,7 @@ fn run_server(
             String::new()
         };
         specs.push(MountSpec {
+            entry_options: EntryOptions::default(),
             worker_cache_dir: worker_cache_dir.clone(),
             name: Some(mount.name),
             root: mount_root,
@@ -1456,6 +1468,7 @@ fn run_server(
             String::new()
         };
         specs.push(MountSpec {
+            entry_options: EntryOptions::default(),
             worker_cache_dir: worker_cache_dir.clone(),
             name: Some(mount.name),
             root: mount_root,
@@ -3579,9 +3592,8 @@ fn create_candidate_mount_session(
         // 别名（@/@@）+ define（dev 口径）须在首次 build 前固定，dev 与 build 一致。
         resolve: plan.resolve_options.clone(),
         define: plan.define.clone(),
-        // Federation CSS belongs to the immutable remote asset closure. Other development CSS
-        // remains injected by the non-extracting profile.
-        extract_css: spec.federation.enabled,
+        extract_css: spec.federation.enabled || spec.entry_options.extract_css,
+        tree_shaking: spec.entry_options.tree_shaking,
         public_path: spec.base_path.clone(),
         source_map: true,
         css_in_js: true,
@@ -3817,7 +3829,14 @@ fn rebuild_mount(
             });
         }
     };
+    let styles = if spec.entry_options.extract_css && !spec.federation.enabled && !out.has_errors()
+    {
+        &out.entry().styles[..]
+    } else {
+        &[]
+    };
     let (html, template_error) = match load_html_template(
+        styles,
         &spec.root,
         spec.plan
             .as_ref()
@@ -4573,6 +4592,7 @@ fn accepts_federation_update(message: &str, requested_remote: &str) -> bool {
 
 /// Read the same selected shell as production, then add development-only hooks.
 fn load_html_template(
+    styles: &[String],
     root: &Path,
     template: Option<&Path>,
     base_path: &str,
@@ -4581,6 +4601,7 @@ fn load_html_template(
 ) -> std::io::Result<String> {
     let template = wake_html::load_template(root, template)?;
     Ok(render_dev_html(
+        styles,
         &template,
         base_path,
         mount,
@@ -4590,6 +4611,7 @@ fn load_html_template(
 
 fn default_html(base_path: &str, mount: Option<&str>, federation_bootstrap: bool) -> String {
     render_dev_html(
+        &[],
         &wake_html::default_shell(),
         base_path,
         mount,
@@ -4598,6 +4620,7 @@ fn default_html(base_path: &str, mount: Option<&str>, federation_bootstrap: bool
 }
 
 fn render_dev_html(
+    styles: &[String],
     template: &str,
     base_path: &str,
     mount: Option<&str>,
@@ -4621,7 +4644,7 @@ fn render_dev_html(
         Some(&template),
         &wake_html::HtmlInputs {
             scripts: &scripts,
-            styles: &[],
+            styles,
             public_path: base_path,
         },
     );
@@ -5096,6 +5119,16 @@ impl Drop for ServerInner {
 }
 
 pub fn start(root: &Path, port: u16, options: ServeOptions) -> std::io::Result<ServerHandle> {
+    start_with_entry_options(root, port, options, EntryOptions::default())
+}
+
+/// Start a server with an explicit build profile for its primary entry.
+pub fn start_with_entry_options(
+    root: &Path,
+    port: u16,
+    options: ServeOptions,
+    entry_options: EntryOptions,
+) -> std::io::Result<ServerHandle> {
     let root = root.to_path_buf();
     let stop = Arc::new(StopSignal::new());
     let thread_stop = Arc::clone(&stop);
@@ -5104,7 +5137,7 @@ pub fn start(root: &Path, port: u16, options: ServeOptions) -> std::io::Result<S
     let join = std::thread::Builder::new()
         .name("wake-dev-server".to_string())
         .spawn(move || {
-            let result = run_server(&root, port, options, started_tx, thread_stop);
+            let result = run_server(&root, port, options, entry_options, started_tx, thread_stop);
             if let Err(error) = &result {
                 let _ = error_tx.send(Err(error.to_string()));
             }

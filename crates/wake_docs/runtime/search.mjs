@@ -37,10 +37,10 @@ function indexedEntry(result, body, order) {
 }
 
 /**
- * Build an immutable-by-convention search index from Wake's generated registry.
+ * Build an index from the registry and the optional, separately loaded search corpus.
  * The returned value contains no browser state and can be reused across queries.
  */
-export function createSearchIndex(pages, apiDocs = {}, labels = {}, searchTextByPage = {}) {
+export function createSearchIndex(pages, apiDocs = {}, labels = {}, searchBySlug = {}, legacySections = {}) {
   const entries = [];
   const suggestions = [];
   const sectionLabel = String(labels.section || DEFAULT_LABELS.section);
@@ -51,37 +51,46 @@ export function createSearchIndex(pages, apiDocs = {}, labels = {}, searchTextBy
   for (const page of Array.isArray(pages) ? pages : []) {
     if (!page || page.hidden) continue;
 
-    const location = locationFor(page);
+    const location = locationFor(page.nav ?? page);
+    const data = searchBySlug[page.slug];
     const pageResult = {
       title: String(page.title || ""),
-      detail: String(page.description || ""),
+      detail: String(data?.description ?? page.description ?? ""),
       slug: String(page.slug || ""),
       kind: location,
       type: "page",
     };
-    const body = Object.prototype.hasOwnProperty.call(searchTextByPage, page.id)
-      ? searchTextByPage[page.id]
-      : page.searchText;
+    // Older registry objects carry the page ID instead of a slug-keyed search record.
+    const body = data?.text ?? (page.id && Object.prototype.hasOwnProperty.call(searchBySlug, page.id)
+      ? searchBySlug[page.id] : page.searchText);
     const pageEntry = indexedEntry(pageResult, body, order++);
     entries.push(pageEntry);
     suggestions.push(pageResult);
 
-    for (const heading of Array.isArray(page.headings) ? page.headings : []) {
-      if (!heading || Number(heading.depth) <= 1) continue;
+    // The lazy corpus needs only searchable labels and their exact, deduplicated anchors.
+    let sections = data?.sections;
+    if (!sections && page.id && Object.prototype.hasOwnProperty.call(legacySections, page.id)) {
+      sections = legacySections[page.id];
+    } else if (!sections && Array.isArray(page.headings)) {
+      sections = page.headings.filter(heading => heading && heading.depth > 1).map(heading => [heading.title, heading.id]);
+    }
+    for (const [title, id] of sections || []) {
       const detail = [page.title, location].filter(Boolean).join(" · ");
       const result = {
-        title: String(heading.title || ""),
+        title: String(title || ""),
         detail,
-        slug: `${pageResult.slug}#${String(heading.id || "")}`,
+        slug: `${pageResult.slug}#${String(id || "")}`,
         kind: sectionLabel,
         type: "heading",
       };
       entries.push(indexedEntry(result, "", order++));
     }
 
-    const apiPrefix = `${String(page.file || "")}|`;
+    const file = data?.file ?? page.file;
+    if (!file) continue;
+    const apiPrefix = `${file}|`;
     for (const [key, doc] of docs) {
-      if (!apiPrefix || !key.startsWith(apiPrefix) || !doc) continue;
+      if (!key.startsWith(apiPrefix) || !doc) continue;
       const symbol = String(doc.symbol || "");
       for (const prop of Array.isArray(doc.props) ? doc.props : []) {
         if (!prop) continue;
@@ -150,4 +159,15 @@ export function searchDocs(index, query, limit) {
   return ranked
     .slice(0, resultLimit(limit, 12))
     .map(({ entry }) => entry.result);
+}
+
+/** A query reuses the current index until the complete corpus replaces it. */
+export function createMatcher(pages, labels, href, corpus) {
+  const index = createSearchIndex(pages, corpus?.apiDocs, labels, corpus?.searchBySlug);
+  return {
+    complete: !!corpus,
+    find(query) {
+      return searchDocs(index, query).map(item => ({ ...item, href: href(item.slug) }));
+    },
+  };
 }

@@ -107,6 +107,7 @@
 - [ADR 0046: Docs 开发按访问构建页面与演示](0046-docs-development-demand-bundles.md) — `accepted`
 - [ADR 0047: Docs 能力与可覆盖展示接口](0047-docs-rendering-interfaces.md) — `accepted`
 - [ADR 0071: Docs Demo 浏览器视觉回归](0071-docs-demo-visual-regression.md) — `accepted`
+- [ADR 0103: Wake Docs 入口与按需页面数据](0103-docs-registry.md) — `proposed`
 
 ### federation
 
@@ -116,6 +117,7 @@
 - [ADR 0040: Parser-owned frozen declaration graph](0040-parser-owned-frozen-declaration-graph.md) — `accepted`
 - [ADR 0087: Federation 生产资源预检策略与启动队列](0087-federation-production-preflight.md) — `accepted`
 - [ADR 0092: 独立发布 Federation 容器](0092-standalone-federation-build.md) — `accepted`
+- [ADR 0104: URL 组件工厂与挂载作用域](0104-federation-component-factories.md) — `proposed`
 
 ### testing
 

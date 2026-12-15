@@ -221,6 +221,16 @@ fn docs_leaf_publishes_routes_and_public_assets_in_one_owned_inventory() {
     assert!(reported.contains("index.html"));
 }
 
+fn docs_entry_style(port: u16) -> String {
+    let html = http_get(port, "/");
+    let style = html
+        .split_once("href=\"/")
+        .and_then(|(_, tail)| tail.split_once(".css\""))
+        .expect("Docs development HTML links its entry stylesheet")
+        .0;
+    http_get(port, &format!("/{style}.css"))
+}
+
 #[test]
 fn docs_dev_does_not_compile_unvisited_page_dependencies() {
     let fixture = Fixture::new("docs-demand-startup");
@@ -261,6 +271,22 @@ fn docs_dev_does_not_compile_unvisited_page_dependencies() {
     let _close = Close(&server);
     let shell = http_get(port, "/bundle.js");
     assert!(shell.starts_with("HTTP/1.1 200"), "{shell}");
+    let css = docs_entry_style(port);
+    assert!(css.contains("--wake-docs-surface"));
+    assert!(!css.contains(".demo-card {"));
+    assert!(!css.contains(".search-backdrop"));
+    assert!(!shell.contains("--wake-docs-surface:"));
+    for deferred in [
+        "function DemoFrame(",
+        "function DefaultApiTable(",
+        "function rankEntry(",
+        "wake-search-results",
+    ] {
+        assert!(
+            !shell.contains(deferred),
+            "{deferred} leaked into the shell"
+        );
+    }
     assert!(!shell.contains("Unchanged page."));
     assert!(!shell.contains("First paragraph."));
     let home = http_get(port, "/@wake/docs/page-696e646578/bundle.js");
@@ -315,8 +341,9 @@ fn docs_dev_does_not_compile_unvisited_page_dependencies() {
     );
     fixture.write(
         "site/ui.tsx",
-        "export default { Header: () => 'ui-original' };\n",
+        "import './colors.css'; export default { Header: () => 'ui-original' };\n",
     );
+    fixture.write("site/colors.css", ".custom { --live-color: tomato; }");
     let ui_server = start_docs_dev_server(DevServerOptions {
         project: fixture.project(),
         port: Some(port),
@@ -327,6 +354,17 @@ fn docs_dev_does_not_compile_unvisited_page_dependencies() {
     let _ui_close = Close(&ui_server);
     let original = http_get(port, "/bundle.js");
     assert!(original.contains("ui-original"));
+    assert!(!original.contains("--live-color"));
+    assert!(docs_entry_style(port).contains("tomato"));
+    fixture.write("site/colors.css", ".custom { --live-color: skyblue; }");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !docs_entry_style(port).contains("skyblue") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stylesheet did not refresh"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert!(!original.contains("wake.docs.development.v1"));
     fixture.write(
         "site/ui.tsx",
