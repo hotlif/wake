@@ -8,6 +8,16 @@ import * as performanceRunner from './run-performance.mjs'
 
 const { compareProbeResults, keyBenchmarks, reportEntries } = performanceRunner
 
+test('both revisions build independently and record comparable, isolated Criterion samples', () => {
+  const plan = performanceRunner.measurementPlan('/base', '/head/target', '/results')
+  assert.notEqual(plan.base.targetDir, plan.head.targetDir)
+  assert.equal(plan.head.targetDir, plan.retest.targetDir)
+  assert.equal(new Set(Object.values(plan).map(run => run.criterionDir)).size, 3)
+  assert.deepEqual(plan.base.args, ['--save-baseline', 'wake-base'])
+  assert.deepEqual(plan.head.args, plan.base.args)
+  assert.deepEqual(plan.retest.args, plan.base.args)
+})
+
 const cases = JSON.parse(readFileSync(
   resolve(import.meta.dirname, 'fixtures/performance-report/cases.json'),
   'utf8',
