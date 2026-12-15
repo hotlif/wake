@@ -19,7 +19,7 @@
     "npm:typecheck": "yarn npm:typecheck:src && yarn workspaces foreach -A --include '@crab-dev/*' run typecheck",
     "npm:typecheck:src": "tsc -p npm/css && tsc -p npm/aot-dom && tsc -p npm/wake && tsc -p npm/wake/tsconfig.workers.json",
     "docs:dev": "cargo run -q -p wake_cli -- docs dev .",
-    "docs:build": "cargo run -q -p wake_cli -- docs build .",
+    "docs:build": "node scripts/build/build-libraries.mjs && cargo run -q --locked -p wake_cli -- docs build .",
     "docs:check": "node scripts/architecture/check-docs.mjs && node --test crates/wake_docs/runtime/search.test.mjs",
     "docs:ui:test": "node scripts/architecture/test-docs-ui.mjs",
     "architecture:check": "node scripts/architecture/check-skills.mjs && node scripts/architecture/check-architecture.mjs",
