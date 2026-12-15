@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn resource_url_skips_binding_without_meta_and_checks_nested_constructors() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            "import './lib.js'; export function run(){throw new Error('import.meta.url')}",
+        ),
+        (
+            "src/lib.js",
+            r"globalThis.image = () => new \u0055RL('./logo.svg', import.meta.url);",
+        ),
+        ("src/logo.svg", "<svg>logo</svg>"),
+    ]);
+    let before = crate::resource_refs::ANALYSES.get();
+    let out = Bundler::new(Arc::new(fs)).build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.assets.len(), 1, "{}", out.bundle);
+    assert_eq!(out.assets[0].bytes, b"<svg>logo</svg>");
+    assert_eq!(crate::resource_refs::ANALYSES.get() - before, 1);
+}
+
+#[test]
 fn resource_url_emits_static_asset_and_preserves_suffix() {
     let fs = MemoryFileSystem::from_files([
         (

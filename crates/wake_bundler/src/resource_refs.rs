@@ -56,7 +56,14 @@ pub(crate) fn encode_file_name(name: &str) -> String {
     encoded
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn collect(program: &Program<'_>, interner: &Interner) -> Vec<ResourceReference> {
+    #[cfg(test)]
+    ANALYSES.set(ANALYSES.get() + 1);
     let semantic = wake_ecma_semantic::analyze(program, interner);
     let bound: FxHashMap<_, _> = semantic
         .references

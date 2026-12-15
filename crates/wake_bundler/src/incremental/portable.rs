@@ -173,7 +173,9 @@ impl IncrementalBundler {
                 let rec = &modules[&id];
                 // Source text is compared separately: an optimizer may have erased the only
                 // difference. Avoid rehashing or copying unique application sources.
-                let source = packages.contains_key(&id).then(|| rec.content_vc.read());
+                let source = packages
+                    .contains_key(&id)
+                    .then(|| rec.tracked_content().read());
                 (
                     &origins[&id],
                     origins[&id].starts_with("external\0").then_some(id),

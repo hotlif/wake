@@ -58,6 +58,21 @@ impl BuildGeneration {
         BuildSession::new_one_shot(self.fs.view(), options).build_once(request)
     }
 
+    /// Application-only exact-file transaction. Complete the cache writer
+    /// before final input validation to collect its diagnostic. Dropping the
+    /// completion on a cancelled or failed transaction still joins the writer.
+    #[doc(hidden)]
+    pub fn build_once_for_publication(
+        &mut self,
+        options: BuildOptions,
+        request: BuildRequest,
+    ) -> (BuildOutput, impl FnOnce(&mut BuildOutput) + use<>) {
+        let mut pending = crate::incremental::PublicationStore::default();
+        let output = BuildSession::new_one_shot(self.fs.view(), options)
+            .build_once_inner(request, Some(&mut pending));
+        (output, move |result| pending.finish(result))
+    }
+
     /// Accept the next watcher batch and discard every observation from the previous generation.
     pub fn advance_generation(&mut self) -> u64 {
         self.fs.advance_generation()

@@ -15,14 +15,13 @@ use wake_ecma_codegen::{
 use wake_graph::{ImportUse, ModuleLiveness, NamedImport};
 
 pub(super) fn cached_mappings_from_module(
-    mappings: &ModuleMappings,
-    generated_module_requests: &[GeneratedModuleRequest],
+    mappings: impl Iterator<Item = Mapping>,
+    names: Vec<String>,
+    generated_module_requests: impl Iterator<Item = GeneratedModuleRequest>,
     runtime_names: &GeneratedModuleRuntimeNames,
 ) -> CachedModuleMappings {
     CachedModuleMappings {
         mappings: mappings
-            .mappings
-            .iter()
             .map(|mapping| CachedMapping {
                 gen_line: mapping.gen_line,
                 gen_col: mapping.gen_col,
@@ -32,13 +31,12 @@ pub(super) fn cached_mappings_from_module(
                 is_unmapped: mapping.is_unmapped,
             })
             .collect(),
-        names: mappings.names.clone(),
+        names,
         generated_module_requests: generated_module_requests
-            .iter()
             .map(|request| CachedModuleRequest {
                 start: request.start,
                 end: request.end,
-                specifier: request.specifier.clone(),
+                specifier: request.specifier,
                 kind: cached_request_kind(request.kind),
                 role: match request.role {
                     GeneratedModuleRequestRole::Value => CachedModuleRequestRole::Value,
@@ -228,26 +226,17 @@ pub(super) fn cached_dep_to_parsed(d: &CachedDep) -> ParsedDep {
     }
 }
 
-pub(super) fn import_use_to_cached(u: &(String, ImportUse)) -> CachedUse {
-    match &u.1 {
-        ImportUse::All => CachedUse {
-            specifier: u.0.clone(),
-            all: true,
-            reexport: false,
-            names: Vec::new(),
-        },
-        ImportUse::ReexportAll => CachedUse {
-            specifier: u.0.clone(),
-            all: true,
-            reexport: true,
-            names: Vec::new(),
-        },
-        ImportUse::Names(ns) => CachedUse {
-            specifier: u.0.clone(),
-            all: false,
-            reexport: false,
-            names: ns.clone(),
-        },
+pub(super) fn import_use_to_cached((specifier, usage): (String, ImportUse)) -> CachedUse {
+    let (all, reexport, names) = match usage {
+        ImportUse::All => (true, false, Vec::new()),
+        ImportUse::ReexportAll => (true, true, Vec::new()),
+        ImportUse::Names(names) => (false, false, names),
+    };
+    CachedUse {
+        specifier,
+        all,
+        reexport,
+        names,
     }
 }
 

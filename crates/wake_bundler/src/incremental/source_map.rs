@@ -28,7 +28,7 @@ pub(super) fn attach_source_map(
             let name = map_source_name(&module.path, base);
             let content = match &module.parsed {
                 Some(parsed) => parsed.source.to_string(),
-                None => engine.enter(|| module.content_vc.read().to_string()),
+                None => engine.enter(|| module.tracked_content().read().to_string()),
             };
             (name, Some(content))
         });

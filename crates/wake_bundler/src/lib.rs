@@ -130,9 +130,27 @@ pub struct LinkedModule {
     pub end: usize,
 }
 
+/// A parser-owned request after the production resolver has selected its target.
+/// Physical paths are generation-local. They never become public provider IDs.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ComponentDependency {
+    pub issuer: std::path::PathBuf,
+    pub specifier: String,
+    pub target: std::path::PathBuf,
+    pub require: bool,
+    pub dynamic: bool,
+}
+
+#[derive(Clone)]
+pub enum ComponentPlan {
+    Dependencies(Vec<ComponentDependency>),
+    Shares(std::collections::BTreeMap<u32, Vec<String>>),
+}
+
 /// 打包产物。
 #[derive(Clone)]
 pub struct BuildOutput {
+    pub component_plan: Option<ComponentPlan>,
     pub browser_startup: Option<BrowserStartup>,
     /// 入口 chunk 源码（= `chunks[entry_chunk].code`；向后兼容单产物调用方）。
     pub bundle: String,
@@ -255,6 +273,7 @@ pub(crate) fn single_chunk(
         source_map: None, // 由调用方（IncrementalBundler）在启用 sourcemap 时回填
     };
     BuildOutput {
+        component_plan: None,
         browser_startup: None,
         bundle,
         module_count,

@@ -37,6 +37,10 @@ pub enum FederationEntryExport {
     PageScoped { container: String, expose: String },
     /// Immutable producer entry published in the broker's build-scoped registry.
     BuildScoped { container: String, expose: String },
+    /// Register definitions only. The v2 loader owns every evaluation graph.
+    ComponentFactories,
+    /// Stop after the actual scan, before any provider requests are externalized.
+    ComponentDiscovery,
 }
 
 impl FederationEntryExport {
@@ -249,7 +253,15 @@ impl BuildSession {
     /// let _ = session.build_once(request);
     /// # }
     /// ```
-    pub fn build_once(mut self, request: BuildRequest) -> BuildOutput {
+    pub fn build_once(self, request: BuildRequest) -> BuildOutput {
+        self.build_once_inner(request, None)
+    }
+
+    pub(crate) fn build_once_inner(
+        mut self,
+        request: BuildRequest,
+        publication: Option<&mut crate::incremental::PublicationStore>,
+    ) -> BuildOutput {
         assert_eq!(
             self.lifetime,
             SessionLifetime::OneShot,
@@ -257,7 +269,12 @@ impl BuildSession {
         );
         #[cfg(test)]
         ONE_SHOT_BUILDS.set(ONE_SHOT_BUILDS.get() + 1);
-        let output = self.bundler.build(&request.entry);
+        let output = match publication {
+            Some(store) => self
+                .bundler
+                .build_with_store(&request.entry, None, Some(store)),
+            None => self.bundler.build(&request.entry),
+        };
         #[cfg(test)]
         ONE_SHOT_BODY_EMISSIONS.set(ONE_SHOT_BODY_EMISSIONS.get() + output.updated_module_count);
         output
@@ -493,6 +510,10 @@ fn apply_options(bundler: &mut IncrementalBundler, options: BuildOptions) {
             FederationEntryExport::BuildScoped { container, expose } => {
                 bundler.set_federation_build_scoped_entry_export(container, expose);
             }
+            FederationEntryExport::ComponentFactories => {
+                bundler.enable_component_factories();
+            }
+            FederationEntryExport::ComponentDiscovery => bundler.enable_component_discovery(),
         }
     }
     if let Some(name) = entry_chunk_name {

@@ -1,6 +1,6 @@
-//! Conservative AST facts used exclusively by the bundler's scope-concat wrapper policy.
+//! Conservative AST facts for scope concatenation and resource discovery.
 
-use wake_common::Interner;
+use wake_common::{Atom, Interner};
 use wake_ecma_ast::{
     Expression, Program, Statement, VarKind, Visit, walk_expression, walk_statement,
 };
@@ -15,6 +15,9 @@ pub(crate) struct ConcatBlockInfo {
     /// A conservative parser-tree fact that the module observes or mutates CommonJS wrapper
     /// bindings. Hybrid ESM/CJS modules must keep an independent module/exports owner.
     pub(crate) observes_commonjs_bindings: bool,
+    /// A static resource requires an import.meta expression. Missing scan
+    /// evidence (including a persisted summary) must keep the ordinary check.
+    pub(crate) may_have_meta_property: bool,
 }
 
 /// Scan the exact parser tree used by the bundler.
@@ -26,14 +29,17 @@ pub(crate) fn scan_concat_block_info(
     program: &Program<'_>,
     interner: &Interner,
 ) -> ConcatBlockInfo {
-    struct Scan<'a> {
+    struct Scan {
         has_var: bool,
         has_this: bool,
         observes_commonjs_bindings: bool,
-        interner: &'a Interner,
+        has_meta_property: bool,
+        module: Option<Atom>,
+        exports: Option<Atom>,
+        eval: Option<Atom>,
     }
 
-    impl<'ast> Visit<'ast> for Scan<'_> {
+    impl<'ast> Visit<'ast> for Scan {
         fn visit_statement(&mut self, statement: &Statement<'ast>) {
             if let Statement::VariableDeclaration(declaration) = statement
                 && declaration.kind == VarKind::Var
@@ -47,17 +53,17 @@ pub(crate) fn scan_concat_block_info(
             if matches!(expression, Expression::This(_)) {
                 self.has_this = true;
             }
+            if matches!(expression, Expression::MetaProperty(_)) {
+                self.has_meta_property = true;
+            }
             if let Expression::Identifier(identifier) = expression
-                && matches!(
-                    self.interner.resolve(identifier.name).as_str(),
-                    "module" | "exports"
-                )
+                && (Some(identifier.name) == self.module || Some(identifier.name) == self.exports)
             {
                 self.observes_commonjs_bindings = true;
             }
             if let Expression::Call(call) = expression
                 && let Expression::Identifier(identifier) = call.callee
-                && self.interner.resolve(identifier.name) == "eval"
+                && Some(identifier.name) == self.eval
             {
                 self.observes_commonjs_bindings = true;
             }
@@ -78,7 +84,12 @@ pub(crate) fn scan_concat_block_info(
         has_var: false,
         has_this: false,
         observes_commonjs_bindings: false,
-        interner,
+        // Every identifier in this tree is already interned. A failed
+        // lookup proves absence without inserting a synthetic name.
+        has_meta_property: false,
+        module: interner.lookup("module"),
+        exports: interner.lookup("exports"),
+        eval: interner.lookup("eval"),
     };
     scan.visit_program(program);
 
@@ -86,6 +97,7 @@ pub(crate) fn scan_concat_block_info(
         is_esm,
         block_safe: is_esm && !scan.has_var && !scan.has_this,
         observes_commonjs_bindings: scan.observes_commonjs_bindings,
+        may_have_meta_property: scan.has_meta_property,
     }
 }
 

@@ -20,6 +20,7 @@
 //! owner 集相等；跨 chunk 静态边只从「小 owner 集」指向「大 owner 集」，不可能互为真子集 ⇒ chunk 图无环。
 //!
 //! 无 async chunk（项目无跨 chunk 动态 import）时返回 `None` ⇒ 打包走旧单包路径（产物逐字节不变）。
+//! 从模块名派生的分块文件名不能引入 URL 查询、片段或百分号转义。普通分块在替换后统一去重。
 
 use std::collections::BTreeMap;
 
@@ -161,15 +162,13 @@ pub(crate) fn plan_chunks(
     let mut chunks: Vec<ChunkPlan> = Vec::new();
     for (key, mods) in &buckets {
         let cid = chunk_id_of[key];
-        let (kind, base) = match key {
+        let (kind, mut name) = match key {
             BucketKey::Entry => (ChunkKind::Initial, stem_of(edges, entry_id, "index")),
             BucketKey::Async(root) => (ChunkKind::Async, stem_of(edges, *root, "chunk")),
             BucketKey::Shared(_) => (ChunkKind::Shared, "shared".to_string()),
         };
-        let mut name = base.clone();
-        if !isolated && !used_names.insert(name.clone()) {
-            name = format!("{base}_{cid}");
-            used_names.insert(name.clone());
+        while !isolated && !used_names.insert(name.clone()) {
+            name = format!("{name}_{cid}");
         }
         let mut modules = mods.clone();
         modules.sort_unstable();
@@ -256,7 +255,7 @@ pub(crate) fn connect_chunks(
 fn stem_of(edges: &FxHashMap<u32, ModuleEdges>, id: u32, fallback: &str) -> String {
     edges
         .get(&id)
-        .map(|e| e.stem.clone())
+        .map(|e| e.stem.replace(['%', '#', '?'], "_"))
         .unwrap_or_else(|| fallback.to_string())
 }
 
@@ -301,6 +300,26 @@ mod tests {
         assert_eq!(cg.chunks[0].kind, ChunkKind::Initial);
         assert_eq!(cg.chunks[1].kind, ChunkKind::Async);
         assert_eq!(cg.chunks[1].name, "lazy");
+    }
+
+    #[test]
+    fn page_chunk_names_survive_url_parsing_and_name_collisions() {
+        let g = graph(vec![
+            (0, edge(&[], &[1, 2, 3, 4, 5], "index")),
+            (1, edge(&[], &[], "100% # 中文")),
+            (2, edge(&[], &[], "page_")),
+            (3, edge(&[], &[], "page__4")),
+            (4, edge(&[], &[], "page#")),
+            (5, edge(&[], &[], "page?")),
+        ]);
+        let cg = compute_chunk_graph(&g, 0, 2).unwrap();
+        let mut names = FxHashSet::default();
+        for chunk in &cg.chunks {
+            assert!(!chunk.name.contains(['%', '#', '?']), "{}", chunk.name);
+            assert!(names.insert(&chunk.name), "{}", chunk.name);
+        }
+        assert_eq!(cg.chunks[2].name, "page_");
+        assert_eq!(cg.chunks[3].name, "page__4");
     }
 
     #[test]
