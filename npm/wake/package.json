@@ -50,6 +50,11 @@
       "import": "./dist/federation-dom.mjs",
       "default": "./dist/federation-dom.mjs"
     },
+    "./federation/components": {
+      "types": "./types/federation-components.d.ts",
+      "import": "./dist/federation-components.mjs",
+      "default": "./dist/federation-components.mjs"
+    },
     "./test": {
       "types": "./types/test.d.ts",
       "import": "./dist/test.mjs",
@@ -72,7 +77,8 @@
     "test": "yarn test:cli && yarn test:addon && yarn test:federation",
     "test:cli": "node test/run.mjs --root test cli.test.mjs components-state.test.mjs console.test.mjs terminal.test.mjs",
     "test:addon": "node --import ./test/select-built-native.mjs --test test/api.test.mjs",
-    "test:federation": "node --test test/federation.test.mjs test/federation-dom.test.mjs",
+    "test:federation": "node --test test/federation.test.mjs test/federation-dom.test.mjs test/federation-components.test.mjs",
+    "test:federation:browser": "node --test test/federation-components.browser.mjs test/federation-auto.browser.mjs",
     "typecheck": "yarn run -T pnpify tsc -p test/tsconfig.json && yarn run -T pnpify tsc -p test/tsconfig.browser.json && yarn run -T pnpify tsc -p test/tsconfig.service-worker.json"
   },
   "napi": {

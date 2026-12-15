@@ -221,6 +221,8 @@ export interface BuildOptions extends ProjectOptions {
 /** Publish remote artifacts only. The default output directory is dist-federation. */
 export interface FederationBuildOptions extends Omit<BuildOptions, 'entry' | 'federation'> {
   entry?: never
+  /** Opt into v2 URL components by supplying a project-relative publication JSON file. */
+  components?: string
   /** Omit to use the enabled Federation configuration from wake.config.toml. */
   federation?: FederationEnabledOptions
 }

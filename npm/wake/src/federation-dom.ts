@@ -78,7 +78,7 @@ function cloneStructured(value, path = 'props', seen = new Set()) {
           path: `${path}.${key}`,
         })
       }
-      clone[key] = cloneStructured(descriptor.value, `${path}.${key}`, seen)
+      Object.defineProperty(clone, key, { enumerable: true, value: cloneStructured(descriptor.value, `${path}.${key}`, seen) })
     }
     return Object.freeze(clone)
   } finally {
@@ -123,7 +123,7 @@ function normalizeSlots(value, document) {
         slot: name,
       })
     }
-    slots[name] = descriptor.value
+    Object.defineProperty(slots, name, { enumerable: true, value: descriptor.value })
   }
   return Object.freeze(slots)
 }
@@ -531,6 +531,7 @@ export function createIsolatedBridge(options) {
 }
 
 export { FEDERATION_ISOLATED_REMOUNT_EVENT }
+export { cloneStructured as __cloneStructured, normalizeSlots as __normalizeSlots }
 
 export async function createFederatedIsolatedBridge(runtime, specifier: string, options: { styles?: unknown; dev?: object | false; [key: string]: unknown } = {}) {
   if (!isRecord(runtime) || typeof runtime.describeRemote !== 'function' || typeof runtime.loadRemote !== 'function' ||

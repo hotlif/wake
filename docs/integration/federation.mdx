@@ -9,8 +9,8 @@ import { ResultPanel } from "../site/components.tsx"
 
 # 第一次加载远程模块
 
-<ResultPanel title="点击按钮，显示 Hello, Wake" label="完成效果">
-页面在 host 中运行，问候函数由 remote 提供。先用一个普通函数跑通连接，再把它换成 AOT DOM 组件。
+<ResultPanel>
+点击 host 页面上的按钮，调用 remote 提供的问候函数，显示“Hello, Wake”。验证连接后，就可以把函数换成 AOT DOM 组件。
 </ResultPanel>
 
 ## 1. 准备两个项目

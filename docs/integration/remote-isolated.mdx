@@ -9,8 +9,8 @@ import { ResultPanel, Callout, NextActions, NextLink } from "../site/components.
 
 # 挂载隔离的远程组件
 
-<ResultPanel title="可以更新、发出事件和卸载的远程卡片" label="完成效果">
-host 传入标题，remote 在自己的 挂载作用域 中展示卡片。点击卡片发出 selected 事件，host 还可以更新标题或卸载整个组件。
+<ResultPanel>
+让 host 传入标题，由 remote 在自己的挂载作用域中展示卡片。点击卡片会发出 `selected` 事件，host 也可以更新标题或卸载组件。
 </ResultPanel>
 
 ## 开始之前

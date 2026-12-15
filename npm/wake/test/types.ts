@@ -30,6 +30,31 @@ import {
   type WakeErrorOptions,
 } from '@crab-dev/wake'
 import * as wakeContract from '@crab-dev/wake'
+import { installFederationComponents, type ComponentLifecycle } from '@crab-dev/wake/federation/components'
+import { onDispose, signal } from 'wake:federation/instance'
+
+signal.throwIfAborted()
+onDispose(async () => {})
+// @ts-expect-error Cleanup requires a callable.
+onDispose(42)
+
+const runtime = installFederationComponents({ locks: {} })
+const bridge = runtime.createBridge('https://cdn.test/Card', {
+  signal: new AbortController().signal, emit: () => true, onRemount() {},
+})
+void bridge.update({ id: '42' }, { config: { nonce: null } })
+// @ts-expect-error Props cannot contain functions.
+void bridge.update({ open() {} }, { config: {} })
+const lifecycle: ComponentLifecycle<{ id: string }, HTMLElement> = {
+  mount({ mountRoot, signal, config, props }) {
+    if (!signal.aborted && config.nonce === null) mountRoot.textContent = props.id
+    return mountRoot
+  },
+  update(instance, { props }) { instance.textContent = props.id },
+  unmount(instance) { instance.remove() },
+}
+void lifecycle
+void buildFederation({ components: 'publish.json' })
 
 void build({ define: { __EDITOR_TYPES__: JSON.stringify({}) } })
 void buildFederation()

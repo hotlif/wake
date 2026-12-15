@@ -1599,6 +1599,66 @@ test('standalone Federation preserves remote bytes without copying public releas
   assert.equal(await readFile(manifestPath, 'utf8'), manifest)
 })
 
+test('standalone URL components use the same Node ESM and CommonJS build service', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'fed-component-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  await writeFile(join(cwd, 'wake.config.toml'), "[federation]\nenabled=true\nname='catalog'\n[federation.exposes.Card]\nentry='card.ts'\nmode='isolated'\nscope='cards'\n")
+  await writeFile(join(cwd, 'card.ts'), 'export default { mount(){}, update(){}, unmount(){} }')
+  await writeFile(join(cwd, 'publish.json'), JSON.stringify({
+    publisher: 'acme', components: { './Card': { path: 'Card', apiMajor: 1, adapter: 'lifecycle' } },
+  }))
+  const options = { cwd, components: 'publish.json' }
+  const first = await esmApi.buildFederation(options)
+  const second = await commonjs.buildFederation(options)
+  assert.deepEqual(first.files, second.files)
+  assert.equal(JSON.parse(await readFile(join(cwd, 'dist-federation/Card'), 'utf8')).schema, 'wake.component.v1')
+  const cli = fileURLToPath(new URL('../dist/bin/wake.mjs', import.meta.url))
+  const child = spawnSync(process.execPath, [cli, 'federation', 'build', cwd,
+    '--components', options.components, '--outdir', 'cli-components'], { encoding: 'utf8', timeout: 30000 })
+  assert.equal(child.status, 0, child.stderr)
+  assert.deepEqual(await readFile(join(cwd, 'cli-components/wake-components.lock.json')),
+    await readFile(join(cwd, 'dist-federation/wake-components.lock.json')))
+  await assert.rejects(esmApi.build(options), { code: 'WAKE_CONFIG' })
+})
+
+test('standalone URL provider discovery keeps private dependencies out of shared parents', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'fed-plan-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const pkg = async (name, source, fields = {}) => {
+    const dir = join(cwd, 'node_modules', name)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name, version: '1.0.0', type: 'module', main: 'index.js', ...fields }))
+    await writeFile(join(dir, 'index.js'), source)
+  }
+  await pkg('private-store', 'export const drafts = new Map()', { wakeFederation: { share: false } })
+  await pkg('state-reader', "export {drafts} from 'private-store'", { wakeFederation: { share: true } })
+  await pkg('pure-helper', 'export const helpers = {}', { wakeFederation: { share: true } })
+  await pkg('dayjs', 'export default function dayjs(){}')
+  await pkg('extra', 'export const extra = {}')
+  await pkg('@crab-dev/aot-dom', 'export const mount = () => {}', { exports: { '.': './index.js', './jsx-runtime': './jsx.js' } })
+  await writeFile(join(cwd, 'node_modules/@crab-dev/aot-dom/jsx.js'), "export {mount as jsx} from './index.js'")
+  await writeFile(join(cwd, 'app.ts'), "import '@crab-dev/aot-dom';import 'state-reader';import 'pure-helper';import 'dayjs';import 'extra'")
+  await writeFile(join(cwd, 'wake.config.toml'), '')
+  const request = { host: { entry: 'app.ts', scope: 'cards' }, sharing: { private: ['dayjs'], include: ['extra'] } }
+  const build = async () => {
+    await writeFile(join(cwd, 'host.json'), JSON.stringify(request))
+    return esmApi.buildFederation({ cwd, components: 'host.json' })
+  }
+  await build()
+  const table = join(cwd, 'dist-federation/providers.mjs')
+  const { providers } = await import(pathToFileURL(table).href)
+  assert.deepEqual(providers.map(p => p.key).sort(), ['@crab-dev/aot-dom', '@crab-dev/aot-dom/jsx-runtime', 'extra', 'pure-helper'])
+  const [root, jsx] = providers.filter(p => p.group)
+  assert.equal(root.source, jsx.source)
+  assert.notEqual(root.package.buildVariant, jsx.package.buildVariant)
+  assert.equal(root.namespace, true)
+  assert.equal((await root.load()).mount, (await jsx.load()).jsx)
+  const previous = await readFile(table, 'utf8')
+  request.sharing.include.push('state-reader')
+  await assert.rejects(build(), /state-reader.*private/)
+  assert.equal(await readFile(table, 'utf8'), previous)
+})
+
 test('standalone Federation validates options and preserves the previous generation on failure', async (t) => {
   const parent = fileURLToPath(new URL('../../../.tmp/', import.meta.url))
   await mkdir(parent, { recursive: true })

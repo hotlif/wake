@@ -239,6 +239,19 @@ function streamedResponse(chunks, options = {}) {
   }
 }
 
+test('v1 loadRemote deliberately shares an evaluated store for the same expose', async () => {
+  const url = 'https://cdn.test/orders/manifest.json'
+  const { runtime } = createHarness(new Map([[url, manifest('orders', 'b1')]]), new Map([
+    ['orders:b1', { init() {}, get: () => () => ({ drafts: new Map() }) }],
+  ]))
+  runtime.registerRemote({ name: 'orders', manifestUrl: url })
+  const a = await runtime.loadRemote('orders/Button')
+  const b = await runtime.loadRemote('orders/Button')
+  a.drafts.set('same', 'A')
+  assert.equal(a, b)
+  assert.equal(b.drafts.get('same'), 'A')
+})
+
 test('getFederationRuntime installs one broker at the canonical per-Window symbol', () => {
   const fakeWindow = { document: {}, location: { href: 'https://host.test/' } }
   fakeWindow.window = fakeWindow

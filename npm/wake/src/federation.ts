@@ -3951,6 +3951,12 @@ export function getFederationRuntime(options: FederationRuntimeOptions = {}) {
 export const getFederationBroker = getFederationRuntime
 
 export {
+  createAssetPreflightQueue as __createAssetPreflightQueue,
+  readBoundedResponseBytes as __readBoundedResponseBytes,
+  satisfiesRange as __satisfiesRange,
+  sha384Digest as __sha384Digest,
+  verifyIntegrity as __verifyIntegrity,
+  waitWithSignal as __waitWithSignal,
   diagnoseNativeAssetFailure as __diagnoseFederatedAssetFailure,
   FEDERATION_DEV_LEASE_SCHEMA,
   FEDERATION_DEV_MAX_BUILD_LEASES,

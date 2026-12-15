@@ -54,7 +54,7 @@ Usage:
               [--cache] [--config FILE]
   wake library build [project] [--entry FILE | --modules]
   wake library token [project] [--config token.toml]
-  wake federation build [root] [--outdir DIR] [--cache] [--sourcemap]
+  wake federation build [root] [--components FILE] [--outdir DIR] [--cache] [--sourcemap]
   wake federation init [root]
   wake federation lock [root]
   wake dev [root] [--entry FILE] [--host HOST] [--port PORT] [--open] [--worker-cache]
@@ -894,11 +894,12 @@ export async function runCli(argv = process.argv.slice(2)) {
       const cache = takeFlag(args, '--cache')
       const sourceMap = takeFlag(args, '--sourcemap')
       const outdir = takeOption(args, '--outdir', true)
-      if (args.length > 1 || args[0]?.startsWith('-') || outdir?.startsWith('-')) {
-        throw usageError('usage: wake federation build [root] [--outdir DIR] [--cache] [--sourcemap]')
+      const components = takeOption(args, '--components', true)
+      if (args.length > 1 || args[0]?.startsWith('-') || outdir?.startsWith('-') || components?.startsWith('-')) {
+        throw usageError('usage: wake federation build [root] [--components FILE] [--outdir DIR] [--cache] [--sourcemap]')
       }
       printLines(formatBanner(ui, 'federation build', version()))
-      printResult(ui, await buildFederation({ cwd: args[0], outdir, cache, sourceMap }), 'Built federation')
+      printResult(ui, await buildFederation({ cwd: args[0], outdir, cache, sourceMap, components }), 'Built federation')
       return 0
     }
     if (action !== 'init' && action !== 'lock') {
