@@ -151,6 +151,52 @@ fn in_place_encoding_matches_the_original_envelope() {
 }
 
 #[test]
+fn mapping_rows_preserve_the_wire_format_and_reject_invalid_flags() {
+    let mut cache = BuildCache::new();
+    let mapping = CachedMapping {
+        gen_line: 1,
+        gen_col: 2,
+        src_index: 3,
+        src_offset: 4,
+        name_index: None,
+        is_unmapped: true,
+    };
+    cache.put_emission(
+        5,
+        Arc::new("a".into()),
+        Arc::new(CachedModuleMappings {
+            mappings: vec![mapping, mapping],
+            ..Default::default()
+        }),
+    );
+    let encoded = cache.encode().unwrap();
+    let payload = &encoded[HEADER_LEN..];
+    let mut row = Vec::new();
+    for value in [1, 2, 3, 4, u32::MAX] {
+        put_u32(&mut row, value).unwrap();
+    }
+    put_bool(&mut row, true).unwrap();
+    let rows = row.repeat(2);
+    let start = payload.windows(rows.len()).position(|p| p == rows).unwrap();
+    let back = loaded(load_bytes(&encoded));
+    assert_eq!(back.mappings[&5].mappings, [mapping, mapping]);
+    let last = start + rows.len() - 1;
+    assert!(matches!(
+        load_bytes(&envelope(&payload[..last])),
+        CacheLoadOutcome::Corrupt(CacheDecodeError::TruncatedPayload)
+    ));
+    let mut bad = payload.to_vec();
+    bad[last] = 2;
+    assert!(matches!(
+        load_bytes(&envelope(&bad)),
+        CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidTag {
+            field: "unmapped mapping",
+            value: 2
+        })
+    ));
+}
+
+#[test]
 fn roundtrip_encode_decode() {
     let c = sample();
     let bytes = c.encode().unwrap();
@@ -292,6 +338,268 @@ fn first_store_preserves_local_summary_storage_and_does_not_republish_evicted_ke
     assert_eq!(reloaded.summaries.len(), 1);
     assert!(reloaded.summaries.contains_key(&123));
     assert!(reloaded.bodies.is_empty());
+}
+
+#[test]
+fn prepared_store_is_memory_only_and_matches_an_ordinary_first_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.bin");
+    let writer = sample();
+    let expected = writer.encode().unwrap();
+    let mut prepared = writer.prepare_first_store();
+    assert!(prepared.first.is_some());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_eq!(prepared.store(&path).unwrap(), CacheStoreReport::default());
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    assert!(!prepared.into_cache().is_dirty());
+}
+
+#[test]
+fn first_store_encodes_mapping_partitions_in_canonical_key_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.bin");
+    let mut cache = sample();
+    let module = Arc::clone(cache.mappings.values().next().unwrap());
+    for key in (0..8197).rev() {
+        cache.put_emission(key, Arc::new(format!("9;/*雪{key}*/")), module.clone());
+    }
+    let expected = cache.encode().unwrap();
+    let mut prepared = cache.prepare_first_store();
+    if thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        assert!(prepared.first.as_ref().unwrap().parts.len() > 1);
+    }
+    prepared.store(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    let mut cache = prepared.into_cache();
+    let mappings = cache.mappings.get_mut(&8196).unwrap();
+    Arc::make_mut(mappings).mappings[0].name_index = Some(u32::MAX);
+    let mut parts = Vec::new();
+    assert_eq!(cache.encode_parts(None, &mut parts, 4), cache.encode());
+    assert!(cache.encode().is_err());
+}
+
+#[test]
+fn terminal_emissions_release_all_owners_even_without_analysis_records() {
+    let mut cache = BuildCache::new();
+    let body = Arc::new("x".to_owned());
+    let mappings = Arc::new(CachedModuleMappings::default());
+    for key in 0..8192 {
+        cache.put_emission(key, body.clone(), mappings.clone());
+    }
+    assert_eq!(cache.release_workers(1), 1);
+    assert_eq!(cache.release_workers(20), 4);
+    let prepared = cache.prepare_first_store();
+    let writer = prepared.into_cache();
+    assert_eq!(Arc::strong_count(&body), 8193);
+    assert_eq!(Arc::strong_count(&mappings), 8193);
+    drop(writer.prepare_first_store());
+    assert_eq!(Arc::strong_count(&body), 1);
+    assert_eq!(Arc::strong_count(&mappings), 1);
+}
+
+#[test]
+fn prepared_store_reloads_concurrent_writes_and_reports_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.bin");
+    let mut prepared = sample().prepare_first_store();
+    let mut other = BuildCache::new();
+    other.put_summary(0xDEAD_BEEF, ModuleSummary::default());
+    other.put_summary(42, ModuleSummary::default());
+    other.store(&path).unwrap();
+    let report = prepared.store(&path).unwrap();
+    assert_eq!(report.dropped_conflicts, 1);
+    let merged = loaded(BuildCache::load(&path));
+    assert!(merged.summaries.contains_key(&42));
+    assert!(!merged.summaries.contains_key(&0xDEAD_BEEF));
+    assert_eq!(
+        merged.encode().unwrap(),
+        prepared.into_cache().encode().unwrap()
+    );
+}
+
+#[test]
+fn discarded_or_failed_preparation_preserves_the_dirty_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    let writer = sample();
+    let expected = writer.encode().unwrap();
+    let writer = writer.prepare_first_store().into_cache();
+    assert!(writer.is_dirty());
+    std::fs::write(&file, b"sentinel").unwrap();
+    let mut prepared = writer.prepare_first_store();
+    assert!(prepared.store(&file.join("cache.bin")).is_err());
+    let mut writer = prepared.into_cache();
+    assert!(writer.is_dirty() && writer.only_authored_entries());
+    assert_eq!(writer.encode().unwrap(), expected);
+    writer.store(&dir.path().join("cache.bin")).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"sentinel");
+}
+
+#[test]
+fn analysis_eviction_obeys_item_budget_and_finishes_releasing_old_owners() {
+    let mut cache = BuildCache::new();
+    let summary = Arc::new(ModuleSummary::default());
+    for key in 0..4096 {
+        cache.put_shared_summary(key, summary.clone());
+    }
+    let metadata = Arc::new(CachedModuleMappings {
+        names: vec!["k".into(); MAX_CACHE_ITEMS / 1000],
+        ..Default::default()
+    });
+    let limits = CacheLimits::default();
+    for key in 0..1000 {
+        cache.put_emission(key, Arc::new("x".into()), metadata.clone());
+    }
+    assert!(!cache.emissions_displace_analysis(&cache.emission_usage(), limits));
+    cache.put_emission(1000, Arc::new("x".into()), metadata);
+    assert!(cache.emissions_displace_analysis(&cache.emission_usage(), limits));
+    let committed = cache.local_candidate(limits).unwrap();
+    assert!(committed.summaries.is_empty());
+    assert_eq!(committed.mappings.len(), 1000);
+    assert!(!committed.bodies.contains_key(&0));
+    assert_eq!(Arc::strong_count(&summary), 4097);
+    cache.release_after_commit();
+    assert_eq!(Arc::strong_count(&summary), 1);
+}
+
+#[test]
+fn deferred_summaries_obey_eviction_hits_retry_and_conflict_resolution() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let called = Arc::new(AtomicUsize::new(0));
+    let mut writer = BuildCache::new();
+    let count = Arc::clone(&called);
+    writer.put_deferred_summary(7, move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        Arc::new(ModuleSummary {
+            has_top_level_await: true,
+            ..Default::default()
+        })
+    });
+    assert!(writer.is_dirty() && !writer.is_empty());
+    for key in 0..20 {
+        writer.put_emission(key, Arc::new("x".repeat(512)), Arc::default());
+    }
+    let limits = CacheLimits {
+        max_bytes: 3100,
+        ..CacheLimits::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut prepared = writer.clone().prepare_with_limits(limits);
+    let path = dir.path().join("empty.bin");
+    prepared.store(&path).unwrap();
+    let mut stored = prepared.into_cache();
+    assert!(!stored.is_dirty() && stored.summary(7).is_none());
+    assert_eq!(called.load(Ordering::Relaxed), 0);
+    let mut retry = writer.clone().prepare_with_limits(limits);
+    assert!(retry.store(&path.join("bad")).is_err());
+    assert_eq!(called.load(Ordering::Relaxed), 0);
+    let mut retry = retry.into_cache();
+    let mut competitor = BuildCache::new();
+    competitor.put_summary(7, ModuleSummary::default());
+    competitor.put_summary(8, ModuleSummary::default());
+    let other = dir.path().join("merged.bin");
+    competitor.store(&other).unwrap();
+    let mut pending = writer.prepare_with_limits(limits);
+    assert_eq!(pending.store(&other).unwrap().dropped_conflicts, 1);
+    assert_eq!(called.load(Ordering::Relaxed), 1);
+    let mut result = loaded(BuildCache::load(&other));
+    assert!(result.summary(7).is_none() && result.summary(8).is_some());
+    assert!(retry.summary(7).unwrap().has_top_level_await);
+    assert_eq!(retry.summary_hits, 1);
+    assert_eq!(called.load(Ordering::Relaxed), 1);
+    let saved = dir.path().join("retry.bin");
+    retry.store(&saved).unwrap();
+    assert!(
+        loaded(BuildCache::load(&saved))
+            .summary(7)
+            .unwrap()
+            .has_top_level_await
+    );
+}
+
+#[test]
+fn deferred_analysis_fits_and_matches_eager_bytes_and_recency() {
+    let mut writer = BuildCache::new();
+    writer.put_deferred_summary(1, || Arc::new(ModuleSummary::default()));
+    let mut eager = BuildCache::new();
+    eager.put_summary(1, ModuleSummary::default());
+    let expected = eager.encode().unwrap();
+    let prepared = writer.prepare_first_store();
+    assert_eq!(prepared.first.as_ref().unwrap().bytes, expected);
+    let mut writer = prepared.into_cache();
+    assert_eq!(writer.summary_access, eager.summary_access);
+    assert_eq!(writer.shared_summary(1), eager.shared_summary(1));
+    assert_eq!(writer.summary_access, eager.summary_access);
+}
+
+#[test]
+fn only_strictly_newer_emissions_over_budget_displace_all_analysis() {
+    let mut cache = BuildCache::new();
+    cache.put_summary(4, ModuleSummary::default());
+    cache.put_retained_requests(7, Arc::new(vec![]));
+    for key in 0..20 {
+        cache.put_emission(key, Arc::new("x".repeat(512)), Arc::default());
+    }
+    let limits = CacheLimits {
+        max_bytes: 3100,
+        ..CacheLimits::default()
+    };
+    let emissions = cache.emission_usage();
+    assert!(cache.emissions_displace_analysis(&emissions, limits));
+    assert!(!cache.emissions_displace_analysis(&emissions, CacheLimits::default()));
+    let mut expected = cache.clone();
+    expected.compact(limits);
+    let actual = cache.local_candidate(limits).unwrap();
+    assert!(actual.summaries.is_empty() && actual.retained_requests.is_empty());
+    assert_eq!(actual.encode().unwrap(), expected.encode().unwrap());
+    assert_eq!(actual.body_access, expected.body_access);
+    assert_eq!(actual.mapping_access, expected.mapping_access);
+    assert_eq!(actual.access_clock, expected.access_clock);
+    assert!(cache.shared_summary(4).is_some());
+    assert!(!cache.emissions_displace_analysis(&emissions, limits));
+    assert!(
+        cache
+            .local_candidate(limits)
+            .unwrap()
+            .summaries
+            .contains_key(&4)
+    );
+    // A tie must use the ordinary eviction order.
+    cache.summary_access.insert(4, cache.body_access[&0]);
+    assert!(!cache.emissions_displace_analysis(&emissions, limits));
+}
+
+#[test]
+fn oversized_local_snapshot_compacts_without_remerging_or_mutating_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.bin");
+    let mut cache = BuildCache::new();
+    for key in 0..8 {
+        cache.put_summary(key, ModuleSummary::default());
+        cache.put_emission(u128::from(key), Arc::new("ok".into()), Arc::default());
+    }
+    // Make a non-prefix pair the most recent entry. A failed store must still
+    // be able to retry the original, uncompacted overlay.
+    assert!(cache.body(1).is_some());
+    let original = cache.encode().unwrap();
+    let limits = CacheLimits {
+        max_entries: 4,
+        ..CacheLimits::default()
+    };
+    let mut expected = cache.clone();
+    expected.compact(limits);
+    let mut report = CacheStoreReport::default();
+    let candidate = cache
+        .reload_and_merge(&path, None, limits, &mut report)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.dropped_conflicts, 0);
+    assert_eq!(candidate.encode().unwrap(), expected.encode().unwrap());
+    assert_eq!(candidate.bodies.len(), 2);
+    assert!(candidate.mappings.contains_key(&1));
+    assert!(candidate.authored_bodies.is_empty());
+    assert!(cache.is_dirty() && cache.only_authored_entries());
+    assert_eq!(cache.encode().unwrap(), original);
 }
 
 #[test]
@@ -523,6 +831,69 @@ fn large_cache_restores_both_stages_across_a_real_file_boundary() {
         load_bytes(&envelope(&bytes[HEADER_LEN..])),
         CacheLoadOutcome::Corrupt(CacheDecodeError::BudgetExceeded("top-level entries"))
     ));
+}
+
+#[test]
+fn nested_item_pressure_evicts_old_emissions_before_encoding() {
+    let mut cache = loaded(load_bytes(&BuildCache::new().encode().unwrap()));
+    let base = cache.snapshot.clone().unwrap();
+    // Share allocations in the test. Every serialized row still pays for all its segments.
+    let mapping = CachedMapping {
+        gen_line: 0,
+        gen_col: 0,
+        src_index: 0,
+        src_offset: 0,
+        name_index: None,
+        is_unmapped: false,
+    };
+    let metadata = Arc::new(CachedModuleMappings {
+        mappings: vec![mapping; MAX_CACHE_ITEMS / 1000],
+        ..Default::default()
+    });
+    for key in 0..1000 {
+        cache.put_emission(key, Arc::new("ok".into()), metadata.clone());
+    }
+    assert!(base.can_extend(&cache, CacheLimits::default()));
+    cache.compact(CacheLimits::default());
+    assert_eq!(cache.bodies.len(), 1000);
+    cache.put_retained_requests(
+        7,
+        Arc::new(vec![retained(
+            "./a.js",
+            CachedModuleRequestKind::StaticImport,
+        )]),
+    );
+    assert!(cache.body(0).is_some());
+    assert!(!base.can_extend(&cache, CacheLimits::default()));
+    cache.compact(CacheLimits::default());
+    assert_eq!(cache.bodies.len(), 999);
+    assert!(cache.mappings.contains_key(&0));
+    assert!(!cache.bodies.contains_key(&1));
+    assert!(!cache.mappings.contains_key(&1));
+    assert!(cache.retained_requests.contains_key(&7));
+}
+
+#[test]
+fn compaction_counts_the_same_nested_items_as_the_decoder() {
+    let mut cache = sample();
+    cache.put_summary(
+        2,
+        ModuleSummary {
+            liveness: CachedLiveness {
+                decls: vec![("x".into(), vec!["a".into(), "b".into()])],
+                named_imports: vec![CachedNamedImport::default()],
+                namespace_imports: vec![("ns".into(), "./a".into())],
+                reexport_star: vec!["./b".into()],
+                ns_reexports: vec![("all".into(), "./c".into())],
+                reexport_named: vec![("y".into(), "./d".into(), "z".into())],
+                exports: vec![("x".into(), Some("x".into()))],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let restored = loaded(load_bytes(&cache.encode().unwrap()));
+    assert_eq!(cache.usage().items, restored.snapshot.unwrap().items);
 }
 
 #[test]
@@ -1161,6 +1532,61 @@ fn encode_failure_preserves_old_file_and_dirty_state() {
     ));
     assert!(invalid.is_dirty());
     assert_eq!(std::fs::read(&path).unwrap(), old);
+}
+
+#[test]
+#[cfg(windows)]
+fn cache_replace_survives_a_transient_windows_reader_without_delete_sharing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cache.bin");
+    sample().store(&path).unwrap();
+    let mut changed = loaded(BuildCache::load(&path));
+    changed.put_summary(99, ModuleSummary::default());
+    let expected = changed.encode().unwrap();
+    let result = thread::scope(|scope| {
+        changed.store_inner(&path, None, LOCK_WAIT_TIMEOUT, || {
+            let reader = OpenOptions::new().read(true).share_mode(1).open(&path)?;
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(3));
+                drop(reader);
+            });
+            Ok(())
+        })
+    });
+    result.unwrap();
+    assert!(!changed.is_dirty());
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+}
+
+#[test]
+#[cfg(windows)]
+fn cache_replace_preserves_snapshot_and_dirty_overlay_for_a_persistent_reader() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cache.bin");
+    sample().store(&path).unwrap();
+    let old = std::fs::read(&path).unwrap();
+    let mut changed = loaded(BuildCache::load(&path));
+    changed.put_summary(99, ModuleSummary::default());
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let error = changed.store(&path).unwrap_err();
+    assert!(matches!(
+        error,
+        CacheStoreError::Io {
+            stage: CacheStoreStage::Replace,
+            ..
+        }
+    ));
+    assert!(changed.is_dirty());
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    drop(reader);
+    changed.store(&path).unwrap();
+    assert!(!changed.is_dirty());
 }
 
 #[test]

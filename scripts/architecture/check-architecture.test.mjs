@@ -331,11 +331,30 @@ test('persistent cache remains derived, transactional, and non-fatal', () => {
   for (const outcome of ['Loaded', 'Missing', 'Incompatible', 'Corrupt', 'Io']) {
     assert.match(cache, new RegExp(`\\b${outcome}\\b`), `cache load must retain ${outcome}`)
   }
-  assert.match(cache, /fn envelope_checksum[\s\S]{0,320}hasher\.update\(prefix\)[\s\S]{0,160}hasher\.update\(payload\)/)
+  assert.match(cache, /fn envelope_checksum[\s\S]{0,320}hasher\.update\(prefix\)[\s\S]{0,160}hasher\.update\(payload\)[\s\S]{0,80}for part in parts \{\s*hasher\.update\(part\)/)
   assert.match(cache, /fn acquire_lock[\s\S]{0,360}try_lock\(\)[\s\S]{0,520}timed out waiting for persistent cache lock/)
-  const store = /^    fn store_inner\([\s\S]*?^    \}/m.exec(cache)?.[0]
+  assert.match(cache, /fn store_inner\([\s\S]{0,400}self\.store_prepared\(path, worker_limits, lock_timeout, before_replace, None\)/)
+  assert.match(cache, /impl PreparedStore\s*\{[\s\S]{0,250}self\.writer\s*\.store_prepared\(path, None, LOCK_WAIT_TIMEOUT, \|\| Ok\(\(\)\), self\.first\.take\(\)\)/)
+  const store = /^    fn store_prepared\([\s\S]*?^    \}/m.exec(cache)?.[0]
   assert.ok(store, 'cache publication must have a shared transaction')
-  assert.match(store, /NamedTempFile::new_in\(parent\)[\s\S]*?sync_all\(\)[\s\S]*?make_room\(path, bytes\.len\(\)\)[\s\S]*?temporary\s*\.persist\(path\)/)
+  assert.match(
+    store,
+    /acquire_lock\(&lock_file, lock_timeout\)[\s\S]*?first\.filter\([\s\S]*?File::open\(path\)\.is_err_and\(\|e\| e\.kind\(\) == io::ErrorKind::NotFound\)[\s\S]*?self\.reload_and_merge\([\s\S]*?NamedTempFile::new_in\(parent\)/,
+    'pre-encoded bytes require an authoritative missing-file check under the lock',
+  )
+  assert.match(
+    store,
+    /let size = bytes\.len\(\) \+ parts\.iter\(\)\.map\(Vec::len\)\.sum::<usize>\(\);[\s\S]*?size > limits\.max_bytes/,
+    'the cache budget must include every encoded partition',
+  )
+  assert.match(
+    store,
+    /NamedTempFile::new_in\(parent\)[\s\S]*?temporary\s*\.write_all\(&bytes\)[\s\S]*?for part in &parts \{\s*temporary\s*\.write_all\(part\)[\s\S]*?sync_all\(\)[\s\S]*?make_room\(path, size\)[\s\S]*?persist_snapshot\(temporary, path\)[\s\S]*?self\.dirty = false/,
+    'all partitions must be staged and synced before eviction and atomic replacement',
+  )
+  const persist = /^fn persist_snapshot\([\s\S]*?^\}/m.exec(cache)?.[0]
+  assert.ok(persist, 'cache snapshots must be installed by atomic replacement')
+  assert.match(persist, /temporary\s*\.persist\(path\)/)
   assert.match(cache, /fn put_emission\s*\([\s\S]{0,900}authored_bodies\.insert\(key\)[\s\S]{0,160}authored_mappings\.insert\(key\)/)
   assert.doesNotMatch(cache, /pub fn put_(?:body|mappings)\b/)
   assert.doesNotMatch(

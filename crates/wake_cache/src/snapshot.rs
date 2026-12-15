@@ -106,7 +106,7 @@ impl Snapshot {
                 .mappings
                 .additions_only(cache.mappings.len(), cache.authored_mappings.len())
             && cache.entry_counts().fits(limits.max_entries)
-            && cache.estimated_size() <= limits.max_bytes
+            && cache.usage().fits(limits)
     }
 
     /// Called under the companion writer lock. Compare all bytes and EOF,

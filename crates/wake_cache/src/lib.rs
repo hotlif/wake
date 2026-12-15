@@ -47,6 +47,8 @@ const SCHEMA: u32 = 13;
 // diagnosing a valid large snapshot as a corrupt schema-13 file.
 const STAGE_BUDGET_SCHEMA: u32 = 14;
 const HEADER_LEN: usize = 32;
+// Both schemas encode five little-endian words followed by a strict boolean.
+const MAPPING_BYTES: usize = 5 * 4 + 1;
 
 /// Persistent caches are an optimization, so bounded retention is preferable to allowing edited
 /// content versions to grow without limit for the lifetime of a project. The limits are deliberately
@@ -194,6 +196,18 @@ enum CacheStage {
 struct CacheLimits {
     max_bytes: usize,
     max_entries: usize,
+}
+
+#[derive(Default)]
+struct CacheUsage {
+    bytes: usize,
+    items: usize,
+}
+
+impl CacheUsage {
+    fn fits(&self, limits: CacheLimits) -> bool {
+        self.bytes <= limits.max_bytes && self.items <= MAX_CACHE_ITEMS
+    }
 }
 
 impl Default for CacheLimits {
@@ -384,12 +398,18 @@ pub struct CachedModuleMappings {
     pub runtime_names: CachedModuleRuntimeNames,
 }
 
+// A first writer can defer translating its immutable analysis facts to the
+// portable record. Clones share one conversion. No callback is serialized.
+type SummaryBuilder = Box<dyn FnOnce() -> Arc<ModuleSummary> + Send + Sync>;
+type PendingSummary = Arc<std::sync::LazyLock<Arc<ModuleSummary>, SummaryBuilder>>;
+
 /// 持久化构建缓存：摘要表 + 产物表。
 #[derive(Clone, Debug, Default)]
 pub struct BuildCache {
     // Only the first normal store after a validated load can reuse the wire records.
     snapshot: Option<Arc<Snapshot>>,
     summaries: HashMap<u64, Arc<ModuleSummary>>,
+    pending_summaries: HashMap<u64, PendingSummary>,
     /// codegen 产物体。存 `Arc<String>`：命中返回引用计数自增而非整体拷贝，
     /// 与 bundler 拼接侧的 `Arc<String>` 同构，消除全命中路径的两次全 bundle memcpy。
     bodies: HashMap<u128, Arc<String>>,
@@ -424,6 +444,40 @@ pub struct BuildCache {
     dirty: bool,
 }
 
+/// Own the writer while encoding a possible first publication. It cannot be
+/// modified between encoding and the authoritative reload under the file lock.
+pub struct PreparedStore {
+    writer: BuildCache,
+    first: Option<EncodedStore>,
+}
+
+struct EncodedStore {
+    merged: Option<BuildCache>,
+    bytes: Vec<u8>,
+    parts: Vec<Vec<u8>>,
+}
+
+impl PreparedStore {
+    pub fn store(&mut self, path: &Path) -> Result<CacheStoreReport, CacheStoreError> {
+        self.writer
+            .store_prepared(path, None, LOCK_WAIT_TIMEOUT, || Ok(()), self.first.take())
+    }
+
+    /// Discard any speculative bytes. Also returns the unmodified overlay on failure.
+    pub fn into_cache(mut self) -> BuildCache {
+        std::mem::take(&mut self.writer)
+    }
+}
+
+impl Drop for PreparedStore {
+    fn drop(&mut self) {
+        // A terminal writer may have only the committed bodies and mappings.
+        // Release any speculative clone first so the final owners go together.
+        drop(self.first.take());
+        std::mem::take(&mut self.writer).release_after_commit();
+    }
+}
+
 impl BuildCache {
     /// 空缓存。
     pub fn new() -> BuildCache {
@@ -440,12 +494,60 @@ impl BuildCache {
         self.store_inner(path, None, LOCK_WAIT_TIMEOUT, || Ok(()))
     }
 
+    /// Perform only in-memory work. No directory, lock or temporary is opened
+    /// until the build has succeeded and the caller explicitly stores the result.
+    pub fn prepare_first_store(self) -> PreparedStore {
+        self.prepare_with_limits(CacheLimits::default())
+    }
+
+    fn prepare_with_limits(mut self, limits: CacheLimits) -> PreparedStore {
+        let first = if self.is_dirty() && self.snapshot.is_none() && self.only_authored_entries() {
+            let merged = self.local_candidate(limits);
+            // An encoding failure here is speculative. A concurrent merge may
+            // change the candidate, so let the locked path decide the result.
+            let candidate = merged.as_ref().unwrap_or(&self);
+            let mut parts = Vec::new();
+            let workers = if candidate.mappings.len() >= 8192 {
+                thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(8)
+            } else {
+                1
+            };
+            candidate
+                .encode_parts(None, &mut parts, workers)
+                .ok()
+                .map(|bytes| EncodedStore {
+                    merged,
+                    bytes,
+                    parts,
+                })
+        } else {
+            None
+        };
+        PreparedStore {
+            writer: self,
+            first,
+        }
+    }
+
     fn store_inner(
         &mut self,
         path: &Path,
         worker_limits: Option<workers::DirectoryLimits>,
         lock_timeout: Duration,
         before_replace: impl FnOnce() -> io::Result<()>,
+    ) -> Result<CacheStoreReport, CacheStoreError> {
+        self.store_prepared(path, worker_limits, lock_timeout, before_replace, None)
+    }
+
+    fn store_prepared(
+        &mut self,
+        path: &Path,
+        worker_limits: Option<workers::DirectoryLimits>,
+        lock_timeout: Duration,
+        before_replace: impl FnOnce() -> io::Result<()>,
+        first: Option<EncodedStore>,
     ) -> Result<CacheStoreReport, CacheStoreError> {
         let parent = path
             .parent()
@@ -480,10 +582,11 @@ impl BuildCache {
         let mut report = CacheStoreReport::default();
         // The index is disposable even on failure. All decoded entries and
         // authored keys remain available for the ordinary retry path.
-        let mut snapshot = self
-            .snapshot
-            .take()
-            .filter(|base| worker_limits.is_none() && base.can_extend(self, limits));
+        let mut snapshot = self.snapshot.take().filter(|base| {
+            self.pending_summaries.is_empty()
+                && worker_limits.is_none()
+                && base.can_extend(self, limits)
+        });
         if let Some(base) = &snapshot
             && !base
                 .matches(path)
@@ -491,18 +594,41 @@ impl BuildCache {
         {
             snapshot = None;
         }
-        let merged = if snapshot.is_some() {
-            None
+        // Never base a publication on a pre-lock observation. Only a missing
+        // regular cache can use the precomputed bytes. For an existing file,
+        // including an unreadable or corrupt one, retain the normal reload.
+        let first = first.filter(|_| {
+            worker_limits.is_none()
+                && snapshot.is_none()
+                && File::open(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        });
+        let EncodedStore {
+            merged,
+            bytes,
+            parts,
+        } = if let Some(first) = first {
+            first
         } else {
-            self.reload_and_merge(path, worker_limits, limits, &mut report)?
+            // A competitor, an ordinary store or a retry can change which
+            // records survive. Restore every value before reading conflicts.
+            self.materialize_summaries();
+            let merged = if snapshot.is_some() {
+                None
+            } else {
+                self.reload_and_merge(path, worker_limits, limits, &mut report)?
+            };
+            let cache = merged.as_ref().unwrap_or(self);
+            let bytes = cache
+                .encode_with_snapshot(snapshot.as_deref())
+                .map_err(CacheStoreError::Encode)?;
+            EncodedStore {
+                merged,
+                bytes,
+                parts: Vec::new(),
+            }
         };
-        let cache = merged.as_ref().unwrap_or(self);
-        let bytes = match snapshot {
-            Some(base) => cache.encode_with_snapshot(Some(&base)),
-            None => cache.encode(),
-        }
-        .map_err(CacheStoreError::Encode)?;
-        if worker_limits.is_some_and(|limits| bytes.len() > limits.max_bytes) {
+        let size = bytes.len() + parts.iter().map(Vec::len).sum::<usize>();
+        if worker_limits.is_some_and(|limits| size > limits.max_bytes) {
             return Err(CacheStoreError::Encode(CacheEncodeError::BudgetExceeded(
                 "worker snapshot bytes",
             )));
@@ -513,6 +639,11 @@ impl BuildCache {
         temporary
             .write_all(&bytes)
             .map_err(|error| CacheStoreError::io(CacheStoreStage::WriteTemporary, error))?;
+        for part in &parts {
+            temporary
+                .write_all(part)
+                .map_err(|error| CacheStoreError::io(CacheStoreStage::WriteTemporary, error))?;
+        }
         temporary
             .flush()
             .map_err(|error| CacheStoreError::io(CacheStoreStage::FlushTemporary, error))?;
@@ -525,25 +656,29 @@ impl BuildCache {
             files::reject_special(path)
                 .map_err(|error| CacheStoreError::io(CacheStoreStage::Replace, error))?;
             limits
-                .make_room(path, bytes.len())
+                .make_room(path, size)
                 .map_err(|error| CacheStoreError::io(CacheStoreStage::Evict, error))?;
         }
-        temporary
-            .persist(path)
-            .map_err(|error| CacheStoreError::io(CacheStoreStage::Replace, error.error))?;
+        persist_snapshot(temporary, path)
+            .map_err(|error| CacheStoreError::io(CacheStoreStage::Replace, error))?;
 
         // Leave the overlay intact on every error, including a failed atomic replace.
-        if let Some(committed) = merged {
-            *self = committed;
+        let retired = if let Some(committed) = merged {
+            Some(std::mem::replace(self, committed))
         } else {
             self.clear_authored();
-        }
+            None
+        };
         self.dirty = false;
+        drop(lock_file);
+        if let Some(retired) = retired {
+            retired.release_after_commit();
+        }
         Ok(report)
     }
 
     fn reload_and_merge(
-        &self,
+        &mut self,
         path: &Path,
         worker_limits: Option<workers::DirectoryLimits>,
         limits: CacheLimits,
@@ -567,19 +702,154 @@ impl BuildCache {
         };
         // On first publication an entirely local snapshot already is the merged result.
         // A missing file alone is insufficient: another writer may have evicted old keys.
-        let merged = if latest.is_empty()
-            && self.only_authored_entries()
-            && self.entry_counts().fits(limits.max_entries)
-            && self.estimated_size() <= limits.max_bytes
+        if latest.is_empty() && self.only_authored_entries() {
+            return Ok(self.local_candidate(limits));
+        }
+        let (mut committed, dropped_conflicts) = self.merge_with_latest(latest);
+        report.dropped_conflicts = dropped_conflicts;
+        committed.compact(limits);
+        Ok(Some(committed))
+    }
+
+    fn local_candidate(&mut self, limits: CacheLimits) -> Option<BuildCache> {
+        let emissions = self.emission_usage();
+        if self.emissions_displace_analysis(&emissions, limits) {
+            // Reproduce the state immediately after the last older analysis
+            // record is evicted. Keep the original overlay intact for retry
+            // or a concurrent writer discovered under the publication lock.
+            let mut candidate = Self {
+                bodies: self.bodies.clone(),
+                mappings: self.mappings.clone(),
+                body_access: self.body_access.clone(),
+                mapping_access: self.mapping_access.clone(),
+                summary_hits: self.summary_hits,
+                body_hits: self.body_hits,
+                retained_dependency_hits: self.retained_dependency_hits,
+                mapping_hits: self.mapping_hits,
+                access_clock: self.access_clock,
+                dirty: true,
+                ..Self::default()
+            };
+            candidate.compact_with_usage(limits, emissions);
+            return Some(candidate);
+        }
+        self.materialize_summaries();
+        let usage = self.with_analysis_usage(emissions);
+        if self.entry_counts().fits(limits.max_entries) && usage.fits(limits) {
+            return None;
+        }
+        // Evict on a private copy of the tables (values remain shared). A failed
+        // encode or replace must leave the complete authored overlay available.
+        let mut candidate = self.clone();
+        candidate.clear_authored();
+        candidate.compact_with_usage(limits, usage);
+        Some(candidate)
+    }
+
+    // While the shared budget is exceeded, compaction always removes the
+    // oldest group regardless of its stage. A per-stage count alone cannot
+    // establish that any analysis entry will be removed.
+    fn emissions_displace_analysis(&self, usage: &CacheUsage, limits: CacheLimits) -> bool {
+        if usage.fits(limits)
+            || (self.summaries.is_empty()
+                && self.pending_summaries.is_empty()
+                && self.retained_requests.is_empty())
         {
-            None
-        } else {
-            let (mut committed, dropped_conflicts) = self.merge_with_latest(latest);
-            report.dropped_conflicts = dropped_conflicts;
-            committed.compact(limits);
-            Some(committed)
-        };
-        Ok(merged)
+            return false;
+        }
+        let latest = self
+            .summary_access
+            .values()
+            .chain(self.retained_dependency_access.values())
+            .copied()
+            .max()
+            .unwrap_or(0);
+        // Include incomplete pairs. The ordinary comparator uses the larger
+        // of the two access times for a body and its mappings.
+        self.bodies.keys().chain(self.mappings.keys()).all(|key| {
+            self.body_access
+                .get(key)
+                .into_iter()
+                .chain(self.mapping_access.get(key))
+                .any(|&access| access > latest)
+        })
+    }
+
+    fn release_workers(&self, parallelism: usize) -> usize {
+        let count = self
+            .summaries
+            .len()
+            .max(self.pending_summaries.len())
+            .max(self.retained_requests.len())
+            .max(self.bodies.len())
+            .max(self.mappings.len());
+        parallelism.min(count / 2048).clamp(1, 8)
+    }
+
+    fn release_after_commit(self) {
+        if self.release_workers(8) == 1 {
+            return;
+        }
+        let workers = self.release_workers(thread::available_parallelism().map_or(1, usize::from));
+        if workers <= 1 {
+            return;
+        }
+        // Only partition final releases outside the publication lock. One
+        // lane on the caller also owns all the remaining table allocations.
+        fn lanes<K, V>(table: HashMap<K, V>, workers: usize) -> impl Iterator<Item = Vec<V>> {
+            let width = table.len().div_ceil(workers);
+            let mut values = table.into_values();
+            (1..workers).map(move |_| values.by_ref().take(width).collect())
+        }
+        let batches = lanes(self.summaries, workers)
+            .zip(lanes(self.pending_summaries, workers))
+            .zip(lanes(self.retained_requests, workers))
+            .zip(lanes(self.mappings, workers))
+            .zip(lanes(self.bodies, workers));
+        thread::scope(|scope| {
+            for batch in batches {
+                // Spawn failure drops the closure and its batch here.
+                let _ = thread::Builder::new().spawn_scoped(scope, move || drop(batch));
+            }
+        });
+    }
+
+    /// Schedule a pure, allocation-only conversion of already collected
+    /// facts. The callback can run on a cache writer under its file lock.
+    /// It must not read files or enter the cache. Access order is recorded
+    /// now, even if budget eviction later makes conversion unnecessary.
+    #[doc(hidden)]
+    pub fn put_deferred_summary(
+        &mut self,
+        key: u64,
+        build: impl FnOnce() -> Arc<ModuleSummary> + Send + Sync + 'static,
+    ) {
+        if self.summaries.contains_key(&key) || self.pending_summaries.contains_key(&key) {
+            self.put_shared_summary(key, build());
+            return;
+        }
+        let access = self.next_access();
+        self.summary_access.insert(key, access);
+        self.authored_summaries.insert(key);
+        self.pending_summaries
+            .insert(key, Arc::new(std::sync::LazyLock::new(Box::new(build))));
+        self.dirty = true;
+    }
+
+    fn materialize_summary(&mut self, key: u64) {
+        if let Some(value) = self.pending_summaries.remove(&key) {
+            self.summaries.insert(key, Arc::clone(&**value));
+        }
+    }
+
+    fn materialize_summaries(&mut self) {
+        if !self.pending_summaries.is_empty() {
+            self.summaries.extend(
+                self.pending_summaries
+                    .drain()
+                    .map(|(key, value)| (key, Arc::clone(&**value))),
+            );
+        }
     }
 
     /// 查模块摘要（命中计数 +1）。
@@ -590,6 +860,7 @@ impl BuildCache {
 
     /// Share immutable facts with the scan graph without copying dependency and liveness lists.
     pub fn shared_summary(&mut self, content_key: u64) -> Option<Arc<ModuleSummary>> {
+        self.materialize_summary(content_key);
         let s = self.summaries.get(&content_key).cloned();
         if s.is_some() {
             self.summary_hits += 1;
@@ -604,6 +875,7 @@ impl BuildCache {
     }
 
     pub fn put_shared_summary(&mut self, content_key: u64, summary: Arc<ModuleSummary>) {
+        self.materialize_summary(content_key);
         let access = self.next_access();
         self.summary_access.insert(content_key, access);
         if self.summaries.get(&content_key) != Some(&summary) {
@@ -732,15 +1004,20 @@ impl BuildCache {
 
     pub fn is_empty(&self) -> bool {
         self.summaries.is_empty()
+            && self.pending_summaries.is_empty()
             && self.bodies.is_empty()
             && self.retained_requests.is_empty()
             && self.mappings.is_empty()
     }
 
     fn only_authored_entries(&self) -> bool {
-        self.summaries
+        self.pending_summaries
             .keys()
-            .all(|k| self.authored_summaries.contains(k))
+            .all(|key| self.authored_summaries.contains(key))
+            && self
+                .summaries
+                .keys()
+                .all(|k| self.authored_summaries.contains(k))
             && self.bodies.keys().all(|k| self.authored_bodies.contains(k))
             && self
                 .retained_requests
@@ -770,6 +1047,10 @@ impl BuildCache {
     }
 
     fn merge_with_latest(&self, mut latest: BuildCache) -> (BuildCache, usize) {
+        debug_assert!(
+            !latest.is_empty() || !self.only_authored_entries(),
+            "a wholly local first snapshot has no competing keys to merge"
+        );
         let mut conflicts = 0;
         merge_map(
             &mut latest.summaries,
@@ -855,37 +1136,55 @@ impl BuildCache {
         self.access_clock
     }
 
-    fn estimated_size(&self) -> usize {
+    fn usage(&self) -> CacheUsage {
+        self.with_analysis_usage(self.emission_usage())
+    }
+
+    fn with_analysis_usage(&self, mut total: CacheUsage) -> CacheUsage {
         let summaries = self
             .summaries
             .values()
-            .map(|summary| summary_estimated_size(summary));
-        let bodies = self.bodies.values().map(|body| body.len() + 32);
-        let retained_requests = self.retained_requests.values().map(|requests| {
-            requests
-                .iter()
-                .map(|request| {
-                    request.specifier.len() + std::mem::size_of::<CachedModuleRequestKind>()
-                })
-                .sum::<usize>()
-                + 32
-        });
-        let mappings = self
-            .mappings
+            .map(|summary| summary_usage(summary));
+        let retained_requests = self
+            .retained_requests
             .values()
-            .map(|mappings| cached_mappings_estimated_size(mappings));
-        summaries
-            .chain(bodies)
-            .chain(retained_requests)
-            .chain(mappings)
-            .sum::<usize>()
-            + 64
+            .map(|requests| request_usage(requests));
+        for entry in summaries.chain(retained_requests) {
+            total.bytes = total.bytes.saturating_add(entry.bytes);
+            total.items = total.items.saturating_add(entry.items);
+        }
+        total
     }
 
-    /// Retain recent entries under per-stage counts and one shared byte budget. Eviction only
+    fn emission_usage(&self) -> CacheUsage {
+        let mut total = CacheUsage {
+            bytes: 64
+                + self
+                    .bodies
+                    .values()
+                    .map(|body| body.len() + 32)
+                    .sum::<usize>(),
+            items: 0,
+        };
+        for entry in self
+            .mappings
+            .values()
+            .map(|mappings| mapping_usage(mappings))
+        {
+            total.bytes = total.bytes.saturating_add(entry.bytes);
+            total.items = total.items.saturating_add(entry.items);
+        }
+        total
+    }
+
+    /// Retain recent entries under per-stage counts and shared byte and item budgets. Eviction only
     /// changes future cache hit rates; it never changes build semantics because every value is
     /// reproducible from source.
     fn compact(&mut self, limits: CacheLimits) {
+        self.compact_with_usage(limits, self.usage());
+    }
+
+    fn compact_with_usage(&mut self, limits: CacheLimits, mut usage: CacheUsage) {
         // Variant order and the key break recency ties deterministically.
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
         enum Key {
@@ -895,8 +1194,7 @@ impl BuildCache {
         }
 
         let mut entries = self.entry_counts();
-        let mut bytes = self.estimated_size();
-        if entries.fits(limits.max_entries) && bytes <= limits.max_bytes {
+        if entries.fits(limits.max_entries) && usage.fits(limits) {
             return;
         }
 
@@ -937,7 +1235,7 @@ impl BuildCache {
             (access, Key::Emission(key))
         }));
         let emission_groups = candidates.len() - analysis_end;
-        if bytes <= limits.max_bytes && emission_groups * 2 == entries.emission {
+        if usage.fits(limits) && emission_groups * 2 == entries.emission {
             // With complete emissions, weights are constant within each stage. Partition
             // in linear time instead of sorting the whole cache to evict one edited leaf.
             let analysis_drop = entries.analysis.saturating_sub(limits.max_entries);
@@ -954,12 +1252,12 @@ impl BuildCache {
             candidates.truncate(analysis_end + emission_drop);
             candidates.drain(analysis_drop..analysis_end);
         } else {
-            // Byte pressure and partial pairs require a global, weighted eviction order.
+            // Shared budgets and partial pairs require a global, weighted eviction order.
             candidates.sort_unstable();
         }
 
         for (_, key) in candidates {
-            if entries.fits(limits.max_entries) && bytes <= limits.max_bytes {
+            if entries.fits(limits.max_entries) && usage.fits(limits) {
                 break;
             }
             let stage_count = match key {
@@ -967,31 +1265,23 @@ impl BuildCache {
                 Key::Emission(_) => &mut entries.emission,
             };
             // Emission runs last. Do not let its recency evict the facts needed to reuse it.
-            if bytes <= limits.max_bytes && *stage_count <= limits.max_entries {
+            if usage.fits(limits) && *stage_count <= limits.max_entries {
                 continue;
             }
-            let (removed_entries, removed_bytes) = match key {
+            let (removed_entries, removed) = match key {
                 Key::Summary(key) => {
                     self.summary_access.remove(&key);
-                    let bytes = self
-                        .summaries
-                        .remove(&key)
-                        .map_or(0, |entry| summary_estimated_size(&entry));
-                    (usize::from(bytes > 0), bytes)
+                    let Some(entry) = self.summaries.remove(&key) else {
+                        continue;
+                    };
+                    (1, summary_usage(&entry))
                 }
                 Key::RetainedDependencies(key) => {
                     self.retained_dependency_access.remove(&key);
-                    let bytes = self.retained_requests.remove(&key).map_or(0, |entry| {
-                        entry
-                            .iter()
-                            .map(|request| {
-                                request.specifier.len()
-                                    + std::mem::size_of::<CachedModuleRequestKind>()
-                            })
-                            .sum::<usize>()
-                            + 32
-                    });
-                    (usize::from(bytes > 0), bytes)
+                    let Some(entry) = self.retained_requests.remove(&key) else {
+                        continue;
+                    };
+                    (1, request_usage(&entry))
                 }
                 Key::Emission(key) => {
                     self.body_access.remove(&key);
@@ -1000,14 +1290,16 @@ impl BuildCache {
                     let mappings = self.mappings.remove(&key);
                     let removed_entries =
                         usize::from(body.is_some()) + usize::from(mappings.is_some());
-                    let removed_bytes = body.map_or(0, |entry| entry.len() + 32)
-                        + mappings.map_or(0, |entry| cached_mappings_estimated_size(&entry));
-                    (removed_entries, removed_bytes)
+                    let mut removed =
+                        mappings.map_or_else(CacheUsage::default, |entry| mapping_usage(&entry));
+                    removed.bytes += body.map_or(0, |entry| entry.len() + 32);
+                    (removed_entries, removed)
                 }
             };
             if removed_entries > 0 {
                 *stage_count = stage_count.saturating_sub(removed_entries);
-                bytes = bytes.saturating_sub(removed_bytes);
+                usage.bytes = usage.bytes.saturating_sub(removed.bytes);
+                usage.items = usage.items.saturating_sub(removed.items);
                 self.dirty = true;
             }
         }
@@ -1015,11 +1307,22 @@ impl BuildCache {
 
     // —— 编解码（手写小端二进制）——
 
+    #[cfg(test)]
     fn encode(&self) -> Result<Vec<u8>, CacheEncodeError> {
         self.encode_with_snapshot(None)
     }
 
     fn encode_with_snapshot(&self, base: Option<&Snapshot>) -> Result<Vec<u8>, CacheEncodeError> {
+        self.encode_parts(base, &mut Vec::new(), 1)
+    }
+
+    fn encode_parts(
+        &self,
+        base: Option<&Snapshot>,
+        parts: &mut Vec<Vec<u8>>,
+        workers: usize,
+    ) -> Result<Vec<u8>, CacheEncodeError> {
+        debug_assert!(self.pending_summaries.is_empty());
         if self
             .bodies
             .keys()
@@ -1124,89 +1427,194 @@ impl BuildCache {
             },
         )?;
 
-        write_table(
-            &mut b,
-            &self.mappings,
-            &self.authored_mappings,
-            "mapping entries",
-            base.map(|s| s.mappings.runs(&s.payload)),
-            |b, key, module| {
-                put_u128(b, key)?;
-                budget.claim_items(module.mappings.len())?;
-                put_len(b, module.mappings.len(), "mappings")?;
-                for mapping in &module.mappings {
-                    if (!mapping.is_unmapped
-                        && mapping
-                            .name_index
-                            .is_some_and(|index| index as usize >= module.names.len()))
-                        || (mapping.is_unmapped && mapping.name_index.is_some())
-                    {
-                        return Err(CacheEncodeError::InvalidValue("mapping name index"));
-                    }
-                    put_u32(b, mapping.gen_line)?;
-                    put_u32(b, mapping.gen_col)?;
-                    put_u32(b, mapping.src_index)?;
-                    put_u32(b, mapping.src_offset)?;
-                    put_u32(b, mapping.name_index.unwrap_or(u32::MAX))?;
-                    put_bool(b, mapping.is_unmapped)?;
-                }
-                budget.claim_items(module.names.len())?;
-                put_strings(b, &module.names)?;
-                budget.claim_items(module.generated_module_requests.len())?;
-                put_len(
-                    b,
-                    module.generated_module_requests.len(),
-                    "generated module requests",
-                )?;
-                if module
-                    .generated_module_requests
-                    .windows(2)
-                    .any(|pair| pair[0].end > pair[1].start)
-                    || module
-                        .generated_module_requests
-                        .iter()
-                        .any(|request| !valid_cached_module_request(request))
-                    || !valid_cached_module_runtime_names(&module.runtime_names)
-                    || !generated_requests_match_body(
-                        self.bodies.get(&key).map(|body| body.as_str()),
-                        &module.generated_module_requests,
-                    )
+        let write_module = |b: &mut Vec<u8>,
+                            key: u128,
+                            module: &CachedModuleMappings,
+                            budget: &mut EncodeBudget| {
+            put_u128(b, key)?;
+            budget.claim_items(module.mappings.len())?;
+            put_len(b, module.mappings.len(), "mappings")?;
+            for mapping in &module.mappings {
+                if (!mapping.is_unmapped
+                    && mapping
+                        .name_index
+                        .is_some_and(|index| index as usize >= module.names.len()))
+                    || (mapping.is_unmapped && mapping.name_index.is_some())
                 {
-                    return Err(CacheEncodeError::InvalidValue("module mappings"));
+                    return Err(CacheEncodeError::InvalidValue("mapping name index"));
                 }
-                for request in &module.generated_module_requests {
-                    put_u32(b, request.start)?;
-                    put_u32(b, request.end)?;
-                    put_str(b, &request.specifier)?;
-                    put_u8(b, request.kind.as_u8())?;
-                    put_u8(b, request.role.as_u8())?;
-                }
-                put_str(b, &module.runtime_names.module)?;
-                put_str(b, &module.runtime_names.exports)?;
-                put_str(b, &module.runtime_names.require)?;
-                let capabilities = &module.runtime_names.capabilities;
-                put_bool(b, capabilities.meta_url)?;
-                put_bool(b, capabilities.external_require)?;
-                put_bool(b, capabilities.promise_resolve)?;
-                put_bool(b, capabilities.object_assign)?;
-                put_bool(b, capabilities.object_keys)?;
-                put_bool(b, capabilities.object_define_property)?;
-                put_bool(b, capabilities.runtime_import)?;
-                put_bool(b, capabilities.shared)?;
-                Ok(())
-            },
-        )?;
+                let mut row = [0; MAPPING_BYTES];
+                row[0..4].copy_from_slice(&mapping.gen_line.to_le_bytes());
+                row[4..8].copy_from_slice(&mapping.gen_col.to_le_bytes());
+                row[8..12].copy_from_slice(&mapping.src_index.to_le_bytes());
+                row[12..16].copy_from_slice(&mapping.src_offset.to_le_bytes());
+                row[16..20].copy_from_slice(&mapping.name_index.unwrap_or(u32::MAX).to_le_bytes());
+                row[20] = u8::from(mapping.is_unmapped);
+                append_bytes(b, &row)?;
+            }
+            budget.claim_items(module.names.len())?;
+            put_strings(b, &module.names)?;
+            budget.claim_items(module.generated_module_requests.len())?;
+            put_len(
+                b,
+                module.generated_module_requests.len(),
+                "generated module requests",
+            )?;
+            if module
+                .generated_module_requests
+                .windows(2)
+                .any(|pair| pair[0].end > pair[1].start)
+                || module
+                    .generated_module_requests
+                    .iter()
+                    .any(|request| !valid_cached_module_request(request))
+                || !valid_cached_module_runtime_names(&module.runtime_names)
+                || !generated_requests_match_body(
+                    self.bodies.get(&key).map(|body| body.as_str()),
+                    &module.generated_module_requests,
+                )
+            {
+                return Err(CacheEncodeError::InvalidValue("module mappings"));
+            }
+            for request in &module.generated_module_requests {
+                put_u32(b, request.start)?;
+                put_u32(b, request.end)?;
+                put_str(b, &request.specifier)?;
+                put_u8(b, request.kind.as_u8())?;
+                put_u8(b, request.role.as_u8())?;
+            }
+            put_str(b, &module.runtime_names.module)?;
+            put_str(b, &module.runtime_names.exports)?;
+            put_str(b, &module.runtime_names.require)?;
+            let capabilities = &module.runtime_names.capabilities;
+            put_bool(b, capabilities.meta_url)?;
+            put_bool(b, capabilities.external_require)?;
+            put_bool(b, capabilities.promise_resolve)?;
+            put_bool(b, capabilities.object_assign)?;
+            put_bool(b, capabilities.object_keys)?;
+            put_bool(b, capabilities.object_define_property)?;
+            put_bool(b, capabilities.runtime_import)?;
+            put_bool(b, capabilities.shared)?;
+            Ok(())
+        };
+        if workers > 1 && base.is_none() && self.mappings.len() >= workers {
+            put_len(&mut b, self.mappings.len(), "mapping entries")?;
+            let remaining = HEADER_LEN + MAX_CACHE_BYTES - b.len();
+            *parts = self.mapping_parts(workers, remaining, &mut budget, write_module)?;
+        } else {
+            write_table(
+                &mut b,
+                &self.mappings,
+                &self.authored_mappings,
+                "mapping entries",
+                base.map(|s| s.mappings.runs(&s.payload)),
+                |b, key, module| write_module(b, key, module, &mut budget),
+            )?;
+        }
         let (header, payload) = b.split_at_mut(HEADER_LEN);
-        let payload_len = u64::try_from(payload.len())
+        let payload_len = u64::try_from(payload.len() + parts.iter().map(Vec::len).sum::<usize>())
             .map_err(|_| CacheEncodeError::LengthOverflow("payload"))?;
         let mut prefix = [0_u8; 16];
         prefix[..4].copy_from_slice(MAGIC);
         prefix[4..8].copy_from_slice(&entries.schema().to_le_bytes());
         prefix[8..16].copy_from_slice(&payload_len.to_le_bytes());
-        let checksum = envelope_checksum(&prefix, payload);
+        let checksum = checksum_parts(&prefix, payload, parts);
         header[..16].copy_from_slice(&prefix);
         header[16..].copy_from_slice(&checksum.to_le_bytes());
         Ok(b)
+    }
+
+    // Partition the final table at whole entries in canonical order. Reserve
+    // the aggregate byte and item budgets before any worker allocates storage.
+    // A speculative failure leaves the writer intact for the locked encoder.
+    fn mapping_parts(
+        &self,
+        workers: usize,
+        mut remaining: usize,
+        budget: &mut EncodeBudget,
+        write: impl Fn(
+            &mut Vec<u8>,
+            u128,
+            &CachedModuleMappings,
+            &mut EncodeBudget,
+        ) -> Result<(), CacheEncodeError>
+        + Sync,
+    ) -> Result<Vec<Vec<u8>>, CacheEncodeError> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(self.mappings.len())
+            .map_err(|_| CacheEncodeError::AllocationFailed)?;
+        rows.extend(
+            self.mappings
+                .iter()
+                .map(|(&key, module)| (key, module.as_ref())),
+        );
+        rows.sort_unstable_by_key(|row| row.0);
+        let width = rows.len().div_ceil(workers);
+        let mut batches = Vec::with_capacity(workers);
+        for batch in rows.chunks(width) {
+            let before = remaining;
+            let mut take = |len| {
+                remaining = remaining
+                    .checked_sub(len)
+                    .ok_or(CacheEncodeError::BudgetExceeded("payload bytes"))?;
+                Ok::<(), CacheEncodeError>(())
+            };
+            for &(_, module) in batch {
+                budget.claim_items(module.mappings.len())?;
+                budget.claim_items(module.names.len())?;
+                budget.claim_items(module.generated_module_requests.len())?;
+                // Key, three list lengths, three runtime name lengths and eight boolean flags.
+                take(16 + 3 * 4 + 3 * 4 + 8)?;
+                take(module.mappings.len().saturating_mul(MAPPING_BYTES))?;
+                let runtime = &module.runtime_names;
+                for text in [&runtime.module, &runtime.exports, &runtime.require] {
+                    take(text.len())?;
+                }
+                for name in &module.names {
+                    take(4 + name.len())?;
+                }
+                for request in &module.generated_module_requests {
+                    take(2 * 4 + 4 + request.specifier.len() + 2)?;
+                }
+            }
+            batches.push((batch, before - remaining));
+        }
+        let encode = |(batch, size): (&[(u128, &CachedModuleMappings)], usize)| {
+            let mut b = Vec::new();
+            b.try_reserve_exact(size)
+                .map_err(|_| CacheEncodeError::AllocationFailed)?;
+            let mut local = EncodeBudget::default();
+            for &(key, module) in batch {
+                write(&mut b, key, module, &mut local)?;
+            }
+            if b.len() != size {
+                return Err(CacheEncodeError::InvalidValue("mapping partition length"));
+            }
+            Ok(b)
+        };
+        thread::scope(|scope| {
+            let jobs = batches[1..]
+                .iter()
+                .copied()
+                .map(|batch| {
+                    (
+                        batch,
+                        thread::Builder::new().spawn_scoped(scope, move || encode(batch)),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut parts = vec![encode(batches[0])?];
+            for (batch, job) in jobs {
+                let bytes = match job {
+                    Ok(job) => job
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    Err(_) => encode(batch),
+                };
+                parts.push(bytes?);
+            }
+            Ok(parts)
+        })
     }
 
     fn decode_payload(
@@ -1400,16 +1808,20 @@ impl BuildCache {
             let mapping_count = c.count()?;
             let mut mappings = c.vec_with_capacity(mapping_count, "mappings")?;
             for _ in 0..mapping_count {
+                // Check one full row at a time to retain the exact first error
+                // when a bad flag precedes a truncated record.
+                let row = c.take(MAPPING_BYTES)?;
+                let (words, _) = row.as_chunks::<4>();
                 mappings.push(CachedMapping {
-                    gen_line: c.u32()?,
-                    gen_col: c.u32()?,
-                    src_index: c.u32()?,
-                    src_offset: c.u32()?,
-                    name_index: match c.u32()? {
+                    gen_line: u32::from_le_bytes(words[0]),
+                    gen_col: u32::from_le_bytes(words[1]),
+                    src_index: u32::from_le_bytes(words[2]),
+                    src_offset: u32::from_le_bytes(words[3]),
+                    name_index: match u32::from_le_bytes(words[4]) {
                         u32::MAX => None,
                         index => Some(index),
                     },
-                    is_unmapped: c.strict_bool("unmapped mapping")?,
+                    is_unmapped: decode_bool(row[20], "unmapped mapping")?,
                 });
             }
             let names = c.strings()?;
@@ -1618,9 +2030,16 @@ fn load_open_file(
 }
 
 fn envelope_checksum(prefix: &[u8; 16], payload: &[u8]) -> u128 {
+    checksum_parts(prefix, payload, &[])
+}
+
+fn checksum_parts(prefix: &[u8; 16], payload: &[u8], parts: &[Vec<u8>]) -> u128 {
     let mut hasher = Xxh3::new();
     hasher.update(prefix);
     hasher.update(payload);
+    for part in parts {
+        hasher.update(part);
+    }
     hasher.digest128()
 }
 
@@ -1651,6 +2070,31 @@ fn acquire_lock(file: &File, timeout: Duration) -> io::Result<()> {
             }
         }
     }
+}
+
+/// A Windows reader can briefly deny delete sharing on the old snapshot. Retry
+/// only the atomic replacement, with the lock held and the same synced file.
+/// A persistent refusal must leave the old snapshot and dirty overlay intact.
+fn persist_snapshot(temporary: NamedTempFile, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let temporary = {
+        let mut staged = temporary;
+        for delay_ms in [1, 2, 4, 8] {
+            match staged.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(error) if matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                    staged = error.file;
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
+                Err(error) => return Err(error.error),
+            }
+        }
+        staged
+    };
+    temporary
+        .persist(path)
+        .map(|_| ())
+        .map_err(|error| error.error)
 }
 
 fn merge_map<K, V>(
@@ -1845,7 +2289,9 @@ fn valid_cached_module_request(request: &CachedModuleRequest) -> bool {
             || request.kind == CachedModuleRequestKind::StaticImport)
 }
 
-fn summary_estimated_size(summary: &ModuleSummary) -> usize {
+// Byte costs are estimates. Count every nested vector element just as the codec does.
+fn summary_usage(summary: &ModuleSummary) -> CacheUsage {
+    let mut items = summary.deps.len() + summary.uses.len();
     let deps = summary
         .deps
         .iter()
@@ -1855,6 +2301,7 @@ fn summary_estimated_size(summary: &ModuleSummary) -> usize {
         .uses
         .iter()
         .map(|usage| {
+            items += usage.names.len();
             usage.specifier.len()
                 + usage.names.iter().map(String::len).sum::<usize>()
                 + usage.names.len() * 4
@@ -1862,10 +2309,21 @@ fn summary_estimated_size(summary: &ModuleSummary) -> usize {
         })
         .sum::<usize>();
     let liveness = &summary.liveness;
+    items += liveness.decls.len()
+        + liveness.root_refs.len()
+        + liveness.named_imports.len()
+        + liveness.namespace_imports.len()
+        + liveness.reexport_star.len()
+        + liveness.ns_reexports.len()
+        + liveness.reexport_named.len()
+        + liveness.exports.len();
     let liveness_strings = liveness
         .decls
         .iter()
-        .map(|(name, refs)| name.len() + refs.iter().map(String::len).sum::<usize>())
+        .map(|(name, refs)| {
+            items += refs.len();
+            name.len() + refs.iter().map(String::len).sum::<usize>()
+        })
         .sum::<usize>()
         + liveness.root_refs.iter().map(String::len).sum::<usize>()
         + liveness
@@ -1898,11 +2356,26 @@ fn summary_estimated_size(summary: &ModuleSummary) -> usize {
             .iter()
             .map(|(name, local)| name.len() + local.as_ref().map_or(0, String::len))
             .sum::<usize>();
-    deps + uses + liveness_strings + 128
+    CacheUsage {
+        bytes: deps + uses + liveness_strings + 128,
+        items,
+    }
 }
 
-fn cached_mappings_estimated_size(mappings: &CachedModuleMappings) -> usize {
-    mappings.mappings.len() * std::mem::size_of::<CachedMapping>()
+fn request_usage(requests: &[CachedRetainedRequest]) -> CacheUsage {
+    let bytes = requests
+        .iter()
+        .map(|request| request.specifier.len() + std::mem::size_of::<CachedModuleRequestKind>())
+        .sum::<usize>()
+        + 32;
+    CacheUsage {
+        bytes,
+        items: requests.len(),
+    }
+}
+
+fn mapping_usage(mappings: &CachedModuleMappings) -> CacheUsage {
+    let bytes = mappings.mappings.len() * std::mem::size_of::<CachedMapping>()
         + mappings.names.iter().map(String::len).sum::<usize>()
         + mappings.names.len() * std::mem::size_of::<String>()
         + mappings.generated_module_requests.len() * std::mem::size_of::<CachedModuleRequest>()
@@ -1911,7 +2384,13 @@ fn cached_mappings_estimated_size(mappings: &CachedModuleMappings) -> usize {
         + mappings.runtime_names.exports.len()
         + mappings.runtime_names.require.len()
         + std::mem::size_of::<CachedModuleRuntimeCapabilities>()
-        + 32
+        + 32;
+    CacheUsage {
+        bytes,
+        items: mappings.mappings.len()
+            + mappings.names.len()
+            + mappings.generated_module_requests.len(),
+    }
 }
 
 // —— 写原语 ——
@@ -1989,6 +2468,14 @@ fn append_bytes(b: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CacheEncodeError> {
 
 fn put_u8(b: &mut Vec<u8>, value: u8) -> Result<(), CacheEncodeError> {
     append_bytes(b, &[value])
+}
+
+fn decode_bool(value: u8, field: &'static str) -> Result<bool, CacheDecodeError> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(CacheDecodeError::InvalidTag { field, value }),
+    }
 }
 
 fn put_bool(b: &mut Vec<u8>, value: bool) -> Result<(), CacheEncodeError> {
@@ -2165,12 +2652,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn strict_bool(&mut self, field: &'static str) -> Result<bool, CacheDecodeError> {
-        let value = self.u8()?;
-        match value {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(CacheDecodeError::InvalidTag { field, value }),
-        }
+        decode_bool(self.u8()?, field)
     }
 
     fn u32(&mut self) -> Result<u32, CacheDecodeError> {
