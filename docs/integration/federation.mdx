@@ -164,6 +164,37 @@ runtime.registerRemote({
 ref 不可作为结构化 props 传递。普通模块和隔离组件都无需声明宿主的共享组。
 完整契约见[项目配置](/reference/configuration/project)。
 
+## 批量加载 URL 组件
+
+在组件发布 JSON 的各个组件上填写相同的 `loadGroup`（例如 `"orders"`），把常在同一页
+出现的小组件一起传输。也可只填写 `frequency`（非负整数，来自宿主的历史使用次数），
+构建时会在同一 scope 内按频次从高到低自动分组。显式组和自动组分开，每包最多 10 个入口、
+512 KiB 脚本。超大入口、无提示的组件和动态分块保持独立。分组会下载同包的其他工厂，
+适合经常一起使用的组件。每个挂载仍有自己的模块状态。
+使用次数由宿主提供，Wake 不采集访问数据。仅次数变化、分组结果和顺序不变时，发布地址保持稳定。
+
+例如，先在远端配置两个相同 scope 的 isolated 入口，再使用以下 `components.json` 运行
+`wake federation build . --components components.json`。
+
+```json
+{
+  "publisher": "acme",
+  "components": {
+    "./Card": { "path": "orders/Card", "apiMajor": 1, "adapter": "lifecycle", "loadGroup": "orders" },
+    "./Badge": { "path": "orders/Badge", "apiMajor": 1, "adapter": "lifecycle", "loadGroup": "orders" }
+  }
+}
+```
+
+新版构建生成的锁携带描述原文。宿主应通过可信渠道更新锁，运行时会先核对摘要。
+旧锁仍按 URL 请求描述。安装后可用 `await runtime.preloadMany([cardUrl, badgeUrl])`
+预热路由入口，重复 URL 自动去重，预热不会挂载组件。
+
+若同页组件可信且不会修改共享样式表，可在安装时传入 `sharedStyles: true`。
+对于分组中没有共享依赖和延迟分块的简单入口，运行时可在多个 ShadowRoot 间复用同一张
+构造样式表。样式文本随清单下发，总量受限。需要独立可变样式、严格依赖外链 CSP 的页面
+请保留默认设置。未满足条件时仍使用带完整性校验的样式链接。
+
 ## 验证方式
 
 验证按钮首次加载、直接刷新及 remote 修改后的更新。停止 remote 并观察明确错误；恢复后重试。检查 host 类型声明和浏览器网络请求的 remote origin。生产 lock 使用[CLI 参考](/reference/cli/federation)和现有回归测试验证。

@@ -1574,7 +1574,10 @@ schema 13，超过时写 schema 14。详见 [ADR 0101](decisions/0101-module-cac
 若发现并发编辑则拒绝覆盖，完成后关闭服务。反馈时间含最多约 10 ms 的事件轮询误差，不表示浏览器绘制。
 
 独立 [Performance 工作流](../.github/workflows/performance.yml) 在 PR 上运行关键 benchmark：
-同一作业先测目标分支提交，再测 PR 提交；基准源码和 Cargo bench profile 一致时，
+同一作业先测目标分支提交，再测 PR 提交。两端的基准和等价探针使用独立的 Cargo 产物目录。
+初测、对照和复测使用同一套 Criterion 参数，原始输出分别保存在 artifact 的
+`criterion/base`、`criterion/head` 和 `criterion/retest`。报告从各自的样本计算变化。
+基准源码和 Cargo bench profile 一致时，
 均值回退超过 5% 会提醒，达到 15% 且保守置信区间下界也超过 5% 的候选会复测。
 两次都满足该条件才阻断 PR。相同的 Bundler 探针源码另分别针对 base/head crate 编译并执行：
 固定的 2k 模块图比较完整 chunk/资源产物与成功诊断，缺失依赖样例比较失败产物和诊断的级别、

@@ -80,6 +80,8 @@ pub(crate) fn build(
         cancellation,
     )?;
     let mut manifest = wire::Manifest {
+        packs: Vec::new(),
+        styles: BTreeMap::new(),
         schema_version: wire::MANIFEST.to_owned(),
         runtime_abi: wire::ABI.to_owned(),
         publisher: publication.publisher.clone(),

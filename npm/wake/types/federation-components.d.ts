@@ -13,6 +13,8 @@ export interface ComponentApproval {
   readonly buildId: string
   /** SHA-384 SRI for the exact descriptor bytes, supplied independently by the host. */
   readonly integrity: string
+  /** Exact JSON text from the trusted lock. Omit to fetch the descriptor by URL. */
+  readonly descriptor?: string
 }
 
 export interface ComponentProvider {
@@ -33,6 +35,8 @@ export interface ComponentProvider {
 }
 
 export interface ComponentPolicy {
+  /** Share verified, immutable-by-convention styles across compatible shadow roots. */
+  readonly sharedStyles?: boolean
   /** Keys are absolute component URLs. Never load these records from an untrusted remote. */
   readonly locks?: Readonly<Record<string, ComponentApproval>>
   readonly dynamic?: {
@@ -77,6 +81,7 @@ export interface ComponentBridge {
 
 export interface FederationComponents {
   preload(src: string): Promise<void>
+  preloadMany(sources: readonly string[]): Promise<void>
   createBridge(src: string, options: ComponentCallbacks): ComponentBridge
 }
 

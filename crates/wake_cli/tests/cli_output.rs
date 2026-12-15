@@ -624,6 +624,67 @@ fn federation_fixture(name: &str) -> PathBuf {
 }
 
 #[test]
+fn federation_component_packs_follow_scope_and_effective_order() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let mut config = "[federation]\nenabled=true\nname='orders'\n".to_owned();
+    let mut components = serde_json::json!({});
+    for (key, scope) in [
+        ("A", "cards"),
+        ("B", "cards"),
+        ("C", "other"),
+        ("D", "cards"),
+    ] {
+        config.push_str(&format!(
+            "[federation.exposes.{key}]\nentry='{key}.ts'\nmode='isolated'\nscope='{scope}'\n"
+        ));
+        std::fs::write(
+            root.join(format!("{key}.ts")),
+            "export default { mount(){}, update(){}, unmount(){} }",
+        )
+        .unwrap();
+        let spec = &mut components[format!("./{key}")];
+        *spec = serde_json::json!({"path":key, "apiMajor":1, "adapter":"lifecycle"});
+        if key != "D" {
+            spec["frequency"] = serde_json::json!(10);
+        }
+    }
+    std::fs::write(root.join("wake.config.toml"), config).unwrap();
+    let build = |frequency: u32| {
+        let mut spec = serde_json::json!({"publisher":"acme","components":components});
+        spec["components"]["./A"]["frequency"] = frequency.into();
+        std::fs::write(root.join("components.json"), spec.to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_wake"))
+            .args(["federation", "build"])
+            .arg(root)
+            .args(["--components", "components.json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out = root.join("dist-federation");
+        let read = |path: &str| std::fs::read_to_string(out.join(path)).unwrap();
+        let lock: serde_json::Value =
+            serde_json::from_str(&read("wake-components.lock.json")).unwrap();
+        assert_eq!(lock["A"]["descriptor"], read("A"));
+        let id = lock["A"]["buildId"].as_str().unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_str(&read(&format!("releases/{id}/manifest.json"))).unwrap();
+        assert_eq!(manifest["packs"].as_array().unwrap().len(), 1);
+        (id.to_owned(), manifest["packs"][0]["members"].clone())
+    };
+    let first = build(20);
+    assert_eq!(first.1, serde_json::json!(["./A", "./B"]));
+    assert_eq!(first, build(30));
+    let reordered = build(1);
+    assert_eq!(reordered.1, serde_json::json!(["./B", "./A"]));
+    assert_ne!(first.0, reordered.0);
+}
+
+#[test]
 fn federation_component_build_binds_split_factories_and_preserves_previous_generation() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();

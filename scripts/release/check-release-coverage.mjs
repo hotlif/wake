@@ -325,7 +325,7 @@ for (const marker of [
 const wakeManifest = packages.find(pkg => pkg.manifest.name === '@crab-dev/wake')?.manifest
 if (
   wakeManifest?.scripts?.['test:federation']
-  !== 'node --test test/federation.test.mjs test/federation-dom.test.mjs'
+  !== 'node --test test/federation.test.mjs test/federation-dom.test.mjs test/federation-components.test.mjs'
 ) {
   throw new Error('@crab-dev/wake test:federation must own the source-tree Federation runtime gate')
 }

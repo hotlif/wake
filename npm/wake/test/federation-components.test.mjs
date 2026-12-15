@@ -105,7 +105,7 @@ function fixture(change = () => {}, policy = {}) {
         traffic.push(['script', node.src])
         queueMicrotask(async () => {
           await hooks.script?.(name)
-          page[register](node.src, name === 'detail.js' ? 1 : 0, 0, factories[name])
+          page[register](node.src, name === 'detail.js' ? 1 : 0, 0, factories[name === 'pack.js' ? 'entry.js' : name])
           node.onload?.()
         })
       }
@@ -494,4 +494,43 @@ test('unapproved URLs, stale builds, unsupported contracts and invalid inputs fa
     await assert.rejects(good.create().mount(invalid), { code: 'FED_BRIDGE_PROPS' })
   }
   assert.equal(good.traffic.some(([m]) => m === 'script'), false)
+})
+
+test('embedded descriptors are verified before any remote request', async () => {
+  const f = fixture()
+  const descriptor = f.files.get(src)
+  await assert.rejects(dom.generateRealmRegistry({ [src]: { ...f.lock, descriptor: descriptor + ' ' } },
+    { global: { fetch: f.page.fetch } }), /SHA-384/)
+  assert.equal(f.traffic.length, 0)
+  await dom.generateRealmRegistry({ [src]: { ...f.lock, descriptor } }, { global: { fetch: f.page.fetch } })
+  assert.deepEqual(f.traffic, [['GET', 'https://cdn.test/orders/manifest.json']])
+})
+
+test('duplicate pack members fail before registration', async () => {
+  const f = fixture((manifest, expose) => {
+    manifest.packs = [{ members: ['./Card', './Card'], script: { ...expose.graph[0].script, url: 'pack.js' } }]
+  })
+  await assert.rejects(f.runtime.preload(src), /pack/)
+  assert.equal(f.traffic.length, 2)
+})
+
+test('a partial entry pack cannot publish the first factory', async () => {
+  const f = fixture((manifest, expose) => {
+    manifest.exposes['./Other'] = structuredClone(expose)
+    manifest.packs = [{ members: ['./Card', './Other'], script: { ...expose.graph[0].script, url: 'pack.js', integrity: sri('pack.js') } }]
+  })
+  await assert.rejects(f.runtime.preload(src), /registration/)
+  assert.equal(f.counts.private, 0)
+})
+
+test('a pack cannot combine different scopes', async () => {
+  const f = fixture((manifest, expose) => {
+    manifest.exposes['./Other'] = structuredClone(expose)
+    const other = manifest.exposes['./Other']
+    other.scope = 'other'
+    for (const chunk of other.graph) chunk.shared = []
+    manifest.packs = [{ members: ['./Card', './Other'], script: { ...expose.graph[0].script, url: 'pack.js' } }]
+  })
+  await assert.rejects(f.runtime.preload(src), /pack member/)
+  assert.equal(f.traffic.length, 2)
 })

@@ -9,6 +9,8 @@ use wake_federation_contract::component::{
 };
 use wake_federation_contract::{AssetKind, BuildId};
 
+mod packs;
+
 #[derive(Default)]
 pub struct Assembly {
     files: BTreeMap<String, Vec<u8>>,
@@ -96,7 +98,7 @@ impl Assembly {
 
     pub fn finish(
         &mut self,
-        publication: Publication,
+        mut publication: Publication,
         mut manifest: Manifest,
         public_maps: bool,
     ) -> Result<BTreeMap<String, Vec<u8>>, ArtifactError> {
@@ -124,6 +126,23 @@ impl Assembly {
                 ));
             }
         }
+        self.pack_entries(&publication, &mut manifest, public_maps)?;
+        // Hash the emitted membership and order, not the counters used to plan them.
+        for spec in publication.components.values_mut() {
+            spec.frequency = None;
+            spec.load_group = None;
+        }
+        // Reserve space for the fixed-width build ID under the consumer's JSON limit.
+        if !manifest.packs.is_empty() {
+            let fits =
+                |value: &Manifest| serde_json::to_vec(value).unwrap().len() + 32 <= 1024 * 1024;
+            if !fits(&manifest) {
+                manifest.styles.clear();
+                if !fits(&manifest) {
+                    return Err(invalid("packed component manifest exceeds 1 MiB"));
+                }
+            }
+        }
         // Hash the complete closure (including maps before URL rewriting) before
         // inserting the release directory or descriptor digests.
         let canonical = serde_json::to_vec(&(&publication, &manifest, &self.maps)).unwrap();
@@ -135,7 +154,7 @@ impl Assembly {
             files.insert(format!("{directory}/{path}"), bytes);
         }
         for (file, map) in std::mem::take(&mut self.maps) {
-            let bytes = rewrite_remote_source_map(&map, &manifest.name, id, &file)?.into_bytes();
+            let bytes = packs::rewrite_map(&map, &manifest.name, id, &file)?.into_bytes();
             if public_maps {
                 files.insert(format!("{directory}/{file}.map"), bytes);
             } else {
@@ -171,6 +190,7 @@ impl Assembly {
             locks.insert(
                 component.path.clone(),
                 Approval {
+                    descriptor: Some(String::from_utf8(bytes.clone()).unwrap()),
                     publisher: descriptor.publisher,
                     api_major: descriptor.api_major,
                     container: descriptor.container,

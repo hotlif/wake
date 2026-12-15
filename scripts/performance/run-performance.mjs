@@ -1,6 +1,5 @@
 import { spawnSync } from 'node:child_process'
 import {
-  cpSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -94,7 +93,22 @@ function command(program, args, options = {}) {
   return options.capture ? result.stdout.trim() : ''
 }
 
-function cargoBench(worktree, spec, criterionArgs, targetDir) {
+// A fresh checkout of the base can have newer mtimes than the head. Never let
+// Cargo satisfy the second build or equivalence probe with the first one's files.
+export function measurementPlan(baseWorktree, targetDir, outputDir) {
+  const run = (name, target) => ({
+    targetDir: target,
+    criterionDir: join(outputDir, 'criterion', name),
+    args: ['--save-baseline', CRITERION_BASELINE],
+  })
+  return {
+    base: run('base', join(baseWorktree, 'target')),
+    head: run('head', targetDir),
+    retest: run('retest', targetDir),
+  }
+}
+
+function cargoBench(worktree, spec, run) {
   const args = [
     'bench',
     '--locked',
@@ -104,23 +118,14 @@ function cargoBench(worktree, spec, criterionArgs, targetDir) {
     '--',
   ]
   if (spec.filter) args.push(spec.filter)
-  args.push(...criterionArgs)
+  args.push(...run.args)
   command('cargo', args, {
     env: {
-      CARGO_TARGET_DIR: targetDir,
+      CARGO_TARGET_DIR: run.targetDir,
+      CRITERION_HOME: run.criterionDir,
       CARGO_NET_OFFLINE: 'true',
     },
   })
-}
-
-function clearTransientCriterion(directory) {
-  if (!existsSync(directory)) return
-  for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    const path = join(directory, entry.name)
-    if (['new', 'change', 'report'].includes(entry.name)) rmSync(path, { recursive: true, force: true })
-    else clearTransientCriterion(path)
-  }
 }
 
 function readCriterionSnapshot(directory, snapshot) {
@@ -202,14 +207,14 @@ export function compareProbeResults(base, head) {
   }
 }
 
-function runEquivalenceProbe(baseWorktree, targetDir, outputDir) {
+function runEquivalenceProbe(baseWorktree, plan, outputDir) {
   const relative = join('crates', 'wake_bundler', 'examples', 'performance_equivalence.rs')
   const baseProbe = join(baseWorktree, relative)
   const probeDir = join(outputDir, 'equivalence')
   mkdirSync(dirname(baseProbe), { recursive: true })
   mkdirSync(probeDir, { recursive: true })
   copyFileSync(join(root, relative), baseProbe)
-  const run = (worktree) => command('cargo', [
+  const run = (worktree, targetDir) => command('cargo', [
     'run', '--quiet', '--release', '--locked', '--offline',
     '--manifest-path', join(worktree, 'Cargo.toml'),
     '-p', 'wake_bundler', '--example', 'performance_equivalence',
@@ -219,9 +224,9 @@ function runEquivalenceProbe(baseWorktree, targetDir, outputDir) {
     env: { CARGO_TARGET_DIR: targetDir, CARGO_NET_OFFLINE: 'true', CARGO_INCREMENTAL: '0' },
   })
   try {
-    const base = JSON.parse(run(baseWorktree))
+    const base = JSON.parse(run(baseWorktree, plan.base.targetDir))
     writeFileSync(join(probeDir, 'base.json'), `${JSON.stringify(base, null, 2)}\n`)
-    const head = JSON.parse(run(root))
+    const head = JSON.parse(run(root, plan.head.targetDir))
     writeFileSync(join(probeDir, 'head.json'), `${JSON.stringify(head, null, 2)}\n`)
     return compareProbeResults(base, head)
   } catch (error) {
@@ -284,15 +289,14 @@ export function runPerformance(args = process.argv.slice(2)) {
   const baseSha = command('git', ['rev-parse', baseRef], { capture: true })
   const outputDir = resolve(options.output ?? join(root, '.wake-performance'))
   const targetDir = resolve(process.env.CARGO_TARGET_DIR ?? join(root, 'target'))
-  const criterionDir = join(targetDir, 'criterion')
   const tempRoot = resolve(process.env.RUNNER_TEMP ?? join(root, '.tmp'))
   const baseWorktree = join(tempRoot, `wake-performance-base-${process.pid}`)
+  const plan = measurementPlan(baseWorktree, targetDir, outputDir)
   const specs = mode === 'key' ? keyBenchmarks : fullBenchmarks
   const gatedIds = new Set(mode === 'key' ? keyBenchmarks.flatMap(gateIdsFor) : [])
 
   rmSync(outputDir, { recursive: true, force: true })
   mkdirSync(outputDir, { recursive: true })
-  rmSync(criterionDir, { recursive: true, force: true })
   mkdirSync(tempRoot, { recursive: true })
 
   let worktreeAdded = false
@@ -310,20 +314,19 @@ export function runPerformance(args = process.argv.slice(2)) {
       && existsSync(join(baseWorktree, 'crates', spec.package, 'benches', `${spec.bench}.rs`)),
     )
     for (const spec of baseSpecs) {
-      cargoBench(baseWorktree, spec, ['--save-baseline', CRITERION_BASELINE], targetDir)
+      cargoBench(baseWorktree, spec, plan.base)
     }
-    const base = readCriterionSnapshot(criterionDir, CRITERION_BASELINE)
-    clearTransientCriterion(criterionDir)
+    const base = readCriterionSnapshot(plan.base.criterionDir, CRITERION_BASELINE)
 
     const definitionDigests = new Map()
     for (const spec of specs) {
-      const existingIds = new Set(readCriterionSnapshot(criterionDir, 'new').keys())
-      cargoBench(root, spec, ['--baseline-lenient', CRITERION_BASELINE], targetDir)
-      for (const id of readCriterionSnapshot(criterionDir, 'new').keys()) {
+      const existingIds = new Set(readCriterionSnapshot(plan.head.criterionDir, CRITERION_BASELINE).keys())
+      cargoBench(root, spec, plan.head)
+      for (const id of readCriterionSnapshot(plan.head.criterionDir, CRITERION_BASELINE).keys()) {
         if (!existingIds.has(id)) definitionDigests.set(id, benchmarkDefinitionSha256(spec))
       }
     }
-    const head = readCriterionSnapshot(criterionDir, 'new')
+    const head = readCriterionSnapshot(plan.head.criterionDir, CRITERION_BASELINE)
     const compatibility = baselineCompatibility(baseWorktree, specs)
     const raw = {
       schemaVersion: PERFORMANCE_SCHEMA,
@@ -352,8 +355,8 @@ export function runPerformance(args = process.argv.slice(2)) {
       benchmark.gate && benchmark.first?.changePercent >= raw.failureThresholdPercent)
     const candidateIds = new Set(candidates.map(({ id }) => id))
     for (const spec of keyRetestSpecsForIds(candidateIds)) {
-      cargoBench(root, spec, ['--baseline-lenient', CRITERION_BASELINE], targetDir)
-      const retested = readCriterionSnapshot(criterionDir, 'new')
+      cargoBench(root, spec, plan.retest)
+      const retested = readCriterionSnapshot(plan.retest.criterionDir, CRITERION_BASELINE)
       for (const id of gateIdsFor(spec)) {
         if (candidateIds.has(id)) {
           raw.benchmarks.find((benchmark) => benchmark.id === id).retest = retested.get(id)
@@ -362,12 +365,11 @@ export function runPerformance(args = process.argv.slice(2)) {
     }
 
     raw.requireOutputEquivalence = mode === 'key'
-    raw.outputEquivalence = runEquivalenceProbe(baseWorktree, targetDir, outputDir)
+    raw.outputEquivalence = runEquivalenceProbe(baseWorktree, plan, outputDir)
 
     const report = evaluateReport(raw)
     writeFileSync(join(outputDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
     writeFileSync(join(outputDir, 'summary.md'), renderMarkdown(report))
-    if (existsSync(criterionDir)) cpSync(criterionDir, join(outputDir, 'criterion'), { recursive: true })
     return report.failed ? 2 : 0
   } catch (error) {
     writeFailure(outputDir, error)
