@@ -225,7 +225,7 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
   )
   assert.match(
     typedModules,
-    /fn bind_bundled_wrapper_references\s*\([\s\S]{0,1800}occurrence\.symbol\(\)\.is_none\(\)[\s\S]{0,1800}set_name_symbol/,
+    /fn bind_bundled_wrapper_references\s*\([\s\S]{0,1800}occurrence\.syntax\(\) != NameSyntax::Identifier\s*\|\|\s*occurrence\.symbol\(\)\.is_some\(\)\s*\{\s*return None;\s*\}[\s\S]{0,600}program\.set_name_symbol\(name, Some\(binding\.symbol\)\)/,
     'only unresolved source references may bind to collision-free wrapper symbols',
   )
   assert.match(
@@ -269,7 +269,7 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
   )
   assert.match(
     optimizer,
-    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v37"/,
+    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v38"/,
     'changing retained request identity must invalidate optimized artifacts',
   )
   assert.doesNotMatch(

@@ -472,10 +472,12 @@ fn analysis_planned_trivial_module_runs_the_same_late_compaction() {
 
 #[test]
 fn module_plan_is_built_before_the_fixed_point_and_sealed_after_names() {
+    use crate::typed_analysis::CONTROL_FLOW_BUILDS;
     let mut program = lower_as(
         "import 'dep';const descriptive=1;consume(descriptive);",
         SourceType::Module,
     );
+    CONTROL_FLOW_BUILDS.set(0);
     let (next, report, plan, dynamic_scope_hazard) = run_typed_pipeline_with_modules(
         program,
         &TypedEditInput::default(),
@@ -491,6 +493,11 @@ fn module_plan_is_built_before_the_fixed_point_and_sealed_after_names() {
     .unwrap();
     program = next;
     assert!(report.stats.iterations >= 1);
+    assert_eq!(
+        CONTROL_FLOW_BUILDS.get() + 1,
+        report.stats.pass(OptimizationPass::BuildSemanticModel).runs,
+        "module planning needs current bindings but no control flow graph"
+    );
     assert!(!dynamic_scope_hazard);
     assert_eq!(plan.sealed_revision(), Some(program.revision()));
     assert_eq!(plan.requests().len(), 1);

@@ -362,26 +362,42 @@ struct FunctionRegion {
     scope: TypedScopeId,
 }
 
-/// One coherent current-tree analysis generation.
+/// The module planner can query bindings, but not effects that depend on control flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TypedAnalysis {
+pub struct TypedBindings {
     revision: u64,
     legacy_block_functions: bool,
     scopes: Vec<TypedScopeFacts>,
     node_scopes: Vec<Option<TypedScopeId>>,
     name_uses: Vec<Option<NameUse>>,
     symbols: Vec<TypedSymbolFacts>,
+}
+
+/// Intermediate results of walking a validated revision, before solving control flow.
+pub(crate) struct PendingAnalysis {
+    pub(crate) bindings: TypedBindings,
+    effects: Vec<Option<TypedEffectSummary>>,
+    function_regions: Vec<FunctionRegion>,
+}
+
+/// One coherent current-tree analysis generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedAnalysis {
+    bindings: TypedBindings,
     effects: Vec<Option<TypedEffectSummary>>,
     cfg: TypedControlFlowGraph,
     definitely_initialized_reads: Vec<Option<bool>>,
 }
 
-impl TypedAnalysis {
-    /// Current syntax requires preserving Annex B's implicit name-sensitive var copies.
-    pub const fn has_legacy_block_functions(&self) -> bool {
-        self.legacy_block_functions
-    }
+impl std::ops::Deref for TypedAnalysis {
+    type Target = TypedBindings;
 
+    fn deref(&self) -> &Self::Target {
+        &self.bindings
+    }
+}
+
+impl TypedAnalysis {
     /// Rebuild every fact from the current live typed tree.
     pub fn rebuild(program: &TypedProgram) -> Result<Self, TypedIrError> {
         program.validate()?;
@@ -390,7 +406,18 @@ impl TypedAnalysis {
 
     /// Rebuild facts for a program revision already validated by the owning scheduler.
     pub(crate) fn rebuild_validated(program: &TypedProgram) -> Result<Self, TypedIrError> {
-        Analyzer::new(program).build()
+        Ok(Self::bind_validated(program).finish(program))
+    }
+
+    pub(crate) fn bind_validated(program: &TypedProgram) -> PendingAnalysis {
+        Analyzer::new(program).bind()
+    }
+}
+
+impl TypedBindings {
+    /// Current syntax requires preserving Annex B's implicit name-sensitive var copies.
+    pub const fn has_legacy_block_functions(&self) -> bool {
+        self.legacy_block_functions
     }
 
     pub const fn revision(&self) -> u64 {
@@ -421,7 +448,9 @@ impl TypedAnalysis {
     pub fn reference_count(&self, symbol: SymbolId) -> usize {
         self.symbol(symbol).map_or(0, |facts| facts.reads.len())
     }
+}
 
+impl TypedAnalysis {
     pub fn effect(&self, node: NodeId) -> Option<TypedEffectSummary> {
         self.effects.get(node.index()).copied().flatten()
     }
@@ -498,6 +527,12 @@ enum EscapeReason {
     Alias,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CONTROL_FLOW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DOMAIN_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Analyzer<'program> {
     program: &'program TypedProgram,
     scopes: Vec<TypedScopeFacts>,
@@ -543,37 +578,56 @@ impl<'program> Analyzer<'program> {
         }
     }
 
-    fn build(mut self) -> Result<TypedAnalysis, TypedIrError> {
+    fn bind(mut self) -> PendingAnalysis {
         let module = self.push_scope(TypedScopeKind::Module, self.program.root());
         debug_assert_eq!(module.index(), 0);
         self.visit(self.program.root(), RequestedAccess::Default);
         self.scope_stack.pop();
 
         self.finish_symbol_facts();
+        PendingAnalysis {
+            bindings: TypedBindings {
+                revision: self.program.revision(),
+                legacy_block_functions: self.legacy_block_functions,
+                scopes: self.scopes,
+                node_scopes: self.node_scopes,
+                name_uses: self.name_uses,
+                symbols: self.symbols,
+            },
+            effects: self.effects,
+            function_regions: self.function_regions,
+        }
+    }
+}
+
+impl PendingAnalysis {
+    pub(crate) fn finish(mut self, program: &TypedProgram) -> TypedAnalysis {
+        assert_eq!(self.bindings.revision(), program.revision());
+        #[cfg(test)]
+        CONTROL_FLOW_BUILDS.set(CONTROL_FLOW_BUILDS.get() + 1);
         let mut cfg_builder = CfgBuilder::new(
-            self.program,
-            &self.scopes,
-            &self.node_scopes,
-            &self.name_uses,
-            &self.symbols,
+            program,
+            &self.bindings.scopes,
+            &self.bindings.node_scopes,
+            &self.bindings.name_uses,
+            &self.bindings.symbols,
         );
-        cfg_builder.build_program(self.program.root());
+        cfg_builder.build_program(program.root());
         for region in &self.function_regions {
             cfg_builder.build_function(*region);
         }
         let cfg = cfg_builder.finish();
         let definitely_initialized_reads =
-            solve_definite_initialization(&cfg, self.program.names().len());
+            solve_definite_initialization(&cfg, program.names().len(), self.bindings.symbols.len());
 
         for (name_index, initialized) in definitely_initialized_reads.iter().enumerate() {
             let Some(initialized) = initialized else {
                 continue;
             };
-            let Some(name_use) = self.name_uses[name_index] else {
+            let Some(name_use) = self.bindings.name_uses[name_index] else {
                 continue;
             };
-            let Some(parent) = self
-                .program
+            let Some(parent) = program
                 .node(name_use.node)
                 .and_then(|node| node.parent())
                 .map(|link| link.parent())
@@ -594,19 +648,16 @@ impl<'program> Analyzer<'program> {
             }
         }
 
-        Ok(TypedAnalysis {
-            revision: self.program.revision(),
-            legacy_block_functions: self.legacy_block_functions,
-            scopes: self.scopes,
-            node_scopes: self.node_scopes,
-            name_uses: self.name_uses,
-            symbols: self.symbols,
+        TypedAnalysis {
+            bindings: self.bindings,
             effects: self.effects,
             cfg,
             definitely_initialized_reads,
-        })
+        }
     }
+}
 
+impl<'program> Analyzer<'program> {
     fn current_scope(&self) -> TypedScopeId {
         *self.scope_stack.last().expect("typed analysis scope stack")
     }
@@ -644,17 +695,16 @@ impl<'program> Analyzer<'program> {
         self.node_scopes[node.index()] = Some(scope);
     }
 
-    fn list_items(&self, list: ListId) -> Vec<NodeId> {
+    fn list_items(&self, list: ListId) -> &'program [NodeId] {
         self.program
             .list(list)
             .expect("validated typed IR list")
             .items()
-            .to_vec()
     }
 
     fn visit_list(&mut self, list: ListId, access: RequestedAccess) -> TypedEffectSummary {
         let mut effect = TypedEffectSummary::default();
-        for node in self.list_items(list) {
+        for &node in self.list_items(list) {
             effect.combine(self.visit(node, access));
         }
         effect
@@ -675,9 +725,8 @@ impl<'program> Analyzer<'program> {
             .program
             .node(node)
             .expect("validated typed IR node")
-            .data()
-            .clone();
-        let mut effect = match data {
+            .data();
+        let mut effect = match *data {
             IrNodeData::Program { body, strict, .. } => {
                 self.strict = strict;
                 self.visit_list(body, RequestedAccess::Default)
@@ -968,7 +1017,7 @@ impl<'program> Analyzer<'program> {
             } => {
                 let mut effect = self.visit_list(quasis, RequestedAccess::Default);
                 let expression_nodes = self.list_items(expressions);
-                for expression in expression_nodes {
+                for &expression in expression_nodes {
                     effect.combine(self.visit(expression, RequestedAccess::Read));
                     if !self.is_definite_primitive(expression) {
                         effect.may_have_side_effects = true;
@@ -1149,7 +1198,7 @@ impl<'program> Analyzer<'program> {
                     self.freeze_visible(true, false);
                 }
                 let mut effect = self.visit(callee, RequestedAccess::Read);
-                for argument in self.list_items(arguments) {
+                for &argument in self.list_items(arguments) {
                     effect.combine(self.visit(argument, RequestedAccess::Read));
                     self.mark_escape(argument, EscapeReason::PassedToUnknown);
                 }
@@ -1160,7 +1209,7 @@ impl<'program> Analyzer<'program> {
             }
             IrNodeData::NewExpression { callee, arguments } => {
                 let mut effect = self.visit(callee, RequestedAccess::Read);
-                for argument in self.list_items(arguments) {
+                for &argument in self.list_items(arguments) {
                     effect.combine(self.visit(argument, RequestedAccess::Read));
                     self.mark_escape(argument, EscapeReason::PassedToUnknown);
                 }
@@ -1645,8 +1694,8 @@ impl<'program> Analyzer<'program> {
             IrNodeData::BigIntLiteral { .. } => Some(DefinitePrimitiveKind::BigInt),
             IrNodeData::TemplateLiteral { expressions, .. } => self
                 .list_items(*expressions)
-                .into_iter()
-                .all(|expression| self.definite_primitive_kind(expression).is_some())
+                .iter()
+                .all(|&expression| self.definite_primitive_kind(expression).is_some())
                 .then_some(DefinitePrimitiveKind::String),
             IrNodeData::UnaryExpression { operator, argument } => match operator {
                 UnaryOperator::LogicalNot | UnaryOperator::Delete => {
@@ -1837,7 +1886,6 @@ impl<'program> Analyzer<'program> {
             return;
         };
         let boundary = self.scopes[root_scope.index()].function_boundary;
-        let mut symbols = BTreeSet::new();
         let Ok(nodes) = same_boundary_preorder(
             self.program,
             &self.scopes,
@@ -1863,9 +1911,7 @@ impl<'program> Analyzer<'program> {
             {
                 continue;
             }
-            symbols.insert(symbol);
-        }
-        for symbol in symbols {
+            // Escape flags are idempotent, even when a subtree reads a symbol repeatedly.
             let escape = &mut self.symbols[symbol as usize].escape;
             match reason {
                 EscapeReason::PassedToUnknown => escape.passed_to_unknown = true,
@@ -2167,9 +2213,8 @@ impl<'program, 'analysis> CfgBuilder<'program, 'analysis> {
             .program
             .list(list)
             .expect("validated statement list")
-            .items()
-            .to_vec();
-        for statement in statements {
+            .items();
+        for &statement in statements {
             incoming = self.build_statement(statement, incoming);
         }
         incoming
@@ -2184,9 +2229,8 @@ impl<'program, 'analysis> CfgBuilder<'program, 'analysis> {
             .program
             .node(node)
             .expect("validated current statement")
-            .data()
-            .clone();
-        match data {
+            .data();
+        match *data {
             IrNodeData::Block { body }
             | IrNodeData::FunctionBody {
                 statements: body, ..
@@ -2194,12 +2238,11 @@ impl<'program, 'analysis> CfgBuilder<'program, 'analysis> {
             | IrNodeData::StaticBlock { body } => self.build_sequence(body, incoming),
             IrNodeData::VariableDeclaration { declarations, .. } => {
                 let mut open = incoming;
-                for declarator in self
+                for &declarator in self
                     .program
                     .list(declarations)
                     .expect("validated declarations")
                     .items()
-                    .to_vec()
                 {
                     let block = self.eval_block(declarator, TypedCfgBlockKind::Statement, open);
                     for symbol in self.declaration_symbols(declarator) {
@@ -2350,12 +2393,11 @@ impl<'program, 'analysis> CfgBuilder<'program, 'analysis> {
                 let exit = self.new_block(Some(node), TypedCfgBlockKind::SwitchExit);
                 self.break_stack.push(exit);
                 let mut had_default = false;
-                for case in self
+                for &case in self
                     .program
                     .list(cases)
                     .expect("validated switch cases")
                     .items()
-                    .to_vec()
                 {
                     let IrNodeData::SwitchCase { test, consequent } = self
                         .program
@@ -2572,55 +2614,18 @@ fn same_boundary_preorder(
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DenseSymbolSet {
-    words: Vec<u64>,
-}
-
-impl DenseSymbolSet {
-    fn empty(symbol_count: usize) -> Self {
-        Self {
-            words: vec![0; symbol_count.div_ceil(u64::BITS as usize)],
-        }
-    }
-
-    fn from_symbols<'a>(
-        symbol_count: usize,
-        symbols: impl IntoIterator<Item = &'a SymbolId>,
-    ) -> Self {
-        let mut set = Self::empty(symbol_count);
-        for &symbol in symbols {
-            set.insert(symbol);
-        }
-        set
-    }
-
-    fn insert(&mut self, symbol: SymbolId) {
-        let index = symbol as usize;
-        if let Some(word) = self.words.get_mut(index / u64::BITS as usize) {
-            *word |= 1_u64 << (index % u64::BITS as usize);
-        }
-    }
-
-    fn contains(&self, symbol: SymbolId) -> bool {
-        let index = symbol as usize;
-        self.words
-            .get(index / u64::BITS as usize)
-            .is_some_and(|word| word & (1_u64 << (index % u64::BITS as usize)) != 0)
-    }
-
-    fn intersect_with(&mut self, other: &Self) {
-        for (word, other) in self.words.iter_mut().zip(&other.words) {
-            *word &= *other;
-        }
-    }
-}
-
 fn solve_definite_initialization(
     cfg: &TypedControlFlowGraph,
     name_count: usize,
+    symbol_count: usize,
 ) -> Vec<Option<bool>> {
     let mut reads = vec![None; name_count];
+    // With one word per block, projecting symbols onto disjoint components cannot
+    // shrink any bitsets. Their data still only flows along the original edges.
+    if symbol_count <= u64::BITS as usize {
+        solve_initialization_domain(cfg, symbol_count, &mut reads);
+        return reads;
+    }
     for domain in initialization_domains(cfg) {
         solve_initialization_domain(&domain.cfg, domain.symbol_count, &mut reads);
     }
@@ -2637,6 +2642,8 @@ struct InitializationDomain {
 /// read in a component preserves intersection/transfer and removes unobservable state bits.
 /// These dense symbol indices are private scratch data, never identities in TypedAnalysis.
 fn initialization_domains(cfg: &TypedControlFlowGraph) -> Vec<InitializationDomain> {
+    #[cfg(test)]
+    DOMAIN_PROJECTIONS.set(DOMAIN_PROJECTIONS.get() + 1);
     let mut neighbors = vec![Vec::new(); cfg.blocks.len()];
     let mut outgoing = vec![Vec::new(); cfg.blocks.len()];
     for edge in &cfg.edges {
@@ -2734,66 +2741,71 @@ fn initialization_domains(cfg: &TypedControlFlowGraph) -> Vec<InitializationDoma
     domains
 }
 
+/// A block only adds initialized symbols. Start at the top of the lattice for
+/// blocks with predecessors, then propagate decreasing intersections along CFG
+/// edges. Roots have fixed inputs, including roots with incoming back edges.
+/// Store every block's input and generated bits together in one allocation.
 fn solve_initialization_domain(
     cfg: &TypedControlFlowGraph,
     symbol_count: usize,
     reads: &mut [Option<bool>],
 ) {
-    let mut all_symbols = DenseSymbolSet::empty(symbol_count);
-    for initialized in cfg.roots.values() {
+    #[derive(Clone, Copy, Default)]
+    struct Word {
+        input: u64,
+        generated: u64,
+    }
+    const BITS: usize = u64::BITS as usize;
+    let width = symbol_count.div_ceil(BITS);
+    if width == 0 {
+        return;
+    }
+    let mut state = vec![Word::default(); cfg.blocks.len() * width];
+    let mut fixed = vec![false; cfg.blocks.len()];
+    for edge in &cfg.edges {
+        let start = edge.to.index() * width;
+        for word in &mut state[start..start + width] {
+            word.input = u64::MAX;
+        }
+    }
+    for (&root, initialized) in &cfg.roots {
+        fixed[root.index()] = true;
+        let start = root.index() * width;
+        let words = &mut state[start..start + width];
+        for word in &mut *words {
+            word.input = 0;
+        }
         for &symbol in initialized {
-            all_symbols.insert(symbol);
+            let i = symbol as usize;
+            words[i / BITS].input |= 1 << (i % BITS);
         }
     }
     for block in &cfg.blocks {
+        let start = block.id.index() * width;
         for event in &block.events {
-            match *event {
-                FlowEvent::Read { symbol, .. } | FlowEvent::Initialize(symbol) => {
-                    all_symbols.insert(symbol);
-                }
+            if let FlowEvent::Initialize(symbol) = *event {
+                let i = symbol as usize;
+                state[start + i / BITS].generated |= 1 << (i % BITS);
             }
         }
     }
-    let mut predecessors = vec![Vec::new(); cfg.blocks.len()];
-    for edge in &cfg.edges {
-        predecessors[edge.to.index()].push(edge.from);
-    }
-    let mut root_sets = vec![None; cfg.blocks.len()];
-    for (&root, initialized) in &cfg.roots {
-        root_sets[root.index()] = Some(DenseSymbolSet::from_symbols(
-            symbol_count,
-            initialized.iter(),
-        ));
-    }
-    let mut incoming = vec![all_symbols.clone(); cfg.blocks.len()];
-    let mut outgoing = vec![all_symbols; cfg.blocks.len()];
-    for (root, initialized) in root_sets.iter().enumerate() {
-        let Some(initialized) = initialized else {
-            continue;
-        };
-        incoming[root] = initialized.clone();
-        outgoing[root] = transfer(initialized, &cfg.blocks[root]);
-    }
 
+    // Once a bit has been removed from a predecessor's output it cannot
+    // reappear. Accumulating the intersections in place is therefore exact.
     loop {
         let mut changed = false;
-        for block in &cfg.blocks {
-            let next_in = if let Some(initialized) = &root_sets[block.id.index()] {
-                initialized.clone()
-            } else if let Some((&first, rest)) = predecessors[block.id.index()].split_first() {
-                let mut intersection = outgoing[first.index()].clone();
-                for predecessor in rest {
-                    intersection.intersect_with(&outgoing[predecessor.index()]);
-                }
-                intersection
-            } else {
-                DenseSymbolSet::empty(symbol_count)
-            };
-            let next_out = transfer(&next_in, block);
-            if incoming[block.id.index()] != next_in || outgoing[block.id.index()] != next_out {
-                incoming[block.id.index()] = next_in;
-                outgoing[block.id.index()] = next_out;
-                changed = true;
+        for edge in &cfg.edges {
+            if fixed[edge.to.index()] {
+                continue;
+            }
+            let from = edge.from.index() * width;
+            let to = edge.to.index() * width;
+            for i in 0..width {
+                let source = state[from + i];
+                let next = &mut state[to + i].input;
+                let old = *next;
+                *next &= source.input | source.generated;
+                changed |= *next != old;
             }
         }
         if !changed {
@@ -2801,30 +2813,24 @@ fn solve_initialization_domain(
         }
     }
 
+    // Inputs are now independent. Replay events in order so a read before a
+    // declaration in the same block still observes its uninitialized state.
     for block in &cfg.blocks {
-        let mut initialized = incoming[block.id.index()].clone();
+        let start = block.id.index() * width;
         for event in &block.events {
             match *event {
                 FlowEvent::Read { name, symbol } => {
-                    let current = initialized.contains(symbol);
+                    let i = symbol as usize;
+                    let current = state[start + i / BITS].input & (1 << (i % BITS)) != 0;
                     reads[name.index()] = Some(reads[name.index()].unwrap_or(true) && current);
                 }
                 FlowEvent::Initialize(symbol) => {
-                    initialized.insert(symbol);
+                    let i = symbol as usize;
+                    state[start + i / BITS].input |= 1 << (i % BITS);
                 }
             }
         }
     }
-}
-
-fn transfer(input: &DenseSymbolSet, block: &TypedCfgBlock) -> DenseSymbolSet {
-    let mut output = input.clone();
-    for event in &block.events {
-        if let FlowEvent::Initialize(symbol) = *event {
-            output.insert(symbol);
-        }
-    }
-    output
 }
 
 #[cfg(test)]

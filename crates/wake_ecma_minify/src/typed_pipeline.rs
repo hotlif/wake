@@ -12,7 +12,7 @@ use crate::typed_decorators::{
     DecoratorLoweringError, DecoratorLoweringReport, materialize_decorators,
 };
 use crate::typed_edits::{
-    TypedEditDependency, TypedEditError, TypedEditInput, apply_typed_edits,
+    TypedEditDependency, TypedEditError, TypedEditInput, apply_validated_edits,
     retain_typed_dependencies,
 };
 use crate::typed_inline::{
@@ -25,7 +25,9 @@ use crate::typed_modules::{
     TypedModuleError, TypedModuleMode, TypedModuleOptions, TypedModulePlan,
     plan_owned_typed_modules, seal_typed_module_plan, try_plan_owned_trivial_bundled_module,
 };
-use crate::typed_passes::{BranchCandidates, TypedPassKind, TypedPassOptions, run_typed_pass};
+use crate::typed_passes::{
+    BranchCandidates, StructuralPasses, TypedPassKind, TypedPassOptions, run_typed_pass,
+};
 use crate::{OptimizationPass, OptimizeStats};
 
 /// The global cap applies to the complete ordered round, not to independent per-pass loops.
@@ -170,7 +172,7 @@ fn run_typed_pipeline_impl(
     debug_assert!(program.validate().is_ok());
 
     let edits_progress = wake_common::progress::step("trusted-edits", String::new);
-    let edit_report = apply_typed_edits(&mut program, edits).map_err(|error| {
+    let edit_count = apply_validated_edits(&mut program, edits).map_err(|error| {
         edit_error(
             OptimizationPass::ApplyTrustedEdits,
             0,
@@ -209,7 +211,7 @@ fn run_typed_pipeline_impl(
         + usize::from(decorators.run_initializers_name.is_some());
     stats.record(
         OptimizationPass::ApplyTrustedEdits,
-        edit_report.change_count + helper_changes,
+        edit_count + helper_changes,
     );
 
     // Exact graph liveness plus the parser/lowering allow-list can leave a module with only
@@ -221,7 +223,7 @@ fn run_typed_pipeline_impl(
     if options.minify
         && !options.drop_console
         && !options.drop_debugger
-        && edit_report.change_count == 0
+        && edit_count == 0
         && helper_changes == 0
         && let Some(module_options) = module_options
     {
@@ -274,21 +276,14 @@ fn run_typed_pipeline_impl(
 
     let semantic_progress =
         wake_common::progress::step("semantic-rebuild", || "iteration=0".into());
-    let mut analysis = TypedAnalysis::rebuild_validated(&program).map_err(|error| {
-        ir_error(
-            OptimizationPass::BuildSemanticModel,
-            0,
-            "pre-module semantic model could not be rebuilt",
-            error,
-        )
-    })?;
+    let pending = TypedAnalysis::bind_validated(&program);
     drop(semantic_progress);
     stats.record(OptimizationPass::BuildSemanticModel, 0);
     let mut module_plan_changed = false;
     let mut module_plan = if let Some(module_options) = module_options {
         let _progress = wake_common::progress::step("module-plan", String::new);
         let pre_plan_revision = program.revision();
-        let (planned, plan) = plan_owned_typed_modules(program, &analysis, module_options)
+        let (planned, plan) = plan_owned_typed_modules(program, &pending.bindings, module_options)
             .map_err(|error| {
                 module_error(
                     OptimizationPass::BuildSemanticModel,
@@ -305,46 +300,48 @@ fn run_typed_pipeline_impl(
     };
 
     let trivial_effect_module = if let Some(plan) = module_plan.as_ref() {
-        can_skip_minifying_fixed_point(&program, plan, edit_report.change_count == 0, options)
-            .map_err(|error| {
+        can_skip_minifying_fixed_point(&program, plan, edit_count == 0, options).map_err(
+            |error| {
                 ir_error(
                     OptimizationPass::BuildSemanticModel,
                     0,
                     "trivial effect-module proof could not inspect typed IR",
                     error,
                 )
-            })?
+            },
+        )?
     } else {
         false
     };
-    if trivial_effect_module {
+    // Control flow is only useful after module lowering. Never solve the discarded
+    // revision or reuse its binding facts after a structural change.
+    let preserve_legacy;
+    let final_analysis = if trivial_effect_module {
+        preserve_legacy = false;
         run_trivial_minifying_compaction(&mut program, &mut stats)?;
-    }
-    // Module planning allocates runtime identities and may lower ESM syntax. Binding-sensitive
-    // work normally needs a fresh analysis for that revision, but the strict trivial-effect proof
-    // below guarantees there is no live binding, scope, call or dynamic lookup to inspect. Avoid
-    // rebuilding a semantic model that neither fixed-point nor mangle will consume.
-    if module_plan_changed && !trivial_effect_module {
-        analysis = rebuild_for(
-            &program,
-            OptimizationPass::BuildSemanticModel,
-            0,
-            &mut stats,
-        )?;
-    }
-    let preserve_legacy = analysis.has_legacy_block_functions();
-    let final_analysis = if preserve_legacy {
-        Some(analysis)
-    } else if options.minify && !trivial_effect_module {
-        Some(run_minifying_fixed_point(
-            &mut program,
-            options,
-            &mut stats,
-            analysis,
-        )?)
+        None
     } else {
-        if options.minify {
-            None
+        let analysis = if module_plan_changed {
+            drop(pending);
+            rebuild_for(
+                &program,
+                OptimizationPass::BuildSemanticModel,
+                0,
+                &mut stats,
+            )?
+        } else {
+            pending.finish(&program)
+        };
+        preserve_legacy = analysis.has_legacy_block_functions();
+        if preserve_legacy {
+            Some(analysis)
+        } else if options.minify {
+            Some(run_minifying_fixed_point(
+                &mut program,
+                options,
+                &mut stats,
+                analysis,
+            )?)
         } else {
             Some(run_readable_fixed_point(
                 &mut program,
@@ -662,6 +659,7 @@ fn run_minifying_fixed_point(
             analysis_current = false;
         }
 
+        let mut passes = StructuralPasses::new(program);
         for (typed, public) in [
             (
                 TypedPassKind::ConfiguredDrops,
@@ -679,7 +677,7 @@ fn run_minifying_fixed_point(
         ] {
             let changes =
                 run_structural(typed, public, iteration, stats, &mut last_changed, || {
-                    run_typed_pass(program, pass_options, typed)
+                    passes.run(pass_options, typed)
                 })?;
             round_changes += changes;
             if changes != 0 {

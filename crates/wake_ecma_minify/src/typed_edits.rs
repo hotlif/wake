@@ -112,6 +112,7 @@ pub struct TypedEditInput {
 }
 
 /// Successful atomic edit result.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedEditReport {
     pub change_count: usize,
@@ -258,24 +259,18 @@ struct EditPlan<'input> {
 ///
 /// Validation and target resolution happen before mutation. Work is committed from a cloned
 /// arena only after every replacement/removal and the final grammar validation succeeds.
+#[cfg(test)]
 pub fn apply_typed_edits(
     program: &mut TypedProgram,
     input: &TypedEditInput,
 ) -> Result<TypedEditReport, TypedEditError> {
-    if input.expression_edits.is_empty() && input.defines.is_empty() && input.removals.is_empty() {
-        return Ok(TypedEditReport {
-            change_count: 0,
-            retained_dependencies: retain_live_dependencies(program, &input.dependencies)?,
-        });
-    }
     program.validate()?;
-    let plan = build_plan(program, input)?;
-    if plan.expressions.is_empty() && plan.defines.is_empty() && plan.removals.is_empty() {
+    let Some(plan) = validated_edit_plan(program, input)? else {
         return Ok(TypedEditReport {
             change_count: 0,
             retained_dependencies: retain_live_dependencies(program, &input.dependencies)?,
         });
-    }
+    };
     let mut working = program.clone();
     let change_count = apply_plan(&mut working, input, &plan)?;
     working.validate()?;
@@ -285,6 +280,32 @@ pub fn apply_typed_edits(
         change_count,
         retained_dependencies,
     })
+}
+
+/// The scheduler owns the validated lowering and discards it on any error.
+/// It needs only the change count until the final root determines retention.
+pub(crate) fn apply_validated_edits(
+    program: &mut TypedProgram,
+    input: &TypedEditInput,
+) -> Result<usize, TypedEditError> {
+    let Some(plan) = validated_edit_plan(program, input)? else {
+        return Ok(0);
+    };
+    let change_count = apply_plan(program, input, &plan)?;
+    program.validate()?;
+    Ok(change_count)
+}
+
+fn validated_edit_plan<'a>(
+    program: &TypedProgram,
+    input: &'a TypedEditInput,
+) -> Result<Option<EditPlan<'a>>, TypedEditError> {
+    if input.expression_edits.is_empty() && input.defines.is_empty() && input.removals.is_empty() {
+        return Ok(None);
+    }
+    let plan = build_plan(program, input)?;
+    let empty = plan.expressions.is_empty() && plan.defines.is_empty() && plan.removals.is_empty();
+    Ok((!empty).then_some(plan))
 }
 
 /// Recompute dependency retention from the current live root after later optimizer passes.
@@ -761,6 +782,9 @@ fn collect_define_candidates(
     program: &TypedProgram,
     defines: &[TypedValidatedDefine],
 ) -> Result<Vec<DefineCandidate>, TypedEditError> {
+    if defines.is_empty() {
+        return Ok(Vec::new());
+    }
     let by_key = defines
         .iter()
         .enumerate()

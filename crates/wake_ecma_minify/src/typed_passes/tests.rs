@@ -33,6 +33,36 @@ fn branch_candidates_match_a_fresh_walk_after_folding() {
 }
 
 #[test]
+fn consecutive_statement_passes_match_fresh_walks_after_each_rewrite() {
+    for source in [
+        "function f(){return value}",
+        "let a=f();let b=g();log(a);log(b['name']);",
+        "function f(){return void 0;dead(()=>{a();b()})} f(); g()['name'];",
+    ] {
+        let mut reference = lower(source);
+        let mut actual = reference.clone();
+        let mut passes = StructuralPasses::new(&mut actual);
+        let mut expected_walks = 1;
+        let options = TypedPassOptions::default();
+        for kind in [
+            TypedPassKind::DeadStatementCleanup,
+            TypedPassKind::StatementMerging,
+            TypedPassKind::LatePeephole,
+        ] {
+            let count = passes.run(options, kind).unwrap();
+            assert_eq!(
+                count,
+                run_typed_pass(&mut reference, options, kind).unwrap()
+            );
+            assert_eq!(passes.walks, expected_walks);
+            expected_walks += usize::from(count > 0);
+        }
+        actual.validate().unwrap();
+        assert_eq!(actual.fingerprint(), reference.fingerprint());
+    }
+}
+
+#[test]
 fn declaration_merging_reuses_declarators_and_nested_initializers() {
     let mut program = lower("const a=f(1);const b=()=>a;let c=g(b);let d={c};let e=[d];");
     let before = (program.nodes().len(), program.names().len());

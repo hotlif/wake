@@ -178,6 +178,12 @@ impl ModuleAst {
         self.source.as_deref()
     }
 
+    /// Share the original parser bytes with a consumer that outlives the tree.
+    /// As with `source`, hand-built holders have no parser source.
+    pub fn source_owner(&self) -> Option<Arc<str>> {
+        self.source.clone()
+    }
+
     /// Process-local identity of the interner backing this parser-owned AST.
     pub const fn interner_identity(&self) -> Option<u64> {
         self.interner_identity
@@ -268,7 +274,11 @@ mod tests {
         };
 
         assert_eq!(ast.source(), Some("const answer = 42;"));
+        let shared = ast.source_owner().unwrap();
+        assert!(std::ptr::eq(shared.as_ref(), ast.source().unwrap()));
         assert_eq!(ast.interner_identity(), Some(interner.identity()));
+        drop(ast);
+        assert_eq!(shared.as_ref(), "const answer = 42;");
         assert!(
             ModuleAst::from_builder(|arena| { Program::new_in(arena, SourceType::Module) })
                 .source()

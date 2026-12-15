@@ -1,5 +1,50 @@
 //! Test-only snapshot of the original full-module initialization solver.
 use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DenseSymbolSet {
+    words: Vec<u64>,
+}
+
+impl DenseSymbolSet {
+    fn empty(symbol_count: usize) -> Self {
+        Self {
+            words: vec![0; symbol_count.div_ceil(u64::BITS as usize)],
+        }
+    }
+
+    fn from_symbols<'a>(
+        symbol_count: usize,
+        symbols: impl IntoIterator<Item = &'a SymbolId>,
+    ) -> Self {
+        let mut set = Self::empty(symbol_count);
+        for &symbol in symbols {
+            set.insert(symbol);
+        }
+        set
+    }
+
+    fn insert(&mut self, symbol: SymbolId) {
+        let index = symbol as usize;
+        if let Some(word) = self.words.get_mut(index / u64::BITS as usize) {
+            *word |= 1_u64 << (index % u64::BITS as usize);
+        }
+    }
+
+    fn contains(&self, symbol: SymbolId) -> bool {
+        let index = symbol as usize;
+        self.words
+            .get(index / u64::BITS as usize)
+            .is_some_and(|word| word & (1_u64 << (index % u64::BITS as usize)) != 0)
+    }
+
+    fn intersect_with(&mut self, other: &Self) {
+        for (word, other) in self.words.iter_mut().zip(&other.words) {
+            *word &= *other;
+        }
+    }
+}
+
 pub(super) fn solve_definite_initialization(
     cfg: &TypedControlFlowGraph,
     name_count: usize,

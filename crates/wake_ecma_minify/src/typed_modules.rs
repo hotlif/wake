@@ -6,11 +6,13 @@
 //! request transactionally, and finalization rejects any live sentinel before typed codegen.
 
 mod finalize;
+mod reuse;
 use crate::fingerprint::Fnv64;
 use finalize::{
     finalize_requests, identifier_symbol, rewrite_native_specifiers, rewrite_resource_urls,
     validate_final_facts,
 };
+pub(crate) use reuse::FinalizationSlot;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
@@ -21,7 +23,7 @@ use wake_ecma_ast::{BinaryOperator, LogicalOperator, VarKind};
 use wake_ecma_semantic::{DeclKind, SymbolId};
 
 use crate::optimizer::{LinkerExportStar, LinkerExportStarResolution};
-use crate::typed_analysis::{NameAccess, TypedAnalysis};
+use crate::typed_analysis::{NameAccess, TypedAnalysis, TypedBindings};
 use crate::typed_ir::{
     ChildRole, ClassContext, DerivedOriginKind, ExportDefaultValueKind, FunctionContext,
     ImportSpecifierKind, IrModuleName, IrNode, IrNodeData, IrOrigin, IrPropertyKey, ListId,
@@ -192,6 +194,25 @@ pub struct TypedModulePlan {
 }
 
 impl TypedModulePlan {
+    /// Rebind a sealed plan only after matching every local liveness root.
+    /// The planner retains exclusively roots of the current module.
+    pub(crate) fn rebind_module(&mut self, id: TypedModuleId) {
+        if self.module_id != id {
+            self.retained_liveness = self
+                .retained_liveness
+                .iter()
+                .map(|root| {
+                    debug_assert_eq!(root.module, self.module_id);
+                    TypedModuleSymbol {
+                        module: id,
+                        symbol: root.symbol,
+                    }
+                })
+                .collect();
+            self.module_id = id;
+        }
+    }
+
     pub const fn mode(&self) -> TypedModuleMode {
         self.mode
     }
@@ -454,15 +475,23 @@ impl TypedGeneratedModuleRequest {
 /// Owned module IR which crossed the complete finalization and validation boundary.
 ///
 /// The fields are private so typed code generation can accept this type without revalidating the
-/// complete arena. Instances are created only by [`finalize_owned_typed_modules`].
+/// complete arena. Both fresh and replayed finalization validate the program and pending requests.
 #[derive(Debug)]
 pub struct FinalizedTypedProgram {
     program: TypedProgram,
     plan: TypedModulePlan,
     generated_module_requests: Vec<TypedGeneratedModuleRequest>,
+    parameters: Option<std::sync::Arc<[NodeId]>>,
 }
 
 impl FinalizedTypedProgram {
+    /// Allocation identity binds the list to a single sealed transformation,
+    /// including its final link facts. Equal node numbers alone prove nothing.
+    /// All emitter-visible fields except these data operands are invariant.
+    pub fn emission_parameters(&self) -> Option<&std::sync::Arc<[NodeId]>> {
+        self.parameters.as_ref()
+    }
+
     pub const fn program(&self) -> &TypedProgram {
         &self.program
     }
@@ -762,7 +791,7 @@ pub(crate) fn plan_typed_modules(
 /// clone the complete arena merely to provide rollback for a value no caller can observe again.
 pub(crate) fn plan_owned_typed_modules(
     mut working: TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &TypedBindings,
     options: &TypedModuleOptions,
 ) -> Result<(TypedProgram, TypedModulePlan), TypedModuleError> {
     // The consuming production scheduler owns a validated epoch. The borrowed test adapter above
@@ -776,11 +805,14 @@ pub(crate) fn plan_owned_typed_modules(
     }
     validate_liveness(&working, options)?;
 
-    let repaired_parser_bindings = repair_parser_lowered_import_bindings(&mut working)?;
-    let repaired_analysis = repaired_parser_bindings
-        .then(|| TypedAnalysis::rebuild(&working))
-        .transpose()?;
-    let analysis = repaired_analysis.as_ref().unwrap_or(analysis);
+    let repaired;
+    let analysis = if repair_parser_lowered_import_bindings(&mut working)? {
+        working.validate()?;
+        repaired = TypedAnalysis::bind_validated(&working).bindings;
+        &repaired
+    } else {
+        analysis
+    };
     let mut reserved = collect_reserved_names(&working);
     let mut plan = allocate_module_plan(&mut working, options, &mut reserved)?;
 
@@ -1106,9 +1138,15 @@ pub fn finalize_owned_typed_modules(
             program,
             plan,
             generated_module_requests,
+            parameters: None,
         },
         report,
     ))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FINALIZATION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn finalize_typed_modules_in_place(
@@ -1136,6 +1174,8 @@ fn finalize_typed_modules_in_place(
             message: "module plan was already finalized".into(),
         });
     }
+    #[cfg(test)]
+    FINALIZATION_PASSES.set(FINALIZATION_PASSES.get() + 1);
     let resolved = validate_final_facts(facts)?;
     let mut report = TypedFinalModuleReport {
         requires_async_module: plan.has_top_level_await,
@@ -1411,14 +1451,27 @@ fn validate_liveness(
     Ok(())
 }
 
+// Every generated binding is a wrapper name or a Wake helper. Appending a
+// collision suffix preserves the prefix, including for namespace ordinals.
+fn is_runtime_name(name: &str) -> bool {
+    name.starts_with("__wake_") || name.starts_with("module") || name.starts_with("exports")
+}
+
 fn collect_reserved_names(program: &TypedProgram) -> HashSet<String> {
     let mut names = HashSet::new();
+    let mut reserve = |name: &str| {
+        if is_runtime_name(name) {
+            names.insert(name.to_owned());
+        }
+    };
     for name in program.names() {
-        names.insert(name.original().to_owned());
-        names.insert(name.emitted().to_owned());
+        reserve(name.original());
+        if name.original() != name.emitted() {
+            reserve(name.emitted());
+        }
     }
     for symbol in program.symbols() {
-        names.insert(symbol.original_name().to_owned());
+        reserve(symbol.original_name());
     }
     names
 }
@@ -1429,6 +1482,7 @@ fn allocate_runtime_binding(
     requested: &str,
     kind: DeclKind,
 ) -> Result<TypedRuntimeBinding, TypedModuleError> {
+    debug_assert!(is_runtime_name(requested));
     let mut name = requested.to_owned();
     let mut suffix = 1_u32;
     while reserved.contains(&name) {
@@ -1489,6 +1543,15 @@ fn allocate_namespace_binding(
 }
 
 fn contains_top_level_await(program: &TypedProgram) -> Result<bool, TypedModuleError> {
+    // Arena order cannot establish reachability, but absence proves that no
+    // live node can match. Only walk from the root when there is a candidate.
+    if !program
+        .nodes()
+        .iter()
+        .any(|node| matches!(node.data(), IrNodeData::AwaitExpression { .. }))
+    {
+        return Ok(false);
+    }
     for node in program.preorder_validated()? {
         if !matches!(
             program.node(node).expect("validated node").data(),
@@ -1780,7 +1843,7 @@ fn collect_native_module_requests(
 
 fn lower_esm_to_common_js(
     program: &mut TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &TypedBindings,
     options: &TypedModuleOptions,
     plan: &mut TypedModulePlan,
     reserved: &mut HashSet<String>,
@@ -1818,7 +1881,8 @@ fn lower_esm_to_common_js(
     let mut namespace_ordinal = 0_usize;
     let mut export_star_ordinal = 0_usize;
 
-    for statement in original.iter().copied() {
+    let mut import_edits = Vec::new();
+    for (position, statement) in original.iter().copied().enumerate() {
         if !matches!(
             program.node(statement).map(|node| node.data()),
             Some(IrNodeData::ImportDeclaration { .. })
@@ -1837,7 +1901,14 @@ fn lower_esm_to_common_js(
             &mut imports,
             &mut eval_snapshots,
         )?;
-        replace_program_statement(program, statement, &replacements)?;
+        import_edits.push((position, replacements));
+    }
+    match import_edits.as_slice() {
+        [] => {}
+        [(position, replacements)] => {
+            program.splice_list(body, *position..*position + 1, replacements)?;
+        }
+        edits => program.replace_imports(body, edits)?,
     }
 
     refresh_imports_before_direct_eval(program, analysis, &plan.default_read, &eval_snapshots)?;
@@ -1922,7 +1993,7 @@ fn collect_local_export_names(
 
 fn lower_import_declaration(
     program: &mut TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &TypedBindings,
     options: &TypedModuleOptions,
     plan: &mut TypedModulePlan,
     reserved: &mut HashSet<String>,
@@ -2223,7 +2294,7 @@ fn import_namespace_reference(
 
 fn replace_import_reads(
     program: &mut TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &TypedBindings,
     default_read: &TypedRuntimeBinding,
     imported: &ImportedBinding,
     preserve_with_body_reads: bool,
@@ -2311,7 +2382,7 @@ fn replace_import_reads(
 /// not update the outer module slot.
 fn refresh_imports_before_direct_eval(
     program: &mut TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &TypedBindings,
     default_read: &TypedRuntimeBinding,
     imports: &[ImportedBinding],
 ) -> Result<(), TypedModuleError> {
@@ -2379,7 +2450,7 @@ fn is_direct_eval_call(program: &TypedProgram, node: NodeId) -> bool {
 }
 
 fn import_is_visible_at(
-    analysis: &TypedAnalysis,
+    analysis: &TypedBindings,
     program: &TypedProgram,
     imported: &ImportedBinding,
     node: NodeId,
@@ -2627,9 +2698,9 @@ fn lower_export_declaration(
             }
             if let Some(declaration) = declaration {
                 let bindings = declared_bindings(program, declaration)?;
-                let cloned = program.clone_detached_subtree(declaration)?;
+                let declaration = program.take_export_declaration(statement)?;
                 let factory = SyntheticFactory::new(program);
-                let mut output = vec![cloned];
+                let mut output = vec![declaration];
                 for binding in bindings {
                     if exported_symbol_live(options, binding.symbol)
                         && exported_name_live(options, &binding.name)
@@ -3367,6 +3438,17 @@ fn abstractify_runtime_requests(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
 ) -> Result<(), TypedModuleError> {
+    if !program
+        .names()
+        .iter()
+        .any(|name| name.original() == "require")
+        && !program
+            .nodes()
+            .iter()
+            .any(|node| matches!(node.data(), IrNodeData::ImportExpression { .. }))
+    {
+        return Ok(());
+    }
     let nodes = program.preorder_validated()?;
     for node in nodes.into_iter().rev() {
         let Some(record) = program.node(node) else {
@@ -3376,7 +3458,7 @@ fn abstractify_runtime_requests(
             continue;
         }
         let origin = record.origin();
-        match record.data().clone() {
+        match *record.data() {
             IrNodeData::CallExpression {
                 callee,
                 arguments,
@@ -3449,6 +3531,11 @@ fn bind_bundled_wrapper_references(
         ("exports", &plan.runtime.exports),
         ("__wake_require__", &plan.runtime.internal_require),
     ];
+    if !program.names().iter().any(|name| {
+        name.symbol().is_none() && bindings.iter().any(|(text, _)| name.original() == *text)
+    }) {
+        return Ok(());
+    }
     let occurrences = program
         .preorder_validated()?
         .into_iter()
@@ -3457,21 +3544,21 @@ fn bind_bundled_wrapper_references(
                 return None;
             };
             let occurrence = program.name(*name)?;
-            (matches!(
+            if !matches!(
                 occurrence.role(),
                 NameRole::Reference | NameRole::AssignmentTarget
-            ) && occurrence.syntax() == NameSyntax::Identifier
-                && occurrence.symbol().is_none())
-            .then(|| (*name, occurrence.original().to_owned()))
+            ) || occurrence.syntax() != NameSyntax::Identifier
+                || occurrence.symbol().is_some()
+            {
+                return None;
+            }
+            let &(original, binding) = bindings
+                .iter()
+                .find(|(text, _)| *text == occurrence.original())?;
+            Some((*name, original, binding))
         })
         .collect::<Vec<_>>();
-    for (name, original) in occurrences {
-        let Some((_, binding)) = bindings
-            .iter()
-            .find(|(runtime_name, _)| *runtime_name == original)
-        else {
-            continue;
-        };
+    for (name, original, binding) in occurrences {
         program.set_name_symbol(name, Some(binding.symbol))?;
         if binding.original_name != original {
             program.set_emitted_name(name, binding.original_name.clone())?;
@@ -3593,8 +3680,8 @@ fn finalize_runtime_sentinels(
                     "export-live sentinel must have exports, name and getter arguments",
                 ));
             };
-            let exports = program.clone_detached_subtree(exports)?;
             if let Some(read) = default_snapshot_read(program, plan, name, getter) {
+                let exports = program.clone_detached_subtree(exports)?;
                 let value = program.clone_detached_subtree(read)?;
                 let factory = SyntheticFactory::new(program);
                 plan.runtime_capabilities.object_define_property = true;
@@ -3603,8 +3690,7 @@ fn finalize_runtime_sentinels(
                 let call = factory.call(define, vec![exports, value])?;
                 set_derived_origin(&factory, call, origin)?
             } else {
-                let name = program.clone_detached_subtree(name)?;
-                let getter = program.clone_detached_subtree(getter)?;
+                let [exports, name, getter] = program.take_call_arguments(node)?;
                 let factory = SyntheticFactory::new(program);
                 object_define_property(&factory, plan, exports, name, getter, true, origin)?
             }
@@ -3616,7 +3702,7 @@ fn finalize_runtime_sentinels(
                     "ES-module marker sentinel must have one exports argument",
                 ));
             }
-            let exports = program.clone_detached_subtree(arguments[0])?;
+            let [exports] = program.take_call_arguments(node)?;
             let factory = SyntheticFactory::new(program);
             let name = factory.string("__esModule")?;
             let value = factory.boolean(true)?;

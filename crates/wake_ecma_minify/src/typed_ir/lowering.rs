@@ -5,8 +5,8 @@ use super::{
     NameSyntax, NodeId, ParentLink, PropertyKeyKind, TypedExpressionOwner, TypedIrError,
     TypedLoweringPlan, TypedProgram, error, is_presemantic_inert_export_const,
 };
-use std::collections::HashMap;
-use wake_common::{Interner, JsAtom, Span};
+use std::sync::Arc;
+use wake_common::{Atom, FxHashMap, Interner, JsAtom, Span};
 use wake_ecma_ast::{
     ArrowBody, AssignmentOperator, Class, ClassMember, ExportDefaultKind, Expression, ForInit,
     ForLeft, Function, Ident, ImportAttributeKey, ImportAttributes, ImportSpecifier,
@@ -27,7 +27,6 @@ pub fn lower_expression_owner(
     let mut lowerer = Lowerer::new(interner, semantic, Default::default());
     let root = lowerer.expression(expression, NameRole::Reference);
     lowerer.ir.root = root;
-    lowerer.ir.normalize_directive_prologues();
     lowerer.ir.validate_root(false)?;
     Ok(TypedExpressionOwner { ir: lowerer.ir })
 }
@@ -92,19 +91,22 @@ impl TypedProgram {
         }
         let root = lowerer.lower_program(program, plan);
         lowerer.ir.root = root;
-        lowerer.ir.normalize_directive_prologues();
         lowerer.ir.validate()?;
         Ok(lowerer.ir)
     }
 }
 
-fn owned_symbols(interner: &Interner, semantic: Option<&SemanticModel>) -> Vec<IrSymbol> {
+fn owned_symbols(
+    interner: &Interner,
+    semantic: Option<&SemanticModel>,
+    resolver: &mut NameResolver,
+) -> Vec<IrSymbol> {
     semantic.map_or_else(Vec::new, |semantic| {
         semantic
             .symbols
             .iter()
             .map(|symbol| {
-                let original_name = interner.resolve(symbol.name);
+                let original_name = resolver.spelling(interner, symbol.name);
                 IrSymbol {
                     emitted_name: original_name.clone(),
                     original_name,
@@ -117,21 +119,38 @@ fn owned_symbols(interner: &Interner, semantic: Option<&SemanticModel>) -> Vec<I
 
 #[derive(Default)]
 struct NameResolver {
-    bindings: HashMap<(Span, String), Option<SymbolId>>,
-    references: HashMap<(Span, String), Option<SymbolId>>,
+    // All semantic records and parser identifiers belong to this one interner.
+    // Only the owned IR needs strings. These temporary keys never leave lowering.
+    bindings: FxHashMap<(Span, Atom), Option<SymbolId>>,
+    references: FxHashMap<(Span, Atom), Option<SymbolId>>,
+    spellings: FxHashMap<Atom, Arc<str>>,
 }
 
 impl NameResolver {
-    fn new(interner: &Interner, semantic: Option<&SemanticModel>) -> Self {
+    // Keep ownership local to this lowering. Occurrences and optimized copies
+    // share only immutable text, never IDs, renames or a reference to the interner.
+    fn spelling(&mut self, interner: &Interner, atom: Atom) -> Arc<str> {
+        self.spellings
+            .entry(atom)
+            .or_insert_with(|| interner.with_resolved(atom, |text| Arc::from(text)))
+            .clone()
+    }
+
+    fn new(semantic: Option<&SemanticModel>) -> Self {
         let mut resolver = Self::default();
         let Some(semantic) = semantic else {
             return resolver;
         };
+        resolver
+            .bindings
+            .reserve(semantic.binding_occurrences.len());
+        resolver.references.reserve(semantic.references.len());
+        resolver.spellings.reserve(semantic.symbols.len());
         for occurrence in &semantic.binding_occurrences {
             insert_symbol(
                 &mut resolver.bindings,
                 occurrence.span,
-                interner.resolve(occurrence.name),
+                occurrence.name,
                 occurrence.symbol,
             );
         }
@@ -142,14 +161,14 @@ impl NameResolver {
             insert_symbol(
                 &mut resolver.references,
                 reference.span,
-                interner.resolve(reference.name),
+                reference.name,
                 symbol,
             );
         }
         resolver
     }
 
-    fn resolve(&self, span: Span, spelling: &str, role: NameRole) -> Option<SymbolId> {
+    fn resolve(&self, span: Span, atom: Atom, role: NameRole) -> Option<SymbolId> {
         if span.is_dummy() {
             return None;
         }
@@ -172,21 +191,21 @@ impl NameResolver {
             | NameRole::MetaKeyword
             | NameRole::MetaProperty => return None,
         };
-        table.get(&(span, spelling.to_owned())).copied().flatten()
+        table.get(&(span, atom)).copied().flatten()
     }
 }
 
 fn insert_symbol(
-    table: &mut HashMap<(Span, String), Option<SymbolId>>,
+    table: &mut FxHashMap<(Span, Atom), Option<SymbolId>>,
     span: Span,
-    spelling: String,
+    atom: Atom,
     symbol: SymbolId,
 ) {
     if span.is_dummy() {
         return;
     }
     table
-        .entry((span, spelling))
+        .entry((span, atom))
         .and_modify(|candidate| {
             if *candidate != Some(symbol) {
                 *candidate = None;
@@ -210,14 +229,23 @@ impl<'i> Lowerer<'i> {
         semantic: Option<&SemanticModel>,
         aot: wake_aot_dom::Plan<'i>,
     ) -> Self {
-        let resolver = NameResolver::new(interner, semantic);
+        let mut resolver = NameResolver::new(semantic);
+        // Use occurrence counts as a bounded initial size. A large program may
+        // still lose almost all its statements to pre-lowering export elision.
+        let occurrences = semantic.map_or(0, |model| {
+            model
+                .binding_occurrences
+                .len()
+                .saturating_add(model.references.len())
+                .min(128)
+        });
         Self {
             ir: TypedProgram {
                 root: NodeId(0),
-                nodes: Vec::new(),
-                lists: Vec::new(),
-                names: Vec::new(),
-                symbols: owned_symbols(interner, semantic),
+                nodes: Vec::with_capacity(occurrences * 4),
+                lists: Vec::with_capacity(occurrences),
+                names: Vec::with_capacity(occurrences),
+                symbols: owned_symbols(interner, semantic, &mut resolver),
                 revision: 0,
             },
             interner,
@@ -251,6 +279,42 @@ impl<'i> Lowerer<'i> {
 
     fn finish_with_origin(&mut self, origin: IrOrigin, data: IrNodeData) -> NodeId {
         let id = self.next_node();
+        // Children and lists already exist. Install the backlinks while the
+        // payload can still be borrowed independently of the node arena.
+        data.for_each_edge(|edge| match edge {
+            Edge::Child(role, child) => {
+                let record = &mut self.ir.nodes[child.index()];
+                debug_assert!(record.parent.is_none());
+                record.parent = Some(ParentLink {
+                    parent: id,
+                    role,
+                    list: None,
+                });
+            }
+            Edge::List(role, list) => {
+                let list_record = &self.ir.lists[list.index()];
+                debug_assert_eq!(list_record.parent, id);
+                debug_assert_eq!(list_record.role, role);
+                for &child in &list_record.items {
+                    let record = &mut self.ir.nodes[child.index()];
+                    debug_assert!(record.parent.is_none());
+                    record.parent = Some(ParentLink {
+                        parent: id,
+                        role,
+                        list: Some(list),
+                    });
+                }
+            }
+        });
+        // Expression statements start unmarked and have a single owner.
+        // Only these two kinds of statement lists can introduce directives.
+        match data {
+            IrNodeData::Program { body, .. } => self.ir.mark_directive_prefix(body),
+            IrNodeData::FunctionBody { statements, .. } => {
+                self.ir.mark_directive_prefix(statements)
+            }
+            _ => {}
+        }
         self.ir.nodes.push(IrNode {
             id,
             parent: None,
@@ -258,33 +322,6 @@ impl<'i> Lowerer<'i> {
             data,
             tombstone: false,
         });
-        for edge in self.ir.nodes[id.index()].data.edges() {
-            match edge {
-                Edge::Child(role, child) => {
-                    let record = &mut self.ir.nodes[child.index()];
-                    debug_assert!(record.parent.is_none());
-                    record.parent = Some(ParentLink {
-                        parent: id,
-                        role,
-                        list: None,
-                    });
-                }
-                Edge::List(role, list) => {
-                    let list_record = &self.ir.lists[list.index()];
-                    debug_assert_eq!(list_record.parent, id);
-                    debug_assert_eq!(list_record.role, role);
-                    for &child in &list_record.items {
-                        let record = &mut self.ir.nodes[child.index()];
-                        debug_assert!(record.parent.is_none());
-                        record.parent = Some(ParentLink {
-                            parent: id,
-                            role,
-                            list: Some(list),
-                        });
-                    }
-                }
-            }
-        }
         id
     }
 
@@ -295,24 +332,40 @@ impl<'i> Lowerer<'i> {
         role: NameRole,
         syntax: NameSyntax,
     ) -> NodeId {
-        self.name_text_with_origin(
-            spelling,
-            span,
+        let symbol = self
+            .interner
+            .lookup(&spelling)
+            .and_then(|atom| self.resolver.resolve(span, atom, role));
+        self.push_name(
+            spelling.into(),
+            symbol,
             role,
             syntax,
             IrOrigin::from_parser_span(span),
         )
     }
 
-    fn name_text_with_origin(
+    fn atom_name(
         &mut self,
-        spelling: String,
-        semantic_span: Span,
+        atom: Atom,
+        span: Span,
         role: NameRole,
         syntax: NameSyntax,
         origin: IrOrigin,
     ) -> NodeId {
-        let symbol = self.resolver.resolve(semantic_span, &spelling, role);
+        let symbol = self.resolver.resolve(span, atom, role);
+        let spelling = self.resolver.spelling(self.interner, atom);
+        self.push_name(spelling, symbol, role, syntax, origin)
+    }
+
+    fn push_name(
+        &mut self,
+        spelling: Arc<str>,
+        symbol: Option<SymbolId>,
+        role: NameRole,
+        syntax: NameSyntax,
+        origin: IrOrigin,
+    ) -> NodeId {
         let name = NameId(
             u32::try_from(self.ir.names.len()).expect("typed IR name arena exceeds u32::MAX"),
         );
@@ -332,7 +385,13 @@ impl<'i> Lowerer<'i> {
         } else {
             NameSyntax::Identifier
         };
-        self.name_text(self.interner.resolve(ident.name), ident.span, role, syntax)
+        self.atom_name(
+            ident.name,
+            ident.span,
+            role,
+            syntax,
+            IrOrigin::from_parser_span(ident.span),
+        )
     }
 
     fn module_source(&mut self, source: JsAtom, span: Span) -> NodeId {
@@ -1047,11 +1106,10 @@ impl<'i> Lowerer<'i> {
         let IrNodeData::Name { name: id } = self.ir.nodes[name.index()].data else {
             unreachable!()
         };
-        self.ir.names[id.index()].symbol = self.resolver.resolve(
-            hook.span,
-            &self.interner.resolve(hook.name),
-            NameRole::Binding,
-        );
+        let occurrence = &mut self.ir.names[id.index()];
+        occurrence.symbol = self
+            .resolver
+            .resolve(hook.span, hook.name, NameRole::Binding);
         let function = self.finish(hook.span, IrNodeData::Identifier { name });
         let initializer = Some(self.hook_operation(span, "capture", vec![function]));
         let item = self.finish(
@@ -1523,15 +1581,15 @@ impl<'i> Lowerer<'i> {
             Expression::This(span) => self.finish(*span, IrNodeData::ThisExpression),
             Expression::Super(span) => self.finish(*span, IrNodeData::SuperExpression),
             Expression::MetaProperty(meta) => {
-                let meta_name = self.name_text_with_origin(
-                    self.interner.resolve(meta.meta),
+                let meta_name = self.atom_name(
+                    meta.meta,
                     meta.span,
                     NameRole::MetaKeyword,
                     NameSyntax::Keyword,
                     IrOrigin::parser_derived(meta.span),
                 );
-                let property = self.name_text_with_origin(
-                    self.interner.resolve(meta.property),
+                let property = self.atom_name(
+                    meta.property,
                     meta.span,
                     NameRole::MetaProperty,
                     NameSyntax::Identifier,
@@ -1824,7 +1882,9 @@ impl<'i> Lowerer<'i> {
                     .iter()
                     .map(|argument| self.expression(argument, NameRole::Reference))
                     .collect();
-                if self.aot.context_readers.contains(&call.span) {
+                if self.aot.context_readers.contains(&call.span)
+                    || self.aot.data_templates.contains(&call.span)
+                {
                     arguments
                         .push(self.finish(call.span, IrNodeData::BooleanLiteral { value: true }));
                 }
@@ -2101,8 +2161,8 @@ impl<'i> Lowerer<'i> {
             },
             ModuleExportName::String(name) => IrModuleName {
                 kind: ModuleNameKind::String,
-                value: self.name_text_with_origin(
-                    self.interner.resolve(name),
+                value: self.atom_name(
+                    name,
                     fallback_span,
                     role,
                     NameSyntax::String,

@@ -222,6 +222,41 @@ fn tdz_solver_distinguishes_reads_before_and_after_initialization() {
 }
 
 #[test]
+fn one_word_initialization_skips_projection_and_preserves_symbol_boundaries() {
+    for n in [1, 63, 64, 65, 129] {
+        let mut source = String::new();
+        for i in 0..n {
+            source.push_str(&format!("use(x{i});let x{i}=1;use(x{i});"));
+        }
+        let program = lower_source(&source, SourceType::Script);
+        assert_eq!(program.symbols().len(), n);
+        DOMAIN_PROJECTIONS.set(0);
+        let analysis = TypedAnalysis::rebuild(&program).unwrap();
+        assert_eq!(DOMAIN_PROJECTIONS.get(), usize::from(n > 64));
+        assert_eq!(
+            analysis.definitely_initialized_reads,
+            initialization_reference::solve_definite_initialization(
+                &analysis.cfg,
+                program.names().len(),
+                n,
+            )
+        );
+        for i in 0..n {
+            let symbol = symbol_named(&program, &format!("x{i}"));
+            let reads = read_names(&program, &analysis, symbol);
+            assert_eq!(
+                analysis.read_is_definitely_initialized(reads[0]),
+                Some(false)
+            );
+            assert_eq!(
+                analysis.read_is_definitely_initialized(reads[1]),
+                Some(true)
+            );
+        }
+    }
+}
+
+#[test]
 fn initialization_matches_full_module_reference_for_control_flow_and_captures() {
     let source = r#"
             consume(outer); let outer = 1;
@@ -259,7 +294,7 @@ fn initialization_matches_full_module_reference_for_control_flow_and_captures() 
             }
         }
         assert_eq!(
-            solve_definite_initialization(&cfg, program.names().len()),
+            solve_definite_initialization(&cfg, program.names().len(), program.symbols().len()),
             initialization_reference::solve_definite_initialization(
                 &cfg,
                 program.names().len(),
@@ -268,6 +303,29 @@ fn initialization_matches_full_module_reference_for_control_flow_and_captures() 
             "graph variant {seed}",
         );
     }
+}
+
+#[test]
+fn initialization_matches_reference_across_word_boundaries_and_back_edges() {
+    let mut source = String::from("let flag = false; while (flag) {");
+    for i in 0..137 {
+        source.push_str(&format!("use(x{i});let x{i}=false;if (flag) use(x{i});"));
+    }
+    source.push_str("if(flag) continue; use(x0,x63,x64,x127,x128); }");
+    let program = lower_source(&source, SourceType::Script);
+    let analysis = TypedAnalysis::rebuild(&program).unwrap();
+    let mut cfg = analysis.cfg.clone();
+    let expected = initialization_reference::solve_definite_initialization(
+        &cfg,
+        program.names().len(),
+        program.symbols().len(),
+    );
+    assert_eq!(analysis.definitely_initialized_reads, expected);
+    cfg.edges.reverse();
+    assert_eq!(
+        solve_definite_initialization(&cfg, program.names().len(), program.symbols().len(),),
+        expected
+    );
 }
 
 #[test]

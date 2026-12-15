@@ -10,12 +10,19 @@
 //! the assignment target and default-value references retain their distinct semantic identities.
 
 mod lowering;
+mod template;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DIRECTIVE_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 use crate::fingerprint::Fnv64;
 pub use lowering::lower_expression_owner;
+pub(crate) use template::{ProgramTemplate, SealedTemplate};
 
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use wake_common::Span;
 use wake_ecma_ast::{
@@ -161,8 +168,8 @@ pub enum NameSyntax {
 /// Owned spelling and semantic identity for one name occurrence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IrName {
-    original: String,
-    emitted: String,
+    original: Arc<str>,
+    emitted: Arc<str>,
     role: NameRole,
     syntax: NameSyntax,
     symbol: Option<SymbolId>,
@@ -175,8 +182,8 @@ pub struct IrName {
 /// to use the same parser-local integer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IrSymbol {
-    original_name: String,
-    emitted_name: String,
+    original_name: Arc<str>,
+    emitted_name: Arc<str>,
     decl_kind: DeclKind,
 }
 
@@ -1135,7 +1142,7 @@ impl TypedProgram {
     ) -> Result<SymbolId, TypedIrError> {
         let id = u32::try_from(self.symbols.len())
             .map_err(|_| error(None, "typed IR symbol arena exceeded u32::MAX entries"))?;
-        let original_name = original_name.into();
+        let original_name: Arc<str> = original_name.into().into();
         self.symbols.push(IrSymbol {
             emitted_name: original_name.clone(),
             original_name,
@@ -1154,7 +1161,7 @@ impl TypedProgram {
         let Some(symbol) = self.symbols.get_mut(id as usize) else {
             return Err(error(None, format!("unknown symbol id {id}")));
         };
-        symbol.emitted_name = emitted.into();
+        symbol.emitted_name = emitted.into().into();
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
@@ -1168,7 +1175,7 @@ impl TypedProgram {
         let Some(name) = self.names.get_mut(id.index()) else {
             return Err(error(None, format!("unknown name id {}", id.index())));
         };
-        name.emitted = emitted.into();
+        name.emitted = emitted.into().into();
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
@@ -1260,7 +1267,7 @@ impl TypedProgram {
                 format!("unknown symbol id {symbol} for detached name"),
             ));
         }
-        let original = original.into();
+        let original: Arc<str> = original.into().into();
         let name = NameId(push_index(self.names.len(), "name")?);
         self.names.push(IrName {
             emitted: original.clone(),
@@ -1538,6 +1545,68 @@ impl TypedProgram {
         self.validate_grammar_ancestors(replacement)
     }
 
+    /// Detach a named export's declaration for insertion into the enclosing program.
+    /// Its optional slot can be cleared without fabricating syntax: a validated export
+    /// with a declaration has no specifiers, source or attributes, leaving an empty export.
+    pub(crate) fn take_export_declaration(
+        &mut self,
+        export: NodeId,
+    ) -> Result<NodeId, TypedIrError> {
+        self.ensure_live(export)?;
+        let IrNodeData::ExportNamedDeclaration { declaration, .. } =
+            &mut self.nodes[export.index()].data
+        else {
+            return Err(error(Some(export), "expected a named export"));
+        };
+        let child = declaration
+            .take()
+            .ok_or_else(|| error(Some(export), "export has no declaration"))?;
+        let node = &mut self.nodes[child.index()];
+        debug_assert_eq!(
+            node.parent,
+            Some(ParentLink {
+                parent: export,
+                role: ChildRole::ExportDeclaration,
+                list: None,
+            })
+        );
+        node.parent = None;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(child)
+    }
+
+    /// Move a validated call's arguments to a replacement expression. The original
+    /// call keeps an empty argument list so replacing it only retires the old callee.
+    pub(crate) fn take_call_arguments<const N: usize>(
+        &mut self,
+        call: NodeId,
+    ) -> Result<[NodeId; N], TypedIrError> {
+        self.ensure_live(call)?;
+        let IrNodeData::CallExpression { arguments, .. } = self.nodes[call.index()].data else {
+            return Err(error(Some(call), "expected a call expression"));
+        };
+        let items = &mut self.lists[arguments.index()].items;
+        let children: [NodeId; N] = items
+            .as_slice()
+            .try_into()
+            .map_err(|_| error(Some(call), "unexpected argument count"))?;
+        items.clear();
+        for child in children {
+            let node = &mut self.nodes[child.index()];
+            debug_assert_eq!(
+                node.parent,
+                Some(ParentLink {
+                    parent: call,
+                    role: ChildRole::Arguments,
+                    list: Some(arguments),
+                })
+            );
+            node.parent = None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        Ok(children)
+    }
+
     /// Join disjoint runs of same-kind declarations. Only the redundant statement shells
     /// die. Declarators, their initializer subtrees and their source origins stay in place.
     pub(crate) fn merge_declarations(
@@ -1604,6 +1673,67 @@ impl TypedProgram {
         self.validate_grammar_ancestors(parent)
     }
 
+    /// Apply import expansions in source order. All positions refer to the original
+    /// body, including when a namespace import expands into several statements.
+    pub(crate) fn replace_imports(
+        &mut self,
+        body: ListId,
+        edits: &[(usize, Vec<NodeId>)],
+    ) -> Result<(), TypedIrError> {
+        let statements = &self.lists[body.index()];
+        let parent = statements.parent;
+        let role = statements.role;
+        if role != ChildRole::ProgramBody || parent != self.root {
+            return Err(error(Some(parent), "imports require the program body"));
+        }
+        let mut next = 0;
+        let mut unique = HashSet::new();
+        for (position, replacements) in edits {
+            if *position < next || *position >= statements.items.len() {
+                return Err(error(Some(parent), "invalid import position"));
+            }
+            let old = statements.items[*position];
+            if !matches!(
+                self.nodes[old.index()].data,
+                IrNodeData::ImportDeclaration { .. }
+            ) {
+                return Err(error(Some(old), "expected an import declaration"));
+            }
+            next = position + 1;
+            for &id in replacements {
+                self.ensure_detached_live(id)?;
+                if !role_accepts(role, self.nodes[id.index()].data.category()) || !unique.insert(id)
+                {
+                    return Err(error(Some(id), "expected a distinct replacement statement"));
+                }
+            }
+        }
+        let mut output = Vec::with_capacity(statements.items.len() - edits.len() + unique.len());
+        let mut cursor = 0;
+        for (position, replacements) in edits {
+            output.extend_from_slice(&statements.items[cursor..*position]);
+            output.extend_from_slice(replacements);
+            cursor = position + 1;
+        }
+        output.extend_from_slice(&statements.items[cursor..]);
+        let original = std::mem::replace(&mut self.lists[body.index()].items, output);
+        let link = ParentLink {
+            parent,
+            role,
+            list: Some(body),
+        };
+        for (position, replacements) in edits {
+            let old = original[*position];
+            self.nodes[old.index()].parent = None;
+            self.mark_tombstone_subtree(old);
+            for &id in replacements {
+                self.nodes[id.index()].parent = Some(link);
+            }
+        }
+        self.revision = self.revision.wrapping_add(edits.len() as u64);
+        self.validate_node_grammar(parent)
+    }
+
     /// Replace a range of a stable child list with detached node IDs.
     pub fn splice_list(
         &mut self,
@@ -1627,7 +1757,7 @@ impl TypedProgram {
         let mut unique = HashSet::new();
         for &replacement in replacements {
             self.ensure_detached_live(replacement)?;
-            if !unique.insert(replacement) {
+            if replacements.len() > 1 && !unique.insert(replacement) {
                 return Err(error(
                     Some(replacement),
                     "replacement list contains a duplicate node",
@@ -1971,14 +2101,14 @@ impl TypedProgram {
     }
 
     fn append_child_ids_unchecked(&self, node: NodeId, children: &mut Vec<NodeId>) {
-        for edge in self.nodes[node.index()].data.edges() {
-            match edge {
+        // Tree walks only need the child IDs. Feed them straight to the traversal stack
+        // without materializing the role table for every visited node, including leaves.
+        self.nodes[node.index()]
+            .data
+            .for_each_edge(|edge| match edge {
                 Edge::Child(_, child) => children.push(child),
-                Edge::List(_, list) => {
-                    children.extend(self.lists[list.index()].items.iter().copied())
-                }
-            }
-        }
+                Edge::List(_, list) => children.extend_from_slice(&self.lists[list.index()].items),
+            });
     }
 
     fn validate_node_grammar(&self, node: NodeId) -> Result<(), TypedIrError> {
@@ -2464,99 +2594,6 @@ impl TypedProgram {
         Ok(())
     }
 
-    fn normalize_directive_prologues(&mut self) {
-        for node in &mut self.nodes {
-            if let IrNodeData::ExpressionStatement { directive, .. } = &mut node.data {
-                *directive = false;
-            }
-        }
-        let directive_lists = self
-            .nodes
-            .iter()
-            .filter_map(|node| match node.data {
-                IrNodeData::Program { body, .. } => Some(body),
-                IrNodeData::FunctionBody { statements, .. } => Some(statements),
-                IrNodeData::VariableDeclaration { .. }
-                | IrNodeData::VariableDeclarator { .. }
-                | IrNodeData::Function { .. }
-                | IrNodeData::Class { .. }
-                | IrNodeData::Block { .. }
-                | IrNodeData::EmptyStatement
-                | IrNodeData::DebuggerStatement
-                | IrNodeData::ExpressionStatement { .. }
-                | IrNodeData::IfStatement { .. }
-                | IrNodeData::ForStatement { .. }
-                | IrNodeData::ForInStatement { .. }
-                | IrNodeData::ForOfStatement { .. }
-                | IrNodeData::WhileStatement { .. }
-                | IrNodeData::DoWhileStatement { .. }
-                | IrNodeData::SwitchStatement { .. }
-                | IrNodeData::SwitchCase { .. }
-                | IrNodeData::ReturnStatement { .. }
-                | IrNodeData::BreakStatement { .. }
-                | IrNodeData::ContinueStatement { .. }
-                | IrNodeData::ThrowStatement { .. }
-                | IrNodeData::TryStatement { .. }
-                | IrNodeData::CatchClause { .. }
-                | IrNodeData::LabeledStatement { .. }
-                | IrNodeData::WithStatement { .. }
-                | IrNodeData::NumberLiteral { .. }
-                | IrNodeData::StringLiteral { .. }
-                | IrNodeData::BooleanLiteral { .. }
-                | IrNodeData::NullLiteral
-                | IrNodeData::BigIntLiteral { .. }
-                | IrNodeData::RegExpLiteral { .. }
-                | IrNodeData::TemplateLiteral { .. }
-                | IrNodeData::TemplateElement { .. }
-                | IrNodeData::Name { .. }
-                | IrNodeData::Identifier { .. }
-                | IrNodeData::ThisExpression
-                | IrNodeData::SuperExpression
-                | IrNodeData::MetaProperty { .. }
-                | IrNodeData::ArrayExpression { .. }
-                | IrNodeData::Elision
-                | IrNodeData::ObjectExpression { .. }
-                | IrNodeData::ObjectProperty { .. }
-                | IrNodeData::UnaryExpression { .. }
-                | IrNodeData::UpdateExpression { .. }
-                | IrNodeData::BinaryExpression { .. }
-                | IrNodeData::PrivateInExpression { .. }
-                | IrNodeData::LogicalExpression { .. }
-                | IrNodeData::AssignmentExpression { .. }
-                | IrNodeData::ConditionalExpression { .. }
-                | IrNodeData::CallExpression { .. }
-                | IrNodeData::NewExpression { .. }
-                | IrNodeData::MemberExpression { .. }
-                | IrNodeData::SequenceExpression { .. }
-                | IrNodeData::TaggedTemplateExpression { .. }
-                | IrNodeData::SpreadElement { .. }
-                | IrNodeData::AwaitExpression { .. }
-                | IrNodeData::YieldExpression { .. }
-                | IrNodeData::ImportExpression { .. }
-                | IrNodeData::ArrowFunction { .. }
-                | IrNodeData::MethodDefinition { .. }
-                | IrNodeData::PropertyDefinition { .. }
-                | IrNodeData::StaticBlock { .. }
-                | IrNodeData::ArrayPattern { .. }
-                | IrNodeData::ObjectPattern { .. }
-                | IrNodeData::ObjectPatternProperty { .. }
-                | IrNodeData::AssignmentPattern { .. }
-                | IrNodeData::RestPattern { .. }
-                | IrNodeData::ImportDeclaration { .. }
-                | IrNodeData::ImportSpecifier { .. }
-                | IrNodeData::ImportAttributes { .. }
-                | IrNodeData::ImportAttribute { .. }
-                | IrNodeData::ExportNamedDeclaration { .. }
-                | IrNodeData::ExportSpecifier { .. }
-                | IrNodeData::ExportDefaultDeclaration { .. }
-                | IrNodeData::ExportAllDeclaration { .. } => None,
-            })
-            .collect::<Vec<_>>();
-        for list in directive_lists {
-            self.mark_directive_prefix(list);
-        }
-    }
-
     fn normalize_cloned_directive_prologues(&mut self, root: NodeId) {
         let mut stack = vec![root];
         let mut directive_lists = Vec::new();
@@ -2568,7 +2605,7 @@ impl TypedProgram {
                 }
                 _ => {}
             }
-            stack.extend(self.child_ids_unchecked(node));
+            self.append_child_ids_unchecked(node, &mut stack);
         }
         for list in directive_lists {
             self.mark_directive_prefix(list);
@@ -2576,8 +2613,7 @@ impl TypedProgram {
     }
 
     fn mark_directive_prefix(&mut self, list: ListId) {
-        let statements = self.lists[list.index()].items.clone();
-        for statement in statements {
+        for &statement in &self.lists[list.index()].items {
             let IrNodeData::ExpressionStatement { expression, .. } =
                 self.nodes[statement.index()].data
             else {
@@ -2608,9 +2644,21 @@ impl TypedProgram {
 
     fn validate_grammar_ancestors(&self, node: NodeId) -> Result<(), TypedIrError> {
         let mut current = Some(node);
-        while let Some(node) = current {
-            self.validate_node_grammar(node)?;
-            current = self.nodes[node.index()].parent.map(ParentLink::parent);
+        let direct_parent = self.nodes[node.index()].parent.map(ParentLink::parent);
+        while let Some(id) = current {
+            let record = &self.nodes[id.index()];
+            // The only grammar check at these two owners reads the directive
+            // flags of immediate statements. A deeper edit cannot change them.
+            if id == node
+                || Some(id) == direct_parent
+                || !matches!(
+                    record.data,
+                    IrNodeData::Program { .. } | IrNodeData::FunctionBody { .. }
+                )
+            {
+                self.validate_node_grammar(id)?;
+            }
+            current = record.parent.map(ParentLink::parent);
         }
         Ok(())
     }
@@ -2738,6 +2786,8 @@ impl TypedProgram {
     }
 
     fn validate_directive_list(&self, list: ListId, owner: NodeId) -> Result<(), TypedIrError> {
+        #[cfg(test)]
+        DIRECTIVE_ITEMS.set(DIRECTIVE_ITEMS.get() + self.lists[list.index()].items.len());
         let mut ended = false;
         for statement in &self.lists[list.index()].items {
             let directive = matches!(
@@ -2950,7 +3000,7 @@ impl TypedProgram {
     fn mark_tombstone_subtree(&mut self, root: NodeId) {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
-            stack.extend(self.child_ids_unchecked(node));
+            self.append_child_ids_unchecked(node, &mut stack);
             self.nodes[node.index()].tombstone = true;
         }
     }
@@ -3268,23 +3318,28 @@ fn role_accepts(role: ChildRole, category: NodeCategory) -> bool {
 
 impl IrNodeData {
     fn edges(&self) -> NodeEdges {
-        use ChildRole as R;
         let mut edges = NodeEdges::new();
+        self.for_each_edge(|edge| edges.push(edge));
+        edges
+    }
+
+    fn for_each_edge(&self, mut visit: impl FnMut(Edge)) {
+        use ChildRole as R;
         macro_rules! child {
             ($role:expr, $value:expr) => {
-                edges.push(Edge::Child($role, $value))
+                visit(Edge::Child($role, $value))
             };
         }
         macro_rules! optional {
             ($role:expr, $value:expr) => {
                 if let Some(value) = $value {
-                    edges.push(Edge::Child($role, value));
+                    visit(Edge::Child($role, value));
                 }
             };
         }
         macro_rules! list {
             ($role:expr, $value:expr) => {
-                edges.push(Edge::List($role, $value))
+                visit(Edge::List($role, $value))
             };
         }
         macro_rules! key {
@@ -3584,7 +3639,6 @@ impl IrNodeData {
             | Self::EmptyStatement
             | Self::DebuggerStatement => {}
         }
-        edges
     }
 
     fn replace_singular(&mut self, old: NodeId, new: NodeId) -> bool {

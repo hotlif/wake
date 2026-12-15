@@ -18,14 +18,16 @@ use std::fmt::{self, Write as _};
 
 mod decorators;
 mod typed;
+#[doc(hidden)]
+pub use typed::OneShotEmitter;
 
 use wake_common::{Atom, FxHashMap, FxHashSet, Interner, Span};
 use wake_ecma_ast::*;
 use wake_ecma_minify::OptimizedProgram;
 use wake_ecma_minify::codegen_bridge::{
-    TypedChunkId, TypedFinalModuleFacts, TypedFinalModuleTarget, TypedModuleError, TypedModuleId,
-    TypedModuleMode, TypedModuleRequestKind, TypedModuleSpecifierRewrite, TypedResolvedModule,
-    finalize_owned_typed_modules,
+    FinalizedTypedProgram, TypedChunkId, TypedFinalModuleFacts, TypedFinalModuleTarget,
+    TypedModuleError, TypedModuleId, TypedModuleMode, TypedModuleRequestKind,
+    TypedModuleSpecifierRewrite, TypedResolvedModule, finalize_owned_typed_modules,
 };
 pub use wake_ecma_minify::{ConstVal, ModuleRequestKind, OptimizeInput, ValidatedDefine, optimize};
 
@@ -350,6 +352,74 @@ pub fn codegen_optimized_with_map_and_requests(
     Vec<GeneratedModuleRequest>,
     GeneratedModuleRuntimeNames,
 ) {
+    emit_bundled_with_requests(optimized, linker, no_esmodule, None, |module, facts| {
+        finalize_owned_typed_modules(
+            module.typed_program().clone(),
+            module.typed_module_plan().clone(),
+            facts,
+        )
+        .map(|(program, _)| program)
+    })
+}
+
+/// Terminal counterpart of [`codegen_optimized_with_map_and_requests`]. The caller
+/// gives up its sealed program, so finalization can reuse the existing arena.
+#[doc(hidden)]
+pub fn codegen_owned_optimized_with_map_and_requests(
+    optimized: OptimizedProgram,
+    linker: &dyn ModuleLinker,
+    no_esmodule: bool,
+) -> (
+    String,
+    ModuleMappings,
+    Vec<GeneratedModuleRequest>,
+    GeneratedModuleRuntimeNames,
+) {
+    emit_bundled_with_requests(
+        optimized,
+        linker,
+        no_esmodule,
+        None,
+        OptimizedProgram::into_finalized,
+    )
+}
+
+impl OneShotEmitter {
+    /// Terminal mapped emission within one optimizer batch.
+    pub fn emit(
+        &self,
+        optimized: OptimizedProgram,
+        linker: &dyn ModuleLinker,
+        no_esmodule: bool,
+    ) -> (
+        String,
+        ModuleMappings,
+        Vec<GeneratedModuleRequest>,
+        GeneratedModuleRuntimeNames,
+    ) {
+        emit_bundled_with_requests(
+            optimized,
+            linker,
+            no_esmodule,
+            Some(self),
+            OptimizedProgram::into_finalized,
+        )
+    }
+}
+
+fn emit_bundled_with_requests<T: std::borrow::Borrow<OptimizedProgram>>(
+    input: T,
+    linker: &dyn ModuleLinker,
+    no_esmodule: bool,
+    batch: Option<&OneShotEmitter>,
+    finalize: impl FnOnce(T, &TypedFinalModuleFacts) -> Result<FinalizedTypedProgram, TypedModuleError>,
+) -> (
+    String,
+    ModuleMappings,
+    Vec<GeneratedModuleRequest>,
+    GeneratedModuleRuntimeNames,
+) {
+    let optimized = input.borrow();
     assert_bundled_module_mode(optimized);
     let facts = bundled_module_facts(optimized, linker, no_esmodule);
     if optimized.can_emit_sealed_without_finalization(facts.no_esmodule) {
@@ -361,13 +431,19 @@ pub fn codegen_optimized_with_map_and_requests(
         );
         return (code, mappings, Vec::new(), runtime_names);
     }
-    let (program, _) = finalize_owned_typed_modules(
-        optimized.typed_program().clone(),
-        optimized.typed_module_plan().clone(),
-        &facts,
-    )
-    .expect("optimizer-owned module requests must finalize before code generation");
-    codegen_finalized_typed_with_requests(&program, optimized.minify())
+    let minify = optimized.minify();
+    if let Some(batch) = batch
+        && let Some(ids) = optimized.emission_parameters(&facts)
+        && let Some(output) = batch.try_emit(optimized.typed_program(), minify, &ids)
+    {
+        return output;
+    }
+    let program = finalize(input, &facts)
+        .expect("optimizer-owned module requests must finalize before code generation");
+    match batch {
+        Some(batch) => batch.emit_finalized(&program, minify),
+        None => codegen_finalized_typed_with_requests(&program, minify),
+    }
 }
 
 fn validate_preserved_module_mode(

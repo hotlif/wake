@@ -209,28 +209,83 @@ fn run_to_fixed_point(
 }
 
 /// Run exactly one named structural pass.
-///
-/// The production scheduler uses this entry point so binding-sensitive stages can rebuild
-/// [`crate::typed_analysis::TypedAnalysis`] between mutations while still preserving this
-/// module's single, explicit pass implementation and change count.
 pub fn run_typed_pass(
     program: &mut TypedProgram,
     options: TypedPassOptions,
     pass: TypedPassKind,
 ) -> Result<usize, TypedIrError> {
-    let mut changes = ChangeTracker::default();
-    match pass {
-        TypedPassKind::PrimitiveFolding => fold_primitive_constants(program, &mut changes, |_| {})?,
-        TypedPassKind::BranchSimplification => {
-            let nodes = program.preorder_validated()?;
-            simplify_known_branches(program, &mut changes, nodes.into_iter().rev())?;
+    StructuralPasses::new(program).run(options, pass)
+}
+
+/// Consecutive passes may share a walk only within one program and revision. In particular,
+/// statement merging can replace entire subtrees, including lists in nested functions.
+pub(crate) struct StructuralPasses<'a> {
+    program: &'a mut TypedProgram,
+    nodes: Option<Vec<NodeId>>,
+    lists: Option<Vec<ListId>>,
+    #[cfg(test)]
+    walks: usize,
+}
+
+impl<'a> StructuralPasses<'a> {
+    pub(crate) fn new(program: &'a mut TypedProgram) -> Self {
+        Self {
+            program,
+            nodes: None,
+            lists: None,
+            #[cfg(test)]
+            walks: 0,
         }
-        TypedPassKind::ConfiguredDrops => configured_drops(program, options, &mut changes)?,
-        TypedPassKind::DeadStatementCleanup => cleanup_dead_statements(program, &mut changes)?,
-        TypedPassKind::StatementMerging => merge_statements(program, &mut changes)?,
-        TypedPassKind::LatePeephole => late_peephole(program, &mut changes)?,
     }
-    Ok(changes.count())
+
+    pub(crate) fn run(
+        &mut self,
+        options: TypedPassOptions,
+        pass: TypedPassKind,
+    ) -> Result<usize, TypedIrError> {
+        let program = &mut *self.program;
+        let revision = program.revision();
+        let mut changes = ChangeTracker::default();
+        match pass {
+            TypedPassKind::PrimitiveFolding => {
+                fold_primitive_constants(program, &mut changes, |_| {})?
+            }
+            TypedPassKind::BranchSimplification => {
+                let nodes = program.preorder_validated()?;
+                simplify_known_branches(program, &mut changes, nodes.into_iter().rev())?;
+            }
+            TypedPassKind::ConfiguredDrops => configured_drops(program, options, &mut changes)?,
+            TypedPassKind::DeadStatementCleanup
+            | TypedPassKind::StatementMerging
+            | TypedPassKind::LatePeephole => {
+                if self.nodes.is_none() {
+                    self.nodes = Some(program.preorder_validated()?);
+                    #[cfg(test)]
+                    {
+                        self.walks += 1;
+                    }
+                }
+                let nodes = self.nodes.as_deref().expect("walk just populated");
+                if pass == TypedPassKind::LatePeephole {
+                    late_peephole(program, &mut changes, nodes)?;
+                } else {
+                    let lists = self
+                        .lists
+                        .get_or_insert_with(|| statement_lists(program, nodes));
+                    if pass == TypedPassKind::DeadStatementCleanup {
+                        cleanup_dead_statements(program, &mut changes, lists)?;
+                    } else {
+                        merge_statements(program, &mut changes, lists)?;
+                    }
+                }
+            }
+        }
+        if program.revision() != revision {
+            self.nodes = None;
+            self.lists = None;
+        }
+        Ok(changes.count())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -762,11 +817,12 @@ fn name_text(program: &TypedProgram, node: NodeId) -> Option<&str> {
 fn cleanup_dead_statements(
     program: &mut TypedProgram,
     changes: &mut ChangeTracker,
+    lists: &[ListId],
 ) -> Result<(), TypedIrError> {
-    for list in statement_lists(program)? {
+    for &list in lists {
         let items = program
             .list(list)
-            .map(|list| list.items().to_vec())
+            .map(|list| list.items())
             .unwrap_or_default();
         let mut abrupt = false;
         let mut removals = Vec::new();
@@ -887,8 +943,9 @@ fn remove_or_empty_statement(
 fn merge_statements(
     program: &mut TypedProgram,
     changes: &mut ChangeTracker,
+    lists: &[ListId],
 ) -> Result<(), TypedIrError> {
-    for list in statement_lists(program)? {
+    for &list in lists {
         merge_declaration_runs(program, list, changes)?;
         merge_expression_runs(program, list, changes)?;
     }
@@ -1044,9 +1101,9 @@ fn statement_is_directive(program: &TypedProgram, statement: NodeId) -> bool {
 fn late_peephole(
     program: &mut TypedProgram,
     changes: &mut ChangeTracker,
+    nodes: &[NodeId],
 ) -> Result<(), TypedIrError> {
-    let nodes = program.preorder_validated()?;
-    for node in nodes.into_iter().rev() {
+    for &node in nodes.iter().rev() {
         let Some(record) = program.node(node) else {
             continue;
         };
@@ -1156,13 +1213,13 @@ pub fn is_ascii_identifier_name(value: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
 }
 
-fn statement_lists(program: &TypedProgram) -> Result<Vec<ListId>, TypedIrError> {
+fn statement_lists(program: &TypedProgram, nodes: &[NodeId]) -> Vec<ListId> {
     let mut lists = Vec::new();
     // Process descendants before their owning statements. Merging an outer expression
     // run deep-clones the accepted statements and tombstones the originals; a
     // root-first snapshot would therefore leave later entries pointing at lists owned by those
     // tombstoned subtrees. Postorder keeps every list live until its own rewrite is complete.
-    for node in program.preorder_validated()?.into_iter().rev() {
+    for &node in nodes.iter().rev() {
         let Some(node) = program.node(node) else {
             continue;
         };
@@ -1178,7 +1235,7 @@ fn statement_lists(program: &TypedProgram) -> Result<Vec<ListId>, TypedIrError> 
             lists.push(list);
         }
     }
-    Ok(lists)
+    lists
 }
 
 fn rewrite_origin(origin: IrOrigin) -> IrOrigin {

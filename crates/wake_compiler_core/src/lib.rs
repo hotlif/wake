@@ -24,15 +24,16 @@ use wake_ecma_codegen::{
     GeneratedModuleRuntimeNames as CodegenRuntimeNames, Mapping as CodegenMapping, ModuleLinker,
     ModuleMappings as CodegenMappings, ModuleSpecifierKind, ModuleSpecifierRewriter,
     PreserveModuleFormat, SourceMap as CodegenSourceMap, codegen_optimized_with_map_and_requests,
-    try_codegen_preserved_optimized, try_codegen_preserved_optimized_with_map,
+    codegen_owned_optimized_with_map_and_requests, try_codegen_preserved_optimized,
+    try_codegen_preserved_optimized_with_map,
 };
 use wake_ecma_minify::codegen_bridge::TypedModuleError;
 #[cfg(test)]
 use wake_ecma_minify::codegen_bridge::TypedModulePhase;
 use wake_ecma_minify::{
     ConstVal, LinkerExportLiveness, LinkerExportStar, MinifyDiagnosticKind, NodeOrigin,
-    OptimizeDependency, OptimizeInput, OptimizedProgram, SyntheticReason, TrustedExpression,
-    TrustedExpressionEdit, ValidatedDefine, optimize, optimize_one_shot,
+    OneShotOptimizer, OptimizeDependency, OptimizeInput, OptimizedProgram, SyntheticReason,
+    TrustedExpression, TrustedExpressionEdit, ValidatedDefine, optimize,
 };
 use wake_ecma_parser::{ParseOptions, parse, parse_with};
 
@@ -586,6 +587,8 @@ pub struct PreparedDefines {
     interner_identity: u64,
     raw: Arc<[(String, String)]>,
     validated: Arc<Vec<ValidatedDefine>>,
+    one_shot: Arc<OneShotOptimizer>,
+    emitter: Arc<wake_ecma_codegen::OneShotEmitter>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -1051,7 +1054,32 @@ pub struct CompilerEmission {
     runtime_names: Option<RuntimeNames>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BORROWED_BUNDLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl CompilerEmission {
+    fn bundled(
+        (code, mappings, requests, runtime_names): (
+            String,
+            CodegenMappings,
+            Vec<CodegenModuleRequest>,
+            CodegenRuntimeNames,
+        ),
+        map_mode: MapMode,
+    ) -> Self {
+        Self {
+            code,
+            mappings: (map_mode == MapMode::SourceMap).then(|| convert_mappings(mappings)),
+            generated_module_requests: requests
+                .into_iter()
+                .map(convert_generated_request)
+                .collect(),
+            runtime_names: Some(convert_runtime_names(runtime_names)),
+        }
+    }
+
     pub fn code(&self) -> &str {
         &self.code
     }
@@ -1223,6 +1251,7 @@ impl OptimizePassStatistics {
 /// Opaque optimizer result. The typed arena and finalizer plan never cross this façade.
 pub struct OptimizedModule {
     optimized: OptimizedProgram,
+    emitter: Option<std::sync::Weak<wake_ecma_codegen::OneShotEmitter>>,
     mode: ModuleMode,
     retained_requests: Vec<ModuleRequest>,
     /// Observability only: deliberately excluded from [`Self::fingerprint`] and caller cache keys.
@@ -1404,6 +1433,8 @@ impl CompilerBackend {
             interner_identity: self.interner.identity(),
             raw: Arc::from(definitions),
             validated: Arc::new(self.validate_defines(definitions)?),
+            one_shot: Arc::default(),
+            emitter: Arc::default(),
         })
     }
 
@@ -1523,7 +1554,11 @@ impl CompilerBackend {
 
         let optimized = match lifetime {
             LifetimeMode::Retained => optimize(parsed.ast.clone(), &self.interner, &input),
-            LifetimeMode::OneShot => optimize_one_shot(parsed.ast.clone(), &self.interner, &input),
+            LifetimeMode::OneShot => {
+                prepared
+                    .one_shot
+                    .optimize(parsed.ast.clone(), &self.interner, &input)
+            }
         }
         .map_err(|error| {
             let kind = match error.kind {
@@ -1569,6 +1604,7 @@ impl CompilerBackend {
         };
         Ok(Arc::new(OptimizedModule {
             optimized,
+            emitter: (lifetime == LifetimeMode::OneShot).then(|| Arc::downgrade(&prepared.emitter)),
             mode: options.mode,
             retained_requests,
             statistics,
@@ -1592,27 +1628,47 @@ impl CompilerBackend {
                 self.emit_preserved(optimized, facts, PreserveModuleFormat::CommonJs, map_mode)
             }
             ModuleMode::BundledCommonJs => {
+                #[cfg(test)]
+                BORROWED_BUNDLES.set(BORROWED_BUNDLES.get() + 1);
                 let linker = FinalLinker { facts };
                 // Bundled callers need request ranges and runtime names even when they do not
                 // consume a source map. The lower layer produces all three in one token walk.
-                let (code, mappings, requests, runtime_names) =
-                    codegen_optimized_with_map_and_requests(
-                        &optimized.optimized,
-                        &self.interner,
-                        &linker,
-                        facts.no_esmodule,
-                    );
-                Ok(CompilerEmission {
-                    code,
-                    mappings: (map_mode == MapMode::SourceMap).then(|| convert_mappings(mappings)),
-                    generated_module_requests: requests
-                        .into_iter()
-                        .map(convert_generated_request)
-                        .collect(),
-                    runtime_names: Some(convert_runtime_names(runtime_names)),
-                })
+                let parts = codegen_optimized_with_map_and_requests(
+                    &optimized.optimized,
+                    &self.interner,
+                    &linker,
+                    facts.no_esmodule,
+                );
+                Ok(CompilerEmission::bundled(parts, map_mode))
             }
         }
+    }
+
+    /// Terminal emission may consume the optimized module when its last owner lets go.
+    pub fn emit_module_once(
+        &self,
+        optimized: Arc<OptimizedModule>,
+        facts: &ModuleFinalizeFacts,
+        map_mode: MapMode,
+    ) -> Result<CompilerEmission, CompilerError> {
+        if optimized.mode != ModuleMode::BundledCommonJs {
+            return self.emit_module(&optimized, facts, map_mode);
+        }
+        let optimized = match Arc::try_unwrap(optimized) {
+            Ok(module) => module,
+            Err(shared) => return self.emit_module(&shared, facts, map_mode),
+        };
+        facts.validate()?;
+        let linker = FinalLinker { facts };
+        let parts = match optimized.emitter.and_then(|batch| batch.upgrade()) {
+            Some(batch) => batch.emit(optimized.optimized, &linker, facts.no_esmodule),
+            None => codegen_owned_optimized_with_map_and_requests(
+                optimized.optimized,
+                &linker,
+                facts.no_esmodule,
+            ),
+        };
+        Ok(CompilerEmission::bundled(parts, map_mode))
     }
 
     fn emit_preserved(
@@ -2151,6 +2207,154 @@ mod tests {
                 ])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn shared_one_shot_batch_preserves_each_modules_data_links_and_mappings() {
+        let backend = CompilerBackend::new();
+        let mut options = OptimizeOptions::bundled_commonjs();
+        options.minify = true;
+        options.defines.push(("DEBUG".into(), "false".into()));
+        options
+            .defines
+            .push(("import.meta.url".into(), "getUrl()".into()));
+        let batch = backend.prepare_defines(&options.defines).unwrap();
+        for id in 10..18 {
+            let source = format!(
+                "import {{ f }} from './dep.js';const data = Object.freeze({{title:'部件{id}',limit:{id}}});export function run(p){{return f(data,p.value*{id})}}"
+            );
+            let parsed = backend
+                .parse_module(ParseInput::new(&source, SourceType::Module))
+                .unwrap();
+            let mut link = OptimizeLinkFacts::default();
+            link.set_export_liveness(id, ["run".into()], ["run".into()]);
+            link.add_internal_esm_request("./dep.js", ModuleRequestKind::StaticImport);
+            let mut facts = ModuleFinalizeFacts::default();
+            facts.resolve_internal(
+                "./dep.js",
+                ModuleRequestKind::StaticImport,
+                if id <= 14 { 101 } else { id * 11 },
+                false,
+                None,
+            );
+            let fresh = backend
+                .optimize_module(
+                    &parsed,
+                    &options,
+                    &link,
+                    &TransformEdits::default(),
+                    LifetimeMode::Retained,
+                )
+                .unwrap();
+            let shared = backend
+                .optimize_module_with_prepared_defines(
+                    &parsed,
+                    &options,
+                    &batch,
+                    &link,
+                    &TransformEdits::default(),
+                    LifetimeMode::OneShot,
+                )
+                .unwrap();
+            let reference = backend
+                .emit_module(&fresh, &facts, MapMode::SourceMap)
+                .unwrap();
+            let actual = backend
+                .emit_module_once(shared, &facts, MapMode::SourceMap)
+                .unwrap();
+            assert!(!actual.generated_module_requests.is_empty());
+            assert!(actual.mappings.is_some());
+            assert_eq!(actual, reference);
+        }
+    }
+
+    #[test]
+    fn generated_request_ranges_distinguish_same_value_literals_and_targets() {
+        let backend = CompilerBackend::new();
+        for count in [1, 8, 9, 24] {
+            let mut source = String::from("console.log('🪐',123456);");
+            let mut facts = ModuleFinalizeFacts::default();
+            for i in 0..count {
+                let request = format!("./dep-{i}.js");
+                source.push_str(&format!("console.log(require('{request}'),123456);"));
+                facts.resolve_internal(&request, ModuleRequestKind::Require, 123456, false, None);
+            }
+            let parsed = backend
+                .parse_module(ParseInput::new(&source, SourceType::Module))
+                .unwrap();
+            let mut options = OptimizeOptions::bundled_commonjs();
+            options.minify = true;
+            let optimized = backend
+                .optimize_module(
+                    &parsed,
+                    &options,
+                    &OptimizeLinkFacts::default(),
+                    &TransformEdits::default(),
+                    LifetimeMode::OneShot,
+                )
+                .unwrap();
+            let emitted = backend
+                .emit_module_once(optimized, &facts, MapMode::SourceMap)
+                .unwrap();
+            let code = emitted.code();
+            assert_eq!(code.matches("123456").count(), 2 * count + 1);
+            assert_eq!(emitted.generated_module_requests().len(), count);
+            for (i, target) in emitted.generated_module_requests().iter().enumerate() {
+                let start = target.start as usize;
+                assert!(code[..start].ends_with('('));
+                assert_eq!(&code[start..target.end as usize], "123456");
+                assert_eq!(
+                    target.request,
+                    ModuleRequest::new(format!("./dep-{i}.js"), ModuleRequestKind::Require)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_emission_moves_only_exclusive_bundles_and_matches_shared_emission() {
+        let backend = CompilerBackend::new();
+        let parsed = backend
+            .parse_module(ParseInput::new(
+                "import { run } from './dep.js'; export const result = run('🚀');",
+                SourceType::Module,
+            ))
+            .unwrap();
+        let mut options = OptimizeOptions::bundled_commonjs();
+        options.minify = true;
+        let mut link = OptimizeLinkFacts::default();
+        link.add_internal_esm_request("./dep.js", ModuleRequestKind::StaticImport);
+        let mut facts = ModuleFinalizeFacts::default();
+        facts.resolve_internal("./dep.js", ModuleRequestKind::StaticImport, 7, false, None);
+        for map_mode in [MapMode::SourceMap, MapMode::None] {
+            let optimized = backend
+                .optimize_module(
+                    &parsed,
+                    &options,
+                    &link,
+                    &TransformEdits::default(),
+                    LifetimeMode::OneShot,
+                )
+                .unwrap();
+            let expected = backend.emit_module(&optimized, &facts, map_mode).unwrap();
+            assert!(!expected.generated_module_requests.is_empty());
+            assert_eq!(expected.mappings.is_some(), map_mode == MapMode::SourceMap);
+            BORROWED_BUNDLES.set(0);
+            let shared = backend
+                .emit_module_once(optimized.clone(), &facts, map_mode)
+                .unwrap();
+            assert_eq!(shared, expected);
+            assert_eq!(BORROWED_BUNDLES.get(), 1);
+            let exclusive = backend
+                .emit_module_once(optimized, &facts, map_mode)
+                .unwrap();
+            assert_eq!(exclusive, expected);
+            assert_eq!(
+                BORROWED_BUNDLES.get(),
+                1,
+                "exclusive emission borrowed the arena again"
+            );
+        }
     }
 
     #[test]

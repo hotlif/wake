@@ -6,6 +6,8 @@
 //! **正确性纪律（DESIGN §10.3）**：两类句柄都仅在进程内有效，**禁止落盘**——
 //! 持久化前必须还原为无损值。因此这里刻意不为句柄实现 `Serialize`/`rkyv`。
 
+use std::borrow::Borrow;
+use std::hash::{BuildHasher, BuildHasherDefault, Hash};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -14,10 +16,11 @@ use rustc_hash::FxHashMap;
 use crate::JsString;
 
 /// 分片数（2 的幂）。Atom 高 [`SHARD_BITS`] 位编码分片号，低位编码片内序号。
-const SHARD_COUNT: usize = 16;
-const SHARD_BITS: u32 = 4; // log2(SHARD_COUNT)
-const INDEX_BITS: u32 = u32::BITS - SHARD_BITS; // 28
+const SHARD_BITS: u32 = 8;
+const SHARD_COUNT: usize = 1 << SHARD_BITS;
+const INDEX_BITS: u32 = u32::BITS - SHARD_BITS;
 const INDEX_MASK: u32 = (1u32 << INDEX_BITS) - 1;
+const SHARD_CAPACITY: usize = INDEX_MASK as usize + 1;
 static NEXT_INTERNER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 驻留后的字符串句柄。`Copy`、`u32` 大小，比较为常数时间。
@@ -43,7 +46,7 @@ impl JsAtom {
 impl Atom {
     #[inline]
     fn encode(shard: usize, index: u32) -> Atom {
-        debug_assert!(index <= INDEX_MASK, "单分片驻留字符串超过 2^28 上限");
+        debug_assert!(shard < SHARD_COUNT && index <= INDEX_MASK);
         Atom(((shard as u32) << INDEX_BITS) | index)
     }
 
@@ -71,17 +74,78 @@ impl std::fmt::Debug for Atom {
 }
 
 #[derive(Default)]
-struct Shard {
-    /// 去重 map；map/store 通过 `Arc<str>` 共享同一份字符数据。
-    map: FxHashMap<Arc<str>, u32>,
-    /// 片内序号 → 驻留字符串。
-    store: Vec<Arc<str>>,
+struct Shard<T> {
+    map: FxHashMap<T, u32>,
+    store: Vec<T>,
 }
 
-#[derive(Default)]
-struct JsShard {
-    map: FxHashMap<JsString, u32>,
-    store: Vec<JsString>,
+struct Table<T, const CAPACITY: usize = SHARD_CAPACITY> {
+    shards: Box<[RwLock<Shard<T>>]>,
+}
+
+impl<T: Clone + Hash + Eq + Default, const CAPACITY: usize> Table<T, CAPACITY> {
+    fn new() -> Self {
+        assert!(CAPACITY > 0 && CAPACITY <= SHARD_CAPACITY);
+        Self {
+            shards: (0..SHARD_COUNT)
+                .map(|_| RwLock::new(Shard::default()))
+                .collect(),
+        }
+    }
+
+    // 片内索引用尽时才探测下一片。表只追加，满片永不腾空，故查找遇到第一处
+    // 未满的分片即可停止。每次只持有一把锁，溢出不会改变既有句柄的含义。
+    #[inline]
+    fn candidates<Q: Hash + ?Sized>(&self, value: &Q) -> impl Iterator<Item = usize> {
+        let h = BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(value);
+        (0..SHARD_COUNT).map(move |i| (h as usize).wrapping_add(i) & (SHARD_COUNT - 1))
+    }
+
+    fn lookup<Q: Hash + Eq + ?Sized>(&self, value: &Q) -> Option<Atom>
+    where
+        T: Borrow<Q>,
+    {
+        for id in self.candidates(value) {
+            let shard = self.shards[id].read().unwrap();
+            if let Some(&index) = shard.map.get(value) {
+                return Some(Atom::encode(id, index));
+            }
+            if shard.store.len() < CAPACITY {
+                break;
+            }
+        }
+        None
+    }
+
+    fn intern<Q: Hash + Eq + ?Sized>(&self, value: &Q, own: impl FnOnce(&Q) -> T) -> Atom
+    where
+        T: Borrow<Q>,
+    {
+        for id in self.candidates(value) {
+            {
+                let shard = self.shards[id].read().unwrap();
+                if let Some(&index) = shard.map.get(value) {
+                    return Atom::encode(id, index);
+                }
+                if shard.store.len() == CAPACITY {
+                    continue;
+                }
+            }
+            // 等待写锁期间可能已有线程插入该值，或用掉了片内最后一个序号。
+            let mut shard = self.shards[id].write().unwrap();
+            if let Some(&index) = shard.map.get(value) {
+                return Atom::encode(id, index);
+            }
+            let index = shard.store.len();
+            if index < CAPACITY {
+                let owned = own(value);
+                shard.store.push(owned.clone());
+                shard.map.insert(owned, index as u32);
+                return Atom::encode(id, index as u32);
+            }
+        }
+        panic!("interner exhausted all 32-bit string IDs")
+    }
 }
 
 /// 字符串驻留表。分片锁，`intern` 无需全局锁；`resolve` 只锁对应分片。
@@ -89,9 +153,9 @@ struct JsShard {
 /// 通常整个进程共享一个 `Interner`（放进编译上下文里以 `&` 传递）。
 pub struct Interner {
     identity: u64,
-    shards: Box<[RwLock<Shard>]>,
+    utf8: Table<Arc<str>>,
     // Existing UTF-8-only users do not allocate a second table.
-    js_shards: OnceLock<Box<[RwLock<JsShard>]>>,
+    js: OnceLock<Table<JsString>>,
 }
 
 impl Default for Interner {
@@ -104,14 +168,10 @@ impl Interner {
     pub fn new() -> Interner {
         let identity = NEXT_INTERNER_ID.fetch_add(1, Ordering::Relaxed);
         assert_ne!(identity, u64::MAX, "interner identity space exhausted");
-        let shards = (0..SHARD_COUNT)
-            .map(|_| RwLock::new(Shard::default()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
         Interner {
             identity,
-            shards,
-            js_shards: OnceLock::new(),
+            utf8: Table::new(),
+            js: OnceLock::new(),
         }
     }
 
@@ -121,89 +181,41 @@ impl Interner {
         self.identity
     }
 
-    #[inline]
-    fn shard_of(&self, s: &str) -> usize {
-        // 用 FxHash 选片：并行 Scan 阶段全线程高频写全局 interner，分片分布要均匀以降低竞争。
-        use std::hash::{BuildHasher, BuildHasherDefault};
-        let h = BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(s);
-        (h as usize) & (SHARD_COUNT - 1)
+    /// 查找本表已有的 UTF-8 文本，不为未命中的合成名称分配句柄。
+    pub fn lookup(&self, s: &str) -> Option<Atom> {
+        self.utf8.lookup(s)
     }
 
     /// 驻留一个字符串，返回其 [`Atom`]。同一字符串多次调用返回相同 Atom。
     pub fn intern(&self, s: &str) -> Atom {
-        let shard_idx = self.shard_of(s);
-        {
-            let shard = self.shards[shard_idx].read().unwrap();
-            if let Some(&index) = shard.map.get(s) {
-                return Atom::encode(shard_idx, index);
-            }
-        }
-
-        // miss 获取写锁，并在读锁释放到写锁获取之间的窗口后二次确认。
-        let mut shard = self.shards[shard_idx].write().unwrap();
-        if let Some(&index) = shard.map.get(s) {
-            return Atom::encode(shard_idx, index);
-        }
-        let index = shard.store.len() as u32;
-        let owned: Arc<str> = Arc::from(s);
-        shard.store.push(Arc::clone(&owned));
-        shard.map.insert(owned, index);
-        Atom::encode(shard_idx, index)
+        self.utf8.intern(s, |text| Arc::from(text))
     }
 
     /// 还原 Atom 为字符串。返回拥有所有权的副本，避免持锁跨越调用边界。
     ///
     /// 热路径不应调用此函数（比较用 Atom 即可）；仅诊断 / codegen / 落盘前使用。
     pub fn resolve(&self, atom: Atom) -> String {
-        let shard = self.shards[atom.shard()].read().unwrap();
+        let shard = self.utf8.shards[atom.shard()].read().unwrap();
         shard.store[atom.index() as usize].as_ref().to_owned()
     }
 
     /// 以闭包借用形式还原，避免分配（诊断渲染热路径用）。
     pub fn with_resolved<R>(&self, atom: Atom, f: impl FnOnce(&str) -> R) -> R {
-        let shard = self.shards[atom.shard()].read().unwrap();
+        let shard = self.utf8.shards[atom.shard()].read().unwrap();
         f(shard.store[atom.index() as usize].as_ref())
     }
 
     /// Intern an exact ECMAScript value, including isolated UTF-16 surrogates.
     /// UTF-8 `Atom` identities are kept in a separate table and cannot be mixed with these IDs.
     pub fn intern_js(&self, value: impl Into<JsString>) -> JsAtom {
-        use std::hash::{BuildHasher, BuildHasherDefault};
         let value = value.into();
-        let hash = BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(&value);
-        let shard_idx = (hash as usize) & (SHARD_COUNT - 1);
-        let shards = self.js_shards.get_or_init(|| {
-            (0..SHARD_COUNT)
-                .map(|_| RwLock::new(JsShard::default()))
-                .collect()
-        });
-        {
-            let shard = shards[shard_idx].read().unwrap();
-            if let Some(&index) = shard.map.get(&value) {
-                return JsAtom(Atom::encode(shard_idx, index));
-            }
-        }
-        let mut shard = shards[shard_idx].write().unwrap();
-        if let Some(&index) = shard.map.get(&value) {
-            return JsAtom(Atom::encode(shard_idx, index));
-        }
-        assert!(
-            shard.store.len() <= INDEX_MASK as usize,
-            "JavaScript string shard exhausted"
-        );
-        let index = shard.store.len() as u32;
-        shard.store.push(value.clone());
-        shard.map.insert(value.clone(), index);
-        JsAtom(Atom::encode(shard_idx, index))
+        JsAtom(self.js.get_or_init(Table::new).intern(&value, Clone::clone))
     }
 
     /// Resolve a string value by sharing immutable storage; no code units are copied or lost.
     pub fn resolve_js(&self, atom: JsAtom) -> JsString {
-        let shards = self
-            .js_shards
-            .get()
-            .expect("JsAtom belongs to another interner");
-        let shard = shards[atom.0.shard()].read().unwrap();
+        let shards = self.js.get().expect("JsAtom belongs to another interner");
+        let shard = shards.shards[atom.0.shard()].read().unwrap();
         shard.store[atom.0.index() as usize].clone()
     }
 
@@ -216,6 +228,19 @@ impl Interner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_is_read_only_and_local_to_one_utf8_table() {
+        let table = Interner::new();
+        let other = Interner::new();
+        other.intern("未驻留");
+        table.intern_js("未驻留");
+        assert_eq!(table.lookup("未驻留"), None);
+        assert_eq!(table.lookup("未驻留"), None);
+        let atom = table.intern("未驻留");
+        assert_eq!(table.lookup("未驻留"), Some(atom));
+        assert_eq!(table.lookup("未"), None);
+    }
 
     #[test]
     fn same_string_same_atom() {
@@ -241,6 +266,33 @@ mod tests {
     #[test]
     fn atom_is_u32_sized() {
         assert_eq!(std::mem::size_of::<Atom>(), 4);
+    }
+
+    #[test]
+    fn all_shards_round_trip_at_both_index_boundaries() {
+        for shard in 0..256 {
+            for index in [0, 0x00ff_ffff] {
+                let atom = Atom::encode(shard, index);
+                assert_eq!((atom.shard(), atom.index()), (shard, index));
+            }
+        }
+    }
+
+    #[test]
+    fn full_shards_preserve_identity_and_lookup_across_wraparound() {
+        let table = Table::<Arc<str>, 1>::new();
+        let names = (0..)
+            .map(|i| format!("id{i}"))
+            .filter(|name| table.candidates(name.as_str()).next() == Some(SHARD_COUNT - 1))
+            .take(3)
+            .collect::<Vec<_>>();
+        for (name, expected) in names.iter().zip([SHARD_COUNT - 1, 0, 1]) {
+            assert_eq!(table.lookup(name.as_str()), None);
+            let id = table.intern(name.as_str(), |s| Arc::from(s));
+            assert_eq!(id.shard(), expected);
+            assert_eq!(table.lookup(name.as_str()), Some(id));
+            assert_eq!(table.intern(name.as_str(), |_| unreachable!()), id);
+        }
     }
 
     #[test]

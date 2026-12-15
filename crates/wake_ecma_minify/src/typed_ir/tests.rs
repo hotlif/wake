@@ -26,6 +26,133 @@ fn root_body(ir: &TypedProgram) -> ListId {
 }
 
 #[test]
+fn template_preserves_owned_arenas_and_independent_data_on_a_hit() {
+    fn rename(program: &mut TypedProgram) {
+        program.set_emitted_name(NameId(0), "a").unwrap();
+        program.set_symbol_emitted_name(0, "a").unwrap();
+        program.allocate_symbol("extra", DeclKind::Param).unwrap();
+        program
+            .append_detached_leaf(
+                IrNodeData::NumberLiteral { value: 5.0 },
+                program.nodes[0].origin,
+            )
+            .unwrap();
+    }
+    let input = lower_source("const data={value:12}", SourceType::Module);
+    let mut optimized = input.clone();
+    rename(&mut optimized);
+    let mut current = lower_source("const data={value:98}", SourceType::Module);
+    let mut expected = current.clone();
+    rename(&mut expected);
+    current.nodes.reserve(1);
+    current.symbols.reserve(1);
+    let arenas = |p: &TypedProgram| {
+        (
+            p.nodes.as_ptr(),
+            p.lists.as_ptr(),
+            p.names.as_ptr(),
+            p.symbols.as_ptr(),
+            p.lists[root_body(p).index()].items.as_ptr(),
+        )
+    };
+    let previous = arenas(&current);
+    let template = ProgramTemplate::new(input, &optimized).unwrap();
+    assert!(template.instantiate(&mut current));
+    assert_eq!(current, expected);
+    assert_eq!(arenas(&current), previous);
+}
+
+#[test]
+fn terminal_template_guards_parameters_copied_by_a_later_transformation() {
+    let input = lower_source("const data={x:12,y:34}", SourceType::Module);
+    let mut output = input.clone();
+    output
+        .append_detached_leaf(
+            IrNodeData::NumberLiteral { value: 12.0 },
+            output.nodes[0].origin,
+        )
+        .unwrap();
+    let template = SealedTemplate::new(input, &output).unwrap();
+    let mut invalid = lower_source("const data={x:98,y:34}", SourceType::Module);
+    let before = invalid.clone();
+    assert!(!template.instantiate(&mut invalid));
+    assert_eq!(invalid, before);
+    let mut allowed = lower_source("const data={x:12,y:98}", SourceType::Module);
+    let mut expected = allowed.clone();
+    expected
+        .append_detached_leaf(
+            IrNodeData::NumberLiteral { value: 12.0 },
+            expected.nodes[0].origin,
+        )
+        .unwrap();
+    assert!(template.instantiate(&mut allowed));
+    assert_eq!(allowed, expected);
+}
+
+#[test]
+fn rejected_template_reverts_replacements_and_growth_without_losing_literals() {
+    let input = lower_source("const data={value:12}", SourceType::Module);
+    let mut optimized = input.clone();
+    optimized.set_emitted_name(NameId(0), "a").unwrap();
+    optimized.allocate_symbol("extra", DeclKind::Param).unwrap();
+    let body = root_body(&optimized);
+    let statement = optimized.lists[body.index()].items[0];
+    optimized.lists[body.index()].items.push(statement);
+    assert!(optimized.validate().is_err());
+    let template = ProgramTemplate::new(input, &optimized).unwrap();
+    let mut current = lower_source("const data={value:98}", SourceType::Module);
+    let original = current.clone();
+    assert!(!template.instantiate(&mut current));
+    assert_eq!(current, original);
+    current.validate().unwrap();
+}
+
+#[test]
+fn reachability_checks_all_roots_and_reports_duplicate_missing_and_cyclic_children() {
+    let mut ir = lower_source("{}{}", SourceType::Script);
+    let body = root_body(&ir);
+    let first = ir.lists[body.index()].items[0];
+    let second = ir.lists[body.index()].items[1];
+    ir.lists[body.index()].items.extend([second, first]);
+    assert_eq!(
+        ir.validate().unwrap_err(),
+        error(
+            Some(second),
+            "live structure contains a cycle or duplicate child"
+        )
+    );
+    ir.lists[body.index()].items.clear();
+    assert_eq!(
+        ir.validate().unwrap_err(),
+        error(
+            Some(first),
+            "live node is unreachable from every detached root"
+        )
+    );
+    ir.nodes[first.index()].parent = None;
+    ir.nodes[second.index()].parent = None;
+    ir.validate().unwrap();
+    for (parent, child) in [(first, second), (second, first)] {
+        let IrNodeData::Block { body } = ir.nodes[parent.index()].data else {
+            panic!("expected block");
+        };
+        ir.lists[body.index()].items.push(child);
+        ir.nodes[child.index()].parent = Some(ParentLink {
+            parent,
+            role: ChildRole::BlockBody,
+            list: Some(body),
+        });
+    }
+    assert_eq!(
+        ir.validate().unwrap_err(),
+        error(
+            Some(first),
+            "live node is unreachable from every detached root"
+        )
+    );
+}
+
+#[test]
 fn analyzed_constructor_matches_explicit_semantic_lowering() {
     let source = "function outer(value){const local=value+1;return()=>local}outer(2);";
     let interner = Interner::new();
@@ -498,6 +625,45 @@ fn every_name_occurrence_has_an_independent_name_id() {
         value_symbols
             .iter()
             .all(|symbol| *symbol == value_symbols[0])
+    );
+}
+
+#[test]
+fn cloned_programs_share_immutable_spellings_but_not_renames() {
+    let before = lower_source("let original = 1; use(original);", SourceType::Module);
+    let mut after = before.clone();
+    let id = NameId(
+        before
+            .names()
+            .iter()
+            .position(|name| name.role() == NameRole::Binding)
+            .unwrap() as u32,
+    );
+    let symbol = before.name(id).unwrap().symbol().unwrap();
+    let spelling = before.symbol(symbol).unwrap().original_name();
+    assert_eq!(spelling, "original");
+    for occurrence in after
+        .names()
+        .iter()
+        .filter(|name| name.symbol() == Some(symbol))
+    {
+        assert!(std::ptr::eq(occurrence.original(), spelling));
+        assert!(std::ptr::eq(occurrence.emitted(), spelling));
+    }
+    after.set_symbol_emitted_name(symbol, "a").unwrap();
+    after.set_emitted_name(id, "b").unwrap();
+    assert_eq!(before.symbol(symbol).unwrap().emitted_name(), "original");
+    assert_eq!(before.name(id).unwrap().emitted(), "original");
+    assert_eq!(after.symbol(symbol).unwrap().emitted_name(), "a");
+    assert_eq!(after.name(id).unwrap().emitted(), "b");
+    assert_eq!(after.name(id).unwrap().original(), "original");
+    assert!(
+        after
+            .names()
+            .iter()
+            .any(|name| name.role() == NameRole::Reference
+                && name.symbol() == Some(symbol)
+                && name.emitted() == "original")
     );
 }
 

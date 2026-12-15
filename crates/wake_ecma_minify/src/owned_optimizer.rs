@@ -2,6 +2,9 @@
 //!
 //! Build-facing values are converted once to typed edits, module options, and typed provenance.
 
+mod templates;
+pub(crate) use templates::Templates;
+
 use std::collections::BTreeSet;
 use std::error::Error as _;
 
@@ -31,6 +34,7 @@ use crate::{
 
 pub(crate) struct OwnedOptimizationResult {
     pub program: TypedProgram,
+    pub finalization: Option<std::sync::Weak<crate::typed_modules::FinalizationSlot>>,
     pub module_plan: TypedModulePlan,
     pub report: TypedPipelineReport,
     pub retained_dependencies: Vec<OptimizeDependency>,
@@ -477,10 +481,20 @@ fn spans_overlap(left: Span, right: Span) -> bool {
         || (left.lo < right.hi && right.lo < left.hi)
 }
 
-pub(crate) fn optimize_owned_program(
+#[cfg(test)]
+fn optimize_owned_program(
     program: &Program<'_>,
     interner: &Interner,
     input: &OptimizeInput<'_>,
+) -> Result<OwnedOptimizationResult, MinifyDiagnostic> {
+    optimize_with_templates(program, interner, input, None)
+}
+
+pub(crate) fn optimize_with_templates(
+    program: &Program<'_>,
+    interner: &Interner,
+    input: &OptimizeInput<'_>,
+    templates: Option<&Templates>,
 ) -> Result<OwnedOptimizationResult, MinifyDiagnostic> {
     let lowering_progress = wake_common::progress::step("ir-lower", String::new);
     let semantic_free = lower_exact_trivial_without_semantic(program, interner, input);
@@ -529,46 +543,50 @@ pub(crate) fn optimize_owned_program(
         reserved_names,
     };
     let module_options = typed_module_options(input, &export_bindings);
-    let (owned, report, module_plan, dynamic_scope_hazard) =
-        run_typed_pipeline_with_modules(owned, &edits, &pipeline_options, &module_options)
-            .map_err(|error| {
-                let unsupported_transform =
-                    error.source().is_some_and(is_unsupported_transform_source);
-                let invalid_linker_liveness = error
-                    .source()
-                    .and_then(|source| source.downcast_ref::<TypedModuleError>())
-                    .is_some_and(|source| {
-                        matches!(
-                            source,
-                            TypedModuleError::InvalidInput { message, .. }
-                                if message.contains("linker liveness references unknown symbol")
-                        )
-                    });
-                let kind = if unsupported_transform {
-                    MinifyDiagnosticKind::UnsupportedTransform
-                } else if error.iterations == crate::typed_pipeline::MAX_TYPED_PIPELINE_ITERATIONS
-                    && error.message.contains("converge")
-                {
-                    MinifyDiagnosticKind::DidNotConverge
-                } else if error.pass == OptimizationPass::ApplyTrustedEdits
-                    || invalid_linker_liveness
-                {
-                    MinifyDiagnosticKind::InvalidTrustedEdit
-                } else {
-                    MinifyDiagnosticKind::InvalidIr
-                };
-                diagnostic(
-                    input,
-                    kind,
-                    error.pass,
-                    error.iterations,
-                    pipeline_error_message(&error),
-                )
-            })?;
+    let result = match templates {
+        Some(templates) if input.source.len() <= 16 * 1024 => {
+            templates.run(owned, &edits, &pipeline_options, &module_options)
+        }
+        _ => run_typed_pipeline_with_modules(owned, &edits, &pipeline_options, &module_options)
+            .map(|output| (output, None)),
+    };
+    let ((owned, report, module_plan, dynamic_scope_hazard), finalization) =
+        result.map_err(|error| {
+            let unsupported_transform = error.source().is_some_and(is_unsupported_transform_source);
+            let invalid_linker_liveness = error
+                .source()
+                .and_then(|source| source.downcast_ref::<TypedModuleError>())
+                .is_some_and(|source| {
+                    matches!(
+                        source,
+                        TypedModuleError::InvalidInput { message, .. }
+                            if message.contains("linker liveness references unknown symbol")
+                    )
+                });
+            let kind = if unsupported_transform {
+                MinifyDiagnosticKind::UnsupportedTransform
+            } else if error.iterations == crate::typed_pipeline::MAX_TYPED_PIPELINE_ITERATIONS
+                && error.message.contains("converge")
+            {
+                MinifyDiagnosticKind::DidNotConverge
+            } else if error.pass == OptimizationPass::ApplyTrustedEdits || invalid_linker_liveness {
+                MinifyDiagnosticKind::InvalidTrustedEdit
+            } else {
+                MinifyDiagnosticKind::InvalidIr
+            };
+            diagnostic(
+                input,
+                kind,
+                error.pass,
+                error.iterations,
+                pipeline_error_message(&error),
+            )
+        })?;
     let retained_dependencies = retained_dependencies(input, &report, &module_plan);
 
     Ok(OwnedOptimizationResult {
         program: owned,
+        finalization,
         module_plan,
         report,
         retained_dependencies,

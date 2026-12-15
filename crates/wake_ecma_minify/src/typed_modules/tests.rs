@@ -65,6 +65,174 @@ fn emitted_string(program: &TypedProgram, node: NodeId) -> Option<&str> {
 }
 
 #[test]
+fn wide_import_lowering_keeps_directive_validation_linear() {
+    use crate::typed_ir::DIRECTIVE_ITEMS;
+    const COUNT: usize = 256;
+    let mut source = String::from("'use strict';import * as ns from 'namespace';log(ns);");
+    for i in 0..COUNT {
+        source.push_str(&format!("import {{v as v{i}}} from 'dep{i}';log(v{i});"));
+    }
+    let mut program = lower(&source, SourceType::Module);
+    DIRECTIVE_ITEMS.set(0);
+    let planned = plan(&mut program, &cjs_options());
+    let scanned = DIRECTIVE_ITEMS.get();
+    eprintln!("directive checks visited {scanned} statements");
+    assert_eq!(planned.requests.len(), COUNT + 1);
+    for (i, request) in planned.requests[1..].iter().enumerate() {
+        assert_eq!(request.specifier, format!("dep{i}"));
+    }
+    program.validate().unwrap();
+    assert!(scanned <= 24 * COUNT, "scanned {scanned} statements");
+}
+
+#[test]
+fn directive_after_expanded_imports_is_still_rejected() {
+    let mut program = lower(
+        "'use strict'; import 'a'; import 'b'; 'late';",
+        SourceType::Module,
+    );
+    plan(&mut program, &cjs_options());
+    let body = program_body(&program).unwrap();
+    let late = *program.list(body).unwrap().items().last().unwrap();
+    let mut data = program.node(late).unwrap().data().clone();
+    let IrNodeData::ExpressionStatement { directive, .. } = &mut data else {
+        panic!("expected an expression statement");
+    };
+    *directive = true;
+    let before = program.clone();
+    let err = program.replace_node_data(late, data).unwrap_err();
+    assert!(err.to_string().contains("contiguous list prefix"));
+    assert_eq!(program, before);
+}
+
+#[test]
+fn named_export_lowering_keeps_declaration_subtrees_and_directives() {
+    let mut program = lower(
+        "export function f(x){'use strict';return x+1} export const a=f(1), b=f(2); export class C { m(){ return a; } }",
+        SourceType::Module,
+    );
+    let exports = program
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            let IrNodeData::ExportNamedDeclaration {
+                declaration: Some(child),
+                ..
+            } = node.data()
+            else {
+                return None;
+            };
+            let origins = program
+                .subtree_preorder(*child)
+                .unwrap()
+                .into_iter()
+                .map(|id| (id, program.node(id).unwrap().origin()))
+                .collect::<Vec<_>>();
+            Some((node.id(), *child, origins))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(exports.len(), 3);
+    let mut plan = plan(&mut program, &cjs_options());
+    program.validate().unwrap();
+    for (export, child, origins) in exports {
+        assert!(program.node(export).unwrap().is_tombstone());
+        assert_eq!(
+            program.node(child).unwrap().parent().unwrap().role(),
+            ChildRole::ProgramBody
+        );
+        for (id, origin) in origins {
+            let node = program.node(id).unwrap();
+            assert!(!node.is_tombstone());
+            assert_eq!(node.origin(), origin);
+        }
+    }
+    assert_eq!(
+        count_nodes(&program, |data| matches!(
+            data,
+            IrNodeData::ExpressionStatement {
+                directive: true,
+                ..
+            }
+        )),
+        1
+    );
+    seal_typed_module_plan(&program, &mut plan).unwrap();
+    finalize_typed_modules(&mut program, &mut plan, &external_facts(&[])).unwrap();
+    validate_no_pending_module_requests(&program, &plan).unwrap();
+}
+
+#[test]
+fn finalizing_live_exports_transfers_the_original_getter_and_name() {
+    let mut program = lower("export let value = 1; value++;", SourceType::Module);
+    let mut plan = plan(&mut program, &cjs_options());
+    seal_typed_module_plan(&program, &mut plan).unwrap();
+    let (call, arguments) = program
+        .preorder()
+        .unwrap()
+        .into_iter()
+        .find_map(|id| {
+            let IrNodeData::CallExpression {
+                callee, arguments, ..
+            } = program.node(id)?.data()
+            else {
+                return None;
+            };
+            (identifier_symbol(&program, *callee) == Some(plan.runtime.export_live.symbol))
+                .then(|| (id, program.list(*arguments).unwrap().items().to_vec()))
+        })
+        .expect("live export");
+    assert_eq!(arguments.len(), 3);
+    let origins = arguments
+        .into_iter()
+        .flat_map(|node| program.subtree_preorder(node).unwrap())
+        .map(|node| (node, program.node(node).unwrap().origin()))
+        .collect::<Vec<_>>();
+    finalize_typed_modules(&mut program, &mut plan, &external_facts(&[])).unwrap();
+    validate_no_pending_module_requests(&program, &plan).unwrap();
+    assert!(program.node(call).unwrap().is_tombstone());
+    let live = program.preorder().unwrap();
+    for (node, origin) in origins {
+        assert!(live.contains(&node), "copied live export argument {node:?}");
+        assert_eq!(program.node(node).unwrap().origin(), origin);
+    }
+}
+
+#[test]
+fn runtime_binding_reservations_cover_source_emitted_and_suffixed_names() {
+    let mut program = lower(
+        "const module = 1, module$1 = 2, exports = 3, __wake_require__ = 4, __wake_namespace_0 = 5; use(other);",
+        SourceType::Module,
+    );
+    let other = program
+        .nodes()
+        .iter()
+        .find_map(|node| {
+            let IrNodeData::Name { name } = node.data() else {
+                return None;
+            };
+            (program.name(*name)?.original() == "other").then_some(*name)
+        })
+        .unwrap();
+    program
+        .set_emitted_name(other, "__wake_namespace_0$1")
+        .unwrap();
+    let mut reserved = collect_reserved_names(&program);
+    assert!(!reserved.contains("other"));
+    for (requested, expected) in [
+        ("module", "module$2"),
+        ("exports", "exports$1"),
+        ("__wake_require__", "__wake_require__$1"),
+        ("__wake_namespace_0", "__wake_namespace_0$2"),
+        ("__wake_namespace_0", "__wake_namespace_0$3"),
+    ] {
+        let binding =
+            allocate_runtime_binding(&mut program, &mut reserved, requested, DeclKind::Var)
+                .unwrap();
+        assert_eq!(binding.original_name, expected);
+    }
+}
+
+#[test]
 fn imports_are_structural_and_receiver_safe() {
     let mut program = lower(
         "import value,{named as local} from 'dep';import * as ns from 'other';value();local();use(ns.item);",

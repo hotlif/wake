@@ -24,7 +24,7 @@ impl From<wake_ecma_ast::DependencyKind> for ModuleRequestKind {
 }
 
 /// Bump whenever pass semantics, ordering, or fingerprint inputs change.
-pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v37";
+pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v38";
 
 /// Project the same helper decisions as typed lowering onto the parser's
 /// reserved imports. No parser spans or semantic IDs enter the link summary.
@@ -627,6 +627,7 @@ impl OptimizeStats {
 /// Fully owned output of the typed optimizer. There is no AST lifetime or span-plan payload.
 pub struct OptimizedProgram {
     owned_program: crate::typed_ir::TypedProgram,
+    finalization: Option<std::sync::Weak<crate::typed_modules::FinalizationSlot>>,
     typed_module_plan: crate::typed_modules::TypedModulePlan,
     typed_report: crate::typed_pipeline::TypedPipelineReport,
     retained_dependencies: Vec<OptimizeDependency>,
@@ -667,6 +668,49 @@ impl OptimizedProgram {
     #[doc(hidden)]
     pub const fn typed_module_plan(&self) -> &crate::codegen_bridge::TypedModulePlan {
         &self.typed_module_plan
+    }
+
+    /// Transfer both halves of a sealed program to its terminal code generator.
+    #[doc(hidden)]
+    pub fn into_typed_parts(
+        self,
+    ) -> (
+        crate::codegen_bridge::TypedProgram,
+        crate::codegen_bridge::TypedModulePlan,
+    ) {
+        (self.owned_program, self.typed_module_plan)
+    }
+
+    /// Consume both halves of this sealed result at the final linking boundary.
+    #[doc(hidden)]
+    pub fn into_finalized(
+        self,
+        facts: &crate::typed_modules::TypedFinalModuleFacts,
+    ) -> Result<crate::typed_modules::FinalizedTypedProgram, crate::typed_modules::TypedModuleError>
+    {
+        if let Some(slot) = self.finalization.and_then(|slot| slot.upgrade()) {
+            return slot.finalize(self.owned_program, self.typed_module_plan, facts);
+        }
+        crate::typed_modules::finalize_owned_typed_modules(
+            self.owned_program,
+            self.typed_module_plan,
+            facts,
+        )
+        .map(|(program, _)| program)
+    }
+
+    /// Identity of a prior successful finalization with the same fixed
+    /// operands. The remaining data nodes are read from this sealed program.
+    #[doc(hidden)]
+    pub fn emission_parameters(
+        &self,
+        facts: &crate::typed_modules::TypedFinalModuleFacts,
+    ) -> Option<Arc<[crate::codegen_bridge::NodeId]>> {
+        self.finalization.as_ref()?.upgrade()?.emission_parameters(
+            &self.owned_program,
+            &self.typed_module_plan,
+            facts,
+        )
     }
 
     pub(crate) const fn typed_report(&self) -> &crate::typed_pipeline::TypedPipelineReport {
@@ -731,7 +775,7 @@ pub fn optimize(
     interner: &Interner,
     input: &OptimizeInput<'_>,
 ) -> Result<OptimizedProgram, MinifyDiagnostic> {
-    optimize_impl(program, interner, input, true)
+    optimize_impl(program, interner, input, true, None)
 }
 
 /// One-shot build counterpart of [`optimize`]. The returned program is fully identical for
@@ -744,7 +788,37 @@ pub fn optimize_one_shot(
     interner: &Interner,
     input: &OptimizeInput<'_>,
 ) -> Result<OptimizedProgram, MinifyDiagnostic> {
-    optimize_impl(program, interner, input, false)
+    optimize_impl(program, interner, input, false, None)
+}
+
+/// Bounded scratch space for one batch of transient module optimizations.
+/// No parser, interner, final link targets or persistent cache entries are held here.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct OneShotOptimizer {
+    templates: crate::owned_optimizer::Templates,
+}
+
+impl fmt::Debug for OneShotOptimizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OneShotOptimizer").finish_non_exhaustive()
+    }
+}
+
+impl OneShotOptimizer {
+    pub fn optimize(
+        &self,
+        program: Arc<ModuleAst>,
+        interner: &Interner,
+        input: &OptimizeInput<'_>,
+    ) -> Result<OptimizedProgram, MinifyDiagnostic> {
+        optimize_impl(program, interner, input, false, Some(&self.templates))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> usize {
+        self.templates.hits()
+    }
 }
 
 fn optimize_impl(
@@ -752,6 +826,7 @@ fn optimize_impl(
     interner: &Interner,
     input: &OptimizeInput<'_>,
     compute_fingerprint: bool,
+    templates: Option<&crate::owned_optimizer::Templates>,
 ) -> Result<OptimizedProgram, MinifyDiagnostic> {
     validate_owned_optimizer_input(&program, interner, input)?;
     validate_input(input)?;
@@ -760,10 +835,12 @@ fn optimize_impl(
     } else {
         0
     };
-    let result = program
-        .with_ast(|ast| crate::owned_optimizer::optimize_owned_program(ast, interner, input))?;
+    let result = program.with_ast(|ast| {
+        crate::owned_optimizer::optimize_with_templates(ast, interner, input, templates)
+    })?;
     Ok(OptimizedProgram {
         owned_program: result.program,
+        finalization: result.finalization,
         typed_module_plan: result.module_plan,
         typed_report: result.report,
         retained_dependencies: result.retained_dependencies,

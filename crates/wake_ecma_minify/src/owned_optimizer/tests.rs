@@ -5,6 +5,208 @@ use crate::{ConstVal, LinkerExportLiveness, ValidatedDefine};
 use wake_ecma_ast::SourceType;
 use wake_ecma_parser::parse;
 
+fn compare_one_shot(optimizer: &crate::OneShotOptimizer, source: &str, id: u32, live: &[&str]) {
+    let interner = Interner::new();
+    let parsed = parse(source, &interner, SourceType::Module);
+    assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
+    let mut input = OptimizeInput::new(source);
+    input.set_bundled_commonjs(true);
+    input.set_compact_bundled_loader(true);
+    let definition = parse("getUrl()", &interner, SourceType::Script);
+    input.defines.push(ValidatedDefine::expression(
+        "import.meta.url",
+        crate::TrustedExpression::from_parsed_program(&definition.module, &interner),
+    ));
+    input.linker_liveness = Some(LinkerExportLiveness::new(id, live.iter().copied()));
+    let expected = crate::optimize_one_shot(parsed.module.clone(), &interner, &input).unwrap();
+    let actual = optimizer
+        .optimize(parsed.module, &interner, &input)
+        .unwrap();
+    actual.typed_program().validate().unwrap();
+    assert_eq!(actual.typed_program(), expected.typed_program());
+    assert_eq!(actual.typed_module_plan(), expected.typed_module_plan());
+    assert_eq!(actual.typed_report(), expected.typed_report());
+    assert_eq!(
+        actual.retained_dependencies(),
+        expected.retained_dependencies()
+    );
+    assert_eq!(actual.linker_module_id(), Some(id));
+}
+
+#[test]
+fn one_shot_reuses_only_matching_data_positions_and_rebinds_module_identity() {
+    let optimizer = crate::OneShotOptimizer::default();
+    let source = "import {f} from 'dep';const x=Object.freeze({name:'a',limit:12});export function run(p){return f(x,p.n*32,p*15+21)}";
+    for id in 0..3 {
+        compare_one_shot(&optimizer, source, id, &["run"]);
+    }
+    let hits = optimizer.hits();
+    let changed = source
+        .replace("'a'", "'z'")
+        .replace("12", "89")
+        .replace("32", "99")
+        .replace("15+21", "27+13");
+    compare_one_shot(&optimizer, &changed, 7, &["run"]);
+    assert_eq!(optimizer.hits(), hits + 1);
+    compare_one_shot(&optimizer, &source.replace("p.n*", "p.n/"), 8, &["run"]);
+    compare_one_shot(&optimizer, &source.replace("dep", "new"), 9, &["run"]);
+    compare_one_shot(&optimizer, &source.replace("'a'", "'long'"), 10, &["run"]);
+    compare_one_shot(&optimizer, &source.replace("name:", "kind:"), 11, &["run"]);
+    compare_one_shot(&optimizer, source, 12, &[]);
+    assert_eq!(optimizer.hits(), hits + 1);
+}
+
+#[test]
+fn static_import_replay_rebinds_only_typed_requests_and_preserves_literal_data() {
+    let optimizer = crate::OneShotOptimizer::default();
+    let check = |id: u32, first: &str, second: &str| {
+        let source = format!(
+            "import a from '{first}';import b from '{second}';export default Object.freeze([a,b,'./c.js']);"
+        );
+        let interner = Interner::new();
+        let parsed = parse(&source, &interner, SourceType::Module);
+        assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
+        let mut input = OptimizeInput::new(&source);
+        input.set_bundled_commonjs(true);
+        input.set_compact_bundled_loader(true);
+        input.linker_liveness = Some(LinkerExportLiveness::new(id, ["default"]));
+        input.dependencies = parsed
+            .dependencies
+            .iter()
+            .map(|dep| OptimizeDependency {
+                specifier: dep.specifier.as_str().unwrap().to_owned(),
+                kind: dep.kind.into(),
+                origin: NodeOrigin::Source(dep.span),
+            })
+            .collect();
+        let reference = crate::optimize_one_shot(parsed.module.clone(), &interner, &input).unwrap();
+        let actual = optimizer
+            .optimize(parsed.module, &interner, &input)
+            .unwrap();
+        actual.typed_program().validate().unwrap();
+        assert_eq!(actual.typed_program(), reference.typed_program());
+        assert_eq!(actual.typed_module_plan(), reference.typed_module_plan());
+        assert_eq!(actual.typed_report(), reference.typed_report());
+        assert_eq!(
+            actual.retained_dependencies(),
+            reference.retained_dependencies()
+        );
+    };
+    check(1, "./a.js", "./b.js");
+    check(2, "./a.js", "./b.js");
+    check(3, "./c.js", "./d.js");
+    assert_eq!(optimizer.hits(), 1);
+    check(4, "./b.js", "./a.js");
+    assert_eq!(optimizer.hits(), 2);
+    check(5, "./c.js", "./c.js");
+    assert_eq!(optimizer.hits(), 2);
+    // Equal specifiers, or extra copies of a matching data string in the
+    // lowered export, require a fresh plan.
+    check(6, "./c.js", "./d.js");
+    check(7, "./a.js", "./b.js");
+    assert_eq!(optimizer.hits(), 2);
+}
+
+#[test]
+fn terminal_reuse_requires_the_same_linker_facts_and_preserves_data_and_provenance() {
+    use crate::typed_modules::{
+        TypedFinalModuleFacts, TypedFinalModuleTarget, TypedModuleRequestKind, TypedResolvedModule,
+        finalize_owned_typed_modules,
+    };
+    let optimizer = crate::OneShotOptimizer::default();
+    let mut passes = Vec::new();
+    let mut layouts = Vec::new();
+    for (id, target) in [(10, 8), (11, 8), (12, 8), (13, 8), (14, 99), (15, 8)] {
+        let interner = Interner::new();
+        let source = format!(
+            "import {{f}} from 'dep';export function run(p){{return f({{key:'部件{id}'}},p*{id})}}"
+        );
+        let parsed = parse(&source, &interner, SourceType::Module);
+        let mut input = OptimizeInput::new(&source);
+        input.set_bundled_commonjs(true);
+        input.set_compact_bundled_loader(true);
+        input.linker_liveness = Some(LinkerExportLiveness::new(id, ["run"]));
+        let facts = TypedFinalModuleFacts {
+            modules: vec![TypedResolvedModule {
+                specifier: "dep".into(),
+                request_kind: TypedModuleRequestKind::StaticImport,
+                target: TypedFinalModuleTarget::Internal {
+                    module_id: TypedModuleId(target),
+                    is_esm: true,
+                    async_dependency: false,
+                    dynamic_chunk: None,
+                },
+            }],
+            ..Default::default()
+        };
+        let reference = crate::optimize_one_shot(parsed.module.clone(), &interner, &input).unwrap();
+        let (program, plan) = reference.into_typed_parts();
+        let (expected, _) = finalize_owned_typed_modules(program, plan, &facts).unwrap();
+        let current = optimizer
+            .optimize(parsed.module, &interner, &input)
+            .unwrap();
+        let before = crate::typed_modules::FINALIZATION_PASSES.get();
+        layouts.push(current.emission_parameters(&facts).is_some());
+        let actual = current.into_finalized(&facts).unwrap();
+        passes.push(crate::typed_modules::FINALIZATION_PASSES.get() - before);
+        assert_eq!(actual.program(), expected.program());
+        assert_eq!(actual.plan(), expected.plan());
+        assert_eq!(
+            actual.generated_module_requests(),
+            expected.generated_module_requests()
+        );
+    }
+    assert_eq!(passes, [1, 1, 1, 0, 1, 0]);
+    assert_eq!(layouts, [false, false, false, true, false, true]);
+}
+
+#[test]
+fn concurrent_one_shot_matches_independent_optimization_under_collisions() {
+    let optimizer = crate::OneShotOptimizer::default();
+    let source = "import {f} from 'dep';export function run(p){return f({n:12},p*34)}";
+    for id in 0..3 {
+        compare_one_shot(&optimizer, source, id, &["run"]);
+    }
+    let hits = optimizer.hits();
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let optimizer = &optimizer;
+            scope.spawn(move || {
+                for round in 0..12 {
+                    let id = 10 + 12 * worker + round;
+                    let mut changed = source.replace("12", &id.to_string());
+                    if round % 3 == 2 {
+                        changed = changed.replace("dep", "new");
+                    }
+                    compare_one_shot(optimizer, &changed, id, &["run"]);
+                }
+            });
+        }
+    });
+    assert!(optimizer.hits() > hits);
+}
+
+#[test]
+fn one_shot_does_not_parameterize_folding_branches_or_computed_keys() {
+    for (before, after) in [
+        ("4*12", "4*13"),
+        ("p['x']", "p['y']"),
+        ("'a'+'x'", "'b'+'x'"),
+        ("0?p:1", "1?p:1"),
+        ("{['a']:p}", "{['b']:p}"),
+        ("{__proto__:'a'}", "{__proto__:'b'}"),
+    ] {
+        let optimizer = crate::OneShotOptimizer::default();
+        let source = format!("export function run(p){{return [{{id:42}},{before}]}}");
+        for id in 0..3 {
+            compare_one_shot(&optimizer, &source, id, &["run"]);
+        }
+        let hits = optimizer.hits();
+        compare_one_shot(&optimizer, &source.replace(before, after), 5, &["run"]);
+        assert_eq!(optimizer.hits(), hits, "{before}");
+    }
+}
+
 #[test]
 fn typed_module_unsupported_error_has_a_stable_transform_classification() {
     let error = TypedModuleError::Unsupported {

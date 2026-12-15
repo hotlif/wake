@@ -6,6 +6,9 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+mod reuse;
+pub use reuse::OneShotEmitter;
+
 use wake_common::Span;
 use wake_ecma_ast::{
     BinaryOperator, LogicalOperator, MethodKind, PropertyKind, SourceType, UnaryOperator, VarKind,
@@ -144,27 +147,25 @@ fn emit_validated(
     want_map: bool,
     generated_module_requests: &[TypedGeneratedModuleRequest],
 ) -> (String, Option<ModuleMappings>, Vec<GeneratedModuleRequest>) {
+    emit_tokens(program, minify, want_map, generated_module_requests, None)
+}
+
+fn emit_tokens(
+    program: &TypedProgram,
+    minify: bool,
+    want_map: bool,
+    generated_module_requests: &[TypedGeneratedModuleRequest],
+    capture: Option<&mut reuse::Capture>,
+) -> (String, Option<ModuleMappings>, Vec<GeneratedModuleRequest>) {
     let mut emitter = TypedEmitter {
         program,
         out: String::new(),
         minify,
         indent: 0,
         map: want_map.then(MapState::default),
-        generated_module_request_targets: generated_module_requests
-            .iter()
-            .map(|request| {
-                (
-                    request.target_node(),
-                    (
-                        request.target().0,
-                        request.role(),
-                        request.specifier().to_owned(),
-                        request.kind(),
-                    ),
-                )
-            })
-            .collect(),
+        generated_module_request_targets: RequestTargets::new(generated_module_requests),
         generated_module_requests: Vec::with_capacity(generated_module_requests.len()),
+        capture,
     };
     emitter.emit_node(program.root());
     let mappings = emitter.map.map(|map| ModuleMappings {
@@ -175,18 +176,23 @@ fn emit_validated(
 }
 
 #[derive(Default)]
-struct MapState {
+struct MapState<'program> {
     line: u32,
     col: u32,
     mappings: Vec<Mapping>,
     names: Vec<String>,
-    name_indices: HashMap<String, u32>,
+    name_indices: HashMap<&'program str, u32>,
     last_source: Option<(u32, Option<u32>)>,
     last_unmapped: bool,
 }
 
-impl MapState {
+impl<'program> MapState<'program> {
     fn advance(&mut self, text: &str) {
+        // Punctuation, keywords and most names have one UTF-16 unit per byte.
+        if text.is_ascii() && !text.as_bytes().contains(&b'\n') {
+            self.col += text.len() as u32;
+            return;
+        }
         if let Some(last_newline) = text.rfind('\n') {
             self.line += text.bytes().filter(|byte| *byte == b'\n').count() as u32;
             self.col = text[last_newline + 1..]
@@ -200,17 +206,17 @@ impl MapState {
         }
     }
 
-    fn name_index(&mut self, original: &str) -> u32 {
+    fn name_index(&mut self, original: &'program str) -> u32 {
         if let Some(index) = self.name_indices.get(original) {
             return *index;
         }
         let index = self.names.len() as u32;
         self.names.push(original.to_owned());
-        self.name_indices.insert(original.to_owned(), index);
+        self.name_indices.insert(original, index);
         index
     }
 
-    fn mapped(&mut self, span: Span, original_name: Option<&str>) {
+    fn mapped(&mut self, span: Span, original_name: Option<&'program str>) {
         let name_index = original_name.map(|name| self.name_index(name));
         let source = (span.lo, name_index);
         if self.last_source == Some(source) && !self.last_unmapped {
@@ -250,21 +256,38 @@ impl MapState {
     }
 }
 
+/// Finalization names the exact numeric target, including for dynamic imports
+/// that also have a numeric chunk argument. Small request lists need no index.
+enum RequestTargets<'a> {
+    Small(&'a [TypedGeneratedModuleRequest]),
+    Indexed(HashMap<NodeId, &'a TypedGeneratedModuleRequest>),
+}
+
+impl<'a> RequestTargets<'a> {
+    fn new(requests: &'a [TypedGeneratedModuleRequest]) -> Self {
+        if requests.len() <= 8 {
+            Self::Small(requests)
+        } else {
+            Self::Indexed(requests.iter().map(|r| (r.target_node(), r)).collect())
+        }
+    }
+
+    fn get(&self, id: NodeId) -> Option<&'a TypedGeneratedModuleRequest> {
+        match self {
+            Self::Small(requests) => requests.iter().rev().find(|r| r.target_node() == id),
+            Self::Indexed(index) => index.get(&id).copied(),
+        }
+    }
+}
+
 struct TypedEmitter<'program> {
     program: &'program TypedProgram,
+    capture: Option<&'program mut reuse::Capture>,
     out: String,
     minify: bool,
     indent: usize,
-    map: Option<MapState>,
-    generated_module_request_targets: HashMap<
-        NodeId,
-        (
-            u32,
-            TypedGeneratedModuleRequestRole,
-            String,
-            wake_ecma_minify::ModuleRequestKind,
-        ),
-    >,
+    map: Option<MapState<'program>>,
+    generated_module_request_targets: RequestTargets<'program>,
     generated_module_requests: Vec<GeneratedModuleRequest>,
 }
 
@@ -339,7 +362,7 @@ impl<'program> TypedEmitter<'program> {
         }
     }
 
-    fn mark_origin(&mut self, origin: IrOrigin, original_name: Option<&str>) {
+    fn mark_origin(&mut self, origin: IrOrigin, original_name: Option<&'program str>) {
         let Some(map) = &mut self.map else {
             return;
         };
@@ -367,6 +390,9 @@ impl<'program> TypedEmitter<'program> {
         self.ensure_separator(text);
         let origin = self.node(id).origin();
         self.mark_origin(origin, None);
+        if let Some(capture) = &mut self.capture {
+            capture.token(id, &self.out, text);
+        }
         self.raw(text);
     }
 
@@ -479,11 +505,6 @@ impl<'program> TypedEmitter<'program> {
     /// codegen assigns it concrete grammar.
     #[allow(clippy::too_many_lines)]
     fn emit_node(&mut self, id: NodeId) {
-        let generated_request = self.generated_module_request_targets.get(&id).cloned().map(
-            |(target_module_id, role, specifier, kind)| {
-                (self.out.len(), target_module_id, role, specifier, kind)
-            },
-        );
         let node = self.node(id);
         assert!(
             !node.is_tombstone(),
@@ -683,19 +704,11 @@ impl<'program> TypedEmitter<'program> {
                 self.emit_node(body);
             }
             IrNodeData::NumberLiteral { value } => {
-                let number = if let Some((_, target_module_id, _, _, _)) =
-                    generated_request.as_ref()
-                {
-                    assert_eq!(
-                        value,
-                        f64::from(*target_module_id),
-                        "generated module request target node must contain its registered u32 id"
-                    );
-                    target_module_id.to_string()
+                if let Some(request) = self.generated_module_request_targets.get(id) {
+                    self.emit_request_target(id, value, request);
                 } else {
-                    number_source(value, self.minify)
-                };
-                self.source_token(id, &number);
+                    self.source_token(id, &number_source(value, self.minify));
+                }
             }
             IrNodeData::StringLiteral { ref value } => self.emit_string_value(id, value),
             IrNodeData::BooleanLiteral { value } => self.source_token(
@@ -1040,24 +1053,37 @@ impl<'program> TypedEmitter<'program> {
                 attributes,
             } => self.emit_export_all(id, exported, source, attributes),
         }
-        if let Some((start, target_module_id, role, specifier, kind)) = generated_request {
-            let end = self.out.len();
-            self.generated_module_requests.push(GeneratedModuleRequest {
-                start: u32::try_from(start)
-                    .expect("typed module body exceeds generated request range capacity"),
-                end: u32::try_from(end)
-                    .expect("typed module body exceeds generated request range capacity"),
-                target_module_id,
-                role: match role {
-                    TypedGeneratedModuleRequestRole::Value => GeneratedModuleRequestRole::Value,
-                    TypedGeneratedModuleRequestRole::DiscardedStatic => {
-                        GeneratedModuleRequestRole::DiscardedStatic
-                    }
-                },
-                specifier,
-                kind,
-            });
-        }
+    }
+
+    fn emit_request_target(
+        &mut self,
+        id: NodeId,
+        value: f64,
+        request: &TypedGeneratedModuleRequest,
+    ) {
+        let target_module_id = request.target().0;
+        assert_eq!(
+            value,
+            f64::from(target_module_id),
+            "generated module request target node must contain its registered u32 id"
+        );
+        let start = self.out.len();
+        self.source_token(id, &target_module_id.to_string());
+        self.generated_module_requests.push(GeneratedModuleRequest {
+            start: u32::try_from(start)
+                .expect("typed module body exceeds generated request range capacity"),
+            end: u32::try_from(self.out.len())
+                .expect("typed module body exceeds generated request range capacity"),
+            target_module_id,
+            role: match request.role() {
+                TypedGeneratedModuleRequestRole::Value => GeneratedModuleRequestRole::Value,
+                TypedGeneratedModuleRequestRole::DiscardedStatic => {
+                    GeneratedModuleRequestRole::DiscardedStatic
+                }
+            },
+            specifier: request.specifier().to_owned(),
+            kind: request.kind(),
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2382,6 +2408,25 @@ fn escaped_string(value: &wake_common::JsString, quote: char) -> String {
 #[cfg(test)]
 mod tests {
     use super::{number_source, number_token_starts_with_minus};
+
+    #[test]
+    fn map_borrows_index_keys_but_owns_output_and_tracks_utf16_columns() {
+        let label = String::from("𝒙名");
+        let other = label.clone();
+        let mut state = super::MapState::default();
+        assert_eq!(state.name_index(&label), 0);
+        assert_eq!(state.name_index(&other), 0);
+        assert_eq!(
+            state.name_indices.keys().next().unwrap().as_ptr(),
+            label.as_ptr()
+        );
+        assert_ne!(state.names[0].as_ptr(), label.as_ptr());
+        for piece in ["", "abcd", "=", "a\nb\n", "z", &label, "🪐", "\r"] {
+            state.advance(piece);
+        }
+        assert_eq!((state.line, state.col), (2, 7));
+        assert_eq!(state.names, ["𝒙名"]);
+    }
 
     #[test]
     fn number_precedence_classification_matches_emitted_token() {

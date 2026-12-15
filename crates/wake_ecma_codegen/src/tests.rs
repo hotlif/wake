@@ -737,6 +737,63 @@ fn jsx_nested_and_text() {
     assert!(!js.contains("\\n"), "{js}");
 }
 
+#[test]
+fn one_shot_emits_fresh_literal_tokens_only_for_the_same_validated_layout() {
+    use wake_ecma_minify::{LinkerExportLiveness, OneShotOptimizer, OptimizeInput};
+    struct Link(u32);
+    impl crate::ModuleLinker for Link {
+        fn module_id(&self, _: &str, _: crate::ModuleRequestKind) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+    let interner = Interner::new();
+    let optimizer = OneShotOptimizer::default();
+    let emitter = crate::OneShotEmitter::default();
+    let mut hits = Vec::new();
+    for (i, (payload, number, target)) in [
+        ("部件", 1234, 8),
+        ("部件", 1234, 8),
+        ("部件", 1234, 8),
+        ("新品", 5678, 8),
+        ("新品", 1000, 8),
+        ("新品", 5678, 99),
+        ("aaaaaa", 5678, 8),
+        ("完成", 8765, 8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "import {{f}} from 'dep';export function run(p){{return f({{key:'{payload}'}},p*{number})}}"
+        );
+        let parsed = parse(&source, &interner, SourceType::Module);
+        let mut options = OptimizeInput::new(&source);
+        options.set_bundled_commonjs(true);
+        options.set_compact_bundled_loader(true);
+        options.linker_liveness = Some(LinkerExportLiveness::new(i as u32, ["run"]));
+        let independent =
+            wake_ecma_minify::optimize_one_shot(parsed.module.clone(), &interner, &options)
+                .unwrap();
+        let actual = optimizer
+            .optimize(parsed.module, &interner, &options)
+            .unwrap();
+        let expected = crate::codegen_optimized_with_map_and_requests(
+            &independent,
+            &interner,
+            &Link(target),
+            true,
+        );
+        let output = emitter.emit(actual, &Link(target), true);
+        assert_eq!(output.0, expected.0);
+        assert_eq!(output.1.names, expected.1.names);
+        assert_eq!(output.1.mappings, expected.1.mappings);
+        assert_eq!(output.2, expected.2);
+        assert_eq!(output.3, expected.3);
+        hits.push(emitter.hits());
+    }
+    assert_eq!(hits, [0, 0, 0, 1, 1, 1, 1, 2]);
+}
+
 /// M4b 用的最简 linker。
 struct NoLinker;
 impl crate::ModuleLinker for NoLinker {
