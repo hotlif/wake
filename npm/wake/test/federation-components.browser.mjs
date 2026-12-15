@@ -260,3 +260,98 @@ required_version="^1"
     }
   }
 })
+
+test('50 URL components share five cold entry requests and keep mount state private', { timeout: 90000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'wake-packs-'))
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }))
+  const components = {}
+  let config = '[federation]\nenabled=true\nname="orders"\n'
+  for (let i = 0; i < 50; i++) {
+    config += `[federation.exposes.C${i}]\nmode="isolated"\nscope="cards"\nentry="c${i}.ts"\n`
+    components['./C' + i] = { path: 'cards/C' + i, apiMajor: 1, adapter: 'lifecycle',
+      frequency: i, ...(i < 10 ? { loadGroup: 'orders' } : {}) }
+    await writeFile(join(root, 'c' + i + '.ts'), `import './card.css'
+      globalThis.runs++
+      const state = {}
+      export default { mount(){ return { state, id: ${i} } }, update(){}, unmount(){} }`)
+  }
+  await writeFile(join(root, 'card.css'), ':host{color:rgb(1,2,3)}')
+  await writeFile(join(root, 'wake.config.toml'), config)
+  await writeFile(join(root, 'components.json'), JSON.stringify({ publisher: 'acme', components }))
+  execFileSync(process.env.WAKE_CLI, ['federation', 'build', root, '--components', 'components.json', '--sourcemap'])
+  const out = join(root, 'dist-federation')
+  const locks = JSON.parse(await readFile(join(out, 'wake-components.lock.json')))
+  const base = '/releases/' + locks['cards/C0'].buildId + '/'
+  const manifest = JSON.parse(await readFile(join(out, base, 'manifest.json')))
+  assert.equal(manifest.packs.length, 5)
+  assert.ok(manifest.packs.some(p => p.members.join() === Array.from({length:10}, (_, i) => './C' + (49-i)).join()))
+  for (const pack of manifest.packs) {
+    const map = JSON.parse(await readFile(join(out, base, pack.script.url + '.map')))
+    assert.equal(map.sections.length, 10)
+    assert.ok(map.sections[1].offset.line > 0)
+    assert.ok(map.sections[0].map.sources[0].startsWith('wake://orders@'))
+  }
+  async function run(records) {
+    const { installFederationComponents } = await import('/runtime/federation-components.mjs')
+    const locks = Object.fromEntries(Object.entries(records).map(([k,v]) => [location.origin + '/' + k,v]))
+    const runtime = installFederationComponents({ locks, development: true, sharedStyles: true })
+    const urls = Object.keys(locks)
+    globalThis.runs = 0
+    await runtime.preloadMany([...urls, ...urls])
+    if (globalThis.runs) throw Error('preload evaluated factory')
+    const states = new Set()
+    const sheets = new Set()
+    for (const url of [...urls, urls[0]]) {
+      const host = document.body.appendChild(document.createElement('div'))
+      const bridge = runtime.createBridge(url, { signal: new AbortController().signal, emit(){}, onRemount(){} })
+      const result = await bridge.mount(host, {}, { slots: {}, config: {} })
+      if (!url.endsWith('/C' + result.id) || states.has(result.state)) throw Error('crossed factory slots')
+      states.add(result.state)
+      if (getComputedStyle(host).color !== 'rgb(1, 2, 3)') throw Error('missing style')
+      sheets.add(host.shadowRoot.adoptedStyleSheets[0])
+      await bridge.unmount()
+    }
+    if (states.size !== 51 || sheets.size !== 1 || sheets.has(undefined)) throw Error('bad reuse')
+  }
+  const requests = []
+  const done = Promise.withResolvers()
+  const server = createServer(async (req, res) => {
+    const url = req.url
+    const send = (type, data) => {
+      res.writeHead(200, { 'content-type': type, 'content-length': Buffer.byteLength(data) })
+      res.end(data)
+    }
+    if (url === '/') return send('text/html', '<!doctype html><body><script type="module">(' +
+      run.toString() + ')(' + JSON.stringify(locks) + ').then(()=>fetch("/ok"),e=>fetch("/err",{method:"POST",body:String(e)+" "+e.stack}))</script>')
+    if (url === '/ok') { res.end(); return done.resolve() }
+    if (url === '/err') {
+      let error = ''
+      for await (const part of req) error += part
+      res.end()
+      return done.reject(Error(error))
+    }
+    if (!/^\/[a-zA-Z0-9/_.-]+$/.test(url) || url.includes('..')) { res.writeHead(400); return res.end() }
+    const runtime = url.startsWith('/runtime/')
+    if (!runtime && url !== '/favicon.ico') requests.push(req.method + ' ' + url)
+    try {
+      const body = await readFile(runtime ? join(import.meta.dirname, '../dist', url.slice(9)) : join(out, url))
+      send(url.endsWith('.mjs') ? 'text/javascript' : url.endsWith('.css') ? 'text/css' : 'application/json', body)
+    } catch { res.writeHead(404); res.end() }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const browser = spawn(process.env.WAKE_SYSTEM_BROWSER_PATH, ['--headless', '--no-first-run', '--disable-background-networking',
+    '--user-data-dir=' + join(root, 'profile'), 'http://127.0.0.1:' + server.address().port], { windowsHide: true, stdio: 'ignore' })
+  browser.on('error', done.reject)
+  const timer = setTimeout(() => done.reject(Error('Chromium timeout ' + JSON.stringify(requests))), 30000)
+  try {
+    await done.promise
+    assert.deepEqual(requests.sort(), ['GET ' + base + 'manifest.json', ...manifest.packs.flatMap(p =>
+      ['GET ' + base + p.script.url, 'HEAD ' + base + p.script.url])].sort())
+  } finally {
+    clearTimeout(timer)
+    server.close()
+    server.closeAllConnections()
+    if (browser.exitCode === null && browser.kill()) await once(browser, 'exit')
+  }
+})
