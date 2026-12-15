@@ -40,7 +40,9 @@ npx wake build --outdir dist
 
 用户文档从 [Wake 首页](docs/index.mdx)阅读。贡献者先阅读 [工程入口](engineering/README.md)
 和 [测试与门禁](engineering/TESTING.md)。首次检出后，先运行 `corepack yarn install --immutable`
-和 `corepack yarn npm:build`，生成三个 npm 包的 `dist/`，再运行 Rust 测试、类型检查或文档构建。
+和 `corepack yarn npm:build`，生成三个 npm 包的 `dist/`，再运行 Rust 测试或类型检查。
+只构建文档站时，安装依赖后可直接运行 `corepack yarn docs:build`。该命令会先构建本地
+CSS、AOT DOM 和 Wake 模块，再将站点输出到 `docs-dist/`。
 
 影响 npm 用户的变更随代码提交 `corepack yarn changeset` 生成的说明，选择受影响的公共包及
 patch、minor 或 major。CI 会汇总为面向 `canary` 的 Release PR。维护者核对版本和变更日志后合并，
