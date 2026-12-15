@@ -631,6 +631,9 @@ impl GenerationView {
     }
 
     fn owns_logical_file(&self, path: &Path) -> bool {
+        if self.inner.files.is_empty() {
+            return false;
+        }
         path.strip_prefix(self.inner.project_root.join(".wake"))
             .ok()
             .and_then(|relative| ProjectedRelativePath::new(relative).ok())
@@ -1052,11 +1055,15 @@ fn execute_bundle(
     let phase_started = Instant::now();
     let bundler_options = create_bundle_options(&prepared, &options)?;
     let recording_fs = RecordingFileSystem::new(prepared.generation.file_system());
+    #[cfg(windows)]
+    if options.outfile.is_some() {
+        recording_fs.prepare_pins(&prepared.root, 8192);
+    }
     let mut generation = BuildGeneration::new(Arc::new(recording_fs.clone()));
     let create_elapsed = phase_started.elapsed();
     let phase_started = Instant::now();
     let request = BuildRequest::new(&prepared.entry);
-    let output = generation.build_once(bundler_options, request);
+    let publication = generation.build_once_for_publication(bundler_options, request);
     cancellation.check()?;
     let build_elapsed = phase_started.elapsed();
     let phase_started = Instant::now();
@@ -1065,7 +1072,7 @@ fn execute_bundle(
     // absent `.wake` projection disappeared. The reserved-output check above separately prevents
     // an exact output from targeting the logical generated-input namespace.
     let mut protected_inputs = recording_fs
-        .inputs()
+        .take_inputs()
         .into_iter()
         .filter(|path| !prepared.generation.owns_logical_file(path))
         .collect::<Vec<_>>();
@@ -1084,10 +1091,13 @@ fn execute_bundle(
     let mut result = finish_bundle(
         &prepared,
         &options,
-        output,
+        publication,
         started.elapsed().as_secs_f64() * 1000.0,
         generation.file_system_view().as_ref(),
-        &protected_inputs,
+        output::BundleInputs {
+            paths: &protected_inputs,
+            pins: recording_fs.take_pins(),
+        },
         cancellation,
     )?;
     let finish_elapsed = phase_started.elapsed();
@@ -2524,15 +2534,19 @@ fn stage_public_assets(public: &Path, stage: &Path) -> Result<Vec<OutputFile>, W
 fn finish_bundle(
     prepared: &PreparedBuild,
     options: &ResolvedBundleOptions,
-    output: BuildOutput,
+    publication: (BuildOutput, impl FnOnce(&mut BuildOutput)),
     duration_ms: f64,
     diagnostic_file_system: &dyn FileSystem,
-    protected_inputs: &[PathBuf],
+    protected_inputs: output::BundleInputs<'_>,
     cancellation: &CancellationToken,
 ) -> Result<BundleResult, WakeError> {
+    let (mut output, finish_cache) = publication;
     let _progress =
         wake_common::progress::phase("finalize", || prepared.root.display().to_string());
-    let diagnostics = diagnostic_infos(&output.diagnostics, &prepared.root, diagnostic_file_system);
+    // A provisional result with diagnostics has already stored synchronously.
+    // Render these before publication while all original sources are available.
+    let mut diagnostics =
+        diagnostic_infos(&output.diagnostics, &prepared.root, diagnostic_file_system);
     if output.has_errors() {
         return Err(
             WakeError::new("WAKE_BUILD", "Wake bundle failed").with_diagnostic_infos(diagnostics)
@@ -2586,12 +2600,15 @@ fn finish_bundle(
         .as_ref()
         .filter(|_| source_map.is_some())
         .map(|path| append_path_suffix(path, ".map"));
-    let mut code = String::new();
-    if !options.banner.is_empty() {
+    let mut code = if options.banner.is_empty() {
+        std::mem::take(&mut output.bundle)
+    } else {
+        let mut code = String::with_capacity(options.banner.len() + 1 + output.bundle.len());
         code.push_str(&options.banner);
         code.push('\n');
-    }
-    code.push_str(&output.bundle);
+        code.push_str(&output.bundle);
+        code
+    };
     // Separate the footer without changing the payload when only a map is requested.
     if !options.footer.is_empty() && !code.ends_with('\n') {
         code.push('\n');
@@ -2612,7 +2629,16 @@ fn finish_bundle(
         if let (Some(map), Some(map_path)) = (&source_map, &source_map_file) {
             candidates.push(ExactOutput::write(map_path, map.as_bytes()));
         }
-        cancellation.commit(|| publish_exact_outputs(&candidates, protected_inputs))?;
+        cancellation.commit(|| {
+            output::publish_bundle_outputs(&candidates, protected_inputs, || {
+                finish_cache(&mut output)
+            })
+        })?;
+    } else {
+        finish_cache(&mut output);
+    }
+    if diagnostics.is_empty() && !output.diagnostics.is_empty() {
+        diagnostics = diagnostic_infos(&output.diagnostics, &prepared.root, diagnostic_file_system);
     }
     let mut files = vec![OutputFile {
         path: output_file

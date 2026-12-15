@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
@@ -8,9 +8,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Serialize, Serializer};
-use wake_common::FileSystem;
+use wake_common::{FileSystem, FxHashSet};
 
 use super::{WakeError, normalize_path};
+
+#[cfg(windows)]
+mod ntfs;
 
 /// Source input captured before analysis. Unlike generated outputs this explicitly owns an
 /// expected old value; it must never be replaced by an empty protected-input set.
@@ -446,31 +449,203 @@ impl<'a> ExactOutput<'a> {
 #[derive(Clone)]
 pub(super) struct RecordingFileSystem {
     inner: Arc<dyn FileSystem>,
-    inputs: Arc<Mutex<BTreeSet<PathBuf>>>,
+    inputs: Arc<Mutex<ReadLog>>,
+}
+
+#[derive(Default)]
+struct RecordedInputs {
+    paths: FxHashSet<PathBuf>,
+    #[cfg(windows)]
+    preopen: Option<ntfs::Preopen>,
+}
+
+impl RecordedInputs {
+    fn insert(&mut self, path: PathBuf) {
+        #[cfg(windows)]
+        if let Some(preopen) = &mut self.preopen {
+            if self.paths.insert(path.clone()) {
+                preopen.record(path);
+            }
+            return;
+        }
+        self.paths.insert(path);
+    }
+}
+
+#[derive(Default)]
+struct ReadLog {
+    recorded: RecordedInputs,
+    #[cfg(windows)]
+    worker: Option<InputWorker>,
+}
+
+// Preserve the order of successful reads under the recorder lock. Only
+// hashing, deduplication and scheduling metadata opens move off that lock.
+#[cfg(windows)]
+struct InputWorker {
+    send: Option<std::sync::mpsc::SyncSender<Vec<PathBuf>>>,
+    pending: Vec<PathBuf>,
+    job: Option<thread::JoinHandle<RecordedInputs>>,
+}
+
+#[cfg(windows)]
+impl InputWorker {
+    fn start(inputs: &mut RecordedInputs) -> Option<Self> {
+        use std::sync::mpsc::sync_channel;
+        let (init, first) = sync_channel::<RecordedInputs>(1);
+        let (send, batches) = sync_channel::<Vec<PathBuf>>(8);
+        let job = thread::Builder::new()
+            .name("wake-input-log".into())
+            .spawn(move || {
+                let mut recorded = first.recv().expect("initial input records");
+                for batch in batches {
+                    for path in batch {
+                        recorded.insert(path);
+                    }
+                }
+                recorded
+            })
+            .ok()?;
+        // On spawn failure the caller still owns every record and pin.
+        init.send(std::mem::take(inputs))
+            .expect("running input collector");
+        Some(Self {
+            send: Some(send),
+            pending: Vec::new(),
+            job: Some(job),
+        })
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.pending.push(path);
+        if self.pending.len() == 256 {
+            self.send
+                .as_ref()
+                .unwrap()
+                .send(std::mem::take(&mut self.pending))
+                .expect("running input collector");
+        }
+    }
+
+    fn finish(mut self) -> RecordedInputs {
+        drop(self.send.take());
+        let mut recorded = self
+            .job
+            .take()
+            .unwrap()
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        for path in self.pending.drain(..) {
+            recorded.insert(path);
+        }
+        recorded
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InputWorker {
+    fn drop(&mut self) {
+        drop(self.send.take());
+        if let Some(job) = self.job.take() {
+            let _ = job.join();
+        }
+    }
+}
+
+impl ReadLog {
+    fn finish(&mut self) -> &mut RecordedInputs {
+        #[cfg(windows)]
+        if let Some(worker) = self.worker.take() {
+            self.recorded = worker.finish();
+        }
+        &mut self.recorded
+    }
 }
 
 impl RecordingFileSystem {
     pub(super) fn new(inner: Arc<dyn FileSystem>) -> Self {
         Self {
             inner,
-            inputs: Arc::new(Mutex::new(BTreeSet::new())),
+            inputs: Arc::default(),
         }
     }
 
     pub(super) fn inputs(&self) -> Vec<PathBuf> {
-        self.inputs
+        let paths = self
+            .inputs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finish()
+            .paths
             .iter()
             .cloned()
-            .collect()
+            .collect();
+        Self::ordered(paths)
+    }
+
+    /// Only the terminal bundle transaction consumes the read log. All compiler
+    /// reads have joined and later diagnostic reads do not affect the payload.
+    pub(super) fn take_inputs(&self) -> Vec<PathBuf> {
+        let paths = {
+            let mut log = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut log.finish().paths)
+        };
+        Self::ordered(paths.into_iter().collect())
+    }
+
+    fn ordered(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        // Sort outside the read-side lock. For large trees the cheap byte order usually
+        // consists of long runs in component order. The adaptive Path sort still decides
+        // the final order, including separators, prefixes and explicit dot components.
+        if paths.len() >= 128 {
+            paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        }
+        paths.sort();
+        paths
     }
 
     fn record(&self, path: &Path) {
+        let owned = path.to_path_buf();
+        let mut inputs = self
+            .inputs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(windows)]
+        if let Some(worker) = &mut inputs.worker {
+            worker.push(owned);
+            return;
+        }
+        inputs.recorded.insert(owned);
+        #[cfg(windows)]
+        if inputs.recorded.paths.len() == 1024 && inputs.recorded.preopen.is_some() {
+            inputs.worker = InputWorker::start(&mut inputs.recorded);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn prepare_pins(&self, root: &Path, batch_size: usize) {
         self.inputs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(path.to_path_buf());
+            .finish()
+            .preopen = ntfs::Preopen::new(root, batch_size);
+    }
+
+    pub(super) fn take_pins(&self) -> PreparedPins {
+        #[cfg(windows)]
+        {
+            let preopen = self
+                .inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish()
+                .preopen
+                .take();
+            if let Some(preopen) = preopen {
+                return preopen.finish();
+            }
+        }
+        PreparedPins::default()
     }
 }
 
@@ -771,7 +946,10 @@ struct PathIdentity {
     lexical: Arc<str>,
     // None means the physical comparison uses the lexical key, not that it is skipped.
     distinct_physical: Option<String>,
+    #[cfg(not(windows))]
     file: Option<same_file::Handle>,
+    #[cfg(windows)]
+    file: Option<Arc<same_file::Handle>>,
 }
 
 impl PathIdentity {
@@ -784,21 +962,38 @@ impl PathIdentity {
 // still resolve against the current working directory at each checkpoint.
 struct ProtectedInput<'a> {
     path: &'a Path,
-    absolute: Option<(PathBuf, Arc<str>)>,
+    absolute: std::sync::OnceLock<Option<(PathBuf, Arc<str>)>>,
+    // A live handle pins an ID, but never proves that the path still names that file.
+    #[cfg(windows)]
+    pin: std::sync::OnceLock<ntfs::Pin>,
 }
 
 impl<'a> ProtectedInput<'a> {
     fn new(path: &'a Path) -> Self {
-        let absolute = path.is_absolute().then(|| {
-            let normalized = normalize_path(path);
-            let key = Arc::from(path_key(&normalized));
-            (normalized, key)
-        });
-        Self { path, absolute }
+        Self {
+            path,
+            absolute: std::sync::OnceLock::new(),
+            #[cfg(windows)]
+            pin: std::sync::OnceLock::new(),
+        }
+    }
+
+    // Normalize on the first lookup worker. Only lexical work is shared
+    // between checkpoints, never the results of a filesystem lookup.
+    fn absolute(&self) -> Option<&(PathBuf, Arc<str>)> {
+        self.absolute
+            .get_or_init(|| {
+                self.path.is_absolute().then(|| {
+                    let normalized = normalize_path(self.path);
+                    let key = Arc::from(path_key(&normalized));
+                    (normalized, key)
+                })
+            })
+            .as_ref()
     }
 
     fn identify(&self, batch: Option<&mut InputBatch>) -> Result<PathIdentity, WakeError> {
-        match &self.absolute {
+        match self.absolute() {
             Some((absolute, key)) => {
                 identify_normalized(self.path, absolute, key.clone(), true, batch)
             }
@@ -822,6 +1017,41 @@ struct StagedOutput {
     installed: bool,
 }
 
+#[derive(Default)]
+pub(super) struct PreparedPins {
+    #[cfg(windows)]
+    files: wake_common::FxHashMap<std::ffi::OsString, same_file::Handle>,
+}
+
+impl PreparedPins {
+    #[cfg(windows)]
+    fn attach(mut self, inputs: &[ProtectedInput<'_>]) {
+        for input in inputs {
+            if let Some(file) = self.files.remove(input.path.as_os_str()) {
+                input.pin.get_or_init(|| ntfs::Pin::new(Arc::new(file)));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn attach(self, _: &[ProtectedInput<'_>]) {}
+}
+
+pub(super) struct BundleInputs<'a> {
+    pub paths: &'a [PathBuf],
+    pub pins: PreparedPins,
+}
+
+pub(super) fn publish_bundle_outputs(
+    candidates: &[ExactOutput<'_>],
+    inputs: BundleInputs<'_>,
+    finish_cache: impl FnOnce(),
+) -> Result<(), WakeError> {
+    let _progress =
+        wake_common::progress::phase("publish", || format!("{} files", candidates.len()));
+    publish_exact_outputs_inner(candidates, inputs.paths, inputs.pins, None, finish_cache)
+}
+
 /// Atomically publishes a complete exact-file set.
 ///
 /// Every candidate is validated against every successfully read input before any parent directory
@@ -829,20 +1059,27 @@ struct StagedOutput {
 /// temporary is created; all byte payloads are then staged beside their destination and synced.
 /// Existing files are moved to unique same-directory backups before any new file becomes visible;
 /// every handled error rolls the whole set back before the lock is released.
-/// Within each validation pass independent input lookups may overlap. Never carry file identities
-/// across passes, and report the first failing input in the caller's order.
+/// Independent input lookups may overlap. Revalidate all paths and identities at every
+/// checkpoint and report the first failing input in the caller's order.
 pub(super) fn publish_exact_outputs(
     candidates: &[ExactOutput<'_>],
     protected_inputs: &[PathBuf],
 ) -> Result<(), WakeError> {
     let _progress =
         wake_common::progress::phase("publish", || format!("{} files", candidates.len()));
-    publish_exact_outputs_inner(candidates, protected_inputs, None, || {})
+    publish_exact_outputs_inner(
+        candidates,
+        protected_inputs,
+        PreparedPins::default(),
+        None,
+        || {},
+    )
 }
 
 fn publish_exact_outputs_inner(
     candidates: &[ExactOutput<'_>],
     protected_inputs: &[PathBuf],
+    pins: PreparedPins,
     fail_after_installs: Option<usize>,
     after_staging: impl FnOnce(),
 ) -> Result<(), WakeError> {
@@ -857,6 +1094,7 @@ fn publish_exact_outputs_inner(
         .iter()
         .map(|path| ProtectedInput::new(path))
         .collect();
+    pins.attach(&inputs);
     validate_exact_output_set(candidates, &inputs)?;
     validate_exact_output_lock_names(candidates)?;
     let commit = acquire_output_commit_lock("exact-file")?;
@@ -901,6 +1139,12 @@ fn publish_exact_outputs_inner(
     // repeat both identity checks immediately before the first destination mutation.
     validate_exact_output_set(candidates, &inputs)?;
     validate_exact_output_commit_scope(candidates, commit.lock_paths())?;
+
+    // Release any Windows input pins before replacing destinations.
+    #[cfg(windows)]
+    release_input_pins(inputs);
+    #[cfg(not(windows))]
+    drop(inputs);
 
     // Deterministic ordering makes fault behavior and rollback tests independent from caller order.
     staged.sort_by_key(|item| path_key(&item.path));
@@ -1000,7 +1244,13 @@ pub(super) fn publish_exact_outputs_with_staging_hook(
     protected_inputs: &[PathBuf],
     after_staging: impl FnOnce(),
 ) -> Result<(), WakeError> {
-    publish_exact_outputs_inner(candidates, protected_inputs, None, after_staging)
+    publish_exact_outputs_inner(
+        candidates,
+        protected_inputs,
+        PreparedPins::default(),
+        None,
+        after_staging,
+    )
 }
 
 fn rollback_exact_outputs(
@@ -1041,23 +1291,31 @@ fn rollback_exact_outputs(
     Err(original)
 }
 
+fn input_workers(len: usize) -> usize {
+    // Keep small sets on the caller. Limit concurrent filesystem requests even on large hosts.
+    const MIN_BATCH: usize = 128;
+    const MAX_WORKERS: usize = if cfg!(windows) { 16 } else { 4 };
+    let workers = (len / MIN_BATCH).min(MAX_WORKERS);
+    if workers < 2 {
+        return 1;
+    }
+    workers.min(thread::available_parallelism().map_or(1, usize::from))
+}
+
 fn identify_inputs(paths: &[ProtectedInput<'_>]) -> Result<Vec<Vec<PathIdentity>>, WakeError> {
     fn batch(paths: &[ProtectedInput<'_>]) -> Result<Vec<PathIdentity>, WakeError> {
         let mut lookup = (paths.len() > 1).then(InputBatch::default);
+        #[cfg(windows)]
+        if paths.len() >= ntfs::MIN_GROUP {
+            return ntfs::identify_grouped(paths, lookup.as_mut());
+        }
         paths
             .iter()
             .map(|input| input.identify(lookup.as_mut()))
             .collect()
     }
 
-    // Keep small sets on the caller. Limit concurrent filesystem requests even on large hosts.
-    const MIN_BATCH: usize = 128;
-    const MAX_WORKERS: usize = if cfg!(windows) { 8 } else { 4 };
-    let workers = (paths.len() / MIN_BATCH).min(MAX_WORKERS);
-    if workers < 2 {
-        return Ok(vec![batch(paths)?]);
-    }
-    let workers = workers.min(thread::available_parallelism().map_or(1, usize::from));
+    let workers = input_workers(paths.len());
     if workers == 1 {
         return Ok(vec![batch(paths)?]);
     }
@@ -1087,11 +1345,36 @@ fn identify_inputs(paths: &[ProtectedInput<'_>]) -> Result<Vec<Vec<PathIdentity>
     })
 }
 
+// The directory fast path keeps a strong reference beyond the validation
+// batches. Release those last references in parallel as well, under the lock.
+#[cfg(windows)]
+fn release_input_pins(mut inputs: Vec<ProtectedInput<'_>>) {
+    let workers = input_workers(inputs.len());
+    if workers > 1 {
+        let batch_size = inputs.len().div_ceil(workers);
+        // Each worker releases the normalized names with their handles. If a
+        // thread cannot start, the owning vector still drops that whole chunk.
+        thread::scope(|scope| {
+            let release = |batch: &mut [ProtectedInput<'_>]| {
+                for input in batch {
+                    drop(input.pin.take());
+                    drop(input.absolute.take());
+                }
+            };
+            let (first, rest) = inputs.split_at_mut(batch_size);
+            for batch in rest.chunks_mut(batch_size) {
+                let _ = thread::Builder::new().spawn_scoped(scope, move || release(batch));
+            }
+            release(first);
+        });
+    }
+}
+
 // Closing large sets of Windows file handles serially can take longer than the
 // comparisons themselves. Reuse the lookup partition and wait for every close
 // before leaving this checkpoint. Small sets stay on the caller.
 #[cfg(windows)]
-fn release_input_batches(mut batches: Vec<Vec<PathIdentity>>) {
+fn release_input_batches<T: Send>(mut batches: Vec<Vec<T>>) {
     if batches.len() < 2 {
         return;
     }
@@ -1218,6 +1501,7 @@ fn identities_alias(left: &PathIdentity, right: &PathIdentity) -> bool {
 #[cfg(all(test, windows))]
 thread_local! {
     static DOS_PATH_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PATH_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(windows)]
@@ -1242,34 +1526,47 @@ impl LocalDrive {
         if !letter.is_ascii_alphabetic() {
             return None;
         }
-        let native = final_input_path(file, VOLUME_NAME_NT)?;
-        Self::from_native(letter, &path[3..], &native)
+        let mut buffer = [0u16; 512];
+        let native = final_input_name(file, VOLUME_NAME_NT, &mut buffer)?;
+        Self::from_native(letter, &path[3..], native)
     }
 
-    fn from_native(letter: u8, relative: &str, native: &Path) -> Option<Self> {
-        let (volume, tail) = native
-            .to_str()?
-            .strip_prefix(r"\Device\HarddiskVolume")?
-            .split_once('\\')?;
-        if tail != relative
-            || volume.starts_with('0')
-            || !volume.bytes().all(|b| b.is_ascii_digit())
-        {
+    fn from_native(letter: u8, relative: &str, native: &[u16]) -> Option<Self> {
+        // Compare the complete normalized name in the OS buffer. Converting every
+        // input to an owned PathBuf here would allocate again at each checkpoint.
+        let mut units = native.iter().copied();
+        for expected in r"\Device\HarddiskVolume".encode_utf16() {
+            if units.next()? != expected {
+                return None;
+            }
+        }
+        let mut volume = 0u32;
+        loop {
+            let ch = u8::try_from(units.next()?).ok()?;
+            if ch == b'\\' {
+                break;
+            }
+            if !ch.is_ascii_digit() || (volume == 0 && ch == b'0') {
+                return None;
+            }
+            volume = volume.checked_mul(10)?.checked_add(u32::from(ch - b'0'))?;
+        }
+        if volume == 0 || !units.eq(relative.encode_utf16()) {
             return None;
         }
-        Some(Self {
-            letter,
-            volume: volume.parse().ok()?,
-        })
+        Some(Self { letter, volume })
     }
 }
 
 #[cfg(windows)]
-fn final_input_path(file: &same_file::Handle, flags: u32) -> Option<PathBuf> {
-    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+fn final_input_name<'a>(
+    file: &same_file::Handle,
+    flags: u32,
+    buffer: &'a mut [u16],
+) -> Option<&'a [u16]> {
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
 
-    let mut buffer = [0u16; 512];
     #[cfg(test)]
     if flags == 0 {
         DOS_PATH_QUERIES.set(DOS_PATH_QUERIES.get() + 1);
@@ -1287,7 +1584,7 @@ fn final_input_path(file: &same_file::Handle, flags: u32) -> Option<PathBuf> {
     if len == 0 || len >= buffer.len() {
         return None;
     }
-    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+    Some(&buffer[..len])
 }
 
 /// Resolve the physical path and pin the file ID through the same open handle.
@@ -1298,7 +1595,7 @@ fn open_input_identity(
     lexical: &Arc<str>,
     batch: Option<&mut InputBatch>,
 ) -> Option<PathIdentity> {
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
     let handle = std::fs::OpenOptions::new()
@@ -1310,7 +1607,7 @@ fn open_input_identity(
     let identity = |file, distinct_physical| PathIdentity {
         lexical: lexical.clone(),
         distinct_physical,
-        file: Some(file),
+        file: Some(Arc::new(file)),
     };
 
     // Derive the device-to-drive mapping from both names of one live handle.
@@ -1321,7 +1618,11 @@ fn open_input_identity(
     if drive.is_some() && batch.as_ref().is_some_and(|batch| batch.drive == drive) {
         return Some(identity(file, None));
     }
-    let physical = final_input_path(&file, 0)?;
+    let mut buffer = [0u16; 512];
+    let name = final_input_name(&file, 0, &mut buffer)?;
+    #[cfg(test)]
+    PATH_DECODES.set(PATH_DECODES.get() + 1);
+    let physical = PathBuf::from(std::ffi::OsString::from_wide(name));
     // The spelling passed to open was already normalized. Only an exact match
     // (modulo the extended-length prefix) proves its key can be reused. Junctions,
     // short names and other spellings still take the full normalization path.
@@ -1376,6 +1677,8 @@ fn identify_normalized(
             let canonical = normalize_path(&canonical);
             let file = same_file::Handle::from_path(&canonical)
                 .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(path))?;
+            #[cfg(windows)]
+            let file = Arc::new(file);
             Ok(PathIdentity {
                 lexical,
                 distinct_physical: Some(path_key(&canonical)),
@@ -1605,6 +1908,7 @@ mod tests {
                 ExactOutput::write(&map, b"new-map"),
             ],
             &[],
+            Default::default(),
             Some(1),
             || {},
         )
@@ -1651,6 +1955,39 @@ mod tests {
     }
 
     #[test]
+    fn bundle_revalidates_inputs_after_the_cache_writer_finishes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let input = fixture.path().join("input.js");
+        let output = fixture.path().join("out.js");
+        std::fs::write(&input, "source").unwrap();
+        std::fs::write(&output, "old").unwrap();
+        let error = super::publish_bundle_outputs(
+            &[ExactOutput::write(&output, b"new")],
+            super::BundleInputs {
+                paths: std::slice::from_ref(&input),
+                pins: Default::default(),
+            },
+            || {
+                assert!(
+                    std::fs::read_dir(fixture.path())
+                        .unwrap()
+                        .flatten()
+                        .any(|entry| entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".wake-exact-stage-"))
+                );
+                std::fs::remove_file(&input).unwrap();
+                std::fs::hard_link(&output, &input).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "WAKE_OUTPUT_COLLISION");
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn exact_output_rechecks_hard_link_created_after_staging() {
         let fixture = tempfile::tempdir().unwrap();
         let input = fixture.path().join("input.js");
@@ -1665,6 +2002,7 @@ mod tests {
         let error = publish_exact_outputs_inner(
             &[ExactOutput::write(&output, b"new")],
             &inputs,
+            Default::default(),
             None,
             || {
                 std::fs::remove_file(&input).unwrap();
@@ -1684,7 +2022,11 @@ mod tests {
         use super::LocalDrive;
 
         let key = |letter, native: &str| {
-            LocalDrive::from_native(letter, r"src\a.js", std::path::Path::new(native))
+            LocalDrive::from_native(
+                letter,
+                r"src\a.js",
+                &native.encode_utf16().collect::<Vec<_>>(),
+            )
         };
         let native = r"\Device\HarddiskVolume1\src\a.js";
         let drive = key(b'C', native).unwrap();
@@ -1697,6 +2039,8 @@ mod tests {
             r"\Device\HarddiskVolume1\other\src\a.js",
             r"\Device\HarddiskVolume1\src\A.js",
             r"\Device\HarddiskVolume01\src\a.js",
+            r"\Device\HarddiskVolume\src\a.js",
+            r"\Device\HarddiskVolume4294967297\src\a.js",
             r"\Device\HarddiskVolumeShadowCopy1\src\a.js",
             r"\Device\Mup\server\share\src\a.js",
         ] {
@@ -1720,9 +2064,13 @@ mod tests {
         }
         let inputs = paths.each_ref().map(|p| super::ProtectedInput::new(p));
         super::DOS_PATH_QUERIES.set(0);
+        super::PATH_DECODES.set(0);
         for pass in 1..=2 {
             let batches = super::identify_inputs(&inputs).unwrap();
             assert_eq!(super::DOS_PATH_QUERIES.get(), pass);
+            // Only the DOS spelling used to establish a batch's drive mapping
+            // needs a PathBuf. Validate every normalized NT name in place.
+            assert_eq!(super::PATH_DECODES.get(), pass);
             for (identity, path) in batches.iter().flatten().zip(&paths) {
                 assert_eq!(
                     identity.physical(),
@@ -1754,6 +2102,226 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn exact_output_rechecks_preopened_inputs_even_at_the_first_checkpoint() {
+        use std::os::windows::io::AsRawHandle;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let output = root.join("out.js");
+        std::fs::write(&output, "old").unwrap();
+        let recorder = RecordingFileSystem::new(Arc::new(OsFileSystem));
+        recorder.prepare_pins(&root, 32);
+        for i in 0..32 {
+            let file = root.join(format!("file-{i:02}.js"));
+            std::fs::write(&file, "input").unwrap();
+            recorder.read(&file).unwrap();
+        }
+        let paths = recorder.inputs();
+        let pins = recorder.take_pins();
+        assert_eq!(pins.files.len(), paths.len());
+        let old = pins.files[paths[0].as_os_str()].as_raw_handle();
+        std::fs::rename(&paths[1], root.join("previous")).unwrap();
+        std::fs::hard_link(&output, &paths[1]).unwrap();
+        let mut inputs = paths
+            .iter()
+            .map(|p| super::ProtectedInput::new(p))
+            .collect::<Vec<_>>();
+        pins.attach(&inputs);
+        let ids = super::identify_inputs(&inputs).unwrap();
+        assert_eq!(ids[0][0].file.as_ref().unwrap().as_raw_handle(), old);
+        // Only the object identity belongs to a live pin. Each pass must
+        // consult the current name, attributes and pending deletion state.
+        let counted = super::ntfs::ID_QUERIES.get();
+        let checked = super::ntfs::STATUS_QUERIES.get();
+        let again = super::identify_inputs(&inputs).unwrap();
+        assert_eq!(again[0][0].file.as_ref().unwrap().as_raw_handle(), old);
+        assert!(super::ntfs::ID_QUERIES.get() <= counted + 1);
+        assert!(super::ntfs::STATUS_QUERIES.get() >= checked + 31);
+        // Read order and sorted publication order can differ. Simulate a
+        // partial preopen batch with its only gap at the front of this group.
+        let first = inputs[0].pin.take().unwrap();
+        let sibling = inputs[2].pin.get().unwrap().file.as_raw_handle();
+        let checked = super::identify_inputs(&inputs).unwrap();
+        let handle = |index: usize| checked[0][index].file.as_ref().unwrap().as_raw_handle();
+        assert_ne!(handle(0), first.file.as_raw_handle());
+        assert_eq!(
+            handle(2),
+            sibling,
+            "verified sibling was needlessly reopened"
+        );
+        assert!(super::identities_alias(
+            &super::identify_path(&output, false).unwrap(),
+            &checked[0][1],
+        ));
+        let candidate = [ExactOutput::write(&output, b"new")];
+        let error = super::validate_exact_output_set(&candidate, &inputs).unwrap_err();
+        assert_eq!(error.code, "WAKE_OUTPUT_COLLISION");
+        std::fs::rename(&paths[0], root.join("gone")).unwrap();
+        let error = super::validate_exact_output_set(&candidate, &inputs).unwrap_err();
+        assert_eq!(error.path.as_deref(), paths[0].to_str());
+        assert_eq!(std::fs::read(output).unwrap(), b"old");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn publication_observes_full_input_batches_and_the_last_partial_batch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let recorder = RecordingFileSystem::new(Arc::new(OsFileSystem));
+        recorder.prepare_pins(&root, 8192);
+        let mut expected = std::collections::BTreeSet::new();
+        let other = recorder.clone();
+        for index in 0..2111 {
+            let first = root.join(format!("group/{index}/./entry.js"));
+            recorder.record(&first);
+            expected.insert(first);
+            other.record(&root.join(format!("group/{index}/entry.js")));
+        }
+        assert!(recorder.inputs.lock().unwrap().worker.is_some());
+        let snapshot = other.inputs();
+        assert_eq!(snapshot.len(), expected.len());
+        for (got, want) in snapshot.iter().zip(expected) {
+            assert_eq!(got.as_os_str(), want.as_os_str());
+        }
+        recorder.record(&root.join("last.js"));
+        assert_eq!(other.take_inputs().len(), snapshot.len() + 1);
+        assert!(other.inputs().is_empty());
+        assert!(recorder.take_pins().files.is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn exact_output_never_preopens_logical_inputs_or_unread_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let shadow = root.join(".wake");
+        std::fs::create_dir(&shadow).unwrap();
+        let recorder = RecordingFileSystem::new(Arc::new(OsFileSystem));
+        recorder.prepare_pins(&root, 8);
+        for i in 0..8 {
+            let path = shadow.join(format!("virtual-{i}.js"));
+            std::fs::write(&path, "physical shadow").unwrap();
+            recorder.record(&path);
+            assert!(
+                recorder
+                    .read(&root.join(format!("missing-{i}.js")))
+                    .is_err()
+            );
+        }
+        assert!(recorder.take_pins().files.is_empty());
+        assert_eq!(recorder.inputs().len(), 8);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn exact_output_revalidates_dense_local_inputs_before_reusing_open_handles() {
+        use std::os::windows::io::AsRawHandle;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let paths = (0..32)
+            .map(|i| root.join(format!("文件{i}.js")))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            std::fs::write(path, "old").unwrap();
+        }
+        let inputs = paths
+            .iter()
+            .map(|p| super::ProtectedInput::new(p))
+            .collect::<Vec<_>>();
+        let first = super::identify_inputs(&inputs).unwrap();
+        if super::LocalDrive::matching(&paths[0], first[0][0].file.as_ref().unwrap()).is_none() {
+            return;
+        }
+        let output = root.join("out.js");
+        std::fs::write(&output, "output").unwrap();
+        std::fs::rename(&paths[3], root.join("original")).unwrap();
+        std::fs::hard_link(&output, &paths[3]).unwrap();
+        let second = super::identify_inputs(&inputs).unwrap();
+        let destination = super::identify_path(&output, false).unwrap();
+        assert!(super::identities_alias(&destination, &second[0][3]));
+        assert!(!super::identities_alias(&destination, &first[0][3]));
+        for index in [0, 2, 4, 31] {
+            assert_eq!(
+                first[0][index].file.as_ref().unwrap().as_raw_handle(),
+                second[0][index].file.as_ref().unwrap().as_raw_handle(),
+            );
+        }
+        std::fs::remove_file(&paths[1]).unwrap();
+        let error = super::identify_inputs(&inputs).unwrap_err();
+        assert_eq!(error.path.as_deref(), paths[1].to_str());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn exact_output_rechecks_inputs_beyond_the_first_32_kib_of_a_dense_directory() {
+        use std::os::windows::io::AsRawHandle;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let paths = (0..512)
+            .map(|i| root.join(format!("module-{i:04}.js")))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            std::fs::write(path, "input").unwrap();
+        }
+        let inputs = paths
+            .iter()
+            .map(|p| super::ProtectedInput::new(p))
+            .collect::<Vec<_>>();
+        let first = super::identify_inputs(&inputs).unwrap();
+        let second = super::identify_inputs(&inputs).unwrap();
+        let handles = |batch: &[Vec<super::PathIdentity>]| {
+            batch
+                .iter()
+                .flatten()
+                .map(|id| id.file.as_ref().unwrap().as_raw_handle())
+                .collect::<Vec<_>>()
+        };
+        let original = handles(&first);
+        let current = handles(&second);
+        if original[0] != current[0] {
+            // TEMP may not support local NTFS directory verification.
+            return;
+        }
+        assert_eq!(original[511], current[511]);
+        std::fs::remove_file(&paths[511]).unwrap();
+        let error = super::identify_inputs(&inputs).unwrap_err();
+        assert_eq!(error.path.as_deref(), paths[511].to_str());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn exact_output_rechecks_dense_directory_when_a_leaf_becomes_a_symbolic_alias() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let paths = (0..32)
+            .map(|i| root.join(format!("{i}.js")))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            std::fs::write(path, "input").unwrap();
+        }
+        let output = root.join("out.js");
+        std::fs::write(&output, "old").unwrap();
+        let link = root.join("link.js");
+        if std::os::windows::fs::symlink_file(&output, &link).is_err() {
+            return;
+        }
+        let error = publish_exact_outputs_inner(
+            &[ExactOutput::write(&output, b"new")],
+            &paths,
+            Default::default(),
+            None,
+            || {
+                std::fs::rename(&paths[7], root.join("previous.js")).unwrap();
+                std::fs::rename(&link, &paths[7]).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "WAKE_OUTPUT_COLLISION");
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+    }
+
+    #[test]
     fn exact_output_large_set_rechecks_inputs_in_order_after_staging() {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("shared.js");
@@ -1769,6 +2337,7 @@ mod tests {
         let error = publish_exact_outputs_inner(
             &[ExactOutput::write(&output, b"new")],
             &inputs,
+            Default::default(),
             None,
             || {
                 std::fs::remove_file(&last).unwrap();
@@ -1877,6 +2446,44 @@ mod tests {
         assert!(fs.read(fixture.path().join("missing").as_path()).is_err());
 
         assert_eq!(fs.inputs(), vec![first, second]);
+    }
+
+    #[test]
+    fn terminal_recording_moves_the_same_ordered_inputs_out_of_all_views() {
+        let fs = RecordingFileSystem::new(Arc::new(OsFileSystem));
+        let view = fs.clone();
+        for index in (0..1024).rev() {
+            fs.record(Path::new(&format!("group/{index}/./entry.js")));
+            view.record(Path::new(&format!("group/{index}/entry.js")));
+        }
+        let expected = fs.inputs();
+        let moved = view.take_inputs();
+        assert_eq!(moved.len(), 1024);
+        assert!(
+            moved
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.as_os_str() == b.as_os_str())
+        );
+        assert!(fs.inputs().is_empty());
+        fs.record(Path::new("diagnostic.js"));
+        assert_eq!(view.inputs(), [Path::new("diagnostic.js")]);
+    }
+
+    #[test]
+    fn recording_snapshot_preserves_component_order_and_the_first_spelling() {
+        let fs = RecordingFileSystem::new(Arc::new(OsFileSystem));
+        let paths = ["a.js", "a/./b", "a/b", "a/bc", "a-/b", "a/b/c", "z.js"];
+        let mut expected = std::collections::BTreeSet::new();
+        for path in paths {
+            fs.record(Path::new(path));
+            expected.insert(Path::new(path).to_path_buf());
+        }
+        let snapshot = fs.inputs();
+        assert_eq!(
+            snapshot.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(),
+            expected.iter().map(|p| p.as_os_str()).collect::<Vec<_>>()
+        );
     }
 
     fn assert_no_transaction_files(directory: &Path) {

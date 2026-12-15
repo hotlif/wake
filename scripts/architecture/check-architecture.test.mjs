@@ -2913,11 +2913,12 @@ test('exact-file products use one input-disjoint publication transaction', () =>
   assert.match(finishBundle, /candidates\.push\(ExactOutput::write\(map_path, map\.as_bytes\(\)\)\)/)
   assert.match(
     finishBundle,
-    /cancellation\.commit\(\|\| publish_exact_outputs\(&candidates, protected_inputs\)\)/,
+    /cancellation\.commit\(\|\| \{\s*output::publish_bundle_outputs\(&candidates, protected_inputs, \|\| (?:\{\s*)?finish_cache\(&mut output\)(?:\s*\})?\)\s*\}\)/,
     'bundle code and source-map publication must remain inside the cancellation commit fence',
   )
   assert.doesNotMatch(finishBundle, /\batomic_write\s*\(/)
   assert.match(app, /RecordingFileSystem::new\(prepared\.generation\.file_system\(\)\)/)
+  assert.match(output, /fn publish_bundle_outputs\([\s\S]*?publish_exact_outputs_inner\(\s*candidates,\s*inputs\.paths,\s*inputs\.pins,\s*None,\s*finish_cache,?\s*\)/)
   assert.match(
     app,
     /filter\(\|path\| !prepared\.generation\.owns_logical_file\(path\)\)/,
@@ -2997,6 +2998,7 @@ test('directory and exact products share one reserved cross-process commit lock'
   const exactEnd = output.indexOf('\nfn rollback_exact_outputs(', exactStart)
   assert.ok(exactStart >= 0 && exactEnd > exactStart, 'exact publication must remain inspectable')
   const exact = output.slice(exactStart, exactEnd)
+  assert.match(exact, /pins\.attach\(&inputs\);\s*validate_exact_output_set\(candidates, &inputs\)\?;/)
   assert.match(exact, /let inputs: Vec<_> = protected_inputs\s*\.iter\(\)\s*\.map\(\|path\| ProtectedInput::new\(path\)\)\s*\.collect\(\)/)
   const exactLockAt = exact.indexOf('acquire_output_commit_lock("exact-file")')
   const exactPreStageRevalidateAt = exact.indexOf('validate_exact_output_set(candidates, &inputs)?', exactLockAt)

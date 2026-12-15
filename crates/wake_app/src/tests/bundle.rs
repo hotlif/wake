@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn bundle_returns_cache_writer_warnings_and_reuses_the_next_successful_snapshot() {
+    let fixture = Fixture::new("bundle-cache-commit");
+    let mut entry = String::new();
+    for id in 0..1024 {
+        let file = format!("module-{id}.js");
+        entry.push_str(&format!("import './{file}';"));
+        fixture.write(&format!("src/{file}"), format!("console.log({id});"));
+    }
+    fixture.write("src/index.js", entry);
+    let lock = fixture.0.join(".wake/bundle-cache.bin.lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    let run = || {
+        let result = bundle(
+            BundleOptions {
+                project: fixture.project(),
+                entry: Some("src/index.js".into()),
+                outfile: Some("dist/bundle.js".into()),
+                cache: true,
+                minify: true,
+                ..BundleOptions::default()
+            },
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(result.module_count, 1025);
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("dist/bundle.js")).unwrap(),
+            result.code
+        );
+        result
+    };
+    let failed_store = run();
+    assert_eq!(failed_store.diagnostics.len(), 1);
+    assert_eq!(
+        failed_store.diagnostics[0].code.as_deref(),
+        Some("WAKE_CACHE")
+    );
+    std::fs::remove_dir(&lock).unwrap();
+    let cold = run();
+    assert!(cold.diagnostics.is_empty());
+    assert_eq!(cold.code, failed_store.code);
+    assert!(fixture.0.join(".wake/bundle-cache.bin").is_file());
+    let warm = run();
+    assert_eq!(warm.updated_module_count, 0);
+    assert!(warm.diagnostics.is_empty());
+    assert_eq!(warm.code, cold.code);
+}
+
+#[test]
 fn bundle_esm_executes_native_exports_with_affixes_and_maps() {
     let fixture = Fixture::new("bundle-esm-affixes");
     fixture.write("src/helper.js", "export const answer = 42;\n");
