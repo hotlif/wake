@@ -77,9 +77,22 @@ function address(raw, development, base?) {
   return url.href
 }
 
-async function readJson(page, url, integrity, signal) {
+async function readJson(page, url, integrity, signal, embedded?) {
   signal.throwIfAborted()
   check(__sha384Digest(integrity), 'Missing approved SHA-384', code.LOCK_INVALID)
+  async function decode(bytes) {
+    await __verifyIntegrity(bytes, integrity, page, code.MANIFEST_INTEGRITY, {})
+    signal.throwIfAborted()
+    try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch {
+      throw new FederationError(code.MANIFEST_SCHEMA, 'Invalid component JSON', { phase: 'component' })
+    }
+  }
+  if (embedded !== undefined) {
+    check(typeof embedded === 'string' && embedded.length <= 1024 * 1024, 'Invalid embedded descriptor', code.LOCK_INVALID)
+    const bytes = new TextEncoder().encode(embedded)
+    check(bytes.length <= 1024 * 1024, 'Oversized embedded descriptor', code.LOCK_INVALID)
+    return decode(bytes)
+  }
   let response
   try {
     response = await page.fetch(url, { mode: 'cors', credentials: 'omit', redirect: 'error', signal })
@@ -93,11 +106,7 @@ async function readJson(page, url, integrity, signal) {
     check(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json',
       'Component metadata must be JSON', code.ASSET_MIME)
     const bytes = await __readBoundedResponseBytes(response, { phase: 'component', maximumBytes: 1024 * 1024, url })
-    await __verifyIntegrity(bytes, integrity, page, code.MANIFEST_INTEGRITY, {})
-    signal.throwIfAborted()
-    try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch {
-      throw new FederationError(code.MANIFEST_SCHEMA, 'Invalid component JSON', { phase: 'component' })
-    }
+    return await decode(bytes)
   } catch (cause) {
     void response?.body?.cancel().catch(() => {})
     if (cause instanceof FederationError) throw cause
@@ -183,7 +192,20 @@ function validateManifest(manifest, lock, url, development) {
       'Invalid host-only requirements')
     }
   }
-  return manifest
+  const packs = new Map()
+  check(manifest.packs === undefined || Array.isArray(manifest.packs), 'Invalid entry packs')
+  check(manifest.styles === undefined || record(manifest.styles), 'Invalid packed styles')
+  for (const pack of manifest.packs ?? []) {
+    check(Array.isArray(pack?.members) && pack.members.length >= 2 && pack.members.length <= 10 &&
+      !assets.has(address(pack.script?.url, development, url)), 'Invalid entry pack')
+    validateAsset(pack.script, 'javascript')
+    for (const [position, key] of pack.members.entries()) {
+      check(typeof key === 'string' && Object.hasOwn(manifest.exposes, key) && !packs.has(key) &&
+        manifest.exposes[key].scope === manifest.exposes[pack.members[0]].scope, 'Invalid pack member')
+      packs.set(key, { script: pack.script, position, count: pack.members.length })
+    }
+  }
+  return { manifest, packs }
 }
 
 // Scripts only register immutable definitions. A registration has to be expected by
@@ -197,17 +219,18 @@ function loader(page, nonce) {
   Object.defineProperty(page, factorySymbol, { value(url, index, entry, modules) {
     const slot = pending.get(url)
     check(slot, 'Unexpected factory registration', code.CONTAINER_REGISTRATION)
-    if (slot.result || slot.index !== index || !Number.isSafeInteger(entry) || !record(modules) ||
+    if (slot.results.length >= slot.count || slot.index !== index || !Number.isSafeInteger(entry) || !record(modules) ||
         !Object.values(modules).every(fn => typeof fn === 'function')) {
       slot.invalid = true
       return
     }
-    slot.result = { entry, modules: Object.freeze(modules) }
+    slot.results.push({ entry, modules: Object.freeze(modules) })
   } })
-  const script = async (asset, index, owner, signal?) => {
+  const script = async (asset, index, owner, signal?, pack?) => {
     signal?.throwIfAborted()
     const { url, integrity } = asset
-    const key = JSON.stringify([owner, index, integrity])
+    const count = pack?.count ?? 1
+    const key = JSON.stringify([owner, index, integrity, count])
     check(!owners.has(url) || owners.get(url) === key, 'Conflicting factory owner', code.REMOTE_CONFLICT)
     owners.set(url, key)
     // Preflight has per-consumer cancellation. Once a native script starts,
@@ -215,9 +238,9 @@ function loader(page, nonce) {
     const deadline = AbortSignal.timeout(timeout)
     await prepare(asset, signal ? AbortSignal.any([signal, deadline]) : deadline, index === 0)
     signal?.throwIfAborted()
-    return memo(scripts, url, () => {
+    const results = await memo(scripts, url, () => {
       return new Promise((resolve, reject) => {
-        const slot = { index, result: undefined, invalid: false }
+        const slot = { index, count, results: [], invalid: false }
         pending.set(url, slot)
         const tag = page.document.createElement('script')
         tag.type = 'module'
@@ -231,9 +254,9 @@ function loader(page, nonce) {
           tag.remove()
           pending.delete(url)
           if (error) reject(error)
-          else if (slot.invalid || !slot.result) reject(new FederationError(code.CONTAINER_REGISTRATION,
+          else if (slot.invalid || slot.results.length !== count) reject(new FederationError(code.CONTAINER_REGISTRATION,
             'Missing or conflicting factory registration', { phase: 'component-script', retryable: false }))
-          else resolve(slot.result)
+          else resolve(slot.results)
         }
         const timer = setTimeout(() => finish(new FederationError(code.TIMEOUT, 'Component script timed out')), timeout)
         tag.onload = () => finish()
@@ -243,6 +266,7 @@ function loader(page, nonce) {
         try { page.document.head.append(tag) } catch (error) { finish(error) }
       })
     })
+    return results[pack?.position ?? 0]
   }
   return { script, prepare }
 }
@@ -282,9 +306,9 @@ function evaluation(graph, load, instance?) {
     check(chunk, 'Unknown component chunk')
     await Promise.all(chunk.imports.map(ensure))
     signal?.throwIfAborted()
-    const { factories, bindings } = await __waitWithSignal(load(index, signal), signal) as any
+    const { factories, bindings, styles } = await __waitWithSignal(load(index, signal), signal) as any
     signal?.throwIfAborted()
-    if (instance) await instance.styles([...bindings.flatMap(x => x.styles), ...chunk.css])
+    if (instance) await instance.styles([...bindings.flatMap(x => x.styles), ...(styles ?? chunk.css)])
     signal?.throwIfAborted()
     for (const { key, value } of bindings) shares.set(key, value)
     for (const [id, factory] of Object.entries(factories.modules)) {
@@ -361,13 +385,30 @@ export function componentResolver(page, options, metadataOnly = false) {
   if (dynamic) check(typeof dynamic.authorize === 'function' && dynamic.prefix?.endsWith('/') &&
     address(dynamic.prefix, development) === dynamic.prefix, 'Invalid dynamic approval prefix', code.CONFIG_INVALID)
   const assets = metadataOnly ? undefined : loader(page, options.nonce)
-  function bind(manifest, url, expose) {
+  const sheets = new Map()
+  function bind(manifest, url, expose, pack) {
     const owner = JSON.stringify([manifest.publisher, manifest.name, manifest.buildId, url])
     function prepare(graph, scope) {
       return Object.assign(async (index, signal?) => {
         const chunk = graph[index]
         const bindings = await Promise.all(chunk.shared.map(key => resolveShare(key, [])))
-        const factories = await assets.script(chunk.script, index, owner, signal)
+        const group = index === 0 ? pack : undefined
+        const factories = await assets.script(group?.script ?? chunk.script, index, owner, signal, group)
+        const css = chunk.css[0]
+        const text = manifest.styles?.[css?.integrity]
+        if (group && options.sharedStyles === true && graph.length === 1 && !bindings.length &&
+            chunk.css.length === 1 && typeof text === 'string' && !/[@\\]|url\(|image-set\(/iu.test(text) &&
+            page.CSSStyleSheet?.prototype.replaceSync && page.ShadowRoot && 'adoptedStyleSheets' in page.ShadowRoot.prototype) {
+          const cached = await memo(sheets, css.integrity, async () => {
+            const bytes = new TextEncoder().encode(text)
+            await __verifyIntegrity(bytes, css.integrity, page, code.MANIFEST_INTEGRITY, {})
+            const sheet = new page.CSSStyleSheet()
+            sheet.replaceSync(text)
+            return { sheet, text, size: bytes.length }
+          })
+          check(cached.text === text && cached.size === css.size, 'Packed stylesheet mismatch')
+          return { factories, bindings, styles: [{ sheet: cached.sheet }] }
+        }
         return { factories, bindings }
       }, { scope, dynamic(key) {
         check(Object.hasOwn(manifest.shared, key) && manifest.shared[key].scope === scope,
@@ -400,7 +441,7 @@ export function componentResolver(page, options, metadataOnly = false) {
       lock.publisher && typeof lock.container === 'string' && /^[a-zA-Z][\w-]*$/u.test(lock.container) &&
       Number.isSafeInteger(lock.apiMajor) && lock.apiMajor > 0,
       'A trusted component lock is required', code.LOCK_REQUIRED)
-    const desc = await readJson(page, src, lock.integrity, signal)
+    const desc = await readJson(page, src, lock.integrity, signal, lock.descriptor)
     check(desc?.schema === 'wake.component.v1' && desc.export === 'default' && typeof desc.expose === 'string' &&
       desc.expose.startsWith('./') && desc.component === new URL(src).pathname.slice(1) &&
       ['buildId', 'publisher', 'apiMajor', 'container'].every(k => desc[k] === lock[k]),
@@ -411,7 +452,7 @@ export function componentResolver(page, options, metadataOnly = false) {
       'Container already bound to another release', code.REMOTE_CONFLICT)
     checkRelease()
     check(pending.has(identity) || pending.size < approved.size + 128, 'Component release limit reached', code.CONFIG_INVALID)
-    const manifest = await readShared(pending, identity, signal, async request =>
+    const { manifest, packs } = await readShared(pending, identity, signal, async request =>
       validateManifest(await readJson(page, url, desc.manifestIntegrity, request), lock, url, development))
     signal.throwIfAborted()
     check(manifest.name === lock.container && Object.hasOwn(manifest.exposes, desc.expose),
@@ -420,7 +461,7 @@ export function componentResolver(page, options, metadataOnly = false) {
     checkRelease()
     check(lock.expiresAt === undefined || lock.expiresAt > Date.now(), 'Component approval expired', code.LOCK_INVALID)
     releases.set(lock.container, identity)
-    return { ...bind(manifest, url, manifest.exposes[desc.expose]), key: desc.expose, expiresAt: lock.expiresAt }
+    return { ...bind(manifest, url, manifest.exposes[desc.expose], packs.get(desc.expose)), key: desc.expose, expiresAt: lock.expiresAt }
   }
   return async (raw, signal?) => {
     const src = address(raw, development)

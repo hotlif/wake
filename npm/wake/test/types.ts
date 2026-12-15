@@ -38,7 +38,8 @@ onDispose(async () => {})
 // @ts-expect-error Cleanup requires a callable.
 onDispose(42)
 
-const runtime = installFederationComponents({ locks: {} })
+const runtime = installFederationComponents({ locks: {}, sharedStyles: true })
+void runtime.preloadMany(['https://cdn.test/Card'] as const)
 const bridge = runtime.createBridge('https://cdn.test/Card', {
   signal: new AbortController().signal, emit: () => true, onRemount() {},
 })

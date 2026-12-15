@@ -229,8 +229,16 @@ export function installFederationComponents(options) {
   check(!page[runtimeSymbol], 'Component runtime already installed', code.RUNTIME_ABI)
   const policy = { ...options, dynamic: options.dynamic && { ...options.dynamic } }
   const resolve = componentResolver(page, policy)
+  async function preload(src) { await (await resolve(src)).preload() }
   const runtime = Object.freeze({
-    async preload(src) { await (await resolve(src)).preload() },
+    preload,
+    async preloadMany(sources: readonly string[]) {
+      const queue = new Set(sources).values()
+      async function worker() {
+        for (const src of queue) await preload(src)
+      }
+      await Promise.all(Array.from({ length: Math.min(8, sources.length) }, worker))
+    },
     createBridge(src, callbacks) {
       check(callbacks?.signal && typeof callbacks.emit === 'function' && typeof callbacks.onRemount === 'function',
         'Expected Realm callbacks and cancellation signal', code.BRIDGE_LIFECYCLE)
