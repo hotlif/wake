@@ -13,11 +13,13 @@ type Output = (
     GeneratedModuleRuntimeNames,
 );
 
+type LayoutShard = Mutex<FxHashMap<(usize, bool), Arc<Layout>>>;
+
 /// Bounded by the lifetime of a prepared optimizer batch. The weak key pins only
 /// the allocation identity, never the optimizer's program or the interner.
 #[derive(Debug, Default)]
 pub struct OneShotEmitter {
-    layouts: [Mutex<FxHashMap<(usize, bool), Arc<Layout>>>; 16],
+    layouts: [LayoutShard; 16],
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
 }
