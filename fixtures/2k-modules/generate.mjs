@@ -15,14 +15,15 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, relative } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { registries as sizes, target as TARGET_MODULES } from './profile.mjs';
 
 const FIXTURE_DIR = fileURLToPath(new URL('.', import.meta.url));
 const INPUT_DIR = join(FIXTURE_DIR, 'input');
 const SOURCE_DIR = join(INPUT_DIR, 'src');
 const EXPECTED_DIR = join(FIXTURE_DIR, 'expected');
-const TARGET_MODULES = 2000;
 const UPDATE_ORACLE = process.argv.includes('--update-oracle');
 
 for (const argument of process.argv.slice(2)) {
@@ -479,8 +480,8 @@ function pageModule(index, path) {
     { length: Math.ceil((total - domainIndex) / DOMAINS.length) },
     (_unused, position) => domainIndex + position * DOMAINS.length,
   ).filter((value) => value < total);
-  const componentCandidates = candidatesForDomain(352);
-  const metricCandidates = candidatesForDomain(320);
+  const componentCandidates = candidatesForDomain(sizes.components.count);
+  const metricCandidates = candidatesForDomain(sizes.metrics.count);
   const componentIndexes = [0, 7, 17].map(
     (offset) => componentCandidates[(Math.floor(index / DOMAINS.length) * 3 + offset) % componentCandidates.length],
   );
@@ -523,20 +524,21 @@ function pageModule(index, path) {
 }
 
 function writeRegistry(spec) {
+  const { count, groups } = sizes[spec.kind];
   const leafPaths = [];
-  for (let index = 0; index < spec.count; index++) {
+  for (let index = 0; index < count; index++) {
     const path = leafModulePath(spec.directory, spec.prefix, index);
     const generated = spec.build(index, path);
     writeModule(path, spec.kind, generated.source, generated.dependencies);
     leafPaths.push(path);
   }
 
-  if (spec.count % spec.groups !== 0) {
+  if (count % groups !== 0) {
     throw new Error(spec.kind + ' count must be divisible by group count');
   }
-  const groupSize = spec.count / spec.groups;
+  const groupSize = count / groups;
   const groupPaths = [];
-  for (let groupIndex = 0; groupIndex < spec.groups; groupIndex++) {
+  for (let groupIndex = 0; groupIndex < groups; groupIndex++) {
     const path = 'registries/' + spec.directory + '/groups/group-' + pad(groupIndex + 1, 2) + '.js';
     const members = leafPaths.slice(groupIndex * groupSize, (groupIndex + 1) * groupSize);
     const imports = members.map((member, index) =>
@@ -562,18 +564,19 @@ function writeRegistry(spec) {
 
 function buildRegistries() {
   return {
-    api: writeRegistry({ kind: 'api', directory: 'api', prefix: 'operation', count: 240, groups: 8, build: apiModule }),
-    models: writeRegistry({ kind: 'models', directory: 'models', prefix: 'model', count: 320, groups: 10, build: modelModule }),
-    rules: writeRegistry({ kind: 'rules', directory: 'rules', prefix: 'rule', count: 360, groups: 12, build: ruleModule }),
-    metrics: writeRegistry({ kind: 'metrics', directory: 'metrics', prefix: 'metric', count: 320, groups: 10, build: metricModule }),
-    components: writeRegistry({ kind: 'components', directory: 'components', prefix: 'component', count: 352, groups: 11, build: componentModule }),
-    locales: writeRegistry({ kind: 'locales', directory: 'locales', prefix: 'locale', count: 240, groups: 8, build: localeModule }),
-    pages: writeRegistry({ kind: 'pages', directory: 'pages', prefix: 'page', count: 80, groups: 4, build: pageModule }),
+    api: writeRegistry({ kind: 'api', directory: 'api', prefix: 'operation', build: apiModule }),
+    models: writeRegistry({ kind: 'models', directory: 'models', prefix: 'model', build: modelModule }),
+    rules: writeRegistry({ kind: 'rules', directory: 'rules', prefix: 'rule', build: ruleModule }),
+    metrics: writeRegistry({ kind: 'metrics', directory: 'metrics', prefix: 'metric', build: metricModule }),
+    components: writeRegistry({ kind: 'components', directory: 'components', prefix: 'component', build: componentModule }),
+    locales: writeRegistry({ kind: 'locales', directory: 'locales', prefix: 'locale', build: localeModule }),
+    pages: writeRegistry({ kind: 'pages', directory: 'pages', prefix: 'page', build: pageModule }),
   };
 }
 
 function buildRoots(registries) {
   const registryPaths = Object.values(registries);
+  const aggregates = MODULES.filter(({ kind }) => kind.endsWith('-group') || kind.endsWith('-index')).length;
   writeModule('project-manifest.js', 'root', lines(
     "import operations from './registries/api/index.js';",
     "import models from './registries/models/index.js';",
@@ -584,7 +587,7 @@ function buildRoots(registries) {
     "import pages from './registries/pages/index.js';",
     'export const projectManifest = Object.freeze({',
     "  name: 'northstar-commerce-console',",
-    '  modules: 2000,',
+    '  modules: ' + TARGET_MODULES + ',',
     '  counts: Object.freeze({',
     '    core: 16,',
     '    api: operations.length,',
@@ -594,7 +597,7 @@ function buildRoots(registries) {
     '    components: components.length,',
     '    locales: localePacks.length,',
     '    pages: pages.length,',
-    '    aggregates: 70,',
+    '    aggregates: ' + aggregates + ',',
     '    roots: 2,',
     '  }),',
     '});',
@@ -780,7 +783,7 @@ function reachableModules(entryPath) {
   return visited;
 }
 
-async function generate() {
+function generate() {
   rmSync(SOURCE_DIR, { recursive: true, force: true });
   mkdirSync(SOURCE_DIR, { recursive: true });
   mkdirSync(EXPECTED_DIR, { recursive: true });
@@ -811,8 +814,8 @@ async function generate() {
   }, null, 2) + '\n', 'utf8');
 
   const digest = treeHash();
-  const applicationUrl = pathToFileURL(join(SOURCE_DIR, 'application.js')).href + '?tree=' + digest;
-  const { runApplication } = await import(applicationUrl);
+  // Load ESM synchronously so a wide graph does not exhaust open file handles.
+  const { runApplication } = createRequire(import.meta.url)(join(SOURCE_DIR, 'application.js'));
   const oracle = runApplication();
   const categoryCounts = Object.fromEntries(
     [...new Set(MODULES.map((module) => module.kind))]
@@ -871,4 +874,4 @@ async function generate() {
   process.stdout.write(UPDATE_ORACLE ? 'Updated committed oracle\n' : 'Committed oracle matched\n');
 }
 
-await generate();
+generate();

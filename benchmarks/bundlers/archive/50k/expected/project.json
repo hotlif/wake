@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "project": "northstar-commerce-console",
+  "modules": {
+    "target": 50000,
+    "total": 50000,
+    "categories": {
+      "api": 6000,
+      "api-group": 200,
+      "api-index": 1,
+      "components": 8800,
+      "components-group": 275,
+      "components-index": 1,
+      "core": 16,
+      "locales": 6000,
+      "locales-group": 200,
+      "locales-index": 1,
+      "metrics": 8000,
+      "metrics-group": 250,
+      "metrics-index": 1,
+      "models": 8000,
+      "models-group": 250,
+      "models-index": 1,
+      "pages": 2000,
+      "pages-group": 100,
+      "pages-index": 1,
+      "root": 2,
+      "rules": 9600,
+      "rules-group": 300,
+      "rules-index": 1
+    }
+  },
+  "graph": {
+    "entry": "application.js",
+    "reachable": 50000,
+    "bundlerModules": 50001,
+    "staticEdges": 127208,
+    "boundedContexts": 12,
+    "privateCrossDomainEdges": 0,
+    "importAllModules": 0,
+    "globalRegistrations": 0
+  },
+  "source": {
+    "files": 50000,
+    "bytes": 39132042,
+    "lines": 612665,
+    "treeHash": "06aa243949ad93a1d2e910446f10c2437f613c7d7b4df6f576607fabe410d5a3"
+  },
+  "oracle": {
+    "project": "northstar-commerce-console",
+    "version": "2026.8",
+    "moduleCount": 50000,
+    "counts": {
+      "core": 16,
+      "api": 6000,
+      "models": 8000,
+      "rules": 9600,
+      "metrics": 8000,
+      "components": 8800,
+      "locales": 6000,
+      "pages": 2000,
+      "aggregates": 1582,
+      "roots": 2
+    },
+    "tenant": "northstar-eu",
+    "role": "operator",
+    "requests": {
+      "allowed": 4800,
+      "denied": 1200,
+      "first": "identity-get-001",
+      "digest": "b6b629c5",
+      "catalogDigest": "287eecdb"
+    },
+    "records": {
+      "total": 8000,
+      "valid": 8000,
+      "domains": {
+        "adm": 666,
+        "ana": 666,
+        "bil": 667,
+        "cat": 667,
+        "cus": 666,
+        "ful": 667,
+        "ide": 667,
+        "inv": 667,
+        "ord": 667,
+        "org": 667,
+        "pri": 667,
+        "sup": 666
+      },
+      "digest": "9e40e77b"
+    },
+    "policies": {
+      "passed": 4647,
+      "failed": 4953,
+      "probe": true,
+      "digest": "d5f66ec0"
+    },
+    "analytics": {
+      "metrics": 8000,
+      "aggregate": 195050469,
+      "digest": "a4e7b473"
+    },
+    "interface": {
+      "components": 8800,
+      "pages": 1334,
+      "routes": 1334,
+      "matched": "page-026",
+      "nodes": 297,
+      "textHash": "ed1e31b8",
+      "componentDigest": "6a4317be",
+      "pageDigest": "fb071e57",
+      "pageCatalogDigest": "1df8ac33"
+    },
+    "localization": {
+      "packs": 6000,
+      "characters": 281500,
+      "digest": "b73c9f31"
+    },
+    "invoice": {
+      "id": "invoice-00001",
+      "subtotalMinor": 9524,
+      "discountMinor": 476,
+      "taxMinor": 746,
+      "totalMinor": 9794,
+      "status": "issued",
+      "issuedAt": "2026-08-31T09:30:04.000Z"
+    },
+    "fulfillment": {
+      "reservedUnits": 70,
+      "inventoryBefore": 5000,
+      "inventoryAfter": 4930,
+      "state": "fulfilled",
+      "workflow": [
+        "authenticated",
+        "quoted",
+        "inventory-reserved",
+        "invoiced",
+        "fulfilled"
+      ],
+      "rejectedTransition": "INVALID_TRANSITION",
+      "rejectedReservation": "INSUFFICIENT_INVENTORY",
+      "digest": "16ac86f5"
+    },
+    "state": {
+      "version": 2,
+      "processed": 8000,
+      "alerts": 4953,
+      "observedChanges": [
+        8000,
+        8000
+      ]
+    },
+    "telemetry": {
+      "events": 6,
+      "first": "workflow.authenticated"
+    },
+    "labelHash": "a9c6767a",
+    "validation": true,
+    "integrity": "eb17c7ec"
+  }
+}

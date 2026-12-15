@@ -5,5 +5,10 @@ const root = dirname(import.meta.dirname)
 export default {
   outputFileTracingRoot: root,
   turbopack: { root },
-  experimental: { turbopackFileSystemCacheForBuild: true },
+  // A custom webpack hook otherwise disables Next's build worker.
+  experimental: { turbopackFileSystemCacheForBuild: true, webpackBuildWorker: true },
+  webpack(config) {
+    if (config.cache?.type === 'filesystem') config.cache.compression = 'gzip'
+    return config
+  },
 }

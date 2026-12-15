@@ -4,6 +4,8 @@
 业务代码按 API、模型、规则、指标、组件、本地化与页面聚合分层，2000 个应用模块都必须从应用根自然可达；
 构建器还会解析一个只调用 `runApplication()` 的 entry wrapper，因此实际 bundler 输入为 2001 个模块。
 `expected/project.json` 是模块类别、依赖图和源码规模的机器可读事实来源。
+本目录的 `profile.mjs` 固定上述规模。[构建器对比基准](../../benchmarks/bundlers/README.md) 在临时目录中
+复用这里的生成器、验证器、规模配置和期望值。
 
 ## 准备与运行
 

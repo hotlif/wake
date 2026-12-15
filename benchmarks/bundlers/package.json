@@ -6,10 +6,19 @@
     "test": "node --test benchmark.test.mjs"
   },
   "devDependencies": {
+    "@parcel/config-default": "2.16.4",
+    "@parcel/core": "2.16.4",
+    "@rsbuild/core": "2.3.10",
     "@rspack/core": "2.3.7",
+    "bun": "1.4.5",
+    "esbuild": "0.28.2",
+    "minimizer-webpack-plugin": "5.16.1",
     "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "rolldown": "1.4.0",
+    "rollup": "4.70.2",
+    "vite": "8.4.2",
     "webpack": "5.113.0"
   }
 }

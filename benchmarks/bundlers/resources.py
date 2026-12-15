@@ -7,7 +7,7 @@ import sys
 import time
 
 INTERVAL = 0.020
-TIMEOUT = 290  # Leave time to clean up before the runner's 300 s timeout.
+TIMEOUT = 1790  # Leave time to clean up before the runner's 1800 s timeout.
 
 
 def observe(read_group, started):

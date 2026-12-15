@@ -7,8 +7,10 @@ import {
   readFileSync,
   readdirSync,
 } from 'node:fs';
-import { dirname, join, posix, relative } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+import { join, posix, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { registries, target } from './profile.mjs';
 
 const FIXTURE_DIR = fileURLToPath(new URL('.', import.meta.url));
 const SOURCE_DIR = join(FIXTURE_DIR, 'input', 'src');
@@ -17,31 +19,12 @@ const MANIFEST_PATH = join(FIXTURE_DIR, 'expected', 'project.json');
 const CHECKSUM_PATH = join(FIXTURE_DIR, 'expected', 'checksum.txt');
 const GENERATOR_PATH = join(FIXTURE_DIR, 'generate.mjs');
 
-const EXPECTED_CATEGORIES = Object.freeze({
-  api: 240,
-  'api-group': 8,
-  'api-index': 1,
-  components: 352,
-  'components-group': 11,
-  'components-index': 1,
-  core: 16,
-  locales: 240,
-  'locales-group': 8,
-  'locales-index': 1,
-  metrics: 320,
-  'metrics-group': 10,
-  'metrics-index': 1,
-  models: 320,
-  'models-group': 10,
-  'models-index': 1,
-  pages: 80,
-  'pages-group': 4,
-  'pages-index': 1,
-  root: 2,
-  rules: 360,
-  'rules-group': 12,
-  'rules-index': 1,
-});
+const expectedCategories = { core: 16, root: 2 };
+for (const [kind, { count, groups }] of Object.entries(registries)) {
+  expectedCategories[kind] = count;
+  expectedCategories[kind + '-group'] = groups;
+  expectedCategories[kind + '-index'] = 1;
+}
 
 function compareText(left, right) {
   return left < right ? -1 : left > right ? 1 : 0;
@@ -56,7 +39,7 @@ function runGenerator() {
     cwd: FIXTURE_DIR,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
-    timeout: 120_000,
+    timeout: 600_000,
     windowsHide: true,
   });
   if (result.error || result.status !== 0) {
@@ -170,7 +153,7 @@ function stableSnapshot(snapshot) {
   };
 }
 
-if (!existsSync(SOURCE_DIR) || walkJavaScript(SOURCE_DIR).length !== 2000) {
+if (!existsSync(SOURCE_DIR) || walkJavaScript(SOURCE_DIR).length !== target) {
   runGenerator();
 }
 const first = collectSnapshot();
@@ -185,17 +168,18 @@ assert.deepStrictEqual(
 const project = second.manifest;
 assert.equal(project.schemaVersion, 1);
 assert.equal(project.project, 'northstar-commerce-console');
-assert.equal(project.modules.target, 2000);
-assert.equal(project.modules.total, 2000);
-assert.deepStrictEqual(project.modules.categories, EXPECTED_CATEGORIES);
-assert.equal(second.files.length, 2000);
+assert.equal(project.modules.target, target);
+assert.equal(project.modules.total, target);
+assert.deepStrictEqual(project.modules.categories, expectedCategories);
+assert.equal(second.files.length, target);
+assert.equal(second.files.length, project.source.files);
 assert.equal(second.bytes, project.source.bytes);
 assert.equal(second.lines, project.source.lines);
 assert.equal(second.treeHash, project.source.treeHash);
 assert.equal(second.staticEdges, project.graph.staticEdges);
-assert.ok(second.staticEdges >= 5000, 'the real project graph must keep at least 5,000 static edges');
+assert.ok(second.staticEdges >= target * 2.5, 'expected at least 2.5 static edges per module on average');
 assert.equal(project.graph.boundedContexts, 12);
-assert.equal(project.graph.bundlerModules, 2001);
+assert.equal(project.graph.bundlerModules, target + 1);
 assert.equal(privateCrossDomainEdges(second), 0);
 assert.equal(project.graph.privateCrossDomainEdges, 0);
 assert.equal(project.graph.importAllModules, 0);
@@ -203,24 +187,27 @@ assert.equal(project.graph.globalRegistrations, 0);
 assert.ok(!second.files.includes('main.js'), 'the removed import-all main.js must not return');
 
 const reachable = verifyReachability(second);
-assert.equal(reachable.size, 2000);
-assert.equal(project.graph.reachable, 2000);
+assert.equal(reachable.size, target);
+assert.equal(project.graph.reachable, reachable.size);
 
 const entrySource = readFileSync(ENTRY_PATH, 'utf8').replaceAll('\r\n', '\n');
 const entryImports = [...entrySource.matchAll(/\bimport\s+(?:[^'";]+?\s+from\s+)?['"]([^'"]+)['"]/g)];
 assert.equal(entryImports.length, 1);
 assert.equal(entryImports[0][1], './src/application.js');
 
-const applicationUrl = pathToFileURL(join(SOURCE_DIR, 'application.js')).href + '?verify=' + second.treeHash;
-const { runApplication } = await import(applicationUrl);
+const { runApplication } = createRequire(import.meta.url)(join(SOURCE_DIR, 'application.js'));
 const oracle = runApplication();
 assert.deepStrictEqual(oracle, project.oracle);
-assert.equal(oracle.moduleCount, 2000);
-assert.equal(oracle.records.total, 320);
-assert.equal(oracle.records.valid, 320);
-assert.equal(oracle.requests.allowed + oracle.requests.denied, 240);
-assert.equal(oracle.interface.components, 352);
-assert.equal(oracle.localization.packs, 240);
+assert.equal(oracle.moduleCount, target);
+assert.equal(Object.values(oracle.counts).reduce((sum, count) => sum + count, 0), target);
+assert.equal(oracle.records.total, registries.models.count);
+assert.equal(oracle.records.valid, registries.models.count);
+assert.equal(oracle.requests.allowed + oracle.requests.denied, registries.api.count);
+assert.equal(oracle.policies.passed + oracle.policies.failed, registries.rules.count);
+assert.equal(oracle.analytics.metrics, registries.metrics.count);
+assert.equal(oracle.interface.components, registries.components.count);
+assert.equal(oracle.counts.pages, registries.pages.count);
+assert.equal(oracle.localization.packs, registries.locales.count);
 assert.equal(oracle.validation, true);
 assert.match(oracle.integrity, /^[0-9a-f]{8}$/);
 for (const digest of [
@@ -257,7 +244,7 @@ const expectedStdout = 'northstar=' + JSON.stringify(oracle) + '\n';
 assert.equal(readFileSync(CHECKSUM_PATH, 'utf8').replaceAll('\r\n', '\n'), expectedStdout);
 
 process.stdout.write(
-  'Verified Northstar: 2000/2000 reachable modules, ' +
+  'Verified Northstar: ' + reachable.size + '/' + second.files.length + ' reachable modules, ' +
   second.staticEdges + ' static edges, deterministic tree ' +
   second.treeHash.slice(0, 12) + '\n',
 );
