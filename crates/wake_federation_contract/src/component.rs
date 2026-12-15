@@ -55,6 +55,10 @@ pub struct Host {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Component {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency: Option<u64>,
     pub api_major: u32,
     pub adapter: Adapter,
     #[serde(default)]
@@ -152,6 +156,8 @@ pub struct Descriptor {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Approval {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<String>,
     pub publisher: String,
     pub api_major: u32,
     pub container: String,
@@ -162,6 +168,10 @@ pub struct Approval {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<EntryPack>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub styles: BTreeMap<String, String>,
     pub schema_version: String,
     pub runtime_abi: String,
     pub publisher: String,
@@ -169,6 +179,14 @@ pub struct Manifest {
     pub build_id: String,
     pub exposes: BTreeMap<ExposeKey, Expose>,
     pub shared: BTreeMap<String, Share>,
+}
+
+/// Registration order in the combined entry script. Each member keeps its own module IDs.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EntryPack {
+    pub members: Vec<ExposeKey>,
+    pub script: Asset,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
