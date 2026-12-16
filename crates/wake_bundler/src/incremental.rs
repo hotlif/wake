@@ -1523,12 +1523,16 @@ struct CssCodegenInput {
     /// module has no compiler marker and should skip the CSS transform entirely.
     scope: Vec<(String, wake_css_in_js::StaticValue)>,
     seed: Option<String>,
+    cyclic_tokens: bool,
+    token_paths: Option<Vec<Vec<String>>>,
     inject_style: bool,
 }
 
 impl PartialEq for CssCodegenInput {
     fn eq(&self, other: &Self) -> bool {
         self.scope == other.scope
+            && self.cyclic_tokens == other.cyclic_tokens
+            && self.token_paths == other.token_paths
             && self.seed == other.seed
             && self.inject_style == other.inject_style
     }
@@ -1539,6 +1543,8 @@ impl Eq for CssCodegenInput {}
 impl std::hash::Hash for CssCodegenInput {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.scope.hash(state);
+        self.cyclic_tokens.hash(state);
+        self.token_paths.hash(state);
         self.seed.hash(state);
         self.inject_style.hash(state);
     }
@@ -1893,16 +1899,27 @@ impl ModuleRec {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TokenReader {
+    module: u32,
+    local: wake_common::Atom,
+    default_observed: Option<bool>,
+    unobserved: bool,
+}
+
 /// CSS transforms consume static values from imports and re-exports. A provider needs
 /// its AST for evaluation, but its own JS can still be a persistent cache hit.
 #[derive(Default)]
 struct CssEvaluationPlan {
     transforms: FxHashSet<u32>,
     static_inputs: FxHashSet<u32>,
+    // An opaque use vetoes specialization, even if it came from a cached module.
+    token_readers: FxHashMap<u32, Option<FxHashSet<TokenReader>>>,
 }
 
 impl CssEvaluationPlan {
-    fn from_modules(modules: &FxHashMap<u32, ModuleRec>) -> Self {
+    fn from_modules(modules: &FxHashMap<u32, ModuleRec>, it: &Interner) -> Self {
+        let marker = it.intern("defineTokens");
         let mut plan = Self::default();
         let mut pending = Vec::new();
         for (&id, module) in modules {
@@ -1912,6 +1929,13 @@ impl CssEvaluationPlan {
                 .any(|dep| wake_css_in_js::is_css_in_js_source(&dep.specifier))
             {
                 plan.transforms.insert(id);
+                if module.liveness.as_ref().is_some_and(|live| {
+                    live.named_imports.iter().any(|i| {
+                        i.imported == marker && wake_css_in_js::is_css_in_js_source(&i.spec)
+                    })
+                }) {
+                    plan.token_readers.insert(id, Some(FxHashSet::default()));
+                }
                 plan.static_inputs.insert(id);
                 pending.push(id);
             }
@@ -1928,7 +1952,157 @@ impl CssEvaluationPlan {
                 }
             }
         }
+        // Index potential forwarding chains before recording consumers, independent
+        // of graph iteration order. The AST must still prove the exact binding.
+        if !plan.token_readers.is_empty() {
+            let default = it.intern("default");
+            let mut forwards = FxHashMap::<u32, Vec<u32>>::default();
+            for (&id, module) in modules {
+                let Some(live) = &module.liveness else {
+                    continue;
+                };
+                if !live.exports.iter().any(|(name, _)| *name == default) {
+                    continue;
+                }
+                for dep in &module.dep_ids {
+                    if dep.request.kind == ModuleRequestKind::StaticImport
+                        && live
+                            .named_imports
+                            .iter()
+                            .any(|i| i.imported == default && i.spec == dep.request.specifier)
+                    {
+                        forwards.entry(dep.module_id).or_default().push(id);
+                    }
+                }
+            }
+            pending.extend(plan.token_readers.keys().copied());
+            while let Some(id) = pending.pop() {
+                for &next in forwards.get(&id).into_iter().flatten() {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        plan.token_readers.entry(next)
+                    {
+                        entry.insert(Some(FxHashSet::default()));
+                        pending.push(next);
+                    }
+                }
+            }
+        }
         plan
+    }
+
+    fn record_reader(
+        &mut self,
+        data: &OptimizeLinkerData,
+        module: &ModuleRec,
+        default: wake_common::Atom,
+    ) {
+        if self.token_readers.is_empty() {
+            return;
+        }
+        for dep in &module.dep_ids {
+            let Some(readers) = self.token_readers.get_mut(&dep.module_id) else {
+                continue;
+            };
+            let spec = &dep.request.specifier;
+            let Some(live) = module.liveness.as_ref() else {
+                *readers = None;
+                continue;
+            };
+            if dep.request.kind != ModuleRequestKind::StaticImport
+                || live.namespace_imports.iter().any(|(_, s)| s == spec)
+                || live.ns_reexports.iter().any(|(_, s)| s == spec)
+                || live
+                    .reexport_named
+                    .iter()
+                    .any(|(_, s, name)| s == spec && *name == default)
+            {
+                *readers = None;
+                continue;
+            }
+            let Some(readers) = readers else { continue };
+            let default_observed = data.export_keep.as_ref().map(|keep| {
+                keep.observed_export_names
+                    .iter()
+                    .any(|name| name == "default")
+            });
+            for import in &live.named_imports {
+                if &import.spec == spec && import.imported == default {
+                    if live
+                        .exports
+                        .iter()
+                        .any(|(_, local)| *local == Some(import.local))
+                    {
+                        self.token_readers.insert(dep.module_id, None);
+                        break;
+                    }
+                    self.static_inputs.insert(data.module_id);
+                    readers.insert(TokenReader {
+                        module: data.module_id,
+                        local: import.local,
+                        default_observed,
+                        unobserved: data
+                            .export_keep
+                            .as_ref()
+                            .is_some_and(|keep| keep.observed_export_names.is_empty()),
+                    });
+                }
+            }
+        }
+    }
+
+    fn token_paths(
+        &self,
+        modules: &FxHashMap<u32, ModuleRec>,
+        it: &Interner,
+        scopes: &FxHashMap<u32, Arc<wake_css_in_js::value::Scope>>,
+        cyclic: &FxHashSet<u32>,
+    ) -> FxHashMap<u32, Vec<Vec<String>>> {
+        self.transforms
+            .iter()
+            .filter_map(|&id| {
+                self.token_readers.get(&id)?.as_ref()?;
+                let mut pending = vec![id];
+                let mut visited = FxHashSet::default();
+                let mut paths = Vec::new();
+                while let Some(source) = pending.pop() {
+                    if !visited.insert(source) {
+                        return None;
+                    }
+                    let readers = self.token_readers.get(&source)?.as_ref()?;
+                    if readers.is_empty() {
+                        return None;
+                    }
+                    for &TokenReader {
+                        module: reader,
+                        local,
+                        default_observed,
+                        unobserved,
+                    } in readers
+                    {
+                        let parsed = modules[&reader].parsed.as_ref()?;
+                        if unobserved
+                            && !cyclic.contains(&reader)
+                            && let Some(imported) = scopes.get(&reader)
+                            && parsed.ast.with_ast(|program| {
+                                wake_css_in_js::can_omit_token_contracts(program, it, imported)
+                            })
+                        {
+                            continue;
+                        }
+                        let (reads, forwards) = parsed.ast.with_ast(|program| {
+                            wake_css_in_js::token_read_paths(program, it, local)
+                        })?;
+                        paths.extend(reads);
+                        if forwards && default_observed? {
+                            pending.push(reader);
+                        }
+                    }
+                }
+                paths.sort_unstable();
+                paths.dedup();
+                Some((id, paths))
+            })
+            .collect()
     }
 }
 
@@ -4197,8 +4371,9 @@ impl IncrementalBundler {
         let ordered: Vec<u32> = (0..next_id).filter(|id| modules.contains_key(id)).collect();
         self.last_module_count = ordered.len();
 
-        let css_plan = if self.css_in_js {
-            CssEvaluationPlan::from_modules(&modules)
+        let default_export = self.interner.intern("default");
+        let mut css_plan = if self.css_in_js {
+            CssEvaluationPlan::from_modules(&modules, &self.interner)
         } else {
             CssEvaluationPlan::default()
         };
@@ -4267,6 +4442,7 @@ impl IncrementalBundler {
                 ),
             };
             debug_assert_eq!(id, data.module_id);
+            css_plan.record_reader(&data, &modules[&id], default_export);
             let optimize_key = ((content_key as u128) << 64)
                 | ((optimize_linker_hash ^ self.define_hash ^ optimizer_salt) as u128);
             // Persistent keys omit CSS scope and style seed. Emission records omit CSS
@@ -4337,12 +4513,41 @@ impl IncrementalBundler {
             .collect();
         self.parse_planned_modules(&need_parse, &plans, &mut modules, &mut diagnostics);
 
+        // Dropping a read in a static cycle could hide a TDZ error.
+        let mut cyclic_tokens = FxHashSet::default();
+        if !css_plan.token_readers.is_empty() {
+            let edges = css_plan
+                .static_inputs
+                .iter()
+                .filter_map(|&id| {
+                    let module = modules.get(&id)?;
+                    let deps = module
+                        .dep_ids
+                        .iter()
+                        .filter(|dep| {
+                            dep.request.kind == ModuleRequestKind::StaticImport
+                                && css_plan.static_inputs.contains(&dep.module_id)
+                                && modules.contains_key(&dep.module_id)
+                        })
+                        .map(|dep| dep.module_id)
+                        .collect();
+                    Some((id, deps))
+                })
+                .collect();
+            for_each_static_component(&edges, |ids| {
+                if ids.len() > 1 || edges[&ids[0]].contains(&ids[0]) {
+                    cyclic_tokens.extend(ids.iter().copied());
+                }
+            });
+        }
         let cij_scopes = if !css_plan.transforms.is_empty() {
             self.resolve_css_in_js_scopes(&modules, &ordered, &css_plan)
         } else {
             FxHashMap::default()
         };
 
+        let token_paths =
+            css_plan.token_paths(&modules, &self.interner, &cij_scopes, &cyclic_tokens);
         // 3c. Optimize retained-fact misses in parallel.
         let optimize_miss: Vec<usize> = plans
             .iter()
@@ -4417,6 +4622,8 @@ impl IncrementalBundler {
                     // dev（未开抽取）时把 CSS 以 `<style>` 注入模块体；prod 带出聚合。
                     let inject_style = !driver.extract_css;
                     let css_input = CssCodegenInput {
+                        cyclic_tokens: cyclic_tokens.contains(&id),
+                        token_paths: token_paths.get(&id).cloned(),
                         scope: cij
                             .as_deref()
                             .map(|scope| {
@@ -6934,7 +7141,19 @@ fn optimize_module(
         let imported: wake_css_in_js::value::Scope = css_input.scope.iter().cloned().collect();
         css_input.seed.as_deref().map(|seed| {
             let _progress = wake_common::progress::step("css-in-js-transform", String::new);
-            wake_css_in_js::transform(program, interner, &parsed.source, seed, &imported)
+            let observed = data
+                .export_keep
+                .as_ref()
+                .filter(|_| !css_input.cyclic_tokens)
+                .map(|keep| keep.observed_export_names.as_slice());
+            wake_css_in_js::transform_for_bundle(
+                program,
+                interner,
+                seed,
+                &imported,
+                observed,
+                css_input.token_paths.as_deref(),
+            )
         })
     });
 

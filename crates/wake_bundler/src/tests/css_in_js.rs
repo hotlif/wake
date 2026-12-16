@@ -1069,3 +1069,333 @@ fn crab_css_keyframes_and_global_style_are_extracted() {
     );
     assert!(css.contains("html,body{margin: 0;}"), "{css}");
 }
+
+#[test]
+fn frozen_token_table_keeps_only_observed_exports() {
+    let source = r#"import { defineTokens } from '@crab-dev/css';
+export const vars = defineTokens({ "fg": "--fg" });
+const token = defineTokens({ fg: `var(${vars["fg"]}, tomato)` });
+export default token;"#;
+    for (entry, wants_vars, wants_value) in [
+        ("import './token.js';", false, false),
+        (
+            "import {vars} from './token.js'; export const view = vars;",
+            true,
+            false,
+        ),
+        (
+            "import token from './token.js'; export const view = token;",
+            false,
+            true,
+        ),
+        (
+            "import * as all from './token.js'; export const view = all;",
+            true,
+            true,
+        ),
+    ] {
+        let fs = MemoryFileSystem::from_files([
+            ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+            ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+            ("src/token.js", source),
+            ("src/index.js", entry),
+        ]);
+        let mut bundler = IncrementalBundler::new(Arc::new(fs));
+        bundler.enable_css_in_js().enable_tree_shaking();
+        let out = bundler.build(Path::new("src/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(out.bundle.contains("\"--fg\""), wants_vars, "{entry}");
+        assert_eq!(out.bundle.contains("tomato"), wants_value, "{entry}");
+    }
+}
+
+#[test]
+fn token_barrel_only_releases_an_unobserved_default_without_other_readers() {
+    let source = r#"import { defineTokens } from '@crab-dev/css';
+export const vars = defineTokens({ "fg": "--fg" });
+const token = defineTokens({ fg: `var(${vars["fg"]}, tomato)` });
+export default token;"#;
+    let barrel =
+        "import token from './token.js'; export {vars} from './token.js'; export default token;";
+    for (entry, expected) in [
+        (
+            "import {vars} from './barrel.js'; export const view = vars;",
+            false,
+        ),
+        (
+            "import {vars} from './barrel.js'; import {vars as direct} from './token.js'; export const view = [vars, direct];",
+            false,
+        ),
+        (
+            "import token from './barrel.js'; export const view = token;",
+            true,
+        ),
+        (
+            "import * as all from './barrel.js'; export const view = all;",
+            true,
+        ),
+        (
+            "import {vars} from './barrel.js'; import t from './token.js'; export const view = [vars,t];",
+            true,
+        ),
+    ] {
+        let fs = MemoryFileSystem::from_files([
+            ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+            ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+            ("src/token.js", source),
+            ("src/barrel.js", barrel),
+            ("src/index.js", entry),
+        ]);
+        let mut bundler = IncrementalBundler::new(Arc::new(fs));
+        bundler.enable_css_in_js().enable_tree_shaking();
+        let out = bundler.build(Path::new("src/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(out.bundle.contains("tomato"), expected, "{entry}");
+    }
+}
+
+#[test]
+fn frozen_token_barrel_restores_default_after_edit_and_preserves_runtime_freezing() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        (
+            "node_modules/@crab-dev/css/index.js",
+            "export function defineTokens(x) { Object.values(x).forEach(v => typeof v === 'object' && defineTokens(v)); return Object.freeze(x); }",
+        ),
+        (
+            "src/token.js",
+            r#"import { defineTokens } from '@crab-dev/css';
+export const vars = defineTokens({ "fg": "--fg" });
+const token = defineTokens({ colors: { fg: `var(${vars["fg"]}, tomato)` } });
+export default token;"#,
+        ),
+        (
+            "src/barrel.js",
+            "import token from './token.js'; export {vars} from './token.js'; export default token;",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs.clone());
+    bundler.enable_css_in_js().enable_tree_shaking();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bundle.cjs");
+    for view in [false, true, false] {
+        fs.insert("src/index.js", if view {
+            "import token from './barrel.js'; export const result = [token.colors.fg, Object.isFrozen(token), Object.isFrozen(token.colors)];"
+        } else {
+            "import {vars} from './barrel.js'; export const result = [vars.fg, Object.isFrozen(vars)];"
+        });
+        let built = bundler.build(Path::new("src/index.js"));
+        assert!(!built.has_errors(), "{:?}", built.diagnostics);
+        assert_eq!(built.bundle.contains("tomato"), view);
+        std::fs::write(&file, built.bundle).unwrap();
+        let expected = if view {
+            "['var(--fg, tomato)', true, true]"
+        } else {
+            "['--fg', true]"
+        };
+        let script = format!(
+            "require('node:assert/strict').deepEqual(require({:?}).result, {expected})",
+            file.to_string_lossy()
+        );
+        let node = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .unwrap();
+        assert!(
+            node.status.success(),
+            "{}",
+            String::from_utf8_lossy(&node.stderr)
+        );
+    }
+}
+
+#[test]
+fn token_paths_union_across_readers_and_bail_out_when_objects_escape() {
+    let source = r#"import {defineTokens} from '@crab-dev/css';
+export const vars = defineTokens({ a: '--one', b: '--two', c: '--three' });
+const token = defineTokens({ root: { a: `var(${vars["a"]})`, b: `var(${vars["b"]})` }, spare: `var(${vars["c"]})` });
+export default token;"#;
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        ("src/token.js", source),
+        (
+            "src/other.js",
+            "import t from './token.js'; export const first = t.root.a;",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs.clone());
+    bundler.enable_css_in_js().enable_tree_shaking();
+    for (expression, full) in [
+        ("t.root['b']", false),
+        ("t.root[globalThis.key]", true),
+        ("Object.keys(t)", true),
+        ("t.root", true),
+        ("t", true),
+        ("t.root.b", false),
+    ] {
+        fs.insert("src/index.js", format!("import t from './token.js'; import {{first}} from './other.js'; export const result = [first, {expression}];"));
+        let output = bundler.build(Path::new("src/index.js"));
+        assert!(!output.has_errors(), "{:?}", output.diagnostics);
+        assert!(
+            output.bundle.contains("--one") && output.bundle.contains("--two"),
+            "{expression}"
+        );
+        assert_eq!(output.bundle.contains("--three"), full, "{expression}");
+    }
+}
+
+#[test]
+fn unused_token_contracts_preserve_imports_and_observed_values() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/palette.js",
+            "import {defineTokens} from '@crab-dev/css'; globalThis.paletteReady = true; export const palette = defineTokens({ size: { s: '8px' } });",
+        ),
+        (
+            "src/contracts.js",
+            "import {defineTokens} from '@crab-dev/css'; import {palette} from './palette.js'; ; export const sizes = defineTokens({ active: palette.size.s, spare: 'dead-token-contract' });",
+        ),
+        (
+            "src/provider.js",
+            "export { sizes } from './contracts.js'; export const size = 'medium';",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs.clone());
+    bundler.enable_css_in_js().enable_tree_shaking();
+    for name in ["size", "sizes", "size"] {
+        fs.insert(
+            "src/index.js",
+            format!("import {{ {name} }} from './provider.js'; export const result = {name};"),
+        );
+        let out = bundler.build(Path::new("src/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert!(out.bundle.contains("paletteReady"));
+        assert_eq!(out.bundle.contains("dead-token-contract"), name == "sizes");
+    }
+    fs.insert("src/provider.js", "import {sizes} from './contracts.js'; globalThis.value = sizes.spare; export const size = 'medium';");
+    let used = bundler.build(Path::new("src/index.js"));
+    assert!(!used.has_errors(), "{:?}", used.diagnostics);
+    assert!(used.bundle.contains("dead-token-contract"));
+
+    fs.insert(
+        "src/provider.js",
+        "export {sizes} from './contracts.js'; export const size = 'medium';",
+    );
+    fs.insert("src/contracts.js", "import {defineTokens} from '@crab-dev/css'; import './provider.js'; export const sizes = defineTokens({ spare: 'cyclic-contract' });");
+    let cyclic = bundler.build(Path::new("src/index.js"));
+    assert!(!cyclic.has_errors(), "{:?}", cyclic.diagnostics);
+    assert!(cyclic.bundle.contains("cyclic-contract"));
+
+    fs.insert("src/contracts.js", "import {defineTokens} from '@crab-dev/css'; export const sizes = defineTokens({ spare: 'local-contract' }); globalThis.object = sizes;");
+    let local = bundler.build(Path::new("src/index.js"));
+    assert!(!local.has_errors(), "{:?}", local.diagnostics);
+    assert!(local.bundle.contains("local-contract"));
+}
+
+#[test]
+fn global_tokens_follow_default_forwards_and_restore_opaque_uses() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/token.js",
+            "import {defineTokens} from '@crab-dev/css'; export const vars = defineTokens({}); const t = defineTokens({ ink: { '10': 'ink10', '20': 'ink20' }, spare: 'extra-color' }); export default t;",
+        ),
+        (
+            "src/barrel.js",
+            "import t from './token.js'; export {vars} from './token.js'; export default t;",
+        ),
+        (
+            "src/global.js",
+            "import colors from './barrel.js'; export default colors;",
+        ),
+        (
+            "src/other.js",
+            "import palette from './barrel.js'; export const ink = palette.ink[10];",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs.clone());
+    bundler.enable_css_in_js().enable_tree_shaking();
+    for (read, full) in [
+        ("p.ink[20]", false),
+        ("p", true),
+        ("Object.keys(p)", true),
+        ("p.ink[20]", false),
+    ] {
+        fs.insert("src/index.js", format!("import p from './global.js'; import {{ink}} from './other.js'; export const result = [ink,{read}];"));
+        let out = bundler.build(Path::new("src/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert!(out.bundle.contains("ink10") && out.bundle.contains("ink20"));
+        assert_eq!(out.bundle.contains("extra-color"), full, "{read}");
+    }
+    fs.insert(
+        "src/index.js",
+        "import * as ns from './global.js'; export const result = ns;",
+    );
+    let out = bundler.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(out.bundle.contains("extra-color"));
+}
+
+#[test]
+fn global_tokens_ignore_only_proven_dead_contract_reads() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/token.js",
+            "import {defineTokens} from '@crab-dev/css'; export const vars = defineTokens({}); const t = defineTokens({ active: 'live-ink', other: 'contract-ink' }); export default t;",
+        ),
+        (
+            "src/global.js",
+            "import t from './token.js'; export default t;",
+        ),
+        (
+            "src/contracts.js",
+            "import {defineTokens} from '@crab-dev/css'; import p from './global.js'; export const sizes = defineTokens({ color: p.other });",
+        ),
+        (
+            "src/provider.js",
+            "export {sizes} from './contracts.js'; export const size = 'medium';",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs.clone());
+    bundler.enable_css_in_js().enable_tree_shaking();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("colors.cjs");
+    for (name, read) in [
+        ("size", "null"),
+        ("size", "p.active"),
+        ("sizes", "p.active"),
+        ("size", "null"),
+    ] {
+        fs.insert("src/index.js", format!("import p from './global.js'; import {{ {name} }} from './provider.js'; export const result = [{name}, {read}];"));
+        let out = bundler.build(Path::new("src/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(out.bundle.contains("contract-ink"), name == "sizes");
+        assert_eq!(out.bundle.contains("live-ink"), read != "null");
+        std::fs::write(&file, out.bundle).unwrap();
+        let first = if name == "sizes" {
+            "{color:'contract-ink'}"
+        } else {
+            "'medium'"
+        };
+        let second = if read == "null" { "null" } else { "'live-ink'" };
+        let script = format!(
+            "require('node:assert/strict').deepEqual(require({:?}).result, [{first}, {second}])",
+            file.to_string_lossy()
+        );
+        let node = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .unwrap();
+        assert!(
+            node.status.success(),
+            "{}",
+            String::from_utf8_lossy(&node.stderr)
+        );
+    }
+}
