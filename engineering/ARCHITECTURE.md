@@ -72,8 +72,8 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
 
 ### 2.4 产品边缘层
 
-- `wake_dev_server`：HTTP、WebSocket、监听、Live Reload 和代理。普通应用只在成功增量重建后
-  发送整页刷新；Federation 局部 remount 与 development snapshot lease 使用独立版本化协议。
+- `wake_dev_server`：HTTP、WebSocket、监听、Live Reload 和代理。普通应用成功增量重建后默认整页刷新，
+  可选[入口样式热替换](decisions/0105-entry-style-update.md)。Federation 局部 remount 与 development snapshot lease 使用独立版本化协议。
 - `wake_docs`：MDX、Demo、API 表、组件工作台和静态路由生成。
 - `wake_app`：配置、构建会话、文档构建、错误和取消的统一应用层。
 - `wake_cli`、`wake_node`：面向用户的 Rust CLI 与 JavaScript 绑定。

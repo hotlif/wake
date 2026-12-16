@@ -236,11 +236,19 @@ impl Evidence {
             .count()
     }
 
-    fn has_live_reload_socket(&self) -> bool {
-        self.events.iter().any(|item| {
-            item["method"] == "Network.webSocketHandshakeResponseReceived"
-                && item["event"]["params"]["response"]["status"] == 101
-        })
+    fn wait_for_socket(&mut self, page: &BrowserPage, since: usize) {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            self.capture(page);
+            if self.events[since..].iter().any(|item| {
+                item["method"] == "Network.webSocketHandshakeResponseReceived"
+                    && item["event"]["params"]["response"]["status"] == 101
+            }) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("live reload WebSocket did not connect");
     }
 
     fn save_failure(&mut self, page: &BrowserPage, name: &str) {
@@ -290,6 +298,7 @@ fn page_state(page: &BrowserPage) -> Result<Value, String> {
             boot: globalThis.__wakeBootId ?? null,
             lazy: document.getElementById('lazy')?.textContent ?? null,
             styled: document.querySelector('.status') ? getComputedStyle(document.querySelector('.status')).color : null,
+            heldStyle: window.heldStyle?.link.isConnected ?? null,
             imageLoaded: (document.getElementById('badge')?.naturalWidth ?? 0) > 0,
             notFound: document.getElementById('not-found')?.textContent ?? null
         })"#,
@@ -365,24 +374,74 @@ fn chromium_reloads_an_aot_dom_app_once_and_resets_state() {
             .unwrap();
         assert_eq!(burst, json!(["1", "513", 1, true, true, 1]));
 
-        let socket_deadline = Instant::now() + WAIT;
-        while Instant::now() < socket_deadline {
-            evidence.capture(&page);
-            if evidence.has_live_reload_socket() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            evidence.has_live_reload_socket(),
-            "live reload WebSocket did not connect"
-        );
+        evidence.wait_for_socket(&page, 0);
         let previous_requests = evidence.document_requests(&url);
         assert_eq!(
             previous_requests, 1,
             "initial navigation requested more than one document"
         );
 
+        // Run with WAKE_DEV_CSS_HOT=1 to exercise the opted-in application
+        // profile, followed by the same full JS reload contract.
+        let hot_css = std::env::var("WAKE_DEV_CSS_HOT").as_deref() == Ok("1");
+        if hot_css {
+            page.evaluate(
+                "window.savedButton = document.getElementById('increment'); savedButton.focus()",
+            )
+            .unwrap();
+            for color in ["rgb(80, 90, 100)", "rgb(11, 22, 33)"] {
+                write(
+                    fixture.path(),
+                    "src/style.css",
+                    &format!(".status {{ color: {color}; }}"),
+                );
+                server.await_rebuild();
+                let styled = wait_for_page(&page, &url, |state| state["styled"] == color);
+                assert_eq!(styled["boot"], initial["boot"]);
+                assert_eq!(styled["count"], "513");
+                assert_eq!(
+                    page.evaluate("window.savedButton === document.activeElement && document.querySelectorAll('link[rel=stylesheet]').length === 1").unwrap(),
+                    json!(true)
+                );
+            }
+            // Hold B's load event. A -> B -> A must keep the original link,
+            // whereas A -> B -> C must activate a new one.
+            let original = "rgb(11, 22, 33)";
+            for color in [original, "rgb(9, 8, 7)"] {
+                page.evaluate(r#"window.heldStyle = null;
+                    window.originalLink = document.querySelector('link[rel=stylesheet]');
+                    document.addEventListener('load', function hold(e) {
+                        if (e.target.rel !== 'stylesheet') return;
+                        document.removeEventListener('load', hold, true);
+                        e.stopImmediatePropagation();
+                        window.heldStyle = { link: e.target, load: e.target.onload, error: e.target.onerror };
+                    }, true)"#).unwrap();
+                write(fixture.path(), "src/style.css", ".status { color: red; }");
+                server.await_rebuild();
+                let held = wait_for_page(&page, &url, |state| state["heldStyle"] == true);
+                assert_eq!(held["styled"], original);
+                write(
+                    fixture.path(),
+                    "src/style.css",
+                    &format!(".status {{ color: {color}; }}"),
+                );
+                server.await_rebuild();
+                let styled = wait_for_page(&page, &url, |state| {
+                    state["heldStyle"] == false && state["styled"] == color
+                });
+                assert_eq!(styled["boot"], initial["boot"]);
+                assert_eq!(styled["count"], "513");
+                let late = page.evaluate(r#"(() => {
+                    const stale = window.heldStyle;
+                    stale.load.call(stale.link);
+                    stale.error.call(stale.link);
+                    return [window.originalLink.isConnected, document.querySelectorAll('link[rel=stylesheet]').length,
+                            document.activeElement === window.savedButton, getComputedStyle(document.querySelector('.status')).color];
+                })()"#).unwrap();
+                assert_eq!(late, json!([color == original, 1, true, color]));
+            }
+        }
+        let mut since = evidence.events.len();
         write(fixture.path(), "src/main.jsx", &source("after", "/"));
         server.await_rebuild();
         let reloaded = wait_for_page(&page, &url, |state| {
@@ -399,6 +458,44 @@ fn chromium_reloads_an_aot_dom_app_once_and_resets_state() {
             1,
             "one source edit must request exactly one new document"
         );
+        if hot_css {
+            // Change the DOM between discovery and activation, then simulate an
+            // error on the latest candidate. Neither case may commit a partial swap.
+            let mut boot = reloaded["boot"].clone();
+            for (color, action) in [
+                ("rgb(4, 5, 6)", "link.after(link.cloneNode(false))"),
+                (
+                    "rgb(7, 8, 9)",
+                    "e.stopImmediatePropagation(); link.dispatchEvent(new Event('error'))",
+                ),
+            ] {
+                evidence.wait_for_socket(&page, since);
+                since = evidence.events.len();
+                page.evaluate(&format!(
+                    r#"document.addEventListener('load', function intercept(e) {{
+                    const link = e.target;
+                    if (link.rel !== 'stylesheet') return;
+                    document.removeEventListener('load', intercept, true);
+                    {action};
+                }}, true)"#
+                ))
+                .unwrap();
+                write(
+                    fixture.path(),
+                    "src/style.css",
+                    &format!(".status {{ color: {color}; }}"),
+                );
+                server.await_rebuild();
+                let restored = wait_for_page(&page, &url, |state| {
+                    state["marker"] == "after" && state["styled"] == color
+                });
+                assert_ne!(
+                    restored["boot"], boot,
+                    "ambiguous or failed link was accepted"
+                );
+                boot = restored["boot"].clone();
+            }
+        }
         let cleanup = page
             .evaluate(
                 r#"(async () => {
@@ -960,12 +1057,7 @@ fn chromium_component_scan_development_loads_on_call_and_refreshes_metadata() {
         with_evidence("component-scan-development", &page, |evidence| {
             page.navigate(&format!("http://127.0.0.1:{port}/")).unwrap();
             assert_scan_loads_on_call(&page, evidence, generate_source, false);
-            let deadline = Instant::now() + WAIT;
-            while !evidence.has_live_reload_socket() && Instant::now() < deadline {
-                evidence.capture(&page);
-                thread::sleep(Duration::from_millis(20));
-            }
-            assert!(evidence.has_live_reload_socket());
+            evidence.wait_for_socket(&page, 0);
 
             let initial = scan_state(&page).unwrap();
             write(

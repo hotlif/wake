@@ -289,9 +289,11 @@ slots。长期所有权、失败语义和删除计划见
 
 ## 7. Dev Server 与 Live Reload
 
-开发服务器采用增量打包模式：监听变化、失效会话并重建受影响模块；普通应用完整候选成功发布后，
-通过 `/__wake_live_reload` 发送 typed `reload` frame，浏览器调用 `location.reload()`。服务端的增量复用
-不构成浏览器模块热替换：`import.meta.hot` 恒为 `false`，没有 accept/dispose 或组件状态保留契约。
+开发服务器监听变化、失效会话并重建受影响模块。普通应用完整候选成功发布后，默认通过
+`/__wake_live_reload` 发送 `reload` 帧，浏览器调用 `location.reload()`。
+启用[实验性入口样式热替换](decisions/0105-entry-style-update.md)时，发布事务核对脚本、资源及 HTML。
+仅入口样式表换名时通过同一通道发送 `style` 帧，浏览器在新表加载完成后移除旧表。
+`import.meta.hot` 恒为 `false`，没有 JavaScript 模块 accept/dispose 接口。
 
 Federation dev 把 synthetic container、application、exposes 与 shared fallback 放进一个 retained
 session 的 combined graph，不按生产形态创建 container/provider 子 session；只有完整 build 成功才安装

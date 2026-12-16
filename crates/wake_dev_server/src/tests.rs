@@ -924,6 +924,7 @@ fn mount_watch_plan_unions_default_source_entry_public_and_extra_roots() {
     let entry = root.path().join("entry.tsx");
     std::fs::write(&entry, "export default 1").unwrap();
     let spec = MountSpec {
+        hot_css: false,
         entry_options: EntryOptions::default(),
         worker_cache_dir: None,
         name: None,
@@ -1241,6 +1242,39 @@ fn browser_client_routes_federation_actions_through_the_window_broker() {
 }
 
 #[test]
+fn style_update_requires_a_single_changed_entry_link_and_identical_other_outputs() {
+    let build = |name: &str| PublishedMountGeneration {
+        html: render_dev_html(&[name.to_owned()], "<head></head>", "/app/", None, false),
+        bundle: BundleState {
+            entry_style: Some(name.to_owned()),
+            assets: [(name.to_owned(), vec![0]), ("icon.svg".into(), vec![1])].into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut old = build("a.css");
+    let new = build("b.css");
+    let message = || style_update(&old, &new.bundle, &new.html, "/app/");
+    let update: serde_json::Value = serde_json::from_str(&message().unwrap()).unwrap();
+    assert_eq!(update["type"], "style");
+    assert_eq!(update["from"], "/app/a.css");
+    assert_eq!(update["to"], "/app/b.css");
+    assert!(style_update(&old, &old.bundle, &old.html, "/app/").is_none());
+    for change in [
+        |old: &mut PublishedMountGeneration| old.bundle.js.push('x'),
+        |old: &mut PublishedMountGeneration| old.html.push('x'),
+        |old: &mut PublishedMountGeneration| old.bundle.assets.get_mut("icon.svg").unwrap().push(2),
+        |old: &mut PublishedMountGeneration| old.bundle.error = Some("failed".into()),
+        |old: &mut PublishedMountGeneration| old.bundle.entry_style = None,
+        |old: &mut PublishedMountGeneration| old.html.push_str(&old.html.clone()),
+    ] {
+        old = build("a.css");
+        change(&mut old);
+        assert!(style_update(&old, &new.bundle, &new.html, "/app/").is_none());
+    }
+}
+
+#[test]
 fn ordinary_browser_updates_are_a_closed_live_reload_contract() {
     assert_eq!(msg_ready(), r#"{"type":"ready"}"#);
     assert_eq!(
@@ -1275,6 +1309,7 @@ fn federation_build_options_reach_the_single_mount_session() {
         )
         .unwrap();
     let spec = MountSpec {
+        hot_css: false,
         entry_options: EntryOptions::default(),
         worker_cache_dir: None,
         name: None,
@@ -1346,6 +1381,7 @@ fn host_only_synthetic_container_publishes_its_application_loader() {
     )
     .unwrap();
     let spec = MountSpec {
+        hot_css: false,
         entry_options: EntryOptions::default(),
         worker_cache_dir: None,
         name: None,
@@ -1398,6 +1434,7 @@ fn federation_runtime_and_types_share_one_mount_generation_snapshot() {
         later_source,
     ));
     let spec = MountSpec {
+        hot_css: false,
         entry_options: EntryOptions::default(),
         worker_cache_dir: None,
         name: None,
@@ -2957,6 +2994,37 @@ fn startup_candidate_rescan_reuses_module_compilation() {
         vec![(2, 0), (0, 2)],
         "startup must retain its Rescan fence without recompiling unchanged modules"
     );
+}
+
+#[test]
+fn standalone_dev_prunes_unused_exports_but_keeps_effects() {
+    let _guard = lock_network_test();
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("index.js");
+    std::fs::write(&entry, "import { live } from './a.js'; console.log(live)").unwrap();
+    std::fs::write(
+        root.path().join("a.js"),
+        "console.log('keep-effect'); export const live='keep-value'; export function unused(){return 'dead-marker'}",
+    )
+    .unwrap();
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let _server = start(
+        root.path(),
+        port,
+        ServeOptions {
+            entry,
+            quiet: true,
+            ..ServeOptions::default()
+        },
+    )
+    .unwrap();
+    let js = http_get(port, "/bundle.js");
+    assert!(js.contains("keep-effect") && js.contains("keep-value"));
+    assert!(!js.contains("dead-marker"));
 }
 
 #[test]

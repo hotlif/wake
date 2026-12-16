@@ -33,7 +33,7 @@ npx wake dev .
 npx wake build --outdir dist
 ```
 
-开发成功重建后使用整页 Live Reload；生产输出交给自己的静态服务器。类型检查由 `tsc --noEmit`
+开发成功重建后默认使用整页 Live Reload；生产输出交给自己的静态服务器。类型检查由 `tsc --noEmit`
 单独执行。npm node_modules 与 Yarn 4 PnP 的选择见[安装说明](docs/start/install.mdx)。
 
 ## 文档与源码贡献

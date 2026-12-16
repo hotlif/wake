@@ -10,16 +10,30 @@ import { NextActions, NextLink, ResultPanel, Step, StepFlow, VisualFigure } from
 # 保存后自动刷新
 
 <ResultPanel>
-修改源码后，Wake 会重新构建应用。构建成功时浏览器会刷新整个页面，页面内存中的状态也会重置。
+修改应用代码后，Wake 会重新构建并刷新整个页面。只改入口样式时可以选择保留页面状态。
 </ResultPanel>
 
 <VisualFigure visual="live-reload" alt="文件变化触发增量重建，然后浏览器刷新整个文档" caption="Wake 在服务端复用增量构建，但浏览器端执行整页刷新。" />
 
 Wake 当前提供 Live Reload，不提供模块级 HMR。开发服务器会复用上一代模块图，只重建受影响的
-编译任务；成功发布新产物后，浏览器收到 `reload` 消息并调用 `location.reload()`。
+编译任务。默认情况下，成功发布新产物后，浏览器收到 `reload` 消息并调用 `location.reload()`。
 
-因此 AOT DOM state、滚动位置和其他页面内存状态不会由 Wake 保留。`import.meta.hot` 始终编译为
+整页刷新会重新创建 AOT DOM 状态。`import.meta.hot` 始终编译为
 `false`，也没有 `accept`、`dispose` 或局部热替换 API。
+
+## 仅热替换入口样式（实验性）
+
+启动普通应用的 `wake dev .` 前设置环境变量 `WAKE_DEV_CSS_HOT=1`。开发服务会把入口
+CSS 提取为 HTML 引用的样式表。刷新一次页面后，试着在输入框中输入文字，然后只修改入口导入
+的 CSS。若唯一的入口样式表更换了文件名，脚本、其他资源和 HTML 其余部分都不变，
+浏览器会先加载新样式表，再移除旧表，保留当前组件、焦点和输入值。
+连续保存时，如果前一张新表尚未生效，浏览器会取消中间版本，只等待最新版本。
+在此期间改回原样式会直接保留原表。被取消的加载即使晚到也不会刷新页面。
+
+此选项用于加载开发服务 HTML 的应用。只加载 bundle.js 的页面请保留默认设置。
+脚本变化、无法匹配旧链接、更新不连续、最新样式加载失败或从构建错误恢复时均整页刷新。
+浏览器会在下载前和应用新样式前检查链接。下载期间出现重复链接时也会整页刷新。
+Docs 和 Federation 沿用原有更新方式。
 
 ## 更新顺序
 
@@ -27,7 +41,7 @@ Wake 当前提供 Live Reload，不提供模块级 HMR。开发服务器会复�
   <Step number="01" title="监听">文件监听器合并同一批变化。</Step>
   <Step number="02" title="重建">复用已有结果，只重新处理受影响的文件。</Step>
   <Step number="03" title="发布">全部构建成功后，服务器切换到新产物。</Step>
-  <Step number="04" title="刷新">浏览器收到更新通知，重新加载页面。</Step>
+  <Step number="04" title="刷新">浏览器默认重新加载页面。启用入口样式热替换且满足条件时，只更新样式表。</Step>
 </StepFlow>
 
 构建失败时不会发布半成品，也不会刷新页面；浏览器显示诊断 overlay。修复错误并成功重建后，
