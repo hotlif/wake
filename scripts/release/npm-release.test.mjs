@@ -90,7 +90,10 @@ test('Actions run one stable Node line and retain browser evidence on every rele
     for (const job of Object.values(workflow(file).jobs)) {
       assert.equal(job.strategy?.matrix?.node, undefined)
       for (const step of job.steps) {
-        if (step.uses?.startsWith('actions/setup-node@')) assert.equal(step.with['node-version'], '26', file)
+        if (step.uses?.startsWith('actions/setup-node@')) {
+          assert.equal(step.with['node-version'], '26', file)
+          assert.equal(step.with['check-latest'], 'true', file)
+        }
         assert.doesNotMatch(step.if ?? '', /matrix\.node/)
       }
     }
@@ -110,6 +113,7 @@ test('CI builds each native package and the portable WASM once and compiles only
     job.steps.filter(step => step.run === command).map(() => name))
   assert.deepEqual(owners('corepack yarn native:build'), ['npm-package-artifacts'])
   assert.deepEqual(owners('node scripts/build/build-browser.mjs'), ['browser-compiler'])
+  assert.deepEqual(owners('cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown'), ['browser-compiler'])
   assert.deepEqual(owners('corepack yarn browser:build'), [])
   for (const name of ['npm-package-artifacts', 'browser-conformance']) {
     assert.deepEqual(jobs[name].needs, ['yarn-pnp', 'browser-compiler'])

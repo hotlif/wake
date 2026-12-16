@@ -45,6 +45,7 @@ jobs:
         if: github.event_name == 'workflow_run'
         with:
           node-version: 26
+          check-latest: true
       - if: github.event_name == 'workflow_run'
         run: npm install --global corepack@0.37.0 --force
       - if: github.event_name == 'workflow_run'
@@ -88,6 +89,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: corepack yarn lock:check
@@ -200,6 +202,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
@@ -281,6 +284,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - name: Fetch locked Rust dependencies
@@ -337,6 +341,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - uses: actions/download-artifact@v8
@@ -375,6 +380,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - uses: actions/download-artifact@v8
@@ -541,6 +547,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
       - name: Select external npm consumer project
         shell: bash
         run: printf 'WAKE_NPM_PROJECT=%s\n' "$RUNNER_TEMP/wake-npm-consumer" >> "$GITHUB_ENV"
@@ -683,6 +690,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
           registry-url: https://registry.npmjs.org
       - run: npm install --global npm@latest
       - name: Publish audited packages in dependency order
@@ -722,6 +730,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
           registry-url: https://registry.npmjs.org
       - name: Clean install on the minimum glibc baseline
         shell: bash
@@ -786,6 +795,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
           registry-url: https://registry.npmjs.org
       - name: Clean registry install without build tools
         shell: bash

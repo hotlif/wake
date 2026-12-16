@@ -37,6 +37,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
       - name: Select an external npm consumer project
         shell: pwsh
         run: |

@@ -197,7 +197,7 @@ requireOrderedJobMarkers('pack-root', packRootJob.source, [
 ])
 requireOrderedJobMarkers('ci browser-compiler', ciJob('browser-compiler').source, [
   'targets: wasm32-unknown-unknown',
-  'cargo fetch --locked --target wasm32-unknown-unknown',
+  'cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown',
   'node scripts/build/build-browser.mjs',
   'actions/upload-artifact@v7',
   'name: browser-compiler',
