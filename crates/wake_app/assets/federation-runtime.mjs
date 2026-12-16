@@ -630,7 +630,7 @@ function createAssetPreflightQueue(preflight) {
 }
 async function preflightAsset(asset, context) {
   const verifiedGet = context.assetPreflight === "verified-get";
-  const response = await context.global.fetch(asset.url, { cache: "default", credentials: "omit", method: verifiedGet ? "GET" : "HEAD", mode: "cors", redirect: "error", signal: context.signal });
+  const response = await context.global.fetch(asset.url, { cache: "default", credentials: "same-origin", method: verifiedGet ? "GET" : "HEAD", mode: "cors", redirect: "error", signal: context.signal });
   try {
     if (!response.ok) {
       if (response.status === 410) {
@@ -659,7 +659,7 @@ async function preflightAsset(asset, context) {
 async function diagnoseNativeAssetFailure(asset, context, fallbackError) {
   let response;
   try {
-    response = await context.global.fetch(asset.url, { cache: "no-store", credentials: "omit", method: "GET", mode: "cors", redirect: "error", signal: context.signal });
+    response = await context.global.fetch(asset.url, { cache: "no-store", credentials: "same-origin", method: "GET", mode: "cors", redirect: "error", signal: context.signal });
   } catch {
     throw fallbackError;
   }
@@ -704,7 +704,7 @@ function installAssetExecutionContext(targetGlobal, assetUrl, value) {
 }
 function createBrowserTransport(targetGlobal, options) {
   return Object.freeze({ async fetchManifest(url, context) {
-    const response = await targetGlobal.fetch(url, { cache: context.mode === "production" ? "no-cache" : "no-store", credentials: "omit", mode: "cors", redirect: "error", signal: context.signal });
+    const response = await targetGlobal.fetch(url, { cache: context.mode === "production" ? "no-cache" : "no-store", credentials: "same-origin", mode: "cors", redirect: "error", signal: context.signal });
     if (!response.ok) {
       fail(FEDERATION_ERROR_CODES.MANIFEST_FETCH, `Manifest request failed with HTTP ${response.status}`, { phase: "manifest-fetch", retryable: response.status >= 500 || response.status === 408 || response.status === 429, details: { url, status: response.status } });
     }

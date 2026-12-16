@@ -95,7 +95,7 @@ async function readJson(page, url, integrity, signal, embedded?) {
   }
   let response
   try {
-    response = await page.fetch(url, { mode: 'cors', credentials: 'omit', redirect: 'error', signal })
+    response = await page.fetch(url, { mode: 'cors', credentials: 'same-origin', redirect: 'error', signal })
     signal.throwIfAborted()
     if (!response.ok) {
       const { status } = response
