@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0
+
+### Minor Changes
+
+- ade5977: 不可变 `keyed` 列表切换选中项时通过索引定位受影响的行。选中判断和索引使用相同的键比较规则。
+  Lint 识别 `useList` 的读取依赖及稳定的写入和交换函数。
+  
+  普通应用可设置 `WAKE_DEV_CSS_HOT=1` 试用单个入口样式表的热替换。连续保存时保留原样式直到最新样式就绪。JavaScript 更新仍使用整页 Live Reload。
+- f297c2c: 移除 `useEvent`。已有的 `useEvent(fn)` 可直接使用 `fn`。处理器会变更时，在事件回调内读取最新值。
+  例如将 `useEvent(bind(readHandler))` 改为 `function forward(...args) { return readHandler().apply(this, args) }`。
+  使用旧导出的预编译组件库需要同步迁移并重新构建。Lint 对其他模块导出的同名函数应用自定义 Hook 规则。
+
+### Patch Changes
+
+- d97c0bf: 改进开发服务器的源码调试。支持在 JSX 内联事件正文命中断点，在支持作用域映射的 Chrome 中查看可识别的状态值，单步调试时跳过框架依赖。CPU 采样的函数入口映射回源码声明。
+- f520ba5: 普通浏览器应用按需加载分块时，可以在等待共享依赖期间预加载目标样式和脚本。脚本仍在依赖就绪、样式生效后执行。
+  
+  Wake Docs 生产页面按路由提前下载正文和静态依赖的脚本、样式。演示 iframe 使用单独的 HTML，避免加载首页资源。
+  
+  Federation 浏览器加载器在生产启动资源通过 HEAD 预检后提前下载，保留完整性校验和执行顺序。
+- Updated dependencies [d97c0bf]
+- Updated dependencies [ade5977]
+- Updated dependencies [f297c2c]
+  - @crab-dev/aot-dom@0.4.0
+  - @crab-dev/css@0.4.0
+
 ## 0.3.0
 
 ### Minor Changes
