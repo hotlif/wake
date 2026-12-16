@@ -86,6 +86,7 @@ pub(crate) fn generated_module_runtime_names(
             object_assign: plan.runtime_capabilities().object_assign,
             object_keys: plan.runtime_capabilities().object_keys,
             object_define_property: plan.runtime_capabilities().object_define_property,
+            live_export_getter: plan.runtime_capabilities().live_export_getter,
             runtime_import: plan.runtime_capabilities().runtime_import,
             shared: plan.runtime_capabilities().shared,
         },

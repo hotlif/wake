@@ -389,7 +389,7 @@ collision-free runtime 参数名和真实的 `metaUrl` runtime capability；defa
 内联，不进入 compact runtime 注入；最终布局只能修改经整组校验的 typed
 range，任一界外、重叠、非规范字面量或当代 target 不匹配都使整模块 no-op。它参与 body hash 并随
 mapping facts 持久化。优化器版本和编译选项参与缓存身份。文件按
-[阶段预算](decisions/0101-module-cache-stage-budgets.md)选择 schema 13 或 14，不兼容版本按未命中处理。当前
+[阶段预算](decisions/0101-module-cache-stage-budgets.md)选择 schema 15 或 16，记录共享导出 getter 的运行时需求，不兼容版本按未命中处理。当前
 AST 的 `SymbolId`/`NodeId` 只可进入本次 optimize/codegen 内部，不进入指纹或持久 key。缓存命中必须与
 冷构建产物等价。SCC/拓扑/concat 只消费 retained `ModuleEdges`，wrapper 名称和 Federation expose 在 typed
 codegen/body identity 中决定；非 canonical runtime 名称的 concat 候选保守保留独立 factory，禁止从生成

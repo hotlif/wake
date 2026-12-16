@@ -269,7 +269,7 @@ emit 所有权、cache DTO 和文本路径删除见
 [ADR 0033](decisions/0033-structured-module-emit-provenance.md)。
 缓存文件只保存真实源码内容身份的派生值。校验、原子 body/mapping 组、有界文件锁和 authored-key
 并发合并见 [ADR 0034](decisions/0034-transactional-persistent-cache-boundary.md)。
-schema 13 的总记录数限制和 schema 14 的分阶段记录数限制见
+schema 15 的总记录数限制和 schema 16 的分阶段记录数限制见
 [ADR 0101](decisions/0101-module-cache-stage-budgets.md)。
 
 ### 4.1 压缩器所有权状态

@@ -233,7 +233,8 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
     /!runtime_names_by_id\.get\(id\)\.is_some_and\(\|names\|\s*\{\s*names\.module == concat_names\.module\s*&& names\.exports == concat_names\.exports\s*&& names\.require == concat_names\.require\s*\}\)/,
     'concat must retain modules whose typed wrapper names conflict with the shared factory',
   )
-  assert.match(cache, /const SCHEMA:\s*u32\s*=\s*13;/)
+  assert.match(cache, /const SCHEMA:\s*u32\s*=\s*15;/)
+  assert.match(cache, /const STAGE_BUDGET_SCHEMA:\s*u32\s*=\s*16;/)
   const requestDto = /pub struct CachedModuleRequest\s*\{[\s\S]*?\n\}/.exec(cache)
   assert.ok(requestDto, 'cache must publish the stable request DTO')
   assert.match(requestDto[0], /pub specifier:\s*String/)
@@ -269,7 +270,7 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
   )
   assert.match(
     optimizer,
-    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v38"/,
+    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v41"/,
     'changing retained request identity must invalidate optimized artifacts',
   )
   assert.doesNotMatch(
@@ -326,7 +327,7 @@ test('persistent cache remains derived, transactional, and non-fatal', () => {
   const app = readWorkspace('crates/wake_app/src/lib.rs')
   const cli = readWorkspace('crates/wake_cli/src/main.rs')
 
-  assert.match(cache, /const SCHEMA:\s*u32\s*=\s*13;/)
+  assert.match(cache, /const SCHEMA:\s*u32\s*=\s*15;/)
   assert.match(cache, /const HEADER_LEN:\s*usize\s*=\s*32;/)
   for (const outcome of ['Loaded', 'Missing', 'Incompatible', 'Corrupt', 'Io']) {
     assert.match(cache, new RegExp(`\\b${outcome}\\b`), `cache load must retain ${outcome}`)

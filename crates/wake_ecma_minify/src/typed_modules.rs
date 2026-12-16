@@ -153,6 +153,7 @@ pub struct TypedModuleRuntimeCapabilities {
     pub object_assign: bool,
     pub object_keys: bool,
     pub object_define_property: bool,
+    pub live_export_getter: bool,
     pub runtime_import: bool,
     pub shared: bool,
 }
@@ -3882,6 +3883,8 @@ fn compact_exports(program: &TypedProgram, plan: &TypedModulePlan) -> bool {
             .is_some_and(|symbol| symbol.emitted_name() == crate::COMPACT_BUNDLED_REQUIRE)
 }
 
+/// Bundled modules may share the descriptor boilerplate. Each live export
+/// still owns its getter (including its inferred name), never a value snapshot.
 fn object_define_property(
     factory: &SyntheticFactory<'_>,
     plan: &mut TypedModulePlan,
@@ -3892,8 +3895,14 @@ fn object_define_property(
     origin: IrOrigin,
 ) -> Result<NodeId, TypedModuleError> {
     // Keep the anonymous function as the value of a "get" property so JS still infers
-    // its observable name. Only a factory with the compact loader ABI has the shortcut.
-    if enumerable && compact_exports(&factory.program.borrow(), plan) {
+    // its observable name. Four observed exports amortize the readable
+    // loader helper even in a single chunk (37 bytes saved per descriptor).
+    let compact = compact_exports(&factory.program.borrow(), plan);
+    let share = plan.mode == TypedModuleMode::BundledCommonJs
+        && !plan.preserve_all_exports
+        && plan.observed_export_names.len() >= 4;
+    if enumerable && (compact || share) {
+        plan.runtime_capabilities.live_export_getter |= !compact;
         plan.runtime_capabilities.object_define_property = true;
         let require = binding_reference(factory, &plan.runtime.internal_require)?;
         let define = factory.member(require, "d")?;

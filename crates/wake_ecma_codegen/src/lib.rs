@@ -11,7 +11,7 @@
 //! 入口：[`codegen`]（默认 dev 可读风格）。往返 `parse → codegen → parse` 语义等价（见测试）。
 
 /// Stable emitter implementation identity for caller-owned cache keys.
-pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v5";
+pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v6";
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -218,6 +218,7 @@ pub struct GeneratedModuleRuntimeCapabilities {
     pub object_assign: bool,
     pub object_keys: bool,
     pub object_define_property: bool,
+    pub live_export_getter: bool,
     pub runtime_import: bool,
     pub shared: bool,
 }

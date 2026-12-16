@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn readable_bundle_reuses_live_getters_without_snapshotting_values() {
+    for split in [false, true] {
+        let fs = MemoryFileSystem::from_files([
+            (
+                "src/index.js",
+                "import {a,b,c,d,inc} from './dep.js'; export {a,b,c,d,inc}",
+            ),
+            (
+                "src/dep.js",
+                "export let a=0; export const b=1,c=2,d=3; export function inc(){a++}",
+            ),
+        ]);
+        let mut bundler = IncrementalBundler::new(Arc::new(fs));
+        bundler.enable_tree_shaking();
+        if split {
+            bundler.enable_code_splitting();
+        }
+        let out = bundler.build(Path::new("src/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert!(out.bundle.contains("__wake_require__.d(exports, \"a\""));
+        if node_available() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("entry.cjs");
+            std::fs::write(&path, &out.bundle).unwrap();
+            let result = std::process::Command::new("node")
+                .arg("-e")
+                .arg(r#"const m=require(process.argv[1]), desc=Object.getOwnPropertyDescriptor(m,"a");
+                    if (!desc.enumerable || desc.get.name!=="get" || m.a!==0) throw Error("descriptor");
+                    m.inc(); if(m.a!==1 || m.b+m.c+m.d!==6) throw Error("live binding");"#)
+                .arg(path)
+                .output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
+#[test]
 fn code_splitting_emits_async_chunk() {
     let mut b = IncrementalBundler::new(Arc::new(split_fixture()));
     b.enable_code_splitting();

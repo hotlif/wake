@@ -2258,6 +2258,25 @@ fn jsx_namespaced_name_becomes_string_type() {
 }
 
 #[test]
+fn jsx_dev_reuses_source_path_without_capturing_bindings() {
+    use wake_ecma_parser::{ParseOptions, parse_for_output};
+    let it = Interner::new();
+    let opts = ParseOptions {
+        jsx_dev: true,
+        file_name: "src/components/development/card.tsx",
+        ..ParseOptions::default()
+    };
+    let src = "\"use client\"; function Card(__wake_src) { return <div><i/><b/>\r\n<span>{__wake_src}</span></div> }";
+    let out = parse_for_output(src, &it, SourceType::Tsx, opts, true);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let js = out.module.with_ast(|p| codegen(p, &it));
+    assert_eq!(js.matches(opts.file_name).count(), 1, "{js}");
+    assert!(js.starts_with("\"use client\""), "{js}");
+    assert!(js.contains("__wake_src1(2, 1)"), "{js}");
+    assert!(js.contains("children: __wake_src"), "{js}");
+}
+
+#[test]
 fn jsx_dev_runtime_shape_matches_tsc() {
     // 对齐 tsc 的开发期 automatic JSX 转换：
     //   import { Fragment as _Fragment, jsxDEV as _jsxDEV } from "@crab-dev/aot-dom/jsx-dev-runtime";

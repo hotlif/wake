@@ -22,6 +22,30 @@ fn literal(value: Expression<'_>) -> bool {
     )
 }
 
+/// The caller checks the hook identity. Only accept a plain pair and a
+/// literal initializer, so no JSX or callback can escape through setup.
+pub(super) fn state_pair(
+    var: &wake_ecma_ast::VariableDeclarator<'_>,
+) -> Option<(Atom, Atom, Atom)> {
+    let (Pattern::Array(pair), Some(Expression::Call(init))) = (var.id, var.init) else {
+        return None;
+    };
+    let [Some(Pattern::Ident(read)), Some(Pattern::Ident(write))] = pair.elements.as_slice() else {
+        return None;
+    };
+    let Expression::Identifier(hook) = init.callee else {
+        return None;
+    };
+    if init.optional
+        || !matches!(init.arguments.as_slice(), [value] if literal(*value))
+        || read.name == hook.name
+        || write.name == hook.name
+    {
+        return None;
+    }
+    Some((hook.name, read.name, write.name))
+}
+
 impl Locals {
     fn scalar(&self, expr: Expression<'_>, parameter: Option<Atom>) -> bool {
         match expr {
@@ -95,11 +119,11 @@ impl Locals {
                 .all(|v| v.is_some_and(|e| self.child(e, interner, atoms))),
             Expression::Call(call) => {
                 if !matches!(call.callee,Expression::Identifier(id)
-                    if id.span==call.span && (id.name==atoms.jsx || id.name==atoms.jsxs))
+                    if id.span==call.span && (id.name==atoms.jsx || id.name==atoms.jsxs || id.name==atoms.jsx_dev))
                 {
                     return false;
                 }
-                let [tag, Expression::Object(props)] = call.arguments.as_slice() else {
+                let [tag, Expression::Object(props)] = unkeyed_args(&call.arguments) else {
                     return false;
                 };
                 // A local binding can shadow a component name in a nested JSX tag.
@@ -196,23 +220,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     return false;
                 }
                 for var in &decl.declarations {
-                    let (Pattern::Array(pair), Some(Expression::Call(init))) = (var.id, var.init)
-                    else {
+                    let Some((hook, read, write)) = state_pair(var) else {
                         return false;
                     };
-                    let [Some(Pattern::Ident(read)), Some(Pattern::Ident(write))] =
-                        pair.elements.as_slice()
-                    else {
-                        return false;
-                    };
-                    if init.optional
-                        || !matches!(init.callee, Expression::Identifier(id) if id.name==state)
-                        || !matches!(init.arguments.as_slice(),[initial] if literal(*initial))
-                        || read.name == state
-                        || write.name == state
-                        || !locals.reads.insert(read.name)
-                        || !locals.writes.insert(write.name)
-                    {
+                    if hook != state || !locals.reads.insert(read) || !locals.writes.insert(write) {
                         return false;
                     }
                     has_state = true;

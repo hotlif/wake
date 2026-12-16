@@ -837,6 +837,66 @@ fn object_property<'a>(
 }
 
 #[test]
+fn bundled_dev_mounts_only_specialize_proven_trees() {
+    let helpers = |source: &str| {
+        let it = Interner::new();
+        let output = crate::parse_for_output(
+            source,
+            &it,
+            SourceType::Tsx,
+            ParseOptions {
+                jsx_dev: true,
+                file_name: "app.tsx",
+                ..ParseOptions::default()
+            },
+            true,
+        );
+        assert!(!output.has_errors(), "{:?}", output.diagnostics);
+        output.module.with_ast(|program| {
+            automatic_runtime_binding_names(automatic_runtime_import(program), &it)
+        })
+    };
+    let html = |tree: &str| {
+        helpers(&format!(
+            "import {{mount}} from '@crab-dev/aot-dom';mount(document.body,{tree})"
+        ))
+    };
+    assert_eq!(html("<div>Wake</div>"), ["jsxStatic"]);
+    assert_eq!(
+        html("<div title='ok' className='x'>Wake</div>"),
+        ["jsxStaticAttrs"]
+    );
+    let counter = "import {mount,useCell} from '@crab-dev/aot-dom';function C(){const [v,set]=useCell(1);return <button onClick={()=>set(v()+1)}>{v()}</button>}mount(document.body,<C/>)";
+    assert!(helpers(counter).iter().any(|s| s == "jsxBasic"));
+    let escaped = counter.replace("return <button", "inspect(<span/>);return <button");
+    assert!(helpers(&escaped).iter().any(|s| s == "jsxDEV"));
+    let unknown_child = counter.replace("{v()}</button>", "{external()}</button>");
+    assert!(helpers(&unknown_child).iter().any(|s| s == "jsxDEV"));
+    let scalar = counter.replace("useCell", "useState").replace("v()", "v");
+    assert!(helpers(&scalar).iter().any(|s| s == "jsxText"));
+    let unknown = scalar.replace("set(v+1)", "set(compute(v))");
+    assert!(!helpers(&unknown).iter().any(|s| s == "jsxText"));
+    for input in [
+        "<input value={v()}/>",
+        "<div style={{color:'red'}}/>",
+        "<div key={v()}/>",
+        "<div ref={ref}/>",
+    ] {
+        let changed = counter.replace("{v()}</button>", &format!("{input}</button>"));
+        assert!(helpers(&changed).iter().any(|s| s == "jsxDEV"), "{input}");
+    }
+    for tree in [
+        "<div key='a'/>",
+        "<div {...props}/>",
+        "<div id={id}/>",
+        "<svg/>",
+        "<div>{read()}</div>",
+    ] {
+        assert!(html(tree).iter().any(|s| s == "jsxDEV"), "{tree}");
+    }
+}
+
+#[test]
 fn basic_jsx_is_only_selected_for_a_closed_production_mount() {
     fn helpers(source: &str, options: ParseOptions<'_>) -> Vec<String> {
         let interner = Interner::new();

@@ -35,7 +35,7 @@ use wake_ecma_minify::{
     OneShotOptimizer, OptimizeDependency, OptimizeInput, OptimizedProgram, SyntheticReason,
     TrustedExpression, TrustedExpressionEdit, ValidatedDefine, optimize,
 };
-use wake_ecma_parser::{ParseOptions, parse, parse_with};
+use wake_ecma_parser::{ParseOptions, parse, parse_for_output};
 
 pub use wake_common::Span;
 pub use wake_ecma_ast::SourceType;
@@ -1031,6 +1031,7 @@ pub struct RuntimeCapabilities {
     pub object_assign: bool,
     pub object_keys: bool,
     pub object_define_property: bool,
+    pub live_export_getter: bool,
     pub runtime_import: bool,
     pub shared: bool,
 }
@@ -1334,6 +1335,22 @@ impl CompilerBackend {
     }
 
     pub fn parse_module(&self, input: ParseInput<'_>) -> Result<ParsedModule, CompilerError> {
+        self.parse_for_output(input, false)
+    }
+
+    /// Parse an input whose generated runtime imports are linked by the bundler.
+    pub fn parse_bundled_module(
+        &self,
+        input: ParseInput<'_>,
+    ) -> Result<ParsedModule, CompilerError> {
+        self.parse_for_output(input, true)
+    }
+
+    fn parse_for_output(
+        &self,
+        input: ParseInput<'_>,
+        bundled: bool,
+    ) -> Result<ParsedModule, CompilerError> {
         if input.source.len() > u32::MAX as usize {
             return Err(CompilerError::new(
                 CompilerErrorKind::SourceTooLarge,
@@ -1345,7 +1362,7 @@ impl CompilerBackend {
                 ),
             ));
         }
-        let output = parse_with(
+        let output = parse_for_output(
             input.source,
             &self.interner,
             input.source_type,
@@ -1355,6 +1372,7 @@ impl CompilerBackend {
                 file_name: input.file_name,
                 transform_features: input.target.required_features(),
             },
+            bundled,
         );
         let mut diagnostics: Vec<_> = output
             .diagnostics
@@ -1970,6 +1988,7 @@ fn convert_runtime_names(names: CodegenRuntimeNames) -> RuntimeNames {
             object_assign: names.capabilities.object_assign,
             object_keys: names.capabilities.object_keys,
             object_define_property: names.capabilities.object_define_property,
+            live_export_getter: names.capabilities.live_export_getter,
             runtime_import: names.capabilities.runtime_import,
             shared: names.capabilities.shared,
         },

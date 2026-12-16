@@ -42,10 +42,10 @@ use snapshot::Snapshot;
 /// 缓存文件魔数。
 const MAGIC: &[u8; 4] = b"WKC1";
 /// schema 版本：**wake 的 parse/codegen 输出语义变更时必须 +1**，否则可能取到陈旧产物。
-const SCHEMA: u32 = 13;
+const SCHEMA: u32 = 15;
 // Identical payload layout. Older readers must see a normal version miss rather than
-// diagnosing a valid large snapshot as a corrupt schema-13 file.
-const STAGE_BUDGET_SCHEMA: u32 = 14;
+// diagnosing a valid large snapshot as a corrupt aggregate-budget file.
+const STAGE_BUDGET_SCHEMA: u32 = 16;
 const HEADER_LEN: usize = 32;
 // Both schemas encode five little-endian words followed by a strict boolean.
 const MAPPING_BYTES: usize = 5 * 4 + 1;
@@ -366,6 +366,7 @@ pub struct CachedModuleRuntimeCapabilities {
     pub object_assign: bool,
     pub object_keys: bool,
     pub object_define_property: bool,
+    pub live_export_getter: bool,
     pub runtime_import: bool,
     pub shared: bool,
 }
@@ -417,7 +418,7 @@ pub struct BuildCache {
     /// process's graph traversal IDs, cross the persistent boundary.
     retained_requests: HashMap<u128, Arc<Vec<CachedRetainedRequest>>>,
     /// Module-local emission facts are cached independently from JavaScript bodies. New body
-    /// entries are committed atomically with their facts; schema 13 naturally misses legacy entries
+    /// entries are committed atomically with their facts; incompatible schemas miss legacy entries
     /// which lack generated request-range or runtime-binding metadata.
     mappings: HashMap<u128, Arc<CachedModuleMappings>>,
     /// 命中计数（诊断/测试用）。
@@ -1493,6 +1494,7 @@ impl BuildCache {
             put_bool(b, capabilities.object_assign)?;
             put_bool(b, capabilities.object_keys)?;
             put_bool(b, capabilities.object_define_property)?;
+            put_bool(b, capabilities.live_export_getter)?;
             put_bool(b, capabilities.runtime_import)?;
             put_bool(b, capabilities.shared)?;
             Ok(())
@@ -1563,8 +1565,8 @@ impl BuildCache {
                 budget.claim_items(module.mappings.len())?;
                 budget.claim_items(module.names.len())?;
                 budget.claim_items(module.generated_module_requests.len())?;
-                // Key, three list lengths, three runtime name lengths and eight boolean flags.
-                take(16 + 3 * 4 + 3 * 4 + 8)?;
+                // Key, three list lengths, three runtime name lengths and nine boolean flags.
+                take(16 + 3 * 4 + 3 * 4 + 9)?;
                 take(module.mappings.len().saturating_mul(MAPPING_BYTES))?;
                 let runtime = &module.runtime_names;
                 for text in [&runtime.module, &runtime.exports, &runtime.require] {
@@ -1865,6 +1867,7 @@ impl BuildCache {
                     object_assign: c.strict_bool("Object.assign capability")?,
                     object_keys: c.strict_bool("Object.keys capability")?,
                     object_define_property: c.strict_bool("Object.defineProperty capability")?,
+                    live_export_getter: c.strict_bool("live export getter capability")?,
                     runtime_import: c.strict_bool("runtime import capability")?,
                     shared: c.strict_bool("shared capability")?,
                 },
@@ -2578,7 +2581,7 @@ struct DecodeBudget {
 
 impl DecodeBudget {
     fn claim_entries(&mut self, count: usize, stage: CacheStage) -> Result<(), CacheDecodeError> {
-        // Preserve the aggregate schema-13 bound even if each table fits separately.
+        // Preserve the aggregate bound even if each table fits separately.
         let total = match stage {
             CacheStage::Emission if self.separate_stages => &mut self.entries.emission,
             _ => &mut self.entries.analysis,

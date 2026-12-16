@@ -6322,6 +6322,7 @@ fn union_runtime_capabilities<'a>(
         union.object_assign |= capabilities.object_assign;
         union.object_keys |= capabilities.object_keys;
         union.object_define_property |= capabilities.object_define_property;
+        union.live_export_getter |= capabilities.live_export_getter;
         union.runtime_import |= capabilities.runtime_import;
         union.shared |= capabilities.shared;
     }
@@ -7543,6 +7544,7 @@ fn compiler_runtime_names_to_codegen(names: CompilerRuntimeNames) -> GeneratedMo
             object_assign: names.capabilities.object_assign,
             object_keys: names.capabilities.object_keys,
             object_define_property: names.capabilities.object_define_property,
+            live_export_getter: names.capabilities.live_export_getter,
             runtime_import: names.capabilities.runtime_import,
             shared: names.capabilities.shared,
         },
@@ -7662,7 +7664,7 @@ fn parse_module(
     target: TargetEnv,
     file_name: Option<Arc<str>>,
 ) -> ParsedModule {
-    let compiler_module = match compiler.parse_module(
+    let compiler_module = match compiler.parse_bundled_module(
         CompilerParseInput::new(source, source_type)
             .with_target(target)
             .with_jsx(
