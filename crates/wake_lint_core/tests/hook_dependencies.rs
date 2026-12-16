@@ -227,6 +227,42 @@ function App() {
 }
 
 #[test]
+fn list_readers_match_their_effect_dependencies_only_by_identity() {
+    let source = r#"import {useLayoutEffect as effect, useList as rows} from '@crab-dev/aot-dom';
+import * as UI from '@crab-dev/aot-dom';
+function App() {
+ const [items, write, swap] = rows([]);
+ const [other] = UI.useList([]);
+ effect(() => { write([]); swap(0, 1); }, []);
+ effect(() => consume(items(), other()), () => [items(), other()]);
+ effect(() => consume(other()), () => [items()]);
+ effect(() => consume(items()), () => [other()]);
+}"#;
+    assert_eq!(
+        messages(source),
+        ["Missing dependency 'other'.", "Missing dependency 'items'."]
+    );
+}
+
+#[test]
+fn foreign_and_reassigned_list_bindings_are_not_exempt() {
+    let source = r#"import {useLayoutEffect as effect, useList} from '@crab-dev/aot-dom';
+import {useList as rows} from './foreign';
+function App() {
+ const [items, write, swap] = rows([]);
+ let [read, set] = useList([]);
+ read = other;
+ set = replace;
+ effect(() => consume(read()), () => [read()]);
+ effect(() => consume(items()), () => [items()]);
+ effect(() => { set([]); swap(1, 2); }, []);
+}"#;
+    let diagnostics = check(source);
+    let ids: Vec<_> = diagnostics.iter().map(|d| d.message_id.as_str()).collect();
+    assert_eq!(ids, ["dynamic", "dynamic", "missing", "missing"]);
+}
+
+#[test]
 fn effect_tracks_automatically_or_captures_once() {
     let result = check(
         r#"import {useEffect as run} from '@crab-dev/aot-dom';

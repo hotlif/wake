@@ -29,7 +29,8 @@ wake dev [ROOT] [--entry FILE] [--port PORT] [--worker-cache]
 
 host、自动打开和 API 代理来自 `[dev_server]`。命令常驻直到收到关闭信号；端口已占用时启动失败，不会自动选择随机端口。
 
-Wake 当前在服务端执行增量重建，在浏览器端执行整页 Live Reload；没有 HMR 开关或模块热替换 API。
+Wake 在服务端增量重建，浏览器默认执行整页 Live Reload。可设置环境变量
+`WAKE_DEV_CSS_HOT=1` 试用[入口样式热替换](/app/live-reload)。JavaScript 模块仍整页刷新。
 
 ## 交互式终端
 

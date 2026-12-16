@@ -119,7 +119,11 @@ pub(super) fn append_typed_runtime_services(
     // A readable split runtime can also load minified factories. d(exports, name,
     // descriptor) keeps a live binding. d(exports, value) captures a default snapshot,
     // even for undefined or falsy values. Both infer the getter's name from "get".
-    if capabilities.object_define_property && (compact || split_runtime) {
+    if capabilities.live_export_getter && !compact && !split_runtime {
+        out.push_str(&format!(
+            "{require_name}.d=function(o,k,f){{{require_name}.objectDefineProperty(o,k,{{enumerable:!0,get:f.get}})}};\n"
+        ));
+    } else if capabilities.object_define_property && (compact || split_runtime) {
         if matches!(
             layout,
             RuntimeLayout::Compact {

@@ -131,6 +131,8 @@ fn sample() -> BuildCache {
                 require: "require$3".into(),
                 capabilities: CachedModuleRuntimeCapabilities {
                     meta_url: true,
+                    object_define_property: true,
+                    live_export_getter: true,
                     ..CachedModuleRuntimeCapabilities::default()
                 },
             },
@@ -201,7 +203,7 @@ fn roundtrip_encode_decode() {
     let c = sample();
     let bytes = c.encode().unwrap();
     assert_eq!(&bytes[..4], MAGIC);
-    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 13);
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 15);
     assert_eq!(
         u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize,
         bytes.len() - HEADER_LEN
@@ -288,6 +290,8 @@ fn roundtrip_encode_decode() {
             require: "require$3".into(),
             capabilities: CachedModuleRuntimeCapabilities {
                 meta_url: true,
+                object_define_property: true,
+                live_export_getter: true,
                 ..CachedModuleRuntimeCapabilities::default()
             },
         }
@@ -297,6 +301,13 @@ fn roundtrip_encode_decode() {
 
 #[test]
 fn bad_magic_and_schema_have_distinct_outcomes() {
+    for previous in [13_u32, 14] {
+        let mut bytes = sample().encode().unwrap();
+        bytes[4..8].copy_from_slice(&previous.to_le_bytes());
+        assert!(
+            matches!(load_bytes(&bytes), CacheLoadOutcome::Incompatible { found_schema } if found_schema == previous)
+        );
+    }
     assert!(matches!(
         load_bytes(b"XXXX................."),
         CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidMagic)

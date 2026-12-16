@@ -283,6 +283,7 @@ pub fn analyze_source(
             .any(|id| id.role == SourceIdentifierRole::TypeQuery)
             || needs_source_scopes)
             .then(|| QueryCollector::new(input, interner)),
+        None,
     );
     let exports = exports.expect("source export capture was requested");
     let mut bindings = FxHashSet::default();

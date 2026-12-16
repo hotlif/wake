@@ -70,7 +70,7 @@ pub use wake_ecma_ast::{
 pub use wake_ecma_parser::SourceType;
 use wake_ecma_parser::{ParseOptions, parse_source};
 
-pub const PIPELINE_VERSION: &str = "wake-lint-core-v77";
+pub const PIPELINE_VERSION: &str = "wake-lint-core-v79";
 /// Included alongside the lint pipeline in all persistent single-file identities.
 pub const PARSER_PIPELINE_VERSION: &str = wake_ecma_parser::PIPELINE_VERSION;
 

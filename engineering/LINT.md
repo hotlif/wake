@@ -165,7 +165,9 @@ import attributes 的字符串键和值采用无损码元身份，静态 import/
 `additional_effect_hooks` 接受最长 4096 字符的 Rust 正则，匹配原始自定义 Hook 名称。
 局部 const 字面量、`useRef` 对象、`useState` 和 `useCell` 的 setter 可稳定。已登记的回调自身、
 父路径能覆盖其捕获。报告缺失、重复、外部或可变依赖、异步 effect 和不确定回调。
-普通 let 的事件或 effect 写入不因后续更新丢失。useCell 的读取函数调用可作为显式依赖。
+普通 let 的事件或 effect 写入不因后续更新丢失。直接从 AOT DOM 获取的 `useCell` 和
+`useList` 的第一项可用零参调用声明显式依赖。`useList` 的写入与交换函数保持稳定。
+只豁免已解析且未重新赋值的绑定。
 捕获与稳定性传播共享单文件 10,000,000 步上限，超限返回分析错误。
 
 ### 风格规则

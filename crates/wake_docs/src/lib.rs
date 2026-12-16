@@ -116,6 +116,8 @@ pub struct DocsOptions {
     pub preview: Option<PathBuf>,
     /// Optional Site rendering component module, relative to the project root.
     pub ui: Option<PathBuf>,
+    /// Slots supplied unconditionally by the site instead of bundled defaults.
+    pub required_ui_slots: Vec<String>,
     pub theme_css: Option<PathBuf>,
     pub default_theme: String,
     pub accent_color: Option<String>,
@@ -134,6 +136,7 @@ impl Default for DocsOptions {
             base_path: "/".to_string(),
             preview: None,
             ui: None,
+            required_ui_slots: Vec::new(),
             theme_css: None,
             default_theme: "system".to_string(),
             accent_color: None,
@@ -191,6 +194,13 @@ pub struct RouteInfo {
     pub hidden: bool,
     pub headings: Vec<HeadingInfo>,
 }
+
+/// Relative to the generated Docs tree, using the same identity as the registry.
+pub fn page_module(id: &str) -> String {
+    format!("pages/{id}.tsx")
+}
+
+pub const DEMO_SHELL: &str = "__wake_demo.html";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeadingInfo {
@@ -367,10 +377,7 @@ impl PageIdentity {
         })?;
         let id = checked_slash_path(&relative.with_extension(""), path)?;
         let source_file = checked_slash_path(source_relative, path)?;
-        let generated_module = checked_slash_path(
-            &Path::new("pages").join(relative).with_extension("tsx"),
-            path,
-        )?;
+        let generated_module = page_module(&id);
         let generated_map = format!("{generated_module}.map");
         let route_path = RoutePath::from_page_relative(relative, path)?;
         Ok(Self {
@@ -819,8 +826,39 @@ fn render_prepared(
         RUNTIME_SITE_ENTRY.to_owned()
     };
     let search_corpus = render_search_corpus(&pages);
-    let config = render_config(&root, options, docs_mode)?;
+    let mut config = render_config(&root, options, docs_mode)?;
+    let demo_shell = if mode == BuildMode::Production && docs_mode == DocsMode::Site {
+        DEMO_SHELL
+    } else {
+        ""
+    };
+    config.push_str(&format!(
+        "export const demoShell = {};\n",
+        js_string(demo_shell)
+    ));
+    let required = |slot: &str| options.required_ui_slots.iter().any(|name| name == slot);
     let mut fixed = vec![
+        (
+            "runtime/header.tsx",
+            if required("Header") {
+                "export const DefaultHeader = () => null;"
+            } else {
+                include_str!("../runtime/header.tsx")
+            },
+        ),
+        (
+            "runtime/navigation.tsx",
+            if required("Navigation") {
+                "export const DefaultNavigation = () => null;"
+            } else {
+                include_str!("../runtime/navigation.tsx")
+            },
+        ),
+        ("runtime/header.css", include_str!("../runtime/header.css")),
+        (
+            "runtime/navigation.css",
+            include_str!("../runtime/navigation.css"),
+        ),
         ("registry.ts", registry.as_str()),
         ("search-corpus.ts", search_corpus.as_str()),
         ("config.tsx", config.as_str()),
@@ -1435,36 +1473,63 @@ fn relativize_api_sources(root: &Path, doc: &mut wake_tsdoc::ApiDoc) {
 struct RegistryNavigation<'a> {
     groups: BTreeMap<&'a str, usize>,
     sections: BTreeMap<(&'a str, &'a str), usize>,
-    declarations: String,
+    group_routes: Vec<&'a RouteInfo>,
+    section_routes: Vec<(usize, &'a RouteInfo)>,
 }
 
 impl<'a> RegistryNavigation<'a> {
     fn reference(&mut self, route: &'a RouteInfo) -> String {
-        let next = self.groups.len();
         let group = *self.groups.entry(&route.group_id).or_insert_with(|| {
-            self.declarations.push_str(&format!(
-                "const g{next} = {{ group_id: {}, group: {} }};\n",
-                js_string(&route.group_id),
-                js_string(&route.group),
-            ));
-            next
+            self.group_routes.push(route);
+            self.group_routes.len() - 1
         });
         if route.section_id.is_empty() {
             return format!("g{group}");
         }
-        let next = self.sections.len();
         let section = self
             .sections
             .entry((&route.group_id, &route.section_id))
             .or_insert_with(|| {
-                self.declarations.push_str(&format!(
-                    "const s{next} = {{ ...g{group}, section_id: {}, section: {} }};\n",
-                    js_string(&route.section_id),
-                    js_string(&route.section),
-                ));
-                next
+                self.section_routes.push((group, route));
+                self.section_routes.len() - 1
             });
         format!("s{section}")
+    }
+
+    fn write_declarations(&self, out: &mut String) {
+        // Small registries cost less as literals. Keep one object per group or section.
+        let compact_groups = self.groups.len() >= 6;
+        if compact_groups {
+            out.push_str(
+                "function group(group_id: string, group: string) { return { group_id, group }; }\n",
+            );
+        }
+        for (i, route) in self.group_routes.iter().enumerate() {
+            let id = js_string(&route.group_id);
+            let title = js_string(&route.group);
+            if compact_groups {
+                out.push_str(&format!("const g{i} = group({id}, {title});\n"));
+            } else {
+                out.push_str(&format!(
+                    "const g{i} = {{ group_id: {id}, group: {title} }};\n"
+                ));
+            }
+        }
+        let compact_sections = self.sections.len() >= 5;
+        if compact_sections {
+            out.push_str("function section(parent: object, section_id: string, section: string) { return { ...parent, section_id, section }; }\n");
+        }
+        for (i, (group, route)) in self.section_routes.iter().enumerate() {
+            let id = js_string(&route.section_id);
+            let title = js_string(&route.section);
+            if compact_sections {
+                out.push_str(&format!("const s{i} = section(g{group}, {id}, {title});\n"));
+            } else {
+                out.push_str(&format!(
+                    "const s{i} = {{ ...g{group}, section_id: {id}, section: {title} }};\n"
+                ));
+            }
+        }
     }
 }
 
@@ -1527,12 +1592,19 @@ fn render_registry(
     if !pages.is_empty() {
         output.push_str("function page(slug: string, title: string, nav: object | undefined, load: () => Promise<unknown>, status?: string) { return { slug, title, nav, load, status }; }\n");
     }
-    output.push_str(&navigation.declarations);
+    navigation.write_declarations(&mut output);
+    let compact_demos = mode == DocsMode::Site && demos.len() >= 5;
+    if compact_demos {
+        output.push_str("function demo(id: string, title: string, load: () => Promise<unknown>, loadSource: () => Promise<unknown>) { return { id, title, load, loadSource }; }\n");
+    }
     output.push_str("export const pages = [\n");
     output.push_str(&records);
     output.push_str("] as const;\nexport const demos = [\n");
     for demo in demos {
         let metadata = match mode {
+            DocsMode::Site if compact_demos => {
+                format!("{}, {}", js_string(&demo.id), js_string(&demo.title))
+            }
             DocsMode::Site => format!(
                 "id: {}, title: {}",
                 js_string(&demo.id),
@@ -1553,9 +1625,15 @@ fn render_registry(
             &demo.id,
             &format!("@@wake/docs/demo-source/{}", demo.source_module),
         );
-        output.push_str(&format!(
-            "  {{ {metadata}, load: () => {load}, loadSource: () => {source} }},\n"
-        ));
+        if compact_demos {
+            output.push_str(&format!(
+                "  demo({metadata}, () => {load}, () => {source}),\n"
+            ));
+        } else {
+            output.push_str(&format!(
+                "  {{ {metadata}, load: () => {load}, loadSource: () => {source} }},\n"
+            ));
+        }
     }
     output.push_str("] as const;\n");
     output.push_str(if demand.is_some() {
@@ -1613,6 +1691,13 @@ fn render_config(
     docs_mode: DocsMode,
 ) -> Result<String, DocsError> {
     let mut output = String::from("import type { DOMChild } from \"@crab-dev/aot-dom\";\n");
+    for name in &options.required_ui_slots {
+        if options.ui.is_none() || !matches!(name.as_str(), "Header" | "Navigation") {
+            return Err(DocsError::InvalidConfig(
+                "docs.required_ui_slots requires docs.ui and supports Header and Navigation".into(),
+            ));
+        }
+    }
     if let Some(ui) = &options.ui {
         if docs_mode != DocsMode::Site {
             return Err(DocsError::InvalidConfig(
@@ -1625,9 +1710,17 @@ fn render_config(
             ));
         }
         output.push_str(&format!(
-            "import {{ defineDocsUI }} from '@crab-dev/wake/docs';\nimport customUI from {};\nexport const ui = customUI;\nexport function resolveUI() {{ return defineDocsUI(ui); }}\n",
+            "import {{ defineDocsUI }} from '@crab-dev/wake/docs';\nimport customUI from {};\nexport const ui = customUI;\n",
             js_string(&root_relative_alias(root, &absolute_from(root, ui))?)
         ));
+        if options.required_ui_slots.is_empty() {
+            output.push_str("export function resolveUI() { return defineDocsUI(ui); }\n");
+        } else {
+            let slots = serde_json::to_string(&options.required_ui_slots).expect("slot names");
+            output.push_str(&format!(
+                "export function resolveUI() {{\n  const components = defineDocsUI(ui);\n  for (const name of {slots} as const) {{\n    if (!components[name]) throw new Error('Missing required Docs UI slot ' + name);\n  }}\n  return components;\n}}\n"
+            ));
+        }
     } else {
         output.push_str("export const ui = {};\nexport function resolveUI() { return ui; }\n");
     }
@@ -3511,6 +3604,27 @@ pub fn write_route_shells(
     site_description: &str,
     locale: &str,
 ) -> Result<(), DocsError> {
+    write_route_shells_with_preloads(
+        outdir,
+        routes,
+        index_html,
+        site_title,
+        site_description,
+        locale,
+        &BTreeMap::new(),
+    )
+}
+
+/// Only the requested page and its static dependencies belong in each shell.
+pub fn write_route_shells_with_preloads(
+    outdir: &Path,
+    routes: &[RouteInfo],
+    index_html: &str,
+    site_title: &str,
+    site_description: &str,
+    locale: &str,
+    route_assets: &BTreeMap<String, Vec<String>>,
+) -> Result<(), DocsError> {
     let root_route = routes.iter().find(|route| route.slug == "/");
     let root_title = root_route
         .map(|route| route_page_title(site_title, &route.title))
@@ -3519,7 +3633,26 @@ pub fn write_route_shells(
         .map(|route| route.description.as_str())
         .filter(|description| !description.is_empty())
         .unwrap_or(site_description);
-    let root_html = route_html(index_html, &root_title, root_description, locale);
+    let mut root_html = route_html(index_html, &root_title, root_description, locale);
+    let add_preloads = |html: &mut String, slug: &str| {
+        let (Some(urls), Some(end)) = (route_assets.get(slug), html.find("</head>")) else {
+            return;
+        };
+        let mut tags = String::new();
+        for url in urls {
+            let kind = if url.ends_with(".css") {
+                "style"
+            } else {
+                "script"
+            };
+            tags.push_str(&format!(
+                "<link rel=\"preload\" as=\"{kind}\" href=\"{}\">\n",
+                escape_html(url)
+            ));
+        }
+        html.insert_str(end, &tags);
+    };
+    add_preloads(&mut root_html, "/");
     atomic_write_if_changed(&outdir.join("index.html"), root_html.as_bytes())?;
 
     let not_found_description = if locale.to_ascii_lowercase().starts_with("zh") {
@@ -3545,12 +3678,13 @@ pub fn write_route_shells(
         } else {
             &route.description
         };
-        let html = route_html(
+        let mut html = route_html(
             index_html,
             &route_page_title(site_title, &route.title),
             description,
             locale,
         );
+        add_preloads(&mut html, &route.slug);
         atomic_write_if_changed(
             &outdir
                 .join(route_path.decoded_relative_path())

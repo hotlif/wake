@@ -646,6 +646,8 @@ pub struct Docs {
     pub preview: Option<String>,
     /// Optional Site rendering component module, relative to the project root.
     pub ui: Option<String>,
+    /// Slots supplied unconditionally by the site instead of bundled defaults.
+    pub required_ui_slots: Vec<String>,
     pub theme_css: Option<String>,
     pub default_theme: String,
     pub accent_color: Option<String>,
@@ -664,6 +666,7 @@ impl Default for Docs {
             base_path: "/".to_string(),
             preview: None,
             ui: None,
+            required_ui_slots: Vec::new(),
             theme_css: None,
             default_theme: "system".to_string(),
             accent_color: None,

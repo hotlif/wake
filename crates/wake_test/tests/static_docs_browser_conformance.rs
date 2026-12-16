@@ -602,9 +602,12 @@ export default function InteractiveDemo() {
                 && value["previewTheme"] == value["parentTheme"]
         });
         assert!(
-            initial["frameUrl"].as_str().is_some_and(
-                |url| url.starts_with(&format!("{}{BASE}?__wake_demo=", server.origin))
-            ),
+            initial["frameUrl"]
+                .as_str()
+                .is_some_and(|url| url.starts_with(&format!(
+                    "{}{BASE}__wake_demo.html?__wake_demo=",
+                    server.origin
+                ))),
             "Demo iframe must stay under the configured base: {initial}"
         );
         assert!(

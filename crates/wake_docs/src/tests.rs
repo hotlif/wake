@@ -2250,12 +2250,7 @@ fn hidden_pages_do_not_need_navigation_entries() {
 #[test]
 fn sidebar_keeps_status_in_the_page_header_instead_of_navigation_items() {
     let runtime = RUNTIME_DEFAULTS;
-    let sidebar_start = runtime.find("function DefaultNavigation").expect("sidebar");
-    let sidebar_end = runtime[sidebar_start..]
-        .find("function DefaultMobileNavigation")
-        .map(|offset| sidebar_start + offset)
-        .expect("table of contents");
-    let sidebar = &runtime[sidebar_start..sidebar_end];
+    let sidebar = include_str!("../runtime/navigation.tsx");
 
     assert!(!sidebar.contains("StatusBadge"));
     assert!(sidebar.contains("aria-current={page.slug === current ? 'page' : undefined}"));
@@ -2649,4 +2644,28 @@ fn component_mode_warns_and_ignores_dynamic_meta_args() {
             .any(|warning| warning.contains("meta.args"))
     );
     assert_eq!(generated.demos[0].warnings, generated.warnings);
+}
+
+#[test]
+fn required_ui_slots_only_omit_explicit_fallbacks() {
+    let root = fixture();
+    fs::write(root.join("docs/index.mdx"), "# Home\n").unwrap();
+    fs::write(
+        root.join("ui.tsx"),
+        "export default { Header: () => null };",
+    )
+    .unwrap();
+    let mut options = DocsOptions {
+        required_ui_slots: vec!["Header".into()],
+        ..DocsOptions::default()
+    };
+    assert!(render_config(&root, &options, DocsMode::Site).is_err());
+    options.ui = Some("ui.tsx".into());
+    let generated = generate_fixture(&root, &options, BuildMode::Development).unwrap();
+    let read = |name: &str| fs::read_to_string(generated.generated_dir.join(name)).unwrap();
+    assert!(!read("runtime/header.tsx").contains("ThemeButton"));
+    assert!(read("runtime/navigation.tsx").contains("nav-section-toggle"));
+    assert!(read("config.tsx").contains("Missing required Docs UI slot"));
+    options.required_ui_slots = vec!["Typo".into()];
+    assert!(render_config(&root, &options, DocsMode::Site).is_err());
 }

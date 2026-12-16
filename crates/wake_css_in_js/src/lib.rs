@@ -24,6 +24,8 @@ use wake_ecma_ast::*;
 use wake_ecma_semantic::{DeclKind, SymbolId, analyze};
 
 pub mod nesting;
+mod token_table;
+pub use token_table::token_read_paths;
 pub mod value;
 
 pub use value::{StaticExports, StaticValue};
@@ -691,6 +693,60 @@ pub fn transform_with_class_prefix(
     imported: &value::Scope,
     class_prefix: Option<&str>,
 ) -> TransformResult {
+    transform_inner(program, interner, seed, imported, class_prefix, None, None)
+}
+
+/// Only the linker can prove which exports are observable. An unknown
+/// namespace or a library build must retain the full public token tables.
+pub fn transform_for_bundle(
+    program: &Program,
+    interner: &Interner,
+    seed: &str,
+    imported: &value::Scope,
+    observed: Option<&[String]>,
+    paths: Option<&[Vec<String>]>,
+) -> TransformResult {
+    transform_inner(program, interner, seed, imported, None, observed, paths)
+}
+
+fn token_scope(
+    program: &Program,
+    interner: &Interner,
+    imported: &value::Scope,
+    bindings: &BindingRegistry,
+) -> (value::Scope, FxHashSet<Span>, value::Scope) {
+    let mut imported = value::safe_imported_scope(program, interner, imported);
+    // An exporting module cannot prove that a different importer did not mutate a shared object
+    // before this module executes. Until graph-wide provenance/mutation analysis is available,
+    // propagate only copy-safe primitive/class/variable values across ESM.
+    imported.retain(|_, value| !matches!(value, StaticValue::Obj(_) | StaticValue::Arr(_)));
+    let frozen_calls = bindings.define_token_calls(program);
+    let scope =
+        value::collect_module_scope_with_frozen_calls(program, interner, &imported, &frozen_calls);
+    (imported, frozen_calls, scope)
+}
+
+/// Only valid for acyclic modules with no observed exports. Use the same
+/// purity proof as code generation before ignoring their imported reads.
+pub fn can_omit_token_contracts(
+    program: &Program,
+    interner: &Interner,
+    imported: &value::Scope,
+) -> bool {
+    let bindings = BindingRegistry::collect(program, interner);
+    let (imported, calls, scope) = token_scope(program, interner, imported, &bindings);
+    token_table::unused_contracts(program, interner, &scope, &imported, &calls).is_some()
+}
+
+fn transform_inner(
+    program: &Program,
+    interner: &Interner,
+    seed: &str,
+    imported: &value::Scope,
+    class_prefix: Option<&str>,
+    observed: Option<&[String]>,
+    paths: Option<&[Vec<String>]>,
+) -> TransformResult {
     let mut out = TransformResult::default();
 
     // 1) 以语义符号而非名字登记编译期 marker，支持 import alias 且正确处理局部遮蔽。
@@ -700,20 +756,32 @@ pub fn transform_with_class_prefix(
     }
 
     // 2) 模块顶层常量（可引用 import 进来的值）。
-    let mut imported = value::safe_imported_scope(program, interner, imported);
-    // An exporting module cannot prove that a different importer did not mutate a shared object
-    // before this module executes. Until graph-wide provenance/mutation analysis is available,
-    // propagate only copy-safe primitive/class/variable values across ESM.
-    imported.retain(|_, value| !matches!(value, StaticValue::Obj(_) | StaticValue::Arr(_)));
-    let frozen_calls = bindings.define_token_calls(program);
-    let mut scope =
-        value::collect_module_scope_with_frozen_calls(program, interner, &imported, &frozen_calls);
+    let (imported, frozen_calls, mut scope) = token_scope(program, interner, imported, &bindings);
     out.diagnostics.extend(define_token_diagnostics(
         program,
         interner,
         &scope,
         &frozen_calls,
     ));
+    if let Some(exports) = observed {
+        if exports.is_empty()
+            && token_table::unused_contracts(program, interner, &scope, &imported, &frozen_calls)
+                .is_some()
+        {
+            for &span in &frozen_calls {
+                out.replacements.insert(span, "null".into());
+            }
+        }
+        token_table::fold(
+            program,
+            interner,
+            &scope,
+            &frozen_calls,
+            exports,
+            paths,
+            &mut out.replacements,
+        );
+    }
     if bindings.structured_values_may_escape_through_user_tags(program) {
         scope.retain(|_, value| !matches!(value, StaticValue::Obj(_) | StaticValue::Arr(_)));
     }

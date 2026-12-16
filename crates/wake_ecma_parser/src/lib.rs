@@ -81,9 +81,23 @@ pub fn parse_with_comments(
 ) -> CommentedParseOutput {
     let mut capture = source::SourceCapture::new(false);
     let parsed = if options.transform_features.is_empty() {
-        parse_with_mode::<false>(source, interner, source_type, options, Some(&mut capture))
+        parse_with_mode::<false>(
+            source,
+            interner,
+            source_type,
+            options,
+            Some(&mut capture),
+            false,
+        )
     } else {
-        parse_with_mode::<true>(source, interner, source_type, options, Some(&mut capture))
+        parse_with_mode::<true>(
+            source,
+            interner,
+            source_type,
+            options,
+            Some(&mut capture),
+            false,
+        )
     };
     CommentedParseOutput {
         parsed,
@@ -136,10 +150,22 @@ pub fn parse_with(
     source_type: SourceType,
     options: ParseOptions<'_>,
 ) -> ParseOutput {
+    parse_for_output(source, interner, source_type, options, false)
+}
+
+/// Only a bundle can redirect a closed development mount to Wake's internal
+/// factories. Standalone transforms keep the requested JSX runtime interface.
+pub fn parse_for_output(
+    source: &str,
+    interner: &Interner,
+    source_type: SourceType,
+    options: ParseOptions<'_>,
+    bundled: bool,
+) -> ParseOutput {
     if options.transform_features.is_empty() {
-        parse_with_mode::<false>(source, interner, source_type, options, None)
+        parse_with_mode::<false>(source, interner, source_type, options, None, bundled)
     } else {
-        parse_with_mode::<true>(source, interner, source_type, options, None)
+        parse_with_mode::<true>(source, interner, source_type, options, None, bundled)
     }
 }
 
@@ -150,13 +176,21 @@ fn parse_with_mode<const LOWER: bool>(
     source_type: SourceType,
     options: ParseOptions<'_>,
     capture: Option<&mut source::SourceCapture>,
+    bundled: bool,
 ) -> ParseOutput {
     let deps = RefCell::new(Vec::new());
     let diags = RefCell::new(Vec::new());
     let tla = Cell::new(false);
 
     // 源码指纹比构建后重新遍历 AST 更便宜；seed 覆盖所有会改变解析结果的配置输入。
-    let source_hash = parse_fingerprint(source, source_type, options);
+    let bundled_dev =
+        bundled && options.jsx_dev && options.jsx_import_source == "@crab-dev/aot-dom";
+    let source_hash = parse_fingerprint(source, source_type, options)
+        ^ if bundled_dev {
+            xxh3_64(b"wake:bundled-dev-jsx")
+        } else {
+            0
+        };
     let owned_source: Arc<str> = Arc::from(source);
     let parser_source = Arc::clone(&owned_source);
     let mut module = ModuleAst::from_source_builder_prehashed(
@@ -177,6 +211,7 @@ fn parse_with_mode<const LOWER: bool>(
                 options,
                 lexer,
             );
+            parser.bundled_dev = bundled_dev;
             if capture
                 .as_ref()
                 .is_some_and(|capture| capture.collect_syntax)
@@ -330,6 +365,8 @@ pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
     jsx_array_calls: Vec<Atom>,
     jsx_hook_declaration: bool,
     jsx_template_vars: Vec<Atom>,
+    jsx_source_helper: Option<Atom>,
+    bundled_dev: bool,
     jsx_full_attributes: bool,
     jsx_keyed_component: bool,
     /// 解析选项（JSX 运行时口径）。
@@ -438,6 +475,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             jsx_array_calls: Vec::new(),
             jsx_hook_declaration: false,
             jsx_template_vars: Vec::new(),
+            jsx_source_helper: None,
+            bundled_dev: false,
             jsx_full_attributes: false,
             jsx_keyed_component: false,
             has_top_level_await: false,
@@ -830,6 +869,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 })
                 .count();
             program.body.insert(directive_count, import);
+            if let Some(name) = self.jsx_source_helper {
+                program
+                    .body
+                    .insert(directive_count + 1, self.jsx_source_declaration(name));
+            }
             self.dependencies.push(dependency);
         }
 

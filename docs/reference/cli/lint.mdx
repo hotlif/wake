@@ -237,7 +237,9 @@ Node Promise 拒绝且上下文保留结构化错误。失败不会成为空诊�
 `aot-dom/exhaustive-deps` 默认关闭。它检查 `useEffect(fn)`、`useEffect(fn, [])` 两种调用，提示手写依赖列表和异步回调。对 `useLayoutEffect` 与 `useBeforeUpdate` 的显式依赖，按符号与静态路径检查数组字面量、专用局部常量和返回数组的无参箭头函数。
 `additional_effect_hooks = "^useObserve$"` 可登记采用同一参数顺序的自定义 effect Hook，
 使用 Rust 正则，默认空且最多 4096 字符。规则对动态依赖、无法分析的回调和异步 effect 给出诊断。
-`useRef` 返回对象、`useState` 和 `useCell` 的 setter 具有稳定身份。修改 `ref.current` 不会触发更新。
+`useRef` 返回对象、`useState` 和 `useCell` 的 setter、`useList` 的写入与交换函数具有稳定身份。
+修改 `ref.current` 不会触发更新。对于 `const [items] = useList([])`，
+可在显式依赖函数中用 `() => [items()]` 声明对列表的依赖。
 这些 Hook 规则均不自动修复。
 
 ## 参数、预设与配置解释

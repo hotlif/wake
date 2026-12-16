@@ -83,6 +83,7 @@
 - [ADR 0094: 面向浏览器跨版本缓存的生产分包](0094-browser-cache-stable-chunks.md) — `proposed`
 - [ADR 0099: npm 包的单份 TypeScript 模块构建](0099-typescript-library-modules.md) — `proposed`
 - [ADR 0101: 按构建阶段限制模块缓存记录数](0101-module-cache-stage-budgets.md) — `accepted`
+- [ADR 0105: 可选的入口样式热替换](0105-entry-style-update.md) — `accepted`
 
 ### css-editor
 
@@ -133,6 +134,7 @@
 - [ADR 0088: macOS arm64 的 Chrome 158 镜像准入](0088-reviewed-macos-arm64-browser-major-158.md) — `accepted`
 - [ADR 0091: Linux x64 的 Chrome 158 镜像准入](0091-reviewed-linux-browser-major-158.md) — `accepted`
 - [ADR 0102: Windows x64 与 macOS Intel 的 Chrome 158 镜像准入](0102-reviewed-windows-macos-intel-browser-major-158.md) — `accepted`
+- [ADR 0106: Windows x64 的 Chrome 159 镜像准入](0106-reviewed-windows-browser-major-159.md) — `accepted`
 
 ### node-release
 

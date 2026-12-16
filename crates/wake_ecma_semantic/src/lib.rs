@@ -355,7 +355,17 @@ impl SemanticModel {
 
 /// Analyze using the program's Interner, including language-defined implicit bindings.
 pub fn analyze(program: &Program, interner: &Interner) -> SemanticModel {
-    analyze_with_exports(program, interner, None, None).0
+    analyze_with_exports(program, interner, None, None, None).0
+}
+
+/// Capture source extents only for consumers building debugger scope trees.
+pub fn analyze_with_regions(
+    program: &Program,
+    interner: &Interner,
+) -> (SemanticModel, FxHashMap<ScopeId, Span>) {
+    let mut regions = FxHashMap::default();
+    let model = analyze_with_exports(program, interner, None, None, Some(&mut regions)).0;
+    (model, regions)
 }
 
 fn analyze_with_exports(
@@ -363,6 +373,7 @@ fn analyze_with_exports(
     interner: &Interner,
     exports: Option<ExportCollector>,
     queries: Option<QueryCollector>,
+    regions: Option<&mut FxHashMap<ScopeId, Span>>,
 ) -> (
     SemanticModel,
     Option<ExportCollector>,
@@ -380,6 +391,7 @@ fn analyze_with_exports(
         stack: Vec::new(),
         exports,
         queries,
+        regions,
         strict: program.strict,
         arguments_name: interner.intern("arguments"),
     };
@@ -410,7 +422,8 @@ fn analyze_with_exports(
     )
 }
 
-struct Resolver {
+struct Resolver<'r> {
+    regions: Option<&'r mut FxHashMap<ScopeId, Span>>,
     scopes: Vec<Scope>,
     symbols: Vec<Symbol>,
     binding_occurrences: Vec<BindingOccurrence>,
@@ -426,7 +439,7 @@ struct Resolver {
     arguments_name: Atom,
 }
 
-impl Resolver {
+impl Resolver<'_> {
     fn cur_scope(&self) -> ScopeId {
         *self.stack.last().unwrap()
     }
@@ -454,6 +467,9 @@ impl Resolver {
 
     fn source_region(&mut self, span: Span) {
         let scope = self.cur_scope();
+        if let Some(regions) = &mut self.regions {
+            regions.entry(scope).or_insert(span);
+        }
         let depth = self.stack.len();
         if let Some(queries) = &mut self.queries {
             queries.region(span, scope, depth);
@@ -462,6 +478,9 @@ impl Resolver {
 
     fn source_function_region(&mut self, span: Span, separate_body: bool, is_arrow: bool) {
         let scope = self.cur_scope();
+        if let Some(regions) = &mut self.regions {
+            regions.insert(scope, span);
+        }
         let depth = self.stack.len();
         if let Some(queries) = &mut self.queries {
             queries.function(span, scope, depth, separate_body, is_arrow);

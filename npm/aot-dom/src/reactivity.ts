@@ -251,6 +251,10 @@ export function signalReader<T>(value: T) {
   const source = { value, version: 0, subscriber: undefined, subscribers: undefined }
   const read = () => { track(source); return source.value }
   read[cell] = source
+  // A debugger can inspect a paused render without subscribing its active observer.
+  if ((globalThis as { __WAKE_DEBUG_STATE__?: boolean }).__WAKE_DEBUG_STATE__) {
+    Object.defineProperty(read, 'value', { get: () => source.value })
+  }
   return read
 }
 

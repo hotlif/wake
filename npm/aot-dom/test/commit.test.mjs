@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from '@crab-dev/wake/test'
 import {
-  bind, flushSync, mount, useBeforeUpdate, useCell, useEffect, useEvent, useImperativeHandle,
-  useLayoutEffect, useRef, useSyncExternalStore,
+  flushSync, mount, useBeforeUpdate, useCell, useEffect, useImperativeHandle,
+  useLayoutEffect, useSyncExternalStore,
 } from '../dist/index.mjs'
 import { jsx } from '../dist/jsx-runtime.mjs'
 
@@ -103,15 +103,14 @@ test('a parent sees child handles during layout, ref callbacks release on change
   assert.equal(object.current.name, 'replacement')
 })
 
-test('bound events retain identity and forward the current handler, this and arguments', () => {
+test('a plain listener forwards the current handler, receiver, arguments and result', () => {
   const root = document.createElement('div')
   let replace, event
   function App() {
     const [handler, change] = useCell(() => function (n) { return this.base + n })
     replace = change
-    const ref = useRef(null)
-    event = useEvent(bind(handler))
-    return jsx('button', { ref, onClick: useEvent(() => { ref.current.title = event.call({ base: 4 }, 2) }) })
+    event = function (...args) { return handler().apply(this, args) }
+    return jsx('button', { onClick: e => { e.currentTarget.title = event.call({ base: 4 }, 2) } })
   }
   const stop = mount(root, jsx(App, {}))
   const original = event
@@ -119,13 +118,16 @@ test('bound events retain identity and forward the current handler, this and arg
   button.click()
   assert.equal(button.title, '6')
   replace(() => function (n) { return this.base * n })
+  assert.equal(original.call({ base: 3 }, 5), 15)
   flushSync()
   assert.equal(event, original)
+  assert.equal(button, root.firstChild)
   button.click()
   assert.equal(button.title, '8')
   stop()
+  button.title = 'detached'
   button.click()
-  assert.equal(button.title, '8')
+  assert.equal(button.title, 'detached')
 })
 
 test('external snapshots close the subscription gap and batch writes without resubscribing', async () => {

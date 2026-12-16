@@ -58,6 +58,22 @@ impl BuildGeneration {
         BuildSession::new_one_shot(self.fs.view(), options).build_once(request)
     }
 
+    /// Collect module placement from this same one-shot build, without parsing emitted scripts.
+    #[doc(hidden)]
+    pub fn build_once_with_linked_modules(
+        &mut self,
+        options: BuildOptions,
+        request: BuildRequest,
+    ) -> (BuildOutput, Vec<crate::LinkedModule>) {
+        let mut linked = Vec::new();
+        let output = BuildSession::new_one_shot(self.fs.view(), options).build_once_inner(
+            request,
+            Some(&mut linked),
+            None,
+        );
+        (output, linked)
+    }
+
     /// Application-only exact-file transaction. Complete the cache writer
     /// before final input validation to collect its diagnostic. Dropping the
     /// completion on a cancelled or failed transaction still joins the writer.
@@ -68,8 +84,11 @@ impl BuildGeneration {
         request: BuildRequest,
     ) -> (BuildOutput, impl FnOnce(&mut BuildOutput) + use<>) {
         let mut pending = crate::incremental::PublicationStore::default();
-        let output = BuildSession::new_one_shot(self.fs.view(), options)
-            .build_once_inner(request, Some(&mut pending));
+        let output = BuildSession::new_one_shot(self.fs.view(), options).build_once_inner(
+            request,
+            None,
+            Some(&mut pending),
+        );
         (output, move |result| pending.finish(result))
     }
 

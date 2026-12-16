@@ -2718,6 +2718,7 @@ test('default browser transport preflights metadata with HEAD and downloads each
 })
 
 function productionPreflightFixture({
+  hints,
   strategy = 'verified-get',
   origin = 'https://host.test',
   respond,
@@ -2778,9 +2779,15 @@ function productionPreflightFixture({
     crypto: webcrypto,
     location: new URL('https://host.test/page'),
     document: {
-      createElement: () => ownedStyleNode(null),
+      createElement: () => Object.assign(ownedStyleNode(null),
+        hints ? { relList: { supports: (rel) => rel === 'preload' } } : {}),
       head: {
         append(script) {
+          if (script.rel === 'preload') {
+            hints.push(script)
+            queueMicrotask(() => script.onload?.())
+            return
+          }
           scripts.push(script)
           if (script.src === remoteManifest.remoteEntry.url) {
             runtime.registerContainer({
@@ -2824,6 +2831,52 @@ function productionPreflightFixture({
   }
   return { runtime, requests, initial, synchronous, isolated, remoteEntry: remoteManifest.remoteEntry, scripts, registerAlias }
 }
+
+test('production HEAD hints each verified startup asset once without waiting for the remote entry', async () => {
+  const hints = []
+  const release = Promise.withResolvers()
+  const fixture = productionPreflightFixture({
+    hints, strategy: 'head',
+    async respond(item, _options, valid) {
+      if (item.url.endsWith('/remote.mjs')) await release.promise
+      return valid()
+    },
+  })
+  const { runtime, initial, synchronous, isolated, scripts } = fixture
+  const mounts = Promise.all(['a', 'b'].map((key) => runtime.attachIsolatedStyleTarget('catalog/Button', openShadowRoot(key))))
+  try {
+    for (let i = 0; i < 50 && hints.length < 5; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.deepEqual(hints.map(({ href, as, integrity, crossOrigin }) => [href, as, integrity, crossOrigin]).sort(),
+      [...initial, ...synchronous, isolated.entry].map((item) =>
+        [item.url, item.kind === 'css' ? 'style' : 'script', item.integrity, 'anonymous']).sort())
+    assert.equal(scripts.length, 0)
+  } finally {
+    release.resolve()
+    await mounts
+  }
+  assert.equal(await runtime.loadRemote('catalog/Button'), 'button')
+  assert.deepEqual(scripts.map(({ src }) => src), [fixture.remoteEntry, ...synchronous, isolated.entry].map(({ url }) => url))
+})
+
+test('startup hints skip rejected HEAD responses, verified bodies and development leases', async () => {
+  const hints = []
+  const { runtime, initial } = productionPreflightFixture({
+    strategy: 'head', hints,
+    respond(item, _options, valid) {
+      return item.url.endsWith('/base.css') ? new Response(null, { status: 404 }) : valid()
+    },
+  })
+  await assert.rejects(runtime.attachIsolatedStyleTarget('catalog/Button', openShadowRoot()), {
+    code: FEDERATION_ERROR_CODES.NETWORK,
+  })
+  assert.ok(!hints.some((hint) => hint.href === initial[0].url))
+  for (const mode of ['production', 'development']) {
+    const skipped = []
+    const fixture = productionPreflightFixture({ mode, hints: skipped })
+    await fixture.runtime.attachIsolatedStyleTarget('catalog/Button', openShadowRoot())
+    assert.deepEqual(skipped, [])
+  }
+})
 
 test('production startup preflights overlap and share verification while native loading stays ordered', async () => {
   const releaseCss = Promise.withResolvers()

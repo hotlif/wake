@@ -1,19 +1,22 @@
 import { bind, useCell, useEffect, createContext, ErrorBoundary, useContext, type ComponentType, type DOMChild } from '@crab-dev/aot-dom';
 import type { CommonProps, DocsUI } from '@crab-dev/wake/docs';
 
-const CommonContext = createContext<CommonProps | null>(null);
-const RegistryContext = createContext<DocsUI>({});
+type UIState = { value: CommonProps; components?: DocsUI };
+const UIContext = createContext<UIState | null>(null);
 const DefaultAncestorContext = createContext(false);
-export function UIProvider({ value, components = {}, children }: { value: CommonProps; components?: DocsUI; children: DOMChild }) {
-  return <CommonContext.Provider value={value}><RegistryContext.Provider value={components}>{children}</RegistryContext.Provider></CommonContext.Provider>;
+export function UIProvider({ value, components, children }: UIState & { children: DOMChild }) {
+  return <UIContext.Provider value={{ value, components }}>{children}</UIContext.Provider>;
+}
+function useUI() {
+  const state = useContext(UIContext);
+  if (!state) throw new Error('Wake Docs UI requires the application controller');
+  return state;
 }
 export function useCommon(): CommonProps {
-  const value = useContext(CommonContext);
-  if (!value) throw new Error('Wake Docs UI requires the application controller');
-  return value;
+  return useUI().value;
 }
 export function useCustomSlot(name: keyof DocsUI) {
-  return useContext(RegistryContext)[name];
+  return useUI().components?.[name];
 }
 
 /** A slot boundary owns presentation only. Controllers remain above this component. */

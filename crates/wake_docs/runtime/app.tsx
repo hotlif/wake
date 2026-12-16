@@ -1,4 +1,6 @@
-import { DefaultRoot, DefaultLayout, DefaultHeader, DefaultNavigation, DefaultMobileNavigation, DefaultTableOfContents, DefaultPage, useDialogFocus, trapDialogFocus, DefaultCodeBlock, DefaultPageLoading, DefaultPageError, DefaultNotFound } from "./defaults.tsx";
+import { text, DefaultRoot, DefaultLayout, DefaultMobileNavigation, DefaultTableOfContents, DefaultPage, useDialogFocus, trapDialogFocus, DefaultCodeBlock, DefaultPageLoading, DefaultPageError, DefaultNotFound } from "./defaults.tsx";
+import { DefaultHeader } from "./header.tsx";
+import { DefaultNavigation } from "./navigation.tsx";
 import './content.css';
 import type * as UI from "@crab-dev/wake/docs";
 import { deferredComponent, Slot, UIProvider, UIErrorBoundary, useCommon, useCustomSlot } from "./ui.tsx";
@@ -17,8 +19,6 @@ type PageMeta = Pick<UI.PageInfo, "slug" | "title" | "description" | "status" | 
   readonly headings: readonly Omit<UI.Heading, "href">[];
 };
 
-const isChinese = siteConfig.locale.toLowerCase().startsWith("zh");
-const text = (english: string, chinese: string) => isChinese ? chinese : english;
 const DemoFrame = deferredComponent(
   () => import("./demo-frame.tsx").catch(reason => {
     window.parent.postMessage({ type: "wake:error", error: String(reason) }, "*");

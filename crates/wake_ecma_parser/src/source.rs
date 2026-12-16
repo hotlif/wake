@@ -101,9 +101,23 @@ pub fn parse_source(
 ) -> SourceParseOutput {
     let mut capture = SourceCapture::new(true);
     let parsed = if options.transform_features.is_empty() {
-        parse_with_mode::<false>(source, interner, source_type, options, Some(&mut capture))
+        parse_with_mode::<false>(
+            source,
+            interner,
+            source_type,
+            options,
+            Some(&mut capture),
+            false,
+        )
     } else {
-        parse_with_mode::<true>(source, interner, source_type, options, Some(&mut capture))
+        parse_with_mode::<true>(
+            source,
+            interner,
+            source_type,
+            options,
+            Some(&mut capture),
+            false,
+        )
     };
     SourceParseOutput {
         parsed,

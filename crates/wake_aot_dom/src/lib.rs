@@ -44,8 +44,8 @@ fn core_api(name: &str) -> Option<Api> {
         "useContext" => Api::Context,
         "useSyncExternalStore" => Api::Store,
         "useExternalStoreReader" | "useContextReader" => Api::Reader,
-        "useRef" | "useId" | "useEvent" | "bind" | "createContext" | "createPortal"
-        | "mergeProps" | "mergeRefs" => Api::Ref,
+        "useRef" | "useId" | "bind" | "createContext" | "createPortal" | "mergeProps"
+        | "mergeRefs" => Api::Ref,
         _ => return None,
     })
 }
@@ -81,6 +81,8 @@ pub struct HookInput<'a> {
 
 #[derive(Default)]
 pub struct Plan<'a> {
+    /// Resolved state slots, distinct from explicit useCell readers.
+    pub states: FxHashSet<SymbolId>,
     pub reads: FxHashMap<Span, Read>,
     pub thunks: FxHashSet<Span>,
     /// Reserve a collision-free runtime binding during parsing, then keep it
@@ -482,7 +484,6 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
             "useBeforeUpdate",
             "useImperativeHandle",
             "useRef",
-            "useEvent",
             "bind",
             "createContext",
             "createPortal",
@@ -556,6 +557,7 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
     for span in captures {
         builder.owner(span);
     }
+    builder.plan.states = builder.facts.states;
     builder.plan
 }
 

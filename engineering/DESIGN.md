@@ -289,9 +289,11 @@ slots。长期所有权、失败语义和删除计划见
 
 ## 7. Dev Server 与 Live Reload
 
-开发服务器采用增量打包模式：监听变化、失效会话并重建受影响模块；普通应用完整候选成功发布后，
-通过 `/__wake_live_reload` 发送 typed `reload` frame，浏览器调用 `location.reload()`。服务端的增量复用
-不构成浏览器模块热替换：`import.meta.hot` 恒为 `false`，没有 accept/dispose 或组件状态保留契约。
+开发服务器监听变化、失效会话并重建受影响模块。普通应用完整候选成功发布后，默认通过
+`/__wake_live_reload` 发送 `reload` 帧，浏览器调用 `location.reload()`。
+启用[实验性入口样式热替换](decisions/0105-entry-style-update.md)时，发布事务核对脚本、资源及 HTML。
+仅入口样式表换名时通过同一通道发送 `style` 帧，浏览器在新表加载完成后移除旧表。
+`import.meta.hot` 恒为 `false`，没有 JavaScript 模块 accept/dispose 接口。
 
 Federation dev 把 synthetic container、application、exposes 与 shared fallback 放进一个 retained
 session 的 combined graph，不按生产形态创建 container/provider 子 session；只有完整 build 成功才安装
@@ -389,7 +391,7 @@ collision-free runtime 参数名和真实的 `metaUrl` runtime capability；defa
 内联，不进入 compact runtime 注入；最终布局只能修改经整组校验的 typed
 range，任一界外、重叠、非规范字面量或当代 target 不匹配都使整模块 no-op。它参与 body hash 并随
 mapping facts 持久化。优化器版本和编译选项参与缓存身份。文件按
-[阶段预算](decisions/0101-module-cache-stage-budgets.md)选择 schema 13 或 14，不兼容版本按未命中处理。当前
+[阶段预算](decisions/0101-module-cache-stage-budgets.md)选择 schema 15 或 16，记录共享导出 getter 的运行时需求，不兼容版本按未命中处理。当前
 AST 的 `SymbolId`/`NodeId` 只可进入本次 optimize/codegen 内部，不进入指纹或持久 key。缓存命中必须与
 冷构建产物等价。SCC/拓扑/concat 只消费 retained `ModuleEdges`，wrapper 名称和 Federation expose 在 typed
 codegen/body identity 中决定；非 canonical runtime 名称的 concat 候选保守保留独立 factory，禁止从生成

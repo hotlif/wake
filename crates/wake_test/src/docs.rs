@@ -393,6 +393,13 @@ fn capture_demo(
     let context = browser.create_context().map_err(browser_error)?;
     let page = Arc::new(context.new_page("about:blank").map_err(browser_error)?);
     let _cancel = BrowserExecutionCancellationGuard::arm(Arc::clone(&page), cancellation);
+    // Older builds use the site shell, which can also preload unrelated home scripts.
+    let frame = format!("{}__wake_demo.html", plan.base_path);
+    let shell = if resources.contains_key(&frame) {
+        frame
+    } else {
+        format!("{}index.html", plan.base_path)
+    };
     let network = NetworkGuard::start(
         Arc::clone(&page),
         origin.url("").trim_end_matches('/').to_string(),
@@ -419,8 +426,7 @@ fn capture_demo(
     )
     .map_err(browser_error)?;
     let url = origin.url(&format!(
-        "{}index.html?__wake_demo={}",
-        plan.base_path,
+        "{shell}?__wake_demo={}",
         encode_path(&demo.id, false)
     ));
     page.navigate(&url).map_err(browser_error)?;

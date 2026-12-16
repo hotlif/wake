@@ -102,7 +102,17 @@ struct HostTemplateWork {
     bytes: usize,
 }
 
+// Development JSX always passes six arguments. Only the synthetic key
+// placeholder (never an explicit key expression) denotes an unkeyed site.
+fn unkeyed_args<'a, 'b>(args: &'b [Expression<'a>]) -> &'b [Expression<'a>] {
+    match args {
+        [_, _, Expression::Identifier(key), _, _, _] if key.span.is_dummy() => &args[..2],
+        _ => args,
+    }
+}
+
 struct BasicMount<'s> {
+    cell_readers: wake_common::FxHashSet<Atom>,
     interner: &'s wake_common::Interner,
     atoms: crate::JsxAtoms,
     components: wake_common::FxHashSet<Atom>,
@@ -114,7 +124,7 @@ struct BasicMount<'s> {
 impl BasicMount<'_> {
     fn automatic(&self, call: &CallExpression<'_>) -> bool {
         matches!(call.callee, Expression::Identifier(id) if id.span == call.span &&
-            (id.name == self.atoms.jsx || id.name == self.atoms.jsxs))
+            (id.name == self.atoms.jsx || id.name == self.atoms.jsxs || id.name == self.atoms.jsx_dev))
     }
 
     fn child(&self, child: Expression<'_>) -> bool {
@@ -122,7 +132,14 @@ impl BasicMount<'_> {
             Expression::Identifier(_)
             | Expression::StringLiteral(_)
             | Expression::NumberLiteral(_) => true,
-            Expression::Call(call) => self.automatic(call),
+            // A reader in child position goes through the same element/render
+            // path in both factories. Never infer a scalar type from a call.
+            Expression::Call(call) => {
+                self.automatic(call)
+                    || (!call.optional
+                        && call.arguments.is_empty()
+                        && matches!(call.callee, Expression::Identifier(id) if self.cell_readers.contains(&id.name)))
+            }
             Expression::Array(items) => items
                 .elements
                 .iter()
@@ -133,7 +150,7 @@ impl BasicMount<'_> {
 
     fn accepts(&mut self, call: &CallExpression<'_>) -> bool {
         // A third argument is a key. A non-literal props argument may be a spread.
-        let [tag, Expression::Object(props)] = call.arguments.as_slice() else {
+        let [tag, Expression::Object(props)] = unkeyed_args(&call.arguments) else {
             return false;
         };
         if let Expression::Identifier(id) = tag {
@@ -1156,10 +1173,80 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     }
 
     /// dev runtime 的第 5 参：`{ fileName, lineNumber, columnNumber }`（行列均 1 基，
-    /// 列指向元素起始的 `<`——与 tsc 一致）。
-    fn jsx_dev_source(&self, span: Span, lo: u32) -> Expression<'a> {
-        let atoms = self.jsx_atoms();
+    /// 列指向元素起始的 `<`——与 tsc 一致）。重复位置可共用模块内的构造函数，
+    /// 每次调用仍创建独立的来源对象，且不得捕获用户绑定。
+    fn jsx_dev_source(&mut self, span: Span, lo: u32) -> Expression<'a> {
         let (line, column) = self.line_col_1based(lo);
+        let line = self.num_lit(line as f64);
+        let column = self.num_lit(column as f64);
+        // Skip the helper for small modules. This is only a size heuristic,
+        // never a decision about JSX syntax or source positions.
+        if self.bundled_dev
+            && self.jsx_source_helper.is_none()
+            && self.source.matches('<').nth(3).is_some()
+        {
+            let mut name = "__wake_src".to_owned();
+            let mut i = 0;
+            while self.automatic_jsx_alias_taken(&name) {
+                i += 1;
+                name = format!("__wake_src{i}");
+            }
+            self.jsx_source_helper = Some(self.intern_str(&name));
+        }
+        let Some(name) = self.jsx_source_helper else {
+            return self.jsx_source_object(span, line, column);
+        };
+        let mut arguments = self.new_vec();
+        arguments.push(line);
+        arguments.push(column);
+        Expression::Call(self.alloc(CallExpression {
+            span,
+            callee: Expression::Identifier(self.alloc(Ident::new(Span::DUMMY, name))),
+            arguments,
+            optional: false,
+        }))
+    }
+
+    // A declaration is initialized even when a cyclic import calls a component
+    // before the module body runs. Never share a mutable source object.
+    pub(super) fn jsx_source_declaration(&self, name: Atom) -> Statement<'a> {
+        use wake_ecma_ast::{Function, FunctionBody, Pattern, ReturnStatement};
+        let span = Span::DUMMY;
+        let line = self.alloc(Ident::new(span, self.intern_str("lineNumber")));
+        let column = self.alloc(Ident::new(span, self.intern_str("columnNumber")));
+        let mut params = self.new_vec();
+        params.push(Pattern::Ident(line));
+        params.push(Pattern::Ident(column));
+        let mut statements = self.new_vec();
+        statements.push(Statement::Return(self.alloc(ReturnStatement {
+            span,
+            argument: Some(self.jsx_source_object(
+                span,
+                Expression::Identifier(line),
+                Expression::Identifier(column),
+            )),
+        })));
+        Statement::FunctionDeclaration(self.alloc(Function {
+            span,
+            id: Some(Ident::new(span, name)),
+            params,
+            body: Some(self.alloc(FunctionBody {
+                span,
+                statements,
+                strict: false,
+            })),
+            is_async: false,
+            is_generator: false,
+        }))
+    }
+
+    fn jsx_source_object(
+        &self,
+        span: Span,
+        line: Expression<'a>,
+        column: Expression<'a>,
+    ) -> Expression<'a> {
+        let atoms = self.jsx_atoms();
         let mut props = self.new_vec::<ObjectMember>();
         let mut push = |key: Atom, value: Expression<'a>| {
             props.push(ObjectMember::Property(self.alloc(ObjectProperty {
@@ -1180,8 +1267,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 value: self.interner.intern_js(self.options.file_name),
             })),
         );
-        push(atoms.line_number, self.num_lit(line as f64));
-        push(atoms.column_number, self.num_lit(column as f64));
+        push(atoms.line_number, line);
+        push(atoms.column_number, column);
         Expression::Object(self.alloc(ObjectExpression {
             span,
             properties: props,
@@ -1217,7 +1304,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         &mut self,
         body: &mut [Statement<'a>],
     ) -> Option<&'static str> {
-        if self.options.jsx_dev || self.options.jsx_import_source != "@crab-dev/aot-dom" {
+        if (self.options.jsx_dev && !self.bundled_dev)
+            || self.options.jsx_import_source != "@crab-dev/aot-dom"
+        {
             return None;
         }
         let [Statement::Import(import), Statement::Expression(statement)] = body else {
@@ -1287,6 +1376,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     fn static_mount_target(&self, target: Expression<'a>, mount: Atom) -> bool {
         match target {
             Expression::Identifier(id) => id.name != mount,
+            Expression::Member(member) if self.bundled_dev && !member.optional => {
+                matches!((member.object, member.property),
+                    (Expression::Identifier(doc), MemberProperty::Ident(prop))
+                    if doc.name != mount && self.interner.with_resolved(doc.name, |s| s == "document")
+                        && self.interner.with_resolved(prop.name, |s| s == "body"))
+            }
             Expression::Call(call)
                 if !call.optional
                     && matches!(call.arguments.as_slice(), [Expression::StringLiteral(_)]) =>
@@ -1317,11 +1412,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let atoms = self.jsx_atoms();
         // Generated callees cover the complete JSX span. User calls to a
         // similarly spelled function cannot satisfy this condition.
-        if !matches!(call.callee, Expression::Identifier(id) if id.span==call.span && (id.name==atoms.jsx || id.name==atoms.jsxs))
+        if !matches!(call.callee, Expression::Identifier(id) if id.span==call.span && (id.name==atoms.jsx || id.name==atoms.jsxs || id.name==atoms.jsx_dev))
         {
             return false;
         }
-        let [Expression::StringLiteral(tag), Expression::Object(props)] = call.arguments.as_slice()
+        let [Expression::StringLiteral(tag), Expression::Object(props)] =
+            unkeyed_args(&call.arguments)
         else {
             return false;
         };
@@ -1388,7 +1484,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// Reject imports, exports or JSX requiring the general DOM path before
     /// selecting the smaller implementation. No new requests or per-site code.
     fn is_basic_mount(&self, body: &[Statement<'a>], has_attributes: &mut bool) -> bool {
-        if self.options.jsx_dev
+        if (self.options.jsx_dev && !self.bundled_dev)
             || self.options.jsx_import_source != "@crab-dev/aot-dom"
             || self.dependencies.len() != 1
         {
@@ -1409,6 +1505,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             return false;
         }
         let mut mount = None;
+        let mut cell = None;
+        let mut state = None;
         for specifier in &import.specifiers {
             let ImportSpecifier::Named {
                 imported: ModuleExportName::Ident(name),
@@ -1420,7 +1518,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             };
             match self.interner.resolve(name.name).as_str() {
                 "mount" if mount.is_none() => mount = Some(local.name),
-                "useState" | "useCell" => {}
+                "useCell" => cell = Some(local.name),
+                "useState" => state = Some(local.name),
                 _ => return false,
             }
         }
@@ -1438,6 +1537,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             return false;
         }
         let mut check = BasicMount {
+            cell_readers: Default::default(),
             interner: self.interner,
             atoms: self.jsx_atoms(),
             components: Default::default(),
@@ -1463,6 +1563,42 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             check.components.insert(id.name);
         }
         for statement in &body[1..] {
+            // In dev, never change the factory of JSX handed to user code
+            // during setup. Admit only local hook declarations and a returned
+            // tree. A direct cell read is dynamic, not a scalar proof.
+            check.cell_readers.clear();
+            if self.bundled_dev
+                && let Statement::FunctionDeclaration(function) = statement
+            {
+                use wake_ecma_ast::VarKind;
+                let Some(block) = function.body else {
+                    return false;
+                };
+                let [setup @ .., Statement::Return(ret)] = block.statements.as_slice() else {
+                    return false;
+                };
+                if !matches!(ret.argument, Some(Expression::Call(call)) if check.automatic(call)) {
+                    return false;
+                }
+                for stmt in setup {
+                    let Statement::VariableDeclaration(decl) = stmt else {
+                        return false;
+                    };
+                    if decl.kind != VarKind::Const {
+                        return false;
+                    }
+                    for var in &decl.declarations {
+                        let Some((hook, read, _)) = text::state_pair(var) else {
+                            return false;
+                        };
+                        if Some(hook) == cell {
+                            check.cell_readers.insert(read);
+                        } else if Some(hook) != state {
+                            return false;
+                        }
+                    }
+                }
+            }
             check.visit_statement(statement);
             if !check.valid {
                 return false;
@@ -1480,7 +1616,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         if static_mount.is_some() {
             return static_mount;
         }
-        if self.options.jsx_dev || self.options.jsx_import_source != "@crab-dev/aot-dom" {
+        if (self.options.jsx_dev && !self.bundled_dev)
+            || self.options.jsx_import_source != "@crab-dev/aot-dom"
+        {
             return None;
         }
         let mut has_attributes = false;
@@ -1493,6 +1631,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             } else {
                 "jsxBasic"
             });
+        }
+        if self.options.jsx_dev {
+            return None;
         }
         // Templates are independent of the writer used by ordinary elements.
         let entry = body.iter().any(|statement| {
@@ -1597,6 +1738,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let runtime = self.automatic_jsx_runtime();
         let specifier = if static_mount {
             STATIC_DOM.to_owned()
+        } else if self.bundled_dev && factory.is_some() {
+            AutomaticJsxRuntime::Production.specifier(self.options.jsx_import_source)
         } else {
             runtime.specifier(self.options.jsx_import_source)
         };
@@ -1633,7 +1776,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     self.intern_str(
                         if matches!(
                             binding,
-                            AutomaticJsxBinding::Jsx | AutomaticJsxBinding::Jsxs
+                            AutomaticJsxBinding::Jsx
+                                | AutomaticJsxBinding::Jsxs
+                                | AutomaticJsxBinding::JsxDev
                         ) {
                             factory.unwrap_or_else(|| binding.imported())
                         } else {

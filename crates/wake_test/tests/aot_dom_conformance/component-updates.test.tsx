@@ -1,10 +1,43 @@
-import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore, type Child } from '@crab-dev/aot-dom'
+import {
+  createContext, keyed, useCell, useContext, useEffect, useList, useRef, useState,
+  useSyncExternalStore, type Child,
+} from '@crab-dev/aot-dom'
 import {
   cleanup, expect, fireEvent, render, renderComponent, renderHook, screen, test, userEvent,
 } from '@crab-dev/wake/test/dom'
 import * as models from './useQuantity'
 import { useLine as lineItem, useSnapshot, usePair, useNamedPair } from './rows/esm/index.mjs'
 import { useQuote, useQuantity, useScaled } from './useQuantity'
+
+test('compiled keyed selection follows the moved rows after an exchange', async () => {
+  const renders = []
+  function List() {
+    const [items, , swap] = useList([1, 2, 3])
+    const [selected, select] = useCell(1)
+    const rows = keyed(items, {
+      key: id => id, selected,
+      render(id, active) {
+        renders.push(id)
+        return <li className={active ? 'active' : ''}>{id}</li>
+      },
+    })
+    return <section>
+      <button onClick={() => swap(0, 2)}>Swap</button>
+      <button onClick={() => select(3)}>Select</button>
+      <ul>{rows}</ul>
+    </section>
+  }
+  const view = await render(<List />)
+  const before = view.container.querySelectorAll('li')
+  const buttons = view.container.querySelectorAll('button')
+  await fireEvent.click(buttons[0])
+  renders.length = 0
+  await fireEvent.click(buttons[1])
+  expect(renders).toEqual([3, 1])
+  expect(view.container.querySelector('.active')).toBe(before[2])
+  expect(before[0].className).toBe('')
+  await view.unmount()
+})
 
 test('ordinary collection expressions share work and retain matching rows across input and prop edits', async () => {
   let reads = 0
@@ -97,6 +130,38 @@ test('updating props retains focus and local state, replaces callbacks and remov
   await user.click(button)
   expect(calls).toEqual(['first', 'next'])
   expect(button).toHaveTextContent('Save 3')
+})
+
+test('a plain click listener reads the latest handler and preserves the native receiver', async () => {
+  type Handler = (this: HTMLButtonElement, event: MouseEvent) => string
+  const calls: string[] = []
+  function handler(label: string): Handler {
+    return function (event) {
+      calls.push(label)
+      return this === event.currentTarget ? label : 'wrong receiver'
+    }
+  }
+  function Actions() {
+    const [readHandler, setHandler] = useCell<Handler>(() => handler('first'))
+    function forward(this: HTMLButtonElement, event: MouseEvent) {
+      this.title = readHandler().call(this, event)
+    }
+    return <div>
+      <button onClick={forward}>Run</button>
+      <button onClick={() => setHandler(() => handler('next'))}>Replace</button>
+    </div>
+  }
+  const view = await render(<Actions />)
+  const [run, replace] = view.container.querySelectorAll('button')
+  await fireEvent.click(run)
+  expect(run.title).toBe('first')
+  await fireEvent.click(replace)
+  expect(view.container.querySelector('button')).toBe(run)
+  await fireEvent.click(run)
+  expect(run.title).toBe('next')
+  await view.unmount()
+  run.click()
+  expect(calls).toEqual(['first', 'next'])
 })
 
 const Mode = createContext('default')

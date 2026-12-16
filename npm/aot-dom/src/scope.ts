@@ -508,12 +508,6 @@ export function useImperativeHandle(ref, create, deps) {
   }, deps)
 }
 
-export function useEvent(callback) {
-  owner()
-  if (!callback[binding]) return callback
-  return function (...args) { return callback().apply(this, args) }
-}
-
 export function useSyncExternalStore(subscribe, getSnapshot) {
   const instance = owner()
   const [read, write] = createSignal(getSnapshot())

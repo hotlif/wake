@@ -1215,8 +1215,25 @@ function createBrowserTransport(targetGlobal, options) {
       return { manifest, rawBytes, contentType }
     },
 
-    preflightAsset(asset, context) {
-      return preflightAsset(asset, { ...context, global: targetGlobal })
+    async preflightAsset(asset, context) {
+      await preflightAsset(asset, { ...context, global: targetGlobal })
+      // verified-get already fetched the body. Only hint HEAD-verified startup assets.
+      if (!context.startup || context.mode !== 'production' || context.assetPreflight !== 'head'
+          || context.signal?.aborted) return
+      try {
+        const hint = targetGlobal.document.createElement('link')
+        if (!hint.relList?.supports?.('preload')) return
+        hint.rel = 'preload'
+        hint.as = asset.kind === 'css' ? 'style' : 'script'
+        hint.href = asset.url
+        hint.integrity = asset.integrity
+        hint.crossOrigin = 'anonymous'
+        if (options.nonce !== undefined) hint.nonce = options.nonce
+        hint.onload = hint.onerror = () => hint.remove()
+        targetGlobal.document.head.append(hint)
+      } catch {
+        // An optional hint cannot determine whether a native load succeeds.
+      }
     },
 
     async loadScript(asset, context) {
@@ -3871,7 +3888,7 @@ export class FederationRuntime {
       const origin = location?.origin ?? (location?.href ? new URL(location.href).origin : undefined)
       if (url.protocol === 'https:' && url.origin === origin) assetPreflight = 'verified-get'
     }
-    const context = { signal, maxAssetSize, assetContext, mode, assetPreflight }
+    const context = { signal, maxAssetSize, assetContext, mode, assetPreflight, startup }
     return mode === 'production'
       ? this.#productionPreflight(asset, context, startup)
       : this.transport.preflightAsset(asset, context)

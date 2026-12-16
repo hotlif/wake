@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-12
+- Amended by: [ADR 0106](0106-reviewed-windows-browser-major-159.md)
 
 ## Context
 

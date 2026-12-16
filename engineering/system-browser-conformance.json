@@ -23,7 +23,7 @@
       "rustTarget": "x86_64-pc-windows-msvc",
       "experimental": {
         "mode": "reviewed-major-conformance",
-        "majors": [151, 152, 155, 156, 157, 158]
+        "majors": [151, 152, 155, 156, 157, 158, 159]
       },
       "reviewedRunnerEvidence": [
         {
@@ -71,6 +71,14 @@
           "browserVersions": {
             "chrome": "158.0.8127.108",
             "edge": "158.0.4370.61"
+          }
+        },
+        {
+          "source": "https://github.com/actions/runner-images/blob/e0e698c0069024388ecf0f892e63270d337dc4ca/images/windows/Windows2025-VS2026-Readme.md",
+          "imageVersion": "20261213.340.1",
+          "browserVersions": {
+            "chrome": "159.0.8154.59",
+            "edge": "159.0.4402.55"
           }
         }
       ]

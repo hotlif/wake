@@ -86,7 +86,7 @@ function build(mode, name, source) {
     scheduler: 'queueMicrotask', keyed: 'Duplicate key:', hooks: 'AOT DOM hook called outside',
     events: 'requires a function', properties: 'defaultChecked', cells: 'Symbol("cell")',
     rowProxy: 'ownKeys(', hostTemplate: '.cloneNode(',
-    composition: 'compositionstart',
+    composition: 'compositionstart', snapshotIndex: '.byKey.values(', snapshotMoves: '.removedNodes.length',
     memo: 'Circular AOT DOM derivation',
   }
   return {
@@ -122,6 +122,9 @@ for (const { mode, name, markers, js } of casesMeasured) {
   }
   if (name === 'todo' && (!markers.includes('properties') || !markers.includes('composition'))) {
     throw new Error(`Missing form property writer in ${mode} ${name}`)
+  }
+  if (['snapshotIndex', 'snapshotMoves'].some(marker => markers.includes(marker) !== (name === 'packed'))) {
+    throw new Error('Unexpected keyed snapshot index in ' + mode + ' ' + name)
   }
   if (markers.includes('hostTemplate') !== (name === 'packed')) {
     throw new Error(`Unexpected template dependencies in ${mode} ${name}: ${markers.join(', ')}`)

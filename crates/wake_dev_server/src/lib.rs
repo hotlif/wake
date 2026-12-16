@@ -4,7 +4,7 @@
 //! （75ms 静默窗口防抖）→ retained `BuildSession` 增量重建 → 经 WebSocket 广播事件 → 浏览器 client runtime
 //! 触发整页刷新 / 显示错误 overlay / 断连自动重连。SPA fallback：未知路径回退到 HTML。
 //!
-//! 普通应用使用整页 Live Reload，不提供 `import.meta.hot`、accept/dispose 或状态保持式模块替换。
+//! 普通应用默认使用整页 Live Reload。可选入口 CSS 热替换不提供 `import.meta.hot` 或 JS 模块替换。
 //! Federation 的版本化 types-only / isolated-remount /
 //! full-reload 更新是独立协议，不能作为普通应用 HMR 能力的证据。
 //!
@@ -135,6 +135,8 @@ struct BuildSummary {
 /// 当前产物状态（跨线程共享）。
 #[derive(Clone, Default)]
 struct BundleState {
+    /// Only set for an opted-in application with exactly one eagerly linked stylesheet.
+    entry_style: Option<String>,
     /// 最近一次成功构建的**入口** chunk（服务于 `/bundle.js`）。
     js: String,
     /// 非入口 chunk：`文件名 → 源码`。代码分割后由运行时以
@@ -1291,6 +1293,7 @@ pub struct EntryOptions {
 
 #[derive(Clone)]
 struct MountSpec {
+    hot_css: bool,
     entry_options: EntryOptions,
     worker_cache_dir: Option<PathBuf>,
     name: Option<String>,
@@ -1381,8 +1384,17 @@ fn run_server(
     } else {
         String::new()
     };
+    // Docs already owns an explicit extraction profile. Script-only mounts and
+    // Federation entries have separate loading contracts.
+    let hot_css = !entry_options.extract_css
+        && !federation.enabled
+        && std::env::var("WAKE_DEV_CSS_HOT").as_deref() == Ok("1");
     let mut specs = vec![MountSpec {
-        entry_options,
+        hot_css,
+        entry_options: EntryOptions {
+            extract_css: entry_options.extract_css || hot_css,
+            ..entry_options
+        },
         worker_cache_dir: worker_cache_dir.clone(),
         name: None,
         root: root.clone(),
@@ -1427,6 +1439,7 @@ fn run_server(
             String::new()
         };
         specs.push(MountSpec {
+            hot_css: false,
             entry_options: EntryOptions::default(),
             worker_cache_dir: worker_cache_dir.clone(),
             name: Some(mount.name),
@@ -1468,6 +1481,7 @@ fn run_server(
             String::new()
         };
         specs.push(MountSpec {
+            hot_css: false,
             entry_options: EntryOptions::default(),
             worker_cache_dir: worker_cache_dir.clone(),
             name: Some(mount.name),
@@ -3732,6 +3746,7 @@ fn bundle_state_from_output(output: &wake_bundler::BuildOutput) -> BundleState {
     // response headers rather than mutating those bytes with sourceMappingURL comments.
     let map = output.chunks[output.entry_chunk].source_map.clone();
     BundleState {
+        entry_style: None,
         js: output.bundle.clone(),
         // Non-entry chunks are keyed by their emitted file name because the runtime requests
         // `publicPath + file` directly.
@@ -3991,23 +4006,26 @@ fn rebuild_mount(
             duration: dur.clone(),
             duration_ms: elapsed.as_secs_f64() * 1000.0,
         };
-        let bundle = bundle_state_from_output(out);
+        let mut bundle = bundle_state_from_output(out);
+        if spec.hot_css
+            && let [style] = styles
+        {
+            bundle.entry_style = Some(style.clone());
+        }
         let html = html.expect("template errors follow the failed candidate path");
         let mut session = Some(session);
         // Assembly above owns every fallible Federation/type/manifest operation. Only a complete
         // candidate reaches this single write critical section, so HTTP readers can never pair a
         // new development bundle with the previous Federation snapshot (or vice versa).
         match commit_watch_backend_publication(lease, candidate, RefreshOutcome::Committed, || {
-            let federation_update =
-                mount
-                    .published
-                    .write()
-                    .unwrap()
-                    .install(PublishedMountCandidate {
-                        bundle,
-                        html,
-                        federation,
-                    });
+            let mut published = mount.published.write().unwrap();
+            let style = style_update(&published, &bundle, &html, &spec.base_path);
+            let federation_update = published.install(PublishedMountCandidate {
+                bundle,
+                html,
+                federation,
+            });
+            drop(published);
             report_cache_warnings();
             if !first && !sty.quiet {
                 eprintln!(
@@ -4020,7 +4038,7 @@ fn rebuild_mount(
                 );
             }
             if !first && !spec.federation.enabled {
-                let _ = tx.send(msg_reload(spec.name.as_deref()));
+                let _ = tx.send(style.unwrap_or_else(|| msg_reload(spec.name.as_deref())));
             }
             if !first && let Some(update) = federation_update {
                 publish_federation_build_update(
@@ -4690,6 +4708,12 @@ enum LiveReloadMessage<'a> {
     Ready,
     #[serde(rename = "reload")]
     Reload { mount: &'a str },
+    #[serde(rename = "style")]
+    Style {
+        mount: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
     #[serde(rename = "error")]
     Error { message: &'a str, mount: &'a str },
 }
@@ -4713,6 +4737,47 @@ fn msg_reload(mount: Option<&str>) -> String {
     encode_live_reload(LiveReloadMessage::Reload {
         mount: mount.unwrap_or(""),
     })
+}
+
+fn style_update(
+    previous: &PublishedMountGeneration,
+    next: &BundleState,
+    html: &str,
+    base: &str,
+) -> Option<String> {
+    let old = &previous.bundle;
+    let from = old.entry_style.as_ref()?;
+    let to = next.entry_style.as_ref()?;
+    if from == to
+        || old.error.is_some()
+        || old.js != next.js
+        || old.chunks != next.chunks
+        || old.assets.len() != next.assets.len()
+        || !old.assets.contains_key(from)
+        || !next.assets.contains_key(to)
+        || old
+            .assets
+            .iter()
+            .any(|(name, bytes)| name != from && next.assets.get(name) != Some(bytes))
+    {
+        return None;
+    }
+    let from = format!("{base}{from}");
+    let to = format!("{base}{to}");
+    let link = |path: &str| format!(r#"<link rel="stylesheet" href="{path}">"#);
+    let before = link(&from);
+    let after = link(&to);
+    if previous.html.matches(&before).count() != 1
+        || html.matches(&after).count() != 1
+        || previous.html.split_once(&before) != html.split_once(&after)
+    {
+        return None;
+    }
+    Some(encode_live_reload(LiveReloadMessage::Style {
+        mount: "",
+        from: &from,
+        to: &to,
+    }))
 }
 
 fn javascript_response(code: String, source_map_url: Option<&str>) -> HttpResponse {
@@ -4889,6 +4954,61 @@ const CLIENT_RUNTIME_TEMPLATE: &str = r#"(function () {
     o.style.display = "block";
   }
   function clearError() { if (overlay) overlay.style.display = "none"; }
+  var pendingStyle;
+  function discardStyle() {
+    if (!pendingStyle) return;
+    var link = pendingStyle.link;
+    pendingStyle = null;
+    link.onload = link.onerror = null;
+    link.remove();
+  }
+  function styleFallback() {
+    discardStyle();
+    location.reload();
+  }
+  function replaceStyle(message) {
+    var from = new URL(message.from, location.href);
+    var to = new URL(message.to, location.href);
+    if (from.origin !== location.origin || to.origin !== location.origin) return styleFallback();
+    // A -> B -> C while B is loading: keep A active and replace only B.
+    var prior = pendingStyle;
+    if (prior) {
+      if (prior.to !== from.href) return styleFallback();
+      discardStyle();
+    }
+    var current = prior ? prior.from : from.href;
+    function matchingLinks() {
+      return Array.from(document.querySelectorAll('link[rel="stylesheet"]'))
+        .filter(function (link) { return link.href === current || link.href === to.href; });
+    }
+    var links = matchingLinks();
+    var old = links[0];
+    if (links.length !== 1 || old.href !== current || old.disabled || old.integrity ||
+        (prior && prior.old !== old)) return styleFallback();
+    if (current === to.href) return;
+    var next = old.cloneNode(false);
+    pendingStyle = { old: old, link: next, from: current, to: to.href };
+    // A downloaded candidate cannot participate in the cascade until it wins.
+    next.media = "not all";
+    next.onload = function () {
+      if (!pendingStyle || pendingStyle.link !== next) return;
+      // Application code can move, replace or duplicate either link during the download.
+      var pair = matchingLinks();
+      if (pair.length !== 2 || pair[0] !== old || pair[1] !== next ||
+          next.previousElementSibling !== old || old.href !== current || next.href !== to.href ||
+          old.disabled || old.integrity || next.disabled || next.integrity) return styleFallback();
+      pendingStyle = null;
+      next.onload = next.onerror = null;
+      if (old.hasAttribute("media")) next.media = old.media;
+      else next.removeAttribute("media");
+      old.remove();
+    };
+    next.onerror = function () {
+      if (pendingStyle && pendingStyle.link === next) styleFallback();
+    };
+    next.href = to.href;
+    old.after(next);
+  }
   function handleFederationUpdate(message) {
     var broker = window[Symbol.for("wake.federation.v1")];
     if (!broker || typeof broker.applyDevUpdate !== "function") {
@@ -4922,8 +5042,10 @@ const CLIENT_RUNTIME_TEMPLATE: &str = r#"(function () {
       var m;
       try { m = JSON.parse(e.data); } catch (_) { return; }
       if (m.mount != null && m.mount !== mount) return;
+      if (m.type === "reload") discardStyle();
       if (m.schemaVersion === "wake.federation.dev-update.v1") { handleFederationUpdate(m); }
       else if (m.type === "reload") { clearError(); location.reload(); }
+      else if (m.type === "style") { clearError(); replaceStyle(m); }
       else if (m.type === "error") { showError(m.message); }
       else if (m.type === "ready") { clearError(); }
     };
@@ -5118,8 +5240,16 @@ impl Drop for ServerInner {
     }
 }
 
+/// Standalone entries prune unused ESM exports while retaining side effects and
+/// live bindings. Mounted applications and federation keep their own profiles.
 pub fn start(root: &Path, port: u16, options: ServeOptions) -> std::io::Result<ServerHandle> {
-    start_with_entry_options(root, port, options, EntryOptions::default())
+    let entry_options = EntryOptions {
+        tree_shaking: !options.federation.enabled
+            && options.mounts.is_empty()
+            && options.deferred_mounts.is_empty(),
+        ..EntryOptions::default()
+    };
+    start_with_entry_options(root, port, options, entry_options)
 }
 
 /// Start a server with an explicit build profile for its primary entry.

@@ -1,6 +1,8 @@
 import { expect, test } from "@crab-dev/wake/test";
 import { render, screen } from "@crab-dev/wake/test/dom";
-import { Benchmark, BenchmarkMemory, BenchmarkSizes, BenchmarkTimes, DomBenchmark, DomBenchmarkTimes, DomScriptBenchmark, FrameworkBenchmark } from "./Benchmark";
+import { Benchmark, DomBenchmark } from "./Benchmark";
+import { BenchmarkMemory, BenchmarkSizes, BenchmarkTimes, FrameworkBenchmark } from "./BuildRecords";
+import { DomBenchmarkTimes, DomScriptBenchmark } from "./DomRecords";
 import { domResults } from "./dom-results";
 import { frameworks, results } from "./northstar";
 

@@ -1136,9 +1136,13 @@ function liveTemplate(view, key, plan, spec) {
   return item
 }
 
+// Use the row Map's SameValueZero comparison for selection, including NaN.
+function sameKey(a, b) { return a === b || (a !== a && b !== b) }
+
 export function keyed(read, { key, render, selected = () => undefined }) {
   const mountList = (parentOwner, parent, end) => {
-    const owner: Root & { snapshots?: Pick<Map<Key, unknown>, 'values'> } = scope(parentOwner)
+    const owner: Root & { snapshots?: Pick<Map<Key, unknown>, 'values'>; snapshotGroups?: typeof snapshotGroups } = scope(parentOwner)
+    owner.snapshotGroups = snapshotGroups
     const marker = anchor(owner, parent, end)
     const htmlParent = parent.namespaceURI === html
     let rows = new Map()
@@ -1195,10 +1199,11 @@ export function keyed(read, { key, render, selected = () => undefined }) {
     observe(owner, () => [read(), selected()], ([items, selection]) => {
       const version = swap && source.value === items ? source.version : undefined
       const previous = committedVersion
+      const sameSelection = sameKey(selection, previousSelection)
       // A failed commit or any write outside the certified run forces a scan.
       committedVersion = undefined
       if (swap && previous !== undefined && previous >= swap.since && version > previous && version === swap.version
-        && selection === previousSelection && items.length === views.length && rows.size === views.length) {
+        && sameSelection && items.length === views.length && rows.size === views.length) {
         const even = (version - previous) % 2 === 0
         const right = even ? undefined : rows.get(views[swap.last].key)
         if (even || (right?.plan && moveRecords(owner, parent, marker, views, swap.first, right))) {
@@ -1210,24 +1215,39 @@ export function keyed(read, { key, render, selected = () => undefined }) {
       // Keep a sparse patch list while keys stay in place. Allocate the
       // replacement order only if some position actually changes identity.
       let next = items.length === rows.size && rows.size === views.length ? undefined : new Array(items.length)
+      // With the same immutable records only the old and new selection can
+      // change. Read their current positions, including after a prior swap.
+      const same = !next && items === records
+      let start = 0, limit = items.length, step = 1
+      if (same) {
+        if (sameSelection) { committedVersion = version; return }
+        // A missing key sits just past the end. Advance directly from the
+        // earlier position to the later one without allocating an index list.
+        const a = rows.get(previousSelection)?.index ?? limit
+        const b = rows.get(selection)?.index ?? limit
+        start = Math.min(a, b)
+        const last = Math.max(a, b)
+        step = last - start || 1
+        if (last < limit) limit = last + 1
+      }
       let patches
-      for (let i = 0; i < items.length; i++) {
+      for (let i = start; i < limit; i += step) {
         const data = items[i]
-        if (i < records.length && Object.is(records[i], data)
-          && (selection === previousSelection || (views[i].key !== selection && views[i].key !== previousSelection))) {
+        if (i < records.length && (same || Object.is(records[i], data))
+          && (sameSelection || (!sameKey(views[i].key, selection) && !sameKey(views[i].key, previousSelection)))) {
           if (next) next[i] = views[i]
           continue
         }
-        const id = key(data)
+        const id = same ? views[i].key : key(data)
         if (id == null) throw new TypeError('Expected a list key')
-        const active = id === selection
+        const active = sameKey(id, selection)
         // A whole-group mount stores the actual row at its array position.
         // Its key and index prove identity without another hash lookup.
-        const aligned = !next && views[i].plan && views[i].index === i && views[i].key === id
+        const aligned = !next && views[i].plan && views[i].index === i && sameKey(views[i].key, id)
         const row = aligned ? views[i] : rows.size ? rows.get(id) : undefined
         const cached = row && views[row.index]
         let item
-        if (cached && Object.is(records[row.index], data) && (id === previousSelection) === active) {
+        if (cached && sameKey(id, previousSelection) === active && Object.is(records[row.index], data)) {
           item = cached
         } else {
           const view = render(data, active)
@@ -1244,13 +1264,13 @@ export function keyed(read, { key, render, selected = () => undefined }) {
           }
           // The prefix is identical. A crossed pair plus an unchanged
           // suffix proves uniqueness without a second sweep of the key map.
-          if (!patches && selection === previousSelection && row?.plan && cached === item
+          if (!patches && sameSelection && row?.plan && cached === item
             && swapRecords(owner, parent, marker, views, records, items, i, row)) {
             records = items
             committedVersion = version
             return
           }
-          next = i ? views.slice() : new Array(items.length)
+          next = i || same ? views.slice() : new Array(items.length)
           if (patches) for (let p = 0; p < patches.length; p += 2) {
             const old = patches[p]
             const patch = patches[p + 1]
@@ -1604,7 +1624,7 @@ function rowText(item) {
 }
 
 function releaseRow(owner, row, batch?: ChildNode[][]) {
-  if (row.texts) detachCellText(row)
+  if (row.texts) owner.snapshotGroups.detachCellText(row)
   if (row.domNodes && !row.scope) {
     if (batch) batch.push(row.domNodes)
     else removeOwned(row.domNodes)
@@ -1618,7 +1638,6 @@ function releaseRow(owner, row, batch?: ChildNode[][]) {
 }
 
 function releaseRows(owner, parent, end, rows) {
-  if (takeSnapshots(owner, parent, rows)) return releaseSnapshots(owner, parent, end, rows)
   const batch = rows.size > 1 && parent.lastChild === end && typeof parent.replaceChildren === 'function'
     ? [] : undefined
   // The snapshot key index survives swaps. Only the fallback ownership
@@ -1703,14 +1722,7 @@ function swapRows(owner, host, left, right, nativeMove) {
   const adjacent = afterLeft === right.start
   moveBefore(host, left, right.end.nextSibling, nativeMove, true)
   if (!adjacent) moveBefore(host, right, afterLeft, nativeMove, true)
-  // Drain just the expected moves before delivery. Even one extra edit
-  // requires the ordinary per-row checks on the next replacement or clear.
-  if (owner.exclusive === host) {
-    const edits = owner.groupObserver.takeRecords()
-    if (edits.length !== (adjacent ? 2 : 4)
-      || !rootMoved(host, left.start, edits[0], edits[1])
-      || (!adjacent && !rootMoved(host, right.start, edits[2], edits[3]))) loseGroup(owner)
-  }
+  if (owner.exclusive === host) owner.snapshotGroups.checkMoves(owner, host, left, right, adjacent)
   const first = left.index
   left.index = right.index
   right.index = first
@@ -1788,13 +1800,31 @@ function mountGroup(owner, host, end, list, previous, index) {
   return index
 }
 
+// Only keyed() creates snapshot rows. Keep the bulk mounting and disposal
+// paths reachable through that entry, not through every JSX key.
+const snapshotGroups = {
+  freshRange, mountGroup, detachCellText,
+  checkMoves(owner, host, left, right, adjacent) {
+    // Drain only the expected moves. Foreign edits invalidate exclusive ownership.
+    const edits = owner.groupObserver.takeRecords()
+    if (edits.length !== (adjacent ? 2 : 4)
+      || !rootMoved(host, left.start, edits[0], edits[1])
+      || (!adjacent && !rootMoved(host, right.start, edits[2], edits[3]))) loseGroup(owner)
+  },
+  release(owner, host, end, rows) {
+    if (takeSnapshots(owner, host, rows)) releaseSnapshots(owner, host, end, rows)
+    else releaseRows(owner, host, end, rows)
+  },
+}
+
 function reconcile(owner, parent, end, list, previous) {
+  const groups = owner.snapshotGroups
   const host = insertionParent(parent, end)
-  let group = list[0]?.mountSnapshots && typeof end.before === 'function'
+  let group = groups && list[0]?.mountSnapshots && typeof end.before === 'function'
     && list.length <= templateGroupSize * 1024
   if (group && list.length >= templateGroupSize) {
-    const range = freshRange(list, previous)
-    if (range) return mountGroup(owner, host, end, list, previous, range)
+    const range = groups.freshRange(list, previous)
+    if (range) return groups.mountGroup(owner, host, end, list, previous, range)
   }
   let prefix = retainedPrefix(list, previous)
   if (prefix < 0 && previous.size === list.length) {
@@ -1814,13 +1844,14 @@ function reconcile(owner, parent, end, list, previous) {
     if (group && item.type !== list[0].type) group = false
   }
   if ((replace || prefix === 0) && group) {
-    return mountGroup(owner, host, end, list, previous, next)
+    return groups.mountGroup(owner, host, end, list, previous, next)
   }
   // A partially retained set can gain holes or non-numeric keys. Only
   // materialize its mutable index after checking all incoming keys.
   if (!replace && previous.byKey) previous = previous.asMap()
   if (replace) {
-    releaseRows(owner, host, end, previous)
+    if (groups) groups.release(owner, host, end, previous)
+    else releaseRows(owner, host, end, previous)
     prefix = 0
   } else if (prefix < 0) {
     for (const [key, old] of previous) {

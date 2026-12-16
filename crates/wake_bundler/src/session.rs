@@ -254,12 +254,13 @@ impl BuildSession {
     /// # }
     /// ```
     pub fn build_once(self, request: BuildRequest) -> BuildOutput {
-        self.build_once_inner(request, None)
+        self.build_once_inner(request, None, None)
     }
 
     pub(crate) fn build_once_inner(
         mut self,
         request: BuildRequest,
+        linked: Option<&mut Vec<crate::LinkedModule>>,
         publication: Option<&mut crate::incremental::PublicationStore>,
     ) -> BuildOutput {
         assert_eq!(
@@ -269,11 +270,9 @@ impl BuildSession {
         );
         #[cfg(test)]
         ONE_SHOT_BUILDS.set(ONE_SHOT_BUILDS.get() + 1);
-        let output = match publication {
-            Some(store) => self
-                .bundler
-                .build_with_store(&request.entry, None, Some(store)),
-            None => self.bundler.build(&request.entry),
+        let output = match (linked, publication) {
+            (None, None) => self.bundler.build(&request.entry),
+            (linked, store) => self.bundler.build_with_store(&request.entry, linked, store),
         };
         #[cfg(test)]
         ONE_SHOT_BODY_EMISSIONS.set(ONE_SHOT_BODY_EMISSIONS.get() + output.updated_module_count);

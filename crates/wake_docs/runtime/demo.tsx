@@ -2,6 +2,7 @@ import "./demo.css";
 import { bind, useCell, useEffect, useId, useRef, type CSSProperties } from "@crab-dev/aot-dom";
 import type * as UI from "@crab-dev/wake/docs";
 import { demoHost } from "@@wake/docs/runtime/app.tsx";
+import { demoShell } from "@@wake/docs/config.tsx";
 import { useDemoSource } from "./demo-source.ts";
 
 const { demos, basePath, text, copyText, Slot, useCustomSlot, useDialogFocus, trapDialogFocus } = demoHost;
@@ -93,7 +94,7 @@ function DemoCard({ demo }: { demo: DemoRecord }) {
     window.addEventListener("message", receive);
     return () => window.removeEventListener("message", receive);
   }, []);
-  const iframeUrl = basePath + "?__wake_demo=" + encodeURIComponent(demo.id);
+  const iframeUrl = basePath + demoShell + "?__wake_demo=" + encodeURIComponent(demo.id);
   const copy = async () => {
     const value = source.data() ?? await source.read();
     if (!value) return;

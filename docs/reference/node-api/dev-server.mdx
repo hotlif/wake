@@ -62,8 +62,9 @@ Broker，开发入口再注册宿主 provider、冻结 share context，随后才
 聚合 Docs 的重建事件可带 `workspace`、`basePath`；`workspaceState` 报告总数、已加载数、
 失败数、当前加载目标和失败名称。普通应用服务器不会发送工作区状态。
 
-普通应用成功重建后，内置浏览器客户端通过 Live Reload 刷新整个页面；AOT DOM state 和其他页面内存
-状态会重新创建。`DevServerOptions` 没有 `hmr`、`hot` 或 `liveReload` 开关，传入未知字段会以
+普通应用成功重建后，内置浏览器客户端默认通过 Live Reload 刷新整个页面，重新创建 AOT DOM 状态。
+启动前设置环境变量 `WAKE_DEV_CSS_HOT=1` 可试用[入口样式热替换](/app/live-reload)。
+`DevServerOptions` 没有 `hmr`、`hot` 或 `liveReload` 开关，传入未知字段会以
 `WAKE_CONFIG` 拒绝。Federation 的三种更新动作是独立协议，不代表普通模块可以热替换。
 
 `unref()` 允许 Node 在没有其他任务时退出；`close()` 返回服务真正关闭后的 Promise。

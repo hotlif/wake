@@ -1186,3 +1186,46 @@ fn language_discovery_ignores_shadowed_and_unrelated_tags() {
         "display: grid;"
     );
 }
+
+#[test]
+fn generated_token_table_folds_only_frozen_string_reads() {
+    let bundled = |source: &str| {
+        let it = Interner::new();
+        let parsed = parse(source, &it, SourceType::Module);
+        parsed.module.with_ast(|p| {
+            crate::transform_for_bundle(
+                p,
+                &it,
+                "tokens",
+                &Scope::default(),
+                Some(&["default".into()]),
+                None,
+            )
+        })
+    };
+    let source = r#"import { defineTokens as freeze } from '@crab-dev/css';
+export const vars = freeze({ "a.b": "--color" });
+const token = freeze({ a: { b: `var(${vars["a.b"]}, red)` } });
+export default token;"#;
+    assert!(run(source).replacements.is_empty());
+    let result = bundled(source);
+    assert!(result.diagnostics.is_empty());
+    assert!(
+        result
+            .replacements
+            .values()
+            .any(|s| s.contains("var(--color, red)"))
+    );
+    for invalid in [
+        source.replace("as freeze", "as other"),
+        source.replace("vars[\"a.b\"]", "vars[lookup()]"),
+        source.replace("vars[\"a.b\"]", "vars.missing"),
+        source.replace("a: {", "__proto__: {"),
+        source.replace(
+            "--color\"",
+            "--color\", get unsafe() { return sideEffect() }",
+        ),
+    ] {
+        assert!(bundled(&invalid).replacements.is_empty(), "{invalid}");
+    }
+}

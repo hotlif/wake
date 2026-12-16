@@ -67,6 +67,7 @@ fn respond(page: &BrowserPage, request: &FetchRequestPaused) {
             None => (404, "text/plain", String::new()),
         },
     };
+    let size = body.len();
     let mut response = FetchFulfillResponse::new(
         status,
         if request.request.method == "HEAD" {
@@ -82,6 +83,12 @@ fn respond(page: &BrowserPage, request: &FetchRequestPaused) {
             value: value.into(),
         })
         .collect();
+    if request.request.method == "HEAD" {
+        response.headers.push(FetchHeader {
+            name: "Content-Length".into(),
+            value: size.to_string(),
+        });
+    }
     if case == "/redirect" && file == "base.css" {
         response.status_code = 302;
         response.body.clear();
@@ -127,11 +134,14 @@ fn chromium_shares_locked_startup_preflights_and_enforces_native_sri() {
                     CdpEventWait::Event(request) => {
                         let path = request.request.url.strip_prefix(ORIGIN).unwrap();
                         recorded.push(json!([path, request.request.method, request.resource_type]));
-                        if is_fetch(&request.resource_type)
-                            && matches!(path, "/valid/base.css" | "/valid/button.css")
+                        // Hold both CSS checks in the verified GET case, and both
+                        // script bodies in the HEAD case, until their peer starts.
+                        if (request.request.method == "GET"
+                            && matches!(path, "/parallel/container.mjs" | "/parallel/entry.mjs"))
+                            || (is_fetch(&request.resource_type)
+                                && matches!(path, "/valid/base.css" | "/valid/button.css"))
                         {
                             delayed.push(request);
-                            // Each stylesheet remains blocked until both distinct requests arrive.
                             if delayed.len() == 2 {
                                 assert_ne!(delayed[0].request.url, delayed[1].request.url);
                                 for request in delayed.drain(..) {
@@ -214,5 +224,23 @@ fn chromium_shares_locked_startup_preflights_and_enforces_native_sri() {
         assert_eq!(preflights.len(), 1, "{requests:#?}");
         assert_eq!(preflights[0][1], "GET");
     }
-    assert!(!requests.iter().any(|request| request[1] == "HEAD"));
+    assert_eq!(result["parallel"]["value"], "ready");
+    assert_eq!(result["parallel"]["color"], "rgb(0, 128, 0)");
+    assert_eq!(
+        result["parallel"]["execution"],
+        result["valid"]["execution"]
+    );
+    for (file, _) in ASSETS {
+        let path = format!("/parallel/{file}");
+        let methods = requests
+            .iter()
+            .filter(|r| r[0] == path)
+            .map(|r| r[1].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(methods, ["HEAD", "GET"], "{path}: {requests:#?}");
+    }
+    assert!(
+        !requests.iter().any(|request| request[1] == "HEAD"
+            && !request[0].as_str().unwrap().starts_with("/parallel/"))
+    );
 }
