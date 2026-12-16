@@ -49,6 +49,16 @@ const fullBenchmarks = [
   { package: 'wake_bundler', bench: 'bundle' },
 ]
 
+export function benchmarkPlan(mode, shard = 'all') {
+  if (mode === 'full' && shard === 'all') return { specs: fullBenchmarks, probe: true }
+  if (mode !== 'key' || !['all', 'core', 'bundler'].includes(shard)) {
+    throw new Error('Only key benchmarks can be split into core and bundler shards')
+  }
+  const specs = shard === 'all' ? keyBenchmarks : keyBenchmarks.filter(spec =>
+    (spec.package === 'wake_bundler') === (shard === 'bundler'))
+  return { specs, probe: shard !== 'core' }
+}
+
 function gateIdsFor(spec) {
   return spec.gateIds ?? [spec.filter]
 }
@@ -281,7 +291,7 @@ function writeFailure(outputDir, error) {
 export function runPerformance(args = process.argv.slice(2)) {
   const options = parseArgs(args)
   const mode = options.mode ?? 'key'
-  if (!['key', 'full'].includes(mode)) throw new Error('--mode must be key or full')
+  const { specs, probe } = benchmarkPlan(mode, options.shard)
 
   const headRef = options.head ?? 'HEAD'
   const headSha = command('git', ['rev-parse', headRef], { capture: true })
@@ -292,8 +302,7 @@ export function runPerformance(args = process.argv.slice(2)) {
   const tempRoot = resolve(process.env.RUNNER_TEMP ?? join(root, '.tmp'))
   const baseWorktree = join(tempRoot, `wake-performance-base-${process.pid}`)
   const plan = measurementPlan(baseWorktree, targetDir, outputDir)
-  const specs = mode === 'key' ? keyBenchmarks : fullBenchmarks
-  const gatedIds = new Set(mode === 'key' ? keyBenchmarks.flatMap(gateIdsFor) : [])
+  const gatedIds = new Set(mode === 'key' ? specs.flatMap(gateIdsFor) : [])
 
   rmSync(outputDir, { recursive: true, force: true })
   mkdirSync(outputDir, { recursive: true })
@@ -364,8 +373,10 @@ export function runPerformance(args = process.argv.slice(2)) {
       }
     }
 
-    raw.requireOutputEquivalence = mode === 'key'
-    raw.outputEquivalence = runEquivalenceProbe(baseWorktree, plan, outputDir)
+    if (probe) {
+      raw.requireOutputEquivalence = mode === 'key'
+      raw.outputEquivalence = runEquivalenceProbe(baseWorktree, plan, outputDir)
+    }
 
     const report = evaluateReport(raw)
     writeFileSync(join(outputDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)

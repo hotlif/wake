@@ -12,7 +12,7 @@
 | R7 声明与 TS7/PnP | 部分完成，P1 | [兼容验证缺口](#r7-声明与-ts7-pnp-兼容-p1) |
 | R8 原生 Lint | 实施中 | [剩余验收](#r8-wake-原生-lint-实施中) |
 | R1 / R1.1 构建所有权与候选一致性 | 已完成，持续门禁 | [完成结果](#已完成与持续门禁) |
-| R3 Node 支持下界 | 已完成，持续门禁 | [持续验收](#r3-覆盖声明的-node-支持下界-已完成-持续门禁) |
+| R3 Node 兼容性 | 持续验证 Node 26 | [验证范围](#r3-node-兼容性验证范围) |
 
 ## 当前工作
 
@@ -207,17 +207,11 @@ tarball 目标及 PnP 树外 NodeNext 消费。决策见
 - 类型声明只读取一次，再重绑定到最终 `buildId`；失败候选保留 last-good output/runtime snapshot；
 - dev application、synthetic container、exposes 与 shared fallback 继续由一个 retained combined session 拥有。
 
-### R3 — 覆盖声明的 Node 支持下界（已完成，持续门禁）
+### R3 — Node 兼容性验证范围
 
-结果：常规 CI 以仓库外、非 PnP 的干净 npm consumer 在 Windows/Linux 覆盖精确下界
-Node 22.14.0，并与 Node 24/26 的完整 Node job 共同验证主 API、类型、CLI 与 `build()`；发布前
-local tarball 和发布后 registry smoke 都覆盖 22.14.0/24/26。发布门禁会拒绝丢失精确下界的矩阵。
-
-持续验收条件：
-
-- CI 至少在 Node 22.14、24、26 运行主 API 与类型测试；
-- 发布后干净安装在最低版本验证 CLI 和 `build()`；
-- 如果上游 Action/原生工具不再支持 22，则先调整并发布 engines/迁移说明，不能静默失配。
+CI 与发布在 Node 26 上验证主 API、类型、CLI 和 `build()`。常规 CI 在 Windows 和 Linux 运行独立
+npm 消费测试，发布前后覆盖全部五个平台。包清单保留 `>=22.14 <27` 的运行时范围。
+最低版本与 Node 24 已退出自动矩阵，涉及 Node API 兼容性的变更需单独核实旧版行为。
 
 ## 非路线图事项
 

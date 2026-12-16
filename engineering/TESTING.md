@@ -102,7 +102,7 @@ Wake 的本地原生绑定、测试主机和 WASM 也放在 `dist/` 下，分别
 两条路径均向 Cargo 传递 `--locked --offline`。Yarn 4.19 的 PnP 文件句柄尚未实现
 `sync()`，仅在该 CLI 进程内用 Node 的 `fsync` 同步同一文件描述符。同步失败必须中断构建。
 Windows 构建前会核对同一文件通过路径和句柄读取的设备号与文件编号。两者不一致时，
-NAPI 无法确认锁文件归属，构建会在调用 Cargo 前退出。该环境下可使用发布作业的 Node 24 重试。
+NAPI 无法确认锁文件归属，构建会在调用 Cargo 前退出。请先检查 Node 版本及工作区文件系统。
 这项检查只影响从源码构建原生绑定，已发布包的 Node 支持范围不变。
 
 运行 `corepack yarn npm:build:check` 在临时目录重建比对，
@@ -239,7 +239,7 @@ CLI、CommonJS/ESM Node API、lint 诊断、build、workspace link、CSS、Wake 
 `@crab-dev/aot-dom`、`@types/node` 和 TypeScript，并保持 `skipLibCheck: false`，避免依赖仓库类型泄漏。
 
 Windows 发布前浏览器检查失败且日志缺少结果时，可手动运行 `Release browser diagnostics`，
-填写产生已审计 tarball 的运行 ID 和版本。它在 Windows / Node 24 上复用同一仓库的产物，
+填写产生已审计 tarball 的运行 ID 和版本。它在 Windows / Node 26 上复用同一仓库的产物，
 保留完整消费检查、浏览器测试退出状态与浏览器版本审查，并在失败时上传 JSON 和截图证据；
 该流程不构建或发布包，不能代替正常发布门禁。
 
@@ -283,7 +283,7 @@ exact major 上运行 conformance。
 
 PnP 门禁通过根工作区精确锁定的 `corepack@0.37.0` 启动 Yarn，避免依赖或覆盖 CI
 镜像中的全局 `yarn` shim。Corepack 0.37.0 要求 Node.js `^22.22.2 || ^24.15.0 || >=26.0.0`，
-开发和 CI 建议使用最新的 Node.js 24 补丁版本。
+CI 统一使用 Node.js 26，开发时建议使用同一主版本的最新正式版。
 
 Crab 已发布组件的 runtime compatibility/resolver 修改至少运行：
 
@@ -424,27 +424,41 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 
 | Job | 平台/工具链 | 目的 |
 | --- | --- | --- |
-| `architecture` | Ubuntu / Rust 1.95 + Node 24 | 构建本轮 Wake CLI/host 后验证架构、来源和发布覆盖合同 |
+| `architecture` | Ubuntu / Rust 1.95 + Node 26 | 构建本轮 Wake CLI/host 后验证架构、来源和发布覆盖合同 |
 | `fmt` | Ubuntu / Rust 1.95 | rustfmt 无差异 |
 | `clippy` | Ubuntu / Rust 1.95 | workspace 全 target，warnings 视为错误 |
-| `test` | Ubuntu、Windows / Rust 1.95 + Node 24 | 全 workspace 测试 |
-| `lint-product` | Ubuntu、Windows、macOS / Rust 1.95 + Node 24 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
-| `test262-es2024` | Ubuntu / Rust 1.95 + Node 24 | checksum 固定的 Test262 ES2024 选择集 |
-| `browser-conformance` | 五个发布目标 / Rust 1.95 + Node 24 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、macOS x64 reviewed major 150/151/158 与 arm64 reviewed major 150/152/157/158 功能 smoke、Linux ARM64 reviewed unavailable 证据 |
-| `browser-stable-readiness` | Ubuntu / Node 24 | 验证五平台共享 exact-major readiness 仍明确 blocked，避免把 experimental 证据误标为 stable |
-| `typescript-7` | Ubuntu、Windows / Node 24 + TypeScript 7 | TS7 CLI 版本、严格类型与 TS/TSX 兼容 fixture |
+| `test` | Ubuntu、Windows / Rust 1.95 + Node 26 | 全 workspace 测试。Windows 将 `wake_test` 和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
+| `lint-product` | Ubuntu、Windows，完整 CI 加 macOS / Rust 1.95 + Node 26 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
+| `test262-es2024` | Ubuntu / Rust 1.95 + Node 26 | checksum 固定的 Test262 ES2024 选择集 |
+| `browser-conformance` | Windows、Linux / Rust 1.95 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、Linux ARM64 reviewed unavailable 证据 |
+| `macos-smoke` | PR / macOS Intel | 启动镜像预装的 Chrome for Testing，校验真实浏览器身份和版本，运行 CDP 测试并上传证据 |
+| `macos-browser` | 完整 CI / macOS x64、arm64 | 两种架构均执行浏览器身份、CDP、Worker WASM、AOT DOM、截图、Federation 和覆盖率检查 |
+| `browser-stable-readiness` | Ubuntu / Node 26 | 验证五平台共享 exact-major readiness 仍明确 blocked，避免把 experimental 证据误标为 stable |
+| `typescript-7` | Ubuntu、Windows / Node 26 + TypeScript 7 | TS7 CLI 版本、严格类型与 TS/TSX 兼容 fixture |
 | `miri` | Ubuntu / nightly | `wake_ecma_ast` 和 `wake_turbo` 手写 unsafe/内存模型 |
 | `loom` | Ubuntu / Rust 1.95 | single-flight 线程交错 |
-| `bench-smoke` | Ubuntu / Rust 1.95 + Node 24 | 验证确定性 Northstar 2k 语料与 committed oracle、增量工作量门禁，并编译全部 benchmark |
-| `css` | Ubuntu / Rust 1.95 + Node 24 | 用本轮构建的 Wake CLI/host 跑 CSS runtime，并单独跑 Node realm 门禁 |
-| `node` | Windows / Node 24、26 | 原生绑定、API、类型、启动与 npm pack；Node 24 另跑 Yarn 4.19 PnP Components 门禁 |
-| `npm-package-artifacts` | Windows、Linux x64 / Node 24 | 从 Yarn PnP 源码安装构建 matching 主包、AOT DOM、CSS 与平台 tarball |
-| `npm-consumer` | Windows、Linux x64 / Node 22.14、26 | 在仓库外生成 npm lock、执行全新 `npm ci` 并验证经典解析与发布包运行 |
-| `docs` | Ubuntu / Rust 1.95 + Node 24 | 文档链接检查和生产构建 |
-| `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | 语言核心、Extension Host、五个平台 VSIX 和归档白名单 |
+| `bench-smoke` | Ubuntu / Rust 1.95 + Node 26 | 验证确定性 Northstar 2k 语料与 committed oracle、增量工作量门禁，并编译全部 benchmark |
+| `css` | Ubuntu / Rust 1.95 + Node 26 | 用本轮构建的 Wake CLI/host 跑 CSS runtime，并单独跑 Node realm 门禁 |
+| `browser-compiler` | Ubuntu / Rust 1.95 + Node 26 | 与 Yarn PnP 并行构建并验证一份 WASM，供本次打包和各平台浏览器测试使用 |
+| `npm-package-artifacts` | Windows、Linux x64 / Node 26 | 各构建一次原生绑定、测试主机和 CLI。Windows 复用本轮产物运行 API、类型、启动和 PnP Components 检查，两个平台均检查并打包 tarball |
+| `npm-consumer` | Windows、Linux x64 / Node 26 | 在仓库外生成 npm lock、执行全新 `npm ci` 并验证经典解析与发布包运行 |
+| `docs` | Ubuntu / Rust 1.95 + Node 26 | 文档链接检查和生产构建 |
+| `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | PR 与 canary 并行验证语言核心和 Extension Host。扩展标签和手动运行另做五平台 VSIX 打包与归档检查 |
 
-Node 包声明支持 `>=22.14 <27`；源码 Node API job 覆盖 24 与 26，npm consumer job 额外覆盖最低
-22.14 与最高 26 端点。
+普通 PR 仅在 macOS Intel 上跑浏览器驱动冒烟测试，无需构建内嵌 V8、下载 JS 或 WASM 产物。
+每周六 02:23 UTC 和每次 `canary` 推送运行完整 CI，包含双架构 macOS 浏览器测试及 macOS lint。
+npm 自动发布仍只接受通过完整 CI 的 `canary` 推送，定时检查不触发发布。
+
+同一 PR 更新后，CI、Performance 和 VS Code 分别取消自己的过期运行。canary 推送、标签、定时和手动运行互不取消。
+Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主版本 26，不再自动验证 22.14 和 24。
+`npm-package-artifacts` 用 `native:build --ci` 在同一 Cargo 调用中构建绑定、测试主机和 CLI，共用目标三元组、链接参数和依赖。
+仅这些消费测试包关闭跨 crate LTO。Windows 设置 `opt-level=0` 并显式选择该目标目录下的 CLI，Linux 设置 `opt-level=1` 以满足解包体积限制。
+发布流程独立构建并审计启用 thin LTO 的正式包。WASM 和性能基准仍使用原有 profile。
+原生打包和浏览器任务与 JS、WASM 构建同时进入队列。前者先构建原生文件，后者先验证系统浏览器和 CDP。
+需要共享产物的步骤通过本次运行和尝试编号确认两项上游检查成功，再下载 JS 和 WASM。上游失败或等待超过 15 分钟时任务失败。
+Linux ARM64 仅记录浏览器不可用的证据。五平台 stable readiness 只读取仓库清单，独立运行。
+浏览器 CI 单独编译 `wake_browser`，防止 `wake_test` 的依赖特性改变原生与 WASM 的构建标识。Intel macOS 省去调试符号。
+Linux 的 architecture、CSS 和 Test262 共用 Rust 依赖缓存，只有 architecture 写入。缓存未命中时仍从锁文件构建。
 所有需要内嵌 V8 或 fast DOM 的 CI job 先以 `yarn install --immutable --check-cache` 和
 `cargo fetch --locked` 准备 registry 依赖，再单独校验目标 Rusty V8 archive；随后的 Cargo test、clippy、bench 和 build
 使用 `--locked --offline`，不会在正式构建阶段联网或从仓库 vendor 第三方源码。
@@ -715,7 +729,7 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
   进程、端口、profile、page 或 V8 handle；
 - CLI、Node `runTests()` 和 `TestContext` 经过唯一持久 host session，返回同一稳定结果与事件模型；
 - Windows 和 Linux x64 对 reviewed major 151、152、155、156、157 或 158（Windows 另含 159）执行显式 browser path、CDP lifecycle、AOT DOM、
-  screenshot 和 coverage conformance；macOS x64 在具备不可变 runner 清单证据的 reviewed major
+  screenshot 和 coverage conformance；完整 CI 的 macOS x64 在具备不可变 runner 清单证据的 reviewed major
   150、151 或 158、macOS arm64 在 reviewed major 150、152、157 或 158 执行同类功能 smoke，
   但不计入 stable conformance；Linux ARM64 执行完整非 browser 合同并保存 `unavailable` 证据。
   macOS Intel 使用镜像预装的 Chrome for Testing，CI 和发布消费均验证其实际 CDP 身份。
@@ -738,7 +752,7 @@ CI 当前执行：
 
 ```bash
 cargo test -p wake_bundler --test performance_invariants --release
-cargo bench --workspace --no-run
+cargo bench --workspace --bench '*' --locked --offline --no-run
 ```
 
 Lint 的专用基线为 `cargo bench -p wake_lint_core --bench lint`，覆盖 16 KiB 与 128 KiB
@@ -778,12 +792,12 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
    输入 locked/offline Cargo build；仓库和平台包不得包含第三方源码、浏览器、下载器、install
    script 或该归档；
 4. 在 Windows 原生发布 leg 中把主包、AOT DOM、CSS 和五个平台包打成本地 tarball，以 Yarn 4.19 PnP 构建 Components fixture，并检查工作台控件与图标导出、带哈希的 CSS 链接和工作台样式；
-5. 发布前在五个目标平台和 Node 22.14/24/26 的 15 个组合中，以本次构建的主包、AOT DOM 包、CSS 包和 matching
+5. 发布前在五个目标平台使用 Node 26，以本次构建的主包、AOT DOM 包、CSS 包和 matching
    platform package 本地 tarball 先生成 lock、再执行 `npm ci --ignore-scripts`；外部已发布依赖可以来自 registry，
    但四个待发布包必须保持可验证的 `file:` 来源，消费项目必须位于源码 PnP 根之外。每个组合检查
    `wake lint` 与 CommonJS/ESM Node `lint()` 对同一错误源码的诊断、退出状态，并执行 `wake test`、
    `runTests()` 和长期 `TestContext` lifecycle；Unix 目标还需核实安装后的 `wake-test-host` 可执行位。
-   Node 24 在 Windows/Linux x64 上以系统 Chrome、Edge 或 Chromium，分别针对
+   Node 26 在 Windows/Linux x64 上以系统 Chrome、Edge 或 Chromium，分别针对
    Windows 与 Linux x64 对 reviewed major 151、152、155、156、157 或 158（Windows 另含 159）执行 blocking conformance；在 macOS x64 上以 reviewed major 150、151 或 158、macOS arm64
    上以 reviewed major 150、152、157 或 158 执行
    blocking AOT DOM/browser/screenshot 功能 smoke；两者都从 `wake.test.v1` 结果校验 family/major 并
@@ -791,7 +805,7 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
    生成 blocking、machine-readable `unavailable` 证据；其 clean install 与全部非 browser smoke
    仍必须成功。任何可用目标找不到浏览器或版本不匹配都阻止发布，不得放宽范围或下载自愈；
 6. 只有上述本地 tarball matrix 全绿后，才先发布平台包、最后发布主包；
-7. 发布后继续在 Node 22.14/24/26 和全部目标平台执行注册表干净安装与构建 smoke；Node 24 同步复核上述
+7. 发布后在全部目标平台使用 Node 26 执行注册表干净安装与构建 smoke，同步复核上述
    per-target browser evidence，并再次证明 stable readiness 仍为 blocked。平台包的硬上限为 64 MiB
    packed / 192 MiB unpacked，56 MiB packed 起发布 warning；运行期不得下载 host 或浏览器。
 

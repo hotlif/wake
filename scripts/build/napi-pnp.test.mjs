@@ -36,6 +36,24 @@ test('local and release builds use the same offline addon build without staging 
   assert.equal(calls.length, 1)
 })
 
+test('CI builds the addon, CLI and test host in one locked Cargo graph for the host', async () => {
+  const { buildNative } = await import('./build-native.mjs')
+  const { hostPlatform } = await import('../shared/native-platforms.mjs')
+  const target = hostPlatform().target
+  const calls = []
+  const run = (file, args) => calls.push([file, ...args])
+  buildNative(['--ci'], run)
+  assert.equal(calls.length, 2)
+  assert.ok(calls[0].includes('--strip'))
+  assert.deepEqual(calls[0].slice(-11), [
+    '--target', target, '--', '-p', 'wake_node', '-p', 'wake_cli', '-p', 'wake_test_host', '--locked', '--offline',
+  ])
+  assert.deepEqual(calls[1], [process.execPath, 'scripts/build/stage-test-host.mjs', '--target', target])
+  assert.throws(() => buildNative(['--ci', '--addon-only', '--target', target], run))
+  assert.throws(() => buildNative(['--ci', '--target', target], run))
+  assert.equal(calls.length, 2)
+})
+
 test('NAPI can sync staged files under PnP and sync errors still propagate', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'wake-napi-'))
   t.after(() => rm(directory, { recursive: true, force: true }))

@@ -174,13 +174,8 @@ const registrySmokeJob = releaseJob('smoke')
 const ciYarnPnpJob = ciJob('yarn-pnp')
 const ciNpmPackageArtifactsJob = ciJob('npm-package-artifacts')
 const ciNpmConsumerJob = ciJob('npm-consumer')
-const ciBrowserJobMatch = ciWorkflow.match(
-  /^  browser-conformance:\r?\n[\s\S]*?(?=^  [a-zA-Z0-9_-]+:\r?$)/m,
-)
-if (!ciBrowserJobMatch) {
-  throw new Error('ci.yml must define the browser-conformance job')
-}
-const ciBrowserJob = ciBrowserJobMatch[0]
+const ciBrowserJob = ciJob('browser-conformance').source
+const ciMacBrowserJob = ciJob('macos-browser').source
 const packRootJob = releaseJob('pack-root')
 requireJobMarkers('audit-tarballs', auditTarballsJob.source, [
   '4194304', 'dist/browser/wake_browser.wasm', 'dist/browser-wasm.mjs', 'verifyBrowserArtifact',
@@ -195,17 +190,24 @@ requireOrderedJobMarkers('verify', verifyJob.source, [
 requireOrderedJobMarkers('pack-root', packRootJob.source, [
   'name: browser-compiler', 'path: npm/wake/dist/browser', 'corepack yarn npm:pack:check', 'npm pack ./npm/wake ',
 ])
-for (const name of ['npm-package-artifacts', 'node']) {
-  const source = ciJob(name).source
-  if (!source.includes('targets: wasm32-unknown-unknown') || source.indexOf('corepack yarn browser:build') < 0 ||
-      source.indexOf('corepack yarn browser:build') > source.indexOf('corepack yarn npm:pack:check')) {
-    throw new Error(`ci.yml ${name} must build version-matched WASM before packing the root package`)
-  }
-}
-if (!ciBrowserJob.includes('-p wake_browser --test browser -- --ignored') || !ciBrowserJob.includes('corepack yarn browser:build')) {
-  throw new Error('Browser CI must execute Worker/WASM, preview and AOT DOM sharing conformance')
-}
-const ciNodeJob = ciJob('node').source
+requireOrderedJobMarkers('ci browser-compiler', ciJob('browser-compiler').source, [
+  'targets: wasm32-unknown-unknown',
+  'cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown',
+  'node scripts/build/build-browser.mjs',
+  'actions/upload-artifact@v7',
+  'name: browser-compiler',
+  'path: npm/wake/dist/browser/wake_browser.wasm',
+  'if-no-files-found: error',
+])
+requireOrderedJobMarkers('ci browser-conformance', ciBrowserJob, [
+  'cargo test --locked --offline -p wake_test_browser --lib',
+  'node scripts/build/wait-for-ci-builds.mjs',
+  'name: wake-js-libraries',
+  'name: browser-compiler',
+  'path: npm/wake/dist/browser',
+  '-p wake_browser --test browser -- --ignored',
+  'WAKE_BROWSER_WASM_PATH: ${{ github.workspace }}/npm/wake/dist/browser/wake_browser.wasm',
+])
 if (!(ciNpmPackageArtifactsJob.index < ciNpmConsumerJob.index
   && ciNpmConsumerJob.index < ciJob('architecture').index)) {
   throw new Error('ci.yml must place npm-consumer after npm-package-artifacts and before architecture')
@@ -221,10 +223,11 @@ let yarnPnpMarkerIndex = -1
 for (const marker of [
   'actions/checkout@v7',
   'actions/setup-node@v7',
-  'node-version: 24',
+  'node-version: 26',
   'npm install --global corepack@0.37.0',
   'corepack yarn install --immutable --check-cache',
   'corepack yarn lock:check',
+  'corepack yarn versions:check',
   'corepack yarn npm:build\n',
   'name: wake-js-libraries',
   'corepack yarn pnp:conformance:check',
@@ -240,7 +243,6 @@ if (ciYarnPnpJob.source.includes('npm ci')) {
 }
 let npmArtifactMarkerIndex = -1
 for (const marker of [
-  'needs: yarn-pnp',
   'platform: win32-x64-msvc',
   'platform: linux-x64-gnu',
   'corepack yarn install --immutable --check-cache',
@@ -249,7 +251,19 @@ for (const marker of [
   'corepack yarn native:build',
   'git diff --exit-code -- Cargo.lock',
   'node scripts/build/stage-test-host.mjs --package-dir npm/${{ matrix.package_dir }}',
+  'node scripts/build/wait-for-ci-builds.mjs',
+  'name: wake-js-libraries',
+  'name: browser-compiler',
+  'path: npm/wake/dist/browser',
   'corepack yarn npm:pack:check',
+  'WAKE_NATIVE_PATH=',
+  'corepack yarn workspace @crab-dev/wake test\n',
+  'node --test npm/css/test/realm.node.mjs',
+  'corepack yarn workspace @crab-dev/wake typecheck',
+  'corepack yarn workspace @crab-dev/aot-dom test',
+  'corepack yarn workspace @crab-dev/aot-dom typecheck',
+  'node scripts/performance/check-startup.mjs',
+  'corepack yarn pnp:components:check',
   'npm pack ./npm/wake --ignore-scripts --pack-destination artifacts',
   'npm pack ./npm/css --ignore-scripts --pack-destination artifacts',
   'npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts',
@@ -270,8 +284,7 @@ if (ciNpmPackageArtifactsJob.source.includes('cargo fetch --locked --target')) {
 for (const marker of [
   'needs: npm-package-artifacts',
   'platform: win32-x64-msvc',
-  "node: '22.14.0'",
-  "node: '26'",
+  'node-version: 26',
   'platform: linux-x64-gnu',
   'name: npm-consumer-${{ matrix.platform }}',
   'Clean npm ci consumer outside the PnP source tree',
@@ -283,10 +296,8 @@ for (const marker of [
   }
 }
 for (const row of [
-  ["os: windows-latest", 'platform: win32-x64-msvc', "node: '22.14.0'"],
-  ["os: windows-latest", 'platform: win32-x64-msvc', "node: '26'"],
-  ["os: ubuntu-latest", 'platform: linux-x64-gnu', "node: '22.14.0'"],
-  ["os: ubuntu-latest", 'platform: linux-x64-gnu', "node: '26'"],
+  ["os: windows-latest", 'platform: win32-x64-msvc'],
+  ["os: ubuntu-latest", 'platform: linux-x64-gnu'],
 ]) {
   const pattern = new RegExp(row.map(escapeRegExp).join('\\r?\\n\\s+'))
   if (!pattern.test(ciNpmConsumerJob.source)) {
@@ -344,18 +355,15 @@ for (const name of [
   'clippy',
   'test',
   'test262-es2024',
-  'browser-conformance',
   'typescript-7',
-  'bench-smoke',
   'docs',
   'css',
-  'node',
 ]) {
   if (!ciJob(name).source.includes('needs: yarn-pnp')) {
     throw new Error(`ci.yml ${name} job must depend on yarn-pnp before source installation`)
   }
 }
-for (const job of ['npm-package-artifacts', 'architecture', 'clippy', 'test', 'lint-product', 'browser-conformance', 'bench-smoke', 'docs', 'css', 'node']) {
+for (const job of ['npm-package-artifacts', 'architecture', 'clippy', 'test', 'lint-product', 'browser-conformance', 'docs', 'css']) {
   if (!ciJob(job).source.includes('name: wake-js-libraries')) {
     throw new Error(`ci.yml ${job} must restore the built npm libraries`)
   }
@@ -378,7 +386,7 @@ requireOrderedJobMarkers('verify', verifyJob.source, [
 ])
 requireOrderedJobMarkers('audit-tarballs', auditTarballsJob.source, [
   'actions/setup-node@v7',
-  'node-version: 24',
+  'node-version: 26',
   'corepack yarn install --immutable --check-cache',
   'node scripts/release/verify-native-package.mjs',
 ])
@@ -429,7 +437,6 @@ for (const [name, job, lockMarkers] of [
 requireJobMarkers('prepublish-smoke', prepublishSmokeJob.source, [
   'needs: [verify, audit-tarballs]',
   'platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64]',
-  "node: ['22.14.0', '24', '26']",
   'runner: windows-latest',
   'runner: ubuntu-24.04',
   'runner: ubuntu-24.04-arm',
@@ -437,7 +444,7 @@ requireJobMarkers('prepublish-smoke', prepublishSmokeJob.source, [
   'runner: macos-15',
   'pattern: npm-*',
   'actions/checkout@v7',
-  'node-version: ${{ matrix.node }}',
+  'node-version: 26',
   "Clean install this build's local tarballs",
   'WAKE_NPM_ARTIFACTS: ${{ github.workspace }}/artifacts',
   'Select external npm consumer project',
@@ -457,8 +464,8 @@ requireJobMarkers('prepublish-smoke', prepublishSmokeJob.source, [
   'context.stopWatch()',
   'await context.close()',
   'Select a system Chrome, Edge or Chromium',
-  "matrix.node == '24' && matrix.browser_evidence != 'unavailable'",
-  "matrix.node == '24' && matrix.browser_evidence == 'unavailable'",
+  "if: matrix.browser_evidence != 'unavailable'",
+  "if: matrix.browser_evidence == 'unavailable'",
   'ubuntu-24.04-arm',
   'WAKE_RELEASE_BROWSER_PATH',
   'Reviewed system browser is unavailable at $WAKE_RELEASE_BROWSER_PATH',
@@ -491,7 +498,7 @@ requireUnconditionalShellStep(
   prepublishSmokeJob.source,
   'Wake Test CLI, runTests and TestContext smoke',
 )
-requireBrowserMatrix('ci.yml browser-conformance', ciBrowserJob, {
+requireBrowserMatrix('ci.yml full browser matrix', ciBrowserJob + ciMacBrowserJob, {
   targetKey: 'target',
   runnerKey: 'os',
   rustTargetKey: 'rust_target',
@@ -516,29 +523,8 @@ requireJobMarkers('ci browser-conformance', ciBrowserJob, [
 if (ciBrowserJob.includes('continue-on-error')) {
   throw new Error('CI browser evidence must never continue on error')
 }
-requireOrderedJobMarkers('ci node', ciNodeJob, [
-  'corepack yarn install --immutable --check-cache',
-  'cargo fetch --locked',
-  'node scripts/build/prepare-rusty-v8.mjs --target x86_64-pc-windows-msvc',
-  'corepack yarn native:build',
-  'git diff --exit-code -- Cargo.lock',
-  'node scripts/build/stage-test-host.mjs --package-dir npm/wake-win32-x64-msvc',
-  'corepack yarn workspace @crab-dev/wake test\n',
-  'node --test npm/css/test/realm.node.mjs',
-  'corepack yarn workspace @crab-dev/wake typecheck',
-  'corepack yarn workspace @crab-dev/aot-dom test',
-  'corepack yarn workspace @crab-dev/aot-dom typecheck',
-  'corepack yarn npm:pack:check',
-])
-if (/Copy-Item .*\.node/.test(ciNodeJob)) {
-  throw new Error('CI node must stage the full local platform package')
-}
-if (ciNodeJob.includes('cargo fetch --locked --target')) {
-  throw new Error('CI node must fetch the complete locked graph before offline napi metadata')
-}
 for (const marker of [
   'browser-stable-readiness:',
-  'needs: browser-conformance',
   '--stable-readiness blocked > "$RUNNER_TEMP/wake-browser-stable-readiness.json"',
   'browser-stable-readiness-ci',
 ]) {
@@ -555,12 +541,12 @@ requireJobMarkers('publish', publishJob.source, [
 ])
 requireJobMarkers('smoke', registrySmokeJob.source, [
   'needs: publish',
+  'node-version: 26',
   'platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64]',
-  "node: ['22.14.0', 24, 26]",
   'registry-url: https://registry.npmjs.org',
   'Clean registry install without build tools',
-  "matrix.node == 24 && matrix.browser_evidence != 'unavailable'",
-  "matrix.node == 24 && matrix.browser_evidence == 'unavailable'",
+  "if: matrix.browser_evidence != 'unavailable'",
+  "if: matrix.browser_evidence == 'unavailable'",
   '--browser-path "$WAKE_RELEASE_BROWSER_PATH"',
   '--output browser-result.json',
   '--result browser-result.json',

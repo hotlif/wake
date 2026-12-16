@@ -64,6 +64,170 @@ test('CI and release jobs use real workspace scripts', () => {
   }
 })
 
+const workflow = name => parseSyml(read('.github/workflows/' + name + '.yml'))
+
+test('only superseded PR runs are cancelled and full measurements stay scheduled or manual', () => {
+  for (const name of ['ci', 'vscode-css', 'performance']) {
+    const { concurrency } = workflow(name)
+    assert.equal(concurrency.group, name + '-${{ github.event.pull_request.number || github.run_id }}')
+    assert.equal(concurrency['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}")
+  }
+  const performance = workflow('performance')
+  assert.deepEqual(Object.keys(performance.on).sort(), ['pull_request', 'schedule', 'workflow_dispatch'])
+  const editor = workflow('vscode-css')
+  for (const trigger of [editor.on.pull_request, editor.on.push]) {
+    assert.ok(trigger.paths.includes('crates/wake_css/**'))
+    assert.ok(!trigger.paths.includes('crates/wake_node/**'))
+  }
+  for (const name of ['package-native', 'package-linux']) {
+    assert.equal(editor.jobs[name].if, "github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'")
+  }
+  assert.deepEqual(editor.jobs['github-release'].needs, ['verify', 'extension-host', 'package-native', 'package-linux'])
+})
+
+test('Actions run one stable Node line and retain browser evidence on every release platform', () => {
+  for (const file of ['ci', 'performance', 'vscode-css', 'release-npm', 'release-browser-diagnostics']) {
+    for (const job of Object.values(workflow(file).jobs)) {
+      assert.equal(job.strategy?.matrix?.node, undefined)
+      for (const step of job.steps) {
+        if (step.uses?.startsWith('actions/setup-node@')) {
+          assert.equal(step.with['node-version'], '26', file)
+          assert.equal(step.with['check-latest'], 'true', file)
+        }
+        assert.doesNotMatch(step.if ?? '', /matrix\.node/)
+      }
+    }
+  }
+  const release = workflow('release-npm')
+  for (const name of ['prepublish-smoke', 'smoke']) {
+    const job = release.jobs[name]
+    assert.deepEqual(job.strategy.matrix.platform.toSorted(), Object.values(PLATFORM_CONTRACTS).map(p => p.suffix).sort())
+    assert.equal(job.steps.find(step => step.run?.includes('--stable-readiness blocked')).if, undefined)
+    assert.equal(job.steps.find(step => step.with?.name?.startsWith('browser-evidence-')).if, 'always()')
+  }
+})
+
+test('PRs run one Intel macOS CDP smoke while scheduled and pre-release CI retain both browsers and lint', () => {
+  const { on, jobs } = workflow('ci')
+  assert.deepEqual(on.push.branches, ['canary'])
+  assert.ok(on.schedule.some(entry => entry.cron))
+  const smoke = jobs['macos-smoke']
+  assert.equal(smoke.if, "github.event_name == 'pull_request'")
+  assert.equal(smoke['runs-on'], 'macos-15-intel')
+  assert.equal(smoke.needs, undefined)
+  const commands = smoke.steps.map(step => step.run).join('\n')
+  assert.match(commands, /--example system_browser_identity/)
+  assert.match(commands, /--target darwin-x64 --identity/)
+  assert.match(commands, /cargo test --locked --offline -p wake_test_browser --lib -- --ignored/)
+  assert.doesNotMatch(commands, /yarn|prepare-rusty-v8|wake_test |wait-for-ci-builds|wake_browser /)
+  assert.ok(!smoke.steps.some(step => step.uses?.startsWith('actions/download-artifact@')))
+  const browser = jobs['browser-conformance']
+  assert.deepEqual(browser.strategy.matrix.include.map(row => row.target),
+    ['win32-x64-msvc', 'linux-x64-gnu', 'linux-arm64-gnu'])
+  const full = jobs['macos-browser']
+  assert.equal(full.if, "github.event_name != 'pull_request'")
+  assert.deepEqual(full.strategy.matrix.include.map(row => row.target).sort(), ['darwin-arm64', 'darwin-x64'])
+  assert.equal(smoke.env.WAKE_SYSTEM_BROWSER_PATH,
+    full.strategy.matrix.include.find(row => row.target === 'darwin-x64').browser_path)
+  assert.deepEqual(full.steps, browser.steps)
+  assert.deepEqual(full.permissions, browser.permissions)
+  assert.deepEqual(full.env, browser.env)
+  assert.equal(jobs['lint-product'].strategy.matrix.os,
+    `\${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-15"]') }}`)
+})
+
+test('CI builds each native package and the portable WASM once and compiles only benchmark targets', () => {
+  const { jobs } = workflow('ci')
+  const owners = command => Object.entries(jobs).flatMap(([name, job]) =>
+    job.steps.filter(step => step.run === command).map(() => name))
+  assert.deepEqual(owners('corepack yarn native:build --ci'), ['npm-package-artifacts'])
+  assert.deepEqual(owners('node scripts/build/build-browser.mjs'), ['browser-compiler'])
+  assert.deepEqual(owners('cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown'), ['browser-compiler'])
+  assert.deepEqual(owners('corepack yarn browser:build'), [])
+  for (const name of ['npm-package-artifacts', 'browser-conformance']) {
+    const { needs, permissions, steps } = jobs[name]
+    assert.equal(needs, undefined)
+    assert.deepEqual(permissions, { actions: 'read', contents: 'read' })
+    const gate = steps.findIndex(step => step.run === 'node scripts/build/wait-for-ci-builds.mjs')
+    const setup = steps.findIndex(step => step.run?.startsWith(name === 'browser-conformance'
+      ? 'cargo test --locked --offline -p wake_test_browser' : 'corepack yarn native:build --ci'))
+    assert.ok(setup >= 0 && gate > setup)
+    assert.equal(steps[gate].env.GITHUB_TOKEN, '${{ github.token }}')
+    assert.ok(Number(steps[gate]['timeout-minutes']) > 0)
+    for (const artifact of ['wake-js-libraries', 'browser-compiler']) {
+      const download = steps.findIndex(step => step.with?.name === artifact)
+      assert.ok(download > gate)
+      assert.equal(steps[download].if, steps[gate].if)
+      assert.equal(steps[download].with['run-id'], undefined)
+    }
+    assert.ok(jobs[name].steps.some(step => step.uses?.startsWith('actions/download-artifact@')
+      && step.with.name === 'browser-compiler' && step.with.path === 'npm/wake/dist/browser'))
+  }
+  assert.equal(jobs['browser-stable-readiness'].needs, undefined)
+  const worker = jobs['browser-conformance'].steps.find(step => step.name === 'Worker WASM and local preview conformance')
+  assert.equal(worker.run, 'cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1')
+  const packages = jobs['npm-package-artifacts']
+  assert.equal(packages.env.CARGO_PROFILE_RELEASE_LTO, 'false')
+  assert.equal(packages.env.CARGO_PROFILE_RELEASE_OPT_LEVEL, '${{ matrix.opt_level }}')
+  assert.deepEqual(Object.fromEntries(packages.strategy.matrix.include.map(row => [row.platform, row.opt_level])),
+    { 'win32-x64-msvc': '0', 'linux-x64-gnu': '1' })
+  assert.doesNotMatch(read('.github/workflows/release-npm.yml'), /CARGO_PROFILE_RELEASE_(LTO|OPT_LEVEL)|native:build --ci/)
+  assert.deepEqual(packages.strategy.matrix.include.map(row => row.platform).sort(), ['linux-x64-gnu', 'win32-x64-msvc'])
+  for (const command of ['corepack yarn workspace @crab-dev/wake test', 'corepack yarn pnp:components:check']) {
+    assert.equal(packages.steps.find(step => step.run === command).if, "matrix.platform == 'win32-x64-msvc'")
+  }
+  assert.deepEqual(owners("cargo bench --workspace --bench '*' --locked --offline --no-run"), ['bench-smoke'])
+  assert.equal(jobs['bench-smoke'].needs, undefined)
+  assert.ok(!jobs['bench-smoke'].steps.some(step => /corepack|prepare-rusty-v8/.test(step.run)))
+})
+
+test('CI consumers require both successful producers from this run attempt', async () => {
+  const { buildsReady, jobsUrl } = await import('../build/wait-for-ci-builds.mjs')
+  assert.equal(jobsUrl({
+    GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY: 'owner/repo',
+    GITHUB_RUN_ID: '987', GITHUB_RUN_ATTEMPT: '3',
+  }), 'https://api.github.com/repos/owner/repo/actions/runs/987/attempts/3/jobs?per_page=100')
+  const { jobs } = workflow('ci')
+  const js = { name: jobs['yarn-pnp'].name, status: 'completed', conclusion: 'success' }
+  const wasm = { ...js, name: jobs['browser-compiler'].name }
+  assert.equal(buildsReady([js, wasm]), true)
+  assert.equal(buildsReady([js]), false)
+  assert.equal(buildsReady([js, { ...wasm, status: 'in_progress', conclusion: null }]), false)
+  for (const conclusion of ['failure', 'skipped', 'cancelled', 'timed_out']) {
+    assert.throws(() => buildsReady([{ ...js, conclusion }]), /Yarn PnP provenance/)
+    assert.throws(() => buildsReady([js, { ...wasm, conclusion }]), /Browser compiler/)
+  }
+})
+
+test('Windows test suites cover the workspace', () => {
+  const { jobs } = workflow('ci')
+  const { include } = jobs.test.strategy.matrix
+  assert.deepEqual(include.filter(row => row.os === 'windows-latest').map(row => row.packages).sort(),
+    ['--workspace --exclude wake_test', '-p wake_test'])
+  assert.deepEqual(include.filter(row => row.os === 'ubuntu-latest').map(row => row.packages), ['--workspace'])
+  assert.ok(jobs.test.steps.some(step => step.run === 'cargo test ${{ matrix.packages }} --locked --offline'))
+})
+
+test('the performance gate requires both PR shards', () => {
+  const { benchmark, gate } = workflow('performance').jobs
+  assert.match(benchmark.strategy.matrix.shard, /'pull_request' && '\["core","bundler"\]' \|\| '\["all"\]'/)
+  assert.ok(benchmark.steps.some(step => step.run?.includes('--shard "${{ matrix.shard }}"')))
+  assert.equal(gate.needs, 'benchmark')
+  assert.match(gate.steps[0].run, /needs\.benchmark\.result.*= success/)
+})
+
+test('only architecture writes the shared Linux host dependency cache', () => {
+  const { jobs } = workflow('ci')
+  const cache = name => jobs[name].steps.find(step => step.uses?.startsWith('Swatinem/rust-cache@')).with
+  const key = cache('architecture')['shared-key']
+  assert.ok(key)
+  assert.equal(cache('architecture')['save-if'], undefined)
+  for (const name of ['css', 'test262-es2024']) {
+    assert.equal(cache(name)['shared-key'], key)
+    assert.equal(cache(name)['save-if'], 'false')
+  }
+})
+
 test('npm release consumes successful canary CI and only uses the tested checkout', () => {
   const workflow = parseSyml(read('.github/workflows/release-npm.yml'))
   assert.deepEqual(workflow.on, {

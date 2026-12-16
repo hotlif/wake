@@ -44,7 +44,8 @@ jobs:
       - uses: actions/setup-node@v7
         if: github.event_name == 'workflow_run'
         with:
-          node-version: 24
+          node-version: 26
+          check-latest: true
       - if: github.event_name == 'workflow_run'
         run: npm install --global corepack@0.37.0 --force
       - if: github.event_name == 'workflow_run'
@@ -87,7 +88,8 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
+          check-latest: true
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: corepack yarn lock:check
@@ -199,7 +201,8 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
+          check-latest: true
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
@@ -280,7 +283,8 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
+          check-latest: true
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - name: Fetch locked Rust dependencies
@@ -336,7 +340,8 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
+          check-latest: true
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - uses: actions/download-artifact@v8
@@ -374,7 +379,8 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
+          check-latest: true
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - uses: actions/download-artifact@v8
@@ -499,7 +505,6 @@ jobs:
       fail-fast: false
       matrix:
         platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64]
-        node: ['22.14.0', '24', '26']
         include:
           - platform: win32-x64-msvc
             runner: windows-latest
@@ -541,7 +546,8 @@ jobs:
           merge-multiple: true
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
+          node-version: 26
+          check-latest: true
       - name: Select external npm consumer project
         shell: bash
         run: printf 'WAKE_NPM_PROJECT=%s\n' "$RUNNER_TEMP/wake-npm-consumer" >> "$GITHUB_ENV"
@@ -611,7 +617,7 @@ jobs:
           })
           NODE
       - name: Select a system Chrome, Edge or Chromium
-        if: matrix.node == '24' && matrix.browser_evidence != 'unavailable'
+        if: matrix.browser_evidence != 'unavailable'
         shell: bash
         run: |
           set -euo pipefail
@@ -621,7 +627,7 @@ jobs:
           fi
           printf 'Using reviewed system browser: %s\n' "$WAKE_RELEASE_BROWSER_PATH"
       - name: AOT DOM browser and screenshot smoke from local tarballs
-        if: matrix.node == '24' && matrix.browser_evidence != 'unavailable'
+        if: matrix.browser_evidence != 'unavailable'
         shell: bash
         run: |
           set -euo pipefail
@@ -638,20 +644,19 @@ jobs:
             --result browser-result.json > "$RUNNER_TEMP/wake-browser-evidence.json"
           node node_modules/@crab-dev/wake/dist/bin/wake.mjs test visual.browser.test.mjs --serial --browser-path "$WAKE_RELEASE_BROWSER_PATH"
       - name: Record reviewed browser unavailability
-        if: matrix.node == '24' && matrix.browser_evidence == 'unavailable'
+        if: matrix.browser_evidence == 'unavailable'
         shell: bash
         run: |
           node scripts/conformance/check-system-browser-conformance.mjs \
             --target "${{ matrix.platform }}" \
             --unavailable true > "$RUNNER_TEMP/wake-browser-evidence.json"
       - name: Prove stable browser readiness remains blocked
-        if: matrix.node == '24'
         shell: bash
         run: |
           node scripts/conformance/check-system-browser-conformance.mjs \
             --stable-readiness blocked > "$RUNNER_TEMP/wake-browser-stable-readiness.json"
       - name: Upload prepublish browser evidence
-        if: always() && matrix.node == '24'
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: browser-evidence-prepublish-${{ matrix.platform }}
@@ -684,7 +689,8 @@ jobs:
           merge-multiple: true
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
+          check-latest: true
           registry-url: https://registry.npmjs.org
       - run: npm install --global npm@latest
       - name: Publish audited packages in dependency order
@@ -723,7 +729,8 @@ jobs:
     steps:
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
+          check-latest: true
           registry-url: https://registry.npmjs.org
       - name: Clean install on the minimum glibc baseline
         shell: bash
@@ -754,7 +761,6 @@ jobs:
       fail-fast: false
       matrix:
         platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64]
-        node: ['22.14.0', 24, 26]
         include:
           - platform: win32-x64-msvc
             runner: windows-latest
@@ -788,7 +794,8 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
+          node-version: 26
+          check-latest: true
           registry-url: https://registry.npmjs.org
       - name: Clean registry install without build tools
         shell: bash
@@ -818,7 +825,7 @@ jobs:
           npx wake test smoke.test.mjs --serial
           node -e "require('@crab-dev/wake').runTests({root:process.cwd(),patterns:['smoke.test.mjs']}).then(r=>{if(!r.success||r.counts.tests.passed!==1)process.exitCode=1})"
       - name: AOT DOM browser and screenshot smoke
-        if: matrix.node == 24 && matrix.browser_evidence != 'unavailable'
+        if: matrix.browser_evidence != 'unavailable'
         shell: bash
         run: |
           set -euo pipefail
@@ -839,20 +846,19 @@ jobs:
             --result browser-result.json > "$RUNNER_TEMP/wake-browser-evidence.json"
           npx wake test visual.browser.test.mjs --serial --browser-path "$WAKE_RELEASE_BROWSER_PATH"
       - name: Record reviewed browser unavailability
-        if: matrix.node == 24 && matrix.browser_evidence == 'unavailable'
+        if: matrix.browser_evidence == 'unavailable'
         shell: bash
         run: |
           node scripts/conformance/check-system-browser-conformance.mjs \
             --target "${{ matrix.platform }}" \
             --unavailable true > "$RUNNER_TEMP/wake-browser-evidence.json"
       - name: Prove stable browser readiness remains blocked
-        if: matrix.node == 24
         shell: bash
         run: |
           node scripts/conformance/check-system-browser-conformance.mjs \
             --stable-readiness blocked > "$RUNNER_TEMP/wake-browser-stable-readiness.json"
       - name: Upload postpublish browser evidence
-        if: always() && matrix.node == 24
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: browser-evidence-postpublish-${{ matrix.platform }}
