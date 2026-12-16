@@ -9744,7 +9744,30 @@ fn render_entry_chunk(
     let interop_star = interop_star_helper("interopStar", false);
     let mut out = match runtime {
         SplitRuntime::Global(token) => {
+            // Only scoped containers install the asset context on this runtime.
+            let scoped = federation_entry_export_build_scoped && federation_entry_export.is_some();
+            let preload = !scoped
+                && (dependencies.values().any(|deps| !deps.is_empty())
+                    || styles
+                        .iter()
+                        .any(|(&id, files)| id != 0 && !files.is_empty()));
             let mut out = RUNTIME_ENTRY_PRELUDE
+                .replace(
+                    "__WAKE_PRELOAD_ASSETS__",
+                    if preload { PRELOAD_ASSETS } else { "" },
+                )
+                .replace(
+                    "__WAKE_FEDERATED_SCRIPT__",
+                    if scoped { FEDERATED_SCRIPT } else { "" },
+                )
+                .replace(
+                    "__WAKE_FEDERATED_CONTEXT__",
+                    if scoped { FEDERATED_CONTEXT } else { "" },
+                )
+                .replace(
+                    "__WAKE_FEDERATED_STYLE__",
+                    if scoped { FEDERATED_STYLE } else { "" },
+                )
                 .replace("__WAKE_NS__", token)
                 .replace("__WAKE_INTEROP_STAR__", &interop_star);
             if federation_entry_export_build_scoped
@@ -9956,6 +9979,71 @@ fn build_token(entry_norm: &Path, bodies: &[(u32, Arc<String>)]) -> String {
     format!("__wake_{}__", hash8(&s))
 }
 
+// Hint only requests that would otherwise wait. Real elements still own
+// stylesheet order, script execution, failures and retries.
+const PRELOAD_ASSETS: &str = r#"    if (!W.nreq && typeof document !== "undefined" && W.f[cid] != null &&
+        (deps.length || (W.s[cid] && W.s[cid].length))) {
+      var preload = function (file, as) {
+        try {
+          var hint = document.createElement("link");
+          if (!hint.relList || !hint.relList.supports || !hint.relList.supports("preload")) return;
+          hint.rel = "preload"; hint.as = as; hint.href = W.publicPath + file;
+          var links = document.querySelectorAll && document.querySelectorAll('link[rel="preload"][as="' + as + '"]');
+          if (links && Array.prototype.some.call(links, function (link) { return link.href === hint.href; })) return;
+          hint.onload = hint.onerror = function () { hint.remove(); };
+          (document.head || document.getElementsByTagName("head")[0] || document.documentElement).appendChild(hint);
+        } catch (_) {}
+      };
+      preload(W.f[cid], "script");
+      if (deps.length) (W.s[cid] || []).forEach(function (file) {
+        if (!stylePromises[file]) preload(file, "style");
+      });
+    }
+"#;
+
+const FEDERATED_SCRIPT: &str = r#"    var localDevelopment = W.federation && W.federation.developmentLocal === true && expose === undefined;
+    if (W.federation && !localDevelopment) {
+      var broker = g[Symbol.for("wake.federation.v1")];
+      if (!broker || typeof broker.loadFederatedAsset !== "function") {
+        var runtimeError = new Error("wake federation runtime cannot load an integrity-bound chunk");
+        runtimeError.code = "FED_RUNTIME_ABI";
+        return Promise.reject(runtimeError);
+      }
+      return broker.loadFederatedAsset({ name: W.federation.name, buildId: W.federation.buildId,
+                                         expose: expose, fileName: file, kind: "javascript" });
+    }
+"#;
+
+const FEDERATED_CONTEXT: &str = r#"      if (localDevelopment) {
+        url = new URL(file, W.publicPath).href;
+        var contexts = g[Symbol.for("wake.federation.asset-contexts.v1")];
+        if (!(contexts instanceof Map)) {
+          var contextError = new Error("wake federation development asset context registry is unavailable");
+          contextError.code = "FED_RUNTIME_ABI";
+          rej(contextError); return;
+        }
+        contexts.set(url, Object.freeze({ name: W.federation.name, buildId: W.federation.buildId,
+          generation: W.federation.generation, fileName: file, kind: "javascript", developmentLocal: true }));
+        s.type = "module";
+      }
+"#;
+
+const FEDERATED_STYLE: &str = r#"    var localDevelopment = W.federation && W.federation.developmentLocal === true && expose === undefined;
+    if (W.federation && !localDevelopment) {
+      var broker = g[Symbol.for("wake.federation.v1")];
+      if (!broker || typeof broker.loadFederatedAsset !== "function") {
+        var runtimeError = new Error("wake federation runtime cannot load an integrity-bound style");
+        runtimeError.code = "FED_RUNTIME_ABI";
+        return Promise.reject(runtimeError);
+      }
+      var federatedStyle = broker.loadFederatedAsset({ name: W.federation.name,
+        buildId: W.federation.buildId, expose: expose, fileName: file, kind: "css" });
+      stylePromises[file] = federatedStyle;
+      federatedStyle.catch(function () { if (stylePromises[file] === federatedStyle) delete stylePromises[file]; });
+      return federatedStyle;
+    }
+"#;
+
 /// entry chunk 运行时前半（`__WAKE_NS__` 为 emit 期替换的构建 token）。开放函数体，由 tail 收尾。
 const RUNTIME_ENTRY_PRELUDE: &str = r#"(function () {
 "use strict";
@@ -9990,33 +10078,10 @@ var __wake__ = g.__WAKE_NS__ || (g.__WAKE_NS__ = (function () {
         try { W.nreq(W.npath.resolve(W.ndir, file)); res(); } catch (e) { rej(e); }
       });
     }
-    var localDevelopment = W.federation && W.federation.developmentLocal === true && expose === undefined;
-    if (W.federation && !localDevelopment) {
-      var broker = g[Symbol.for("wake.federation.v1")];
-      if (!broker || typeof broker.loadFederatedAsset !== "function") {
-        var runtimeError = new Error("wake federation runtime cannot load an integrity-bound chunk");
-        runtimeError.code = "FED_RUNTIME_ABI";
-        return Promise.reject(runtimeError);
-      }
-      return broker.loadFederatedAsset({ name: W.federation.name, buildId: W.federation.buildId,
-                                         expose: expose, fileName: file, kind: "javascript" });
-    }
-    return new Promise(function (res, rej) {
+__WAKE_FEDERATED_SCRIPT__    return new Promise(function (res, rej) {
       var s = document.createElement("script");
       var url = W.publicPath + file;
-      if (localDevelopment) {
-        url = new URL(file, W.publicPath).href;
-        var contexts = g[Symbol.for("wake.federation.asset-contexts.v1")];
-        if (!(contexts instanceof Map)) {
-          var contextError = new Error("wake federation development asset context registry is unavailable");
-          contextError.code = "FED_RUNTIME_ABI";
-          rej(contextError); return;
-        }
-        contexts.set(url, Object.freeze({ name: W.federation.name, buildId: W.federation.buildId,
-          generation: W.federation.generation, fileName: file, kind: "javascript", developmentLocal: true }));
-        s.type = "module";
-      }
-      s.src = url; s.async = true;
+__WAKE_FEDERATED_CONTEXT__      s.src = url; s.async = true;
       s.onload = function () { res(); };
       s.onerror = function () { rej(new Error("wake: failed to load chunk " + file)); };
       (document.head || document.getElementsByTagName("head")[0] || document.documentElement).appendChild(s);
@@ -10025,21 +10090,7 @@ var __wake__ = g.__WAKE_NS__ || (g.__WAKE_NS__ = (function () {
   function loadStyle(file, expose) {
     if (stylePromises[file]) return stylePromises[file];
     if (W.nreq || typeof document === "undefined") return Promise.resolve();
-    var localDevelopment = W.federation && W.federation.developmentLocal === true && expose === undefined;
-    if (W.federation && !localDevelopment) {
-      var broker = g[Symbol.for("wake.federation.v1")];
-      if (!broker || typeof broker.loadFederatedAsset !== "function") {
-        var runtimeError = new Error("wake federation runtime cannot load an integrity-bound style");
-        runtimeError.code = "FED_RUNTIME_ABI";
-        return Promise.reject(runtimeError);
-      }
-      var federatedStyle = broker.loadFederatedAsset({ name: W.federation.name,
-        buildId: W.federation.buildId, expose: expose, fileName: file, kind: "css" });
-      stylePromises[file] = federatedStyle;
-      federatedStyle.catch(function () { if (stylePromises[file] === federatedStyle) delete stylePromises[file]; });
-      return federatedStyle;
-    }
-    var p = new Promise(function (res, rej) {
+__WAKE_FEDERATED_STYLE__    var p = new Promise(function (res, rej) {
       var link = document.createElement("link");
       link.rel = "stylesheet"; link.href = W.publicPath + file;
       link.onload = function () { res(); };
@@ -10054,7 +10105,7 @@ var __wake__ = g.__WAKE_NS__ || (g.__WAKE_NS__ = (function () {
     if (chunkPromises[cid]) return chunkPromises[cid];
     var deps = W.d[cid] || [];
     var expose = W.x[cid];
-    var p = Promise.all(deps.map(ensure)).then(function () {
+__WAKE_PRELOAD_ASSETS__    var p = Promise.all(deps.map(ensure)).then(function () {
       return Promise.all((W.s[cid] || []).map(function (file) { return loadStyle(file, expose); }));
     }).then(function () {
       var file = W.f[cid];

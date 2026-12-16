@@ -48,6 +48,8 @@ fn code_splitting_emits_async_chunk() {
     let out = b.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
     assert_eq!(out.chunks.len(), 2, "entry + async");
+    assert!(!out.bundle.contains("loadFederatedAsset"));
+    assert!(!out.bundle.contains("wake.federation.asset-contexts"));
     assert!(out.entry().is_entry && out.entry().chunk_id == 0);
     assert!(
         out.bundle.contains("__wake_require__.import("),
@@ -346,6 +348,79 @@ fn shared_chunk_extracted() {
             shared.file_name
         );
     }
+}
+
+#[test]
+fn dependent_script_download_overlaps_shared_chunk_without_early_execution() {
+    if !node_available() {
+        return;
+    }
+    let fs = shared_fixture();
+    fs.insert("src/a.js","import './a.css'; import {bump} from './shared.js';export function run(){return 'A'+bump()}");
+    fs.insert("src/a.css", ".a {color: red}");
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_extraction();
+    b.enable_code_splitting().set_public_path("/app/");
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let a = out.chunks.iter().find(|c| c.name == "a").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let entry = write_chunks(&out, dir.path());
+    let result = std::process::Command::new("node")
+        .current_dir(dir.path())
+        .arg("-e")
+        .arg(r#"
+const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');
+const [entry, target, shared, css] = process.argv.slice(1);
+const tick = () => new Promise(r => setImmediate(r));
+async function check(inHTML) {
+  const nodes = [], url = '/app/' + target;
+  const document = {
+    createElement(tag) { return { tag, relList: {supports: k => k === 'preload'}, remove() {} }; },
+    querySelectorAll(selector) { return inHTML ? [{href: selector.includes('style') ? '/app/' + css : url}] : []; },
+    head: { appendChild(n) { nodes.push(n); } }
+  };
+  const ctx = vm.createContext({document});
+  const run = file => vm.runInContext(fs.readFileSync(file, 'utf8'), ctx);
+  run(entry);
+  assert.equal(nodes.length, 0);
+  const pending = Promise.all([ctx.__wake_entry__.loadA(), ctx.__wake_entry__.loadA()]);
+  await tick();
+  const hints = nodes.filter(n => n.rel === 'preload' && n.as === 'script');
+  assert.deepEqual(hints.map(n => n.href), inHTML ? [] : [url], 'hint while shared script is pending');
+  const styles = nodes.filter(n => n.rel === 'preload' && n.as === 'style');
+  assert.deepEqual(styles.map(n => n.href), inHTML ? [] : ['/app/' + css]);
+  assert.equal(nodes.some(n => n.rel === 'stylesheet'), false);
+  hints[0]?.onload();
+  styles[0]?.onerror();
+  await tick();
+  const scripts = () => nodes.filter(n => n.tag === 'script');
+  assert.deepEqual(scripts().map(n => n.src), ['/app/' + shared]);
+  run(shared); scripts()[0].onload();
+  await tick();
+  assert.equal(scripts().length, 1);
+  const sheet = nodes.find(n => n.rel === 'stylesheet');
+  assert.equal(sheet.href, '/app/' + css);
+  sheet.onload();
+  await tick();
+  assert.deepEqual(scripts().map(n => n.src), ['/app/' + shared, url]);
+  run(target); scripts()[1].onload();
+  assert.deepEqual(await pending, ['A1', 'A2']);
+}
+check(false).then(() => check(true)).then(() => process.stdout.write('OK'));
+"#)
+        .arg(entry)
+        .arg(&a.file_name)
+        .arg(&a.imports[0])
+        .arg(&a.styles[0])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"OK");
 }
 
 #[test]

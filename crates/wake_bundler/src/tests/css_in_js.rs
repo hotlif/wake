@@ -767,7 +767,7 @@ fn crab_css_dynamic_chunk_loads_style_before_javascript() {
     let mut bundler = IncrementalBundler::new(Arc::new(fs));
     bundler.enable_css_in_js();
     bundler.enable_css_extraction();
-    bundler.enable_code_splitting();
+    bundler.enable_code_splitting().set_public_path("/app/");
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
     assert!(out.entry().styles.is_empty());
@@ -783,41 +783,75 @@ fn crab_css_dynamic_chunk_loads_style_before_javascript() {
         eprintln!("node 不可用，跳过 chunk CSS 浏览器形态 e2e");
         return;
     }
-    let dir = std::env::temp_dir().join("wake_chunk_css_order_e2e");
-    let _ = std::fs::remove_dir_all(&dir);
-    let entry = write_chunks(&out, &dir);
+    let dir = tempfile::tempdir().unwrap();
+    let entry = write_chunks(&out, dir.path());
     let entry_file = entry.file_name().unwrap().to_string_lossy().into_owned();
-    let runner = dir.join("run-css-order.js");
+    let runner = dir.path().join("run-css-order.cjs");
     std::fs::write(
         &runner,
         r#"const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
-const events = [];
-function local(url) { return url.replace(/^\//, ""); }
+const assert = require("node:assert/strict");
+const tick = () => new Promise(resolve => setImmediate(resolve));
 function run(ctx, file) { vm.runInContext(fs.readFileSync(path.join(__dirname, file), "utf8"), ctx, { filename: file }); }
-const document = {
-  createElement: function () { return {}; },
-  head: { appendChild: function (element) {
-    if (element.rel === "stylesheet") { events.push("css:" + element.href); element.onload(); return; }
-    events.push("js:" + element.src);
-    try { run(ctx, local(element.src)); element.onload(); } catch (error) { console.error(error); element.onerror(); }
-  } },
-};
-const ctx = vm.createContext({ console, document });
-run(ctx, process.argv[2]);
-ctx.__wake_entry__.load().then(function () {
-  if (events.length !== 2 || !events[0].startsWith("css:") || !events[1].startsWith("js:")) {
-    console.error(events); process.exit(2);
+async function check(supported, retry = false) {
+  const requests = [];
+  const document = {
+    createElement(tag) {
+      return { tag, relList: { supports: rel => supported && rel === "preload" }, remove() {} };
+    },
+    head: { appendChild(node) { requests.push(node); } },
+  };
+  const ctx = vm.createContext({ console, document });
+  run(ctx, process.argv[2]);
+  const { load } = ctx.__wake_entry__;
+  assert.equal(requests.length, 0);
+  if (retry) {
+    const failed = assert.rejects(load(), /failed to load style/);
+    await tick();
+    requests.find(node => node.rel === "preload").onload();
+    requests.find(node => node.rel === "stylesheet").onerror();
+    await failed;
+    assert.ok(!requests.some(node => node.tag === "script"));
+    requests.length = 0;
   }
-  process.stdout.write(events.join("|"));
-}).catch(function (error) { console.error(error); process.exit(3); });
+  const pending = Promise.all([load(), load()]);
+  await tick();
+  const sheet = requests.find(node => node.rel === "stylesheet");
+  const hint = requests.find(node => node.rel === "preload");
+  assert.equal(sheet.href, "/app/" + process.argv[3]);
+  assert.equal(!!hint, supported, "script preload must start while CSS is pending");
+  assert.equal(requests.length, supported ? 2 : 1);
+  if (hint) {
+    assert.equal(hint.as, "script");
+    assert.equal(hint.href, "/app/" + process.argv[4]);
+    if (retry) hint.onerror();
+    else hint.onload();
+    await tick();
+  }
+  assert.ok(!requests.some(node => node.tag === "script"));
+  sheet.onload();
+  await tick();
+  const scripts = requests.filter(node => node.tag === "script");
+  assert.equal(scripts.length, 1);
+  assert.equal(scripts[0].src, "/app/" + process.argv[4]);
+  run(ctx, process.argv[4]);
+  scripts[0].onload();
+  await pending;
+  await load();
+  assert.equal(requests.length, supported ? 3 : 2);
+}
+check(true).then(() => check(false)).then(() => check(true, true))
+  .then(() => process.stdout.write("OK"));
 "#,
     )
     .unwrap();
     let result = std::process::Command::new("node")
         .arg(&runner)
         .arg(&entry_file)
+        .arg(&lazy.styles[0])
+        .arg(&lazy.file_name)
         .output()
         .unwrap();
     assert!(
@@ -825,9 +859,7 @@ ctx.__wake_entry__.load().then(function () {
         "chunk CSS e2e failed: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let events = String::from_utf8_lossy(&result.stdout);
-    assert!(events.contains(&lazy.styles[0]), "{events}");
-    assert!(events.contains(&lazy.file_name), "{events}");
+    assert_eq!(result.stdout, b"OK");
 }
 
 #[test]
