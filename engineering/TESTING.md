@@ -448,6 +448,9 @@ Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主�
 `npm-package-artifacts` 用 `native:build --ci` 在同一 Cargo 调用中构建绑定、测试主机和 CLI，共用目标三元组、链接参数和依赖。
 仅这些消费测试包关闭跨 crate LTO。Windows 设置 `opt-level=0` 并显式选择该目标目录下的 CLI，Linux 设置 `opt-level=1` 以满足解包体积限制。
 发布流程独立构建并审计启用 thin LTO 的正式包。WASM 和性能基准仍使用原有 profile。
+原生打包和浏览器任务与 JS、WASM 构建同时进入队列。前者先构建原生文件，后者先验证系统浏览器和 CDP。
+需要共享产物的步骤通过本次运行和尝试编号确认两项上游检查成功，再下载 JS 和 WASM。上游失败或等待超过 15 分钟时任务失败。
+Linux ARM64 仅记录浏览器不可用的证据。五平台 stable readiness 只读取仓库清单，独立运行。
 浏览器 CI 单独编译 `wake_browser`，防止 `wake_test` 的依赖特性改变原生与 WASM 的构建标识。Intel macOS 省去调试符号。
 Linux 的 architecture、CSS 和 Test262 共用 Rust 依赖缓存，只有 architecture 写入。缓存未命中时仍从锁文件构建。
 所有需要内嵌 V8 或 fast DOM 的 CI job 先以 `yarn install --immutable --check-cache` 和

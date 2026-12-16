@@ -205,7 +205,9 @@ requireOrderedJobMarkers('ci browser-compiler', ciJob('browser-compiler').source
   'if-no-files-found: error',
 ])
 requireOrderedJobMarkers('ci browser-conformance', ciBrowserJob, [
-  'needs: [yarn-pnp, browser-compiler]',
+  'cargo test --locked --offline -p wake_test_browser --lib',
+  'node scripts/build/wait-for-ci-builds.mjs',
+  'name: wake-js-libraries',
   'name: browser-compiler',
   'path: npm/wake/dist/browser',
   '-p wake_browser --test browser -- --ignored',
@@ -246,7 +248,6 @@ if (ciYarnPnpJob.source.includes('npm ci')) {
 }
 let npmArtifactMarkerIndex = -1
 for (const marker of [
-  'needs: [yarn-pnp, browser-compiler]',
   'platform: win32-x64-msvc',
   'platform: linux-x64-gnu',
   'corepack yarn install --immutable --check-cache',
@@ -255,6 +256,8 @@ for (const marker of [
   'corepack yarn native:build',
   'git diff --exit-code -- Cargo.lock',
   'node scripts/build/stage-test-host.mjs --package-dir npm/${{ matrix.package_dir }}',
+  'node scripts/build/wait-for-ci-builds.mjs',
+  'name: wake-js-libraries',
   'name: browser-compiler',
   'path: npm/wake/dist/browser',
   'corepack yarn npm:pack:check',
@@ -527,7 +530,6 @@ if (ciBrowserJob.includes('continue-on-error')) {
 }
 for (const marker of [
   'browser-stable-readiness:',
-  'needs: browser-conformance',
   '--stable-readiness blocked > "$RUNNER_TEMP/wake-browser-stable-readiness.json"',
   'browser-stable-readiness-ci',
 ]) {

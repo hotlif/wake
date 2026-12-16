@@ -116,10 +116,25 @@ test('CI builds each native package and the portable WASM once and compiles only
   assert.deepEqual(owners('cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown'), ['browser-compiler'])
   assert.deepEqual(owners('corepack yarn browser:build'), [])
   for (const name of ['npm-package-artifacts', 'browser-conformance']) {
-    assert.deepEqual(jobs[name].needs, ['yarn-pnp', 'browser-compiler'])
+    const { needs, permissions, steps } = jobs[name]
+    assert.equal(needs, undefined)
+    assert.deepEqual(permissions, { actions: 'read', contents: 'read' })
+    const gate = steps.findIndex(step => step.run === 'node scripts/build/wait-for-ci-builds.mjs')
+    const setup = steps.findIndex(step => step.run?.startsWith(name === 'browser-conformance'
+      ? 'cargo test --locked --offline -p wake_test_browser' : 'corepack yarn native:build --ci'))
+    assert.ok(setup >= 0 && gate > setup)
+    assert.equal(steps[gate].env.GITHUB_TOKEN, '${{ github.token }}')
+    assert.ok(Number(steps[gate]['timeout-minutes']) > 0)
+    for (const artifact of ['wake-js-libraries', 'browser-compiler']) {
+      const download = steps.findIndex(step => step.with?.name === artifact)
+      assert.ok(download > gate)
+      assert.equal(steps[download].if, steps[gate].if)
+      assert.equal(steps[download].with['run-id'], undefined)
+    }
     assert.ok(jobs[name].steps.some(step => step.uses?.startsWith('actions/download-artifact@')
       && step.with.name === 'browser-compiler' && step.with.path === 'npm/wake/dist/browser'))
   }
+  assert.equal(jobs['browser-stable-readiness'].needs, undefined)
   const worker = jobs['browser-conformance'].steps.find(step => step.name === 'Worker WASM and local preview conformance')
   assert.equal(worker.run, 'cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1')
   const packages = jobs['npm-package-artifacts']
@@ -135,6 +150,24 @@ test('CI builds each native package and the portable WASM once and compiles only
   assert.deepEqual(owners("cargo bench --workspace --bench '*' --locked --offline --no-run"), ['bench-smoke'])
   assert.equal(jobs['bench-smoke'].needs, undefined)
   assert.ok(!jobs['bench-smoke'].steps.some(step => /corepack|prepare-rusty-v8/.test(step.run)))
+})
+
+test('CI consumers require both successful producers from this run attempt', async () => {
+  const { buildsReady, jobsUrl } = await import('../build/wait-for-ci-builds.mjs')
+  assert.equal(jobsUrl({
+    GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY: 'owner/repo',
+    GITHUB_RUN_ID: '987', GITHUB_RUN_ATTEMPT: '3',
+  }), 'https://api.github.com/repos/owner/repo/actions/runs/987/attempts/3/jobs?per_page=100')
+  const { jobs } = workflow('ci')
+  const js = { name: jobs['yarn-pnp'].name, status: 'completed', conclusion: 'success' }
+  const wasm = { ...js, name: jobs['browser-compiler'].name }
+  assert.equal(buildsReady([js, wasm]), true)
+  assert.equal(buildsReady([js]), false)
+  assert.equal(buildsReady([js, { ...wasm, status: 'in_progress', conclusion: null }]), false)
+  for (const conclusion of ['failure', 'skipped', 'cancelled', 'timed_out']) {
+    assert.throws(() => buildsReady([{ ...js, conclusion }]), /Yarn PnP provenance/)
+    assert.throws(() => buildsReady([js, { ...wasm, conclusion }]), /Browser compiler/)
+  }
 })
 
 test('Windows test suites cover the workspace', () => {
