@@ -2682,6 +2682,9 @@ test('default browser transport preflights metadata with HEAD and downloads each
   assert.equal(contexts.get(sharedLeftUrl).expose, './Button')
   assert.equal(headBodyReads, 0)
   assert.equal(requests.filter(({ url }) => url === manifestUrl).length, 1)
+  for (const request of requests) {
+    assert.equal(request.credentials, 'same-origin', request.url)
+  }
   assert.deepEqual(
     requests.filter(({ url }) => url === tamperedUrl).map(({ method }) => method),
     ['HEAD', 'GET'],
@@ -2800,14 +2803,14 @@ function productionPreflightFixture({
       },
     },
     async fetch(url, options) {
+      assert.equal(options.credentials, 'same-origin')
+      assert.equal(options.redirect, 'error')
       if (manifests.has(url)) {
         return new Response(manifests.get(url), { headers: { 'content-type': 'application/json' } })
       }
       const requested = resources.find((item) => item.url === url)
       assert.ok(requested, url)
       requests.push({ url, ...options })
-      assert.equal(options.credentials, 'omit')
-      assert.equal(options.redirect, 'error')
       const valid = () => new Response(options.method === 'GET' ? source.get(url) : null, {
         headers: {
           'content-type': requested.mime,

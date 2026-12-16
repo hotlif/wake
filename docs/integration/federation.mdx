@@ -149,9 +149,13 @@ runtime.registerRemote({
 });
 ```
 
-`verified-get` 跟踪解码后的字节数并校验 MIME、精确大小和 SHA-384。预检拒绝重定向并省略
-凭据，随后浏览器仍用带 `integrity` 的原生标签加载资源。跨源资源、开发和预览模式继续使用
+`verified-get` 跟踪解码后的字节数并校验 MIME、精确大小和 SHA-384。预检拒绝重定向，
+随后浏览器仍用带 `integrity` 的原生标签加载资源。跨源资源、开发和预览模式继续使用
 `HEAD`，开发租约和 `410` 重载语义保持原有行为。
+
+在需要登录的预览站点，将组件描述、Manifest 和资源部署到与页面协议、主机和端口都相同的地址。
+浏览器内置加载器使用 `credentials: "same-origin"`，同源请求可携带适用的登录 Cookie。
+跨源请求不携带 Cookie，即使两个地址只相差端口。跨源服务需要允许匿名访问并正确配置 CORS。
 
 具体发布顺序和检查项见[开发与发布](/integration/remote-delivery)。
 

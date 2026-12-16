@@ -119,6 +119,7 @@
 - [ADR 0087: Federation 生产资源预检策略与启动队列](0087-federation-production-preflight.md) — `accepted`
 - [ADR 0092: 独立发布 Federation 容器](0092-standalone-federation-build.md) — `accepted`
 - [ADR 0104: URL 组件工厂与挂载作用域](0104-federation-component-factories.md) — `proposed`
+- [ADR 0107: Federation 浏览器请求的同源凭据](0107-federation-same-origin-credentials.md) — `accepted`
 
 ### testing
 

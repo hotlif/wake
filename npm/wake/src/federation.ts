@@ -1040,7 +1040,7 @@ async function preflightAsset(asset, context) {
   const verifiedGet = context.assetPreflight === 'verified-get'
   const response = await context.global.fetch(asset.url, {
     cache: 'default',
-    credentials: 'omit',
+    credentials: 'same-origin',
     method: verifiedGet ? 'GET' : 'HEAD',
     mode: 'cors',
     redirect: 'error',
@@ -1092,7 +1092,7 @@ async function diagnoseNativeAssetFailure(asset, context, fallbackError) {
   try {
     response = await context.global.fetch(asset.url, {
       cache: 'no-store',
-      credentials: 'omit',
+      credentials: 'same-origin',
       method: 'GET',
       mode: 'cors',
       redirect: 'error',
@@ -1176,7 +1176,7 @@ function createBrowserTransport(targetGlobal, options) {
     async fetchManifest(url, context) {
       const response = await targetGlobal.fetch(url, {
         cache: context.mode === 'production' ? 'no-cache' : 'no-store',
-        credentials: 'omit',
+        credentials: 'same-origin',
         mode: 'cors',
         redirect: 'error',
         signal: context.signal,

@@ -71,7 +71,7 @@ function fixture(change = () => {}, policy = {}) {
     'button.js': { 0(module) { module.exports = { fallback: true } } },
   }
   page.fetch = async (url, init) => {
-    assert.equal(init.credentials, 'omit')
+    assert.equal(init.credentials, 'same-origin')
     assert.equal(init.redirect, 'error')
     traffic.push([init.method ?? 'GET', url])
     await hooks.fetch?.(url, init)

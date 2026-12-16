@@ -206,6 +206,12 @@ required_version="^1"
     const server = createServer(async (req, res) => {
       const url = req.url
       requests.push(req.method + ' ' + url)
+      if (url === '/') res.setHeader('Set-Cookie', 'preview=active; Path=/; HttpOnly; SameSite=Lax')
+      if (url.startsWith(release) && req.headers.cookie !== 'preview=active') {
+        res.writeHead(401)
+        res.end()
+        return done.reject(Error('Missing preview cookie on ' + req.method + ' ' + url))
+      }
       const send = (type, data) => {
         res.writeHead(200, { 'content-type': type, 'content-length': Buffer.byteLength(data) })
         res.end(data)
