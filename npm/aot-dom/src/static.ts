@@ -68,6 +68,10 @@ type View = { type: string | (() => View); props: Record<string, unknown> }
 // and every binding is present for the lifetime of its enclosing mount.
 export function textState(value: Scalar) {
   const read: Read = () => value
+  // Match the debugger's state.value binding without installing a subscriber.
+  if ((globalThis as { __WAKE_DEBUG_STATE__?: boolean }).__WAKE_DEBUG_STATE__) {
+    Object.defineProperty(read, 'value', { get: read })
+  }
   return [read, (next: Scalar | ((previous: Scalar) => Scalar)) => {
     const updated = typeof next === 'function' ? next(value) : next
     if (Object.is(value, updated)) return

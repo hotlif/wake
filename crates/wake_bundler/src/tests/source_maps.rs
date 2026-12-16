@@ -1,5 +1,175 @@
 use super::*;
 
+#[test]
+fn state_preview_follows_jsx_mode_across_session_changes() {
+    let fs = Arc::new(MemoryFileSystem::from_files([(
+        "src/view.js",
+        "if (globalThis.__WAKE_DEBUG_STATE__) globalThis.preview = 'dev-only-reader';",
+    )]));
+    let mut bundler = IncrementalBundler::new(fs);
+    for dev in [false, true, false] {
+        bundler.set_jsx_runtime(dev, "@crab-dev/aot-dom");
+        let result = bundler.build(Path::new("src/view.js"));
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        assert_eq!(result.bundle.contains("dev-only-reader"), dev);
+        assert!(!result.bundle.contains("__WAKE_DEBUG_STATE__"));
+    }
+}
+
+#[test]
+fn bundled_text_state_retains_dev_scope_preview() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("src/entry.tsx", "import {mount,useState} from '@crab-dev/aot-dom';
+            function Counter(){const [count,set]=useState(0);return <button onClick={()=>set(count+1)}>{count}</button>}
+            mount(document.body,<Counter/>)"),
+        ("node_modules/@crab-dev/aot-dom/static.js", "export function jsxText(){} export function mountText(){} export function textState(){}"),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs);
+    bundler
+        .set_jsx_runtime(true, "@crab-dev/aot-dom")
+        .enable_sourcemap();
+    let result = bundler.build(Path::new("src/entry.tsx"));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let map: serde_json::Value =
+        serde_json::from_str(result.entry().source_map.as_deref().unwrap()).unwrap();
+    assert!(map["scopes"].is_array());
+    assert!(
+        map["names"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("count.value"))
+    );
+}
+
+#[test]
+fn dev_maps_select_only_state_bindings_for_scope_previews() {
+    let source = r#"import {useState as state} from '@crab-dev/aot-dom';
+export function View() {
+  const [count, write] = state(0);
+  function handleClick() { const next = count + 1; write(next) }
+  return <main><button onClick={handleClick}>{count}</button><i/><b/></main>
+}"#;
+    for (shadow, helper) in [(true, false), (false, false), (true, true), (false, true)] {
+        let input = if shadow {
+            source.replace("View()", "View(state)")
+        } else {
+            source.to_owned()
+        };
+        let input = if helper {
+            input
+        } else {
+            input.replace("<main>", "").replace("<i/><b/></main>", "")
+        };
+        let fs = Arc::new(MemoryFileSystem::from_files([
+            ("src/View.tsx", input.as_str()),
+            (
+                "node_modules/@crab-dev/aot-dom/index.js",
+                "export function useState(){}",
+            ),
+            (
+                "node_modules/@crab-dev/aot-dom/jsx-dev-runtime.js",
+                "export function jsxDEV(){}",
+            ),
+        ]));
+        let mut bundler = IncrementalBundler::new(fs);
+        bundler
+            .set_jsx_runtime(true, "@crab-dev/aot-dom")
+            .enable_sourcemap();
+        let result = bundler.build(Path::new("src/View.tsx"));
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        let map: serde_json::Value =
+            serde_json::from_str(result.entry().source_map.as_deref().unwrap()).unwrap();
+        assert_eq!(map["scopes"].is_array(), !shadow);
+        let names = map["names"].as_array().unwrap();
+        assert_eq!(names.contains(&serde_json::json!("count.value")), !shadow);
+        assert!(!names.contains(&serde_json::json!("next.value")));
+    }
+}
+
+#[test]
+fn dev_maps_use_project_paths_and_ignore_only_runtime_sources() {
+    let root = std::env::current_dir().unwrap().join("nested");
+    let files = [
+        (
+            root.join(".wake/entry.tsx"),
+            "import '../src/node_modules_demo/user.js'; import '../node_modules/lib/index.js';",
+        ),
+        (
+            root.join("src/node_modules_demo/user.js"),
+            "globalThis.result = 42",
+        ),
+        (
+            root.join("node_modules/lib/index.js"),
+            "globalThis.loaded = true",
+        ),
+    ];
+    for dev in [true, false] {
+        let fs = Arc::new(MemoryFileSystem::from_files(files.clone()));
+        let mut bundler = IncrementalBundler::new(fs);
+        bundler
+            .set_project_root(&root)
+            .set_jsx_runtime(dev, "@crab-dev/aot-dom")
+            .enable_sourcemap();
+        let result = bundler.build(&files[0].0);
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        let map: serde_json::Value =
+            serde_json::from_str(result.entry().source_map.as_deref().unwrap()).unwrap();
+        if dev {
+            let names = map["sources"].as_array().unwrap();
+            assert!(
+                names.contains(&serde_json::json!("src/node_modules_demo/user.js")),
+                "{names:?}"
+            );
+            let mut ignored: Vec<_> = map["ignoreList"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| names[i.as_u64().unwrap() as usize].as_str().unwrap())
+                .collect();
+            ignored.sort_unstable();
+            assert_eq!(ignored, [".wake/entry.tsx", "node_modules/lib/index.js"]);
+        } else {
+            assert!(map.get("ignoreList").is_none());
+            assert!(map.get("scopes").is_none());
+        }
+    }
+}
+
+#[test]
+fn dev_maps_distinguish_inline_event_entry_from_the_exact_expression() {
+    let source = "export function View() {\r\n  return <main>\r\n    <button title='😀' onClick={() => work()}/>\r\n  </main>\r\n}";
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("src/index.tsx", source),
+        (
+            "node_modules/@crab-dev/aot-dom/jsx-dev-runtime.js",
+            "export function jsxDEV(){}",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs);
+    bundler
+        .set_jsx_runtime(true, "@crab-dev/aot-dom")
+        .enable_sourcemap();
+    let result = bundler.build(Path::new("src/index.tsx"));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let map: serde_json::Value =
+        serde_json::from_str(result.entry().source_map.as_deref().unwrap()).unwrap();
+    let decoded = decode_mappings(map["mappings"].as_str().unwrap());
+    let line = source.lines().nth(2).unwrap();
+    let call = line[..line.find("work").unwrap()].encode_utf16().count() as u32;
+    let positions: Vec<_> = decoded
+        .iter()
+        .filter(|(_, _, si, l, _, _)| *l == 2 && map["sources"][*si as usize] == "src/index.tsx")
+        .collect();
+    assert!(positions.iter().any(|p| p.4 == call), "{positions:?}");
+    assert!(
+        positions.iter().any(|p| p.4 == 0
+            && positions
+                .iter()
+                .any(|q| q.4 == call && q.0 == p.0 && q.1 == p.1 + 1)),
+        "{positions:?}"
+    );
+}
+
 /// Decode only generated coordinates and segment arity. This deliberately keeps one-field
 /// segments, unlike `decode_mappings`, so wrapper ownership boundaries can be asserted directly.
 fn generated_segment_shapes(s: &str) -> Vec<(u32, u32, usize)> {

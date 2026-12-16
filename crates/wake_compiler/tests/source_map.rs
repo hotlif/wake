@@ -4,6 +4,26 @@ use wake_compiler::{
 };
 
 #[test]
+fn cpu_profile_function_entry_maps_to_the_declaration() {
+    let source = "export function calculate(n: number) { return n + 1 }";
+    let output = transpile_module(
+        SourceText::new("src/math.ts", source),
+        &TranspileOptions::new(Language::TypeScript).with_source_map(SourceMapMode::Detached),
+    )
+    .unwrap();
+    let map: serde_json::Value = serde_json::from_str(output.source_map().unwrap().json()).unwrap();
+    let decoded = decode_mappings(map["mappings"].as_str().unwrap());
+    assert_exact_mapping(
+        output.code(),
+        source,
+        &decoded,
+        "(n)",
+        "function calculate",
+        "V8 reports the parameter opening parenthesis as the function entry",
+    );
+}
+
+#[test]
 fn detached_map_uses_utf16_columns_for_crlf_and_non_bmp_source() {
     let source = "const emoji = \"😀\", value = emoji;\r\nexport { value };\r\n";
     let output = transpile_module(

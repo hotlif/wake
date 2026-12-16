@@ -81,6 +81,8 @@ pub struct HookInput<'a> {
 
 #[derive(Default)]
 pub struct Plan<'a> {
+    /// Resolved state slots, distinct from explicit useCell readers.
+    pub states: FxHashSet<SymbolId>,
     pub reads: FxHashMap<Span, Read>,
     pub thunks: FxHashSet<Span>,
     /// Reserve a collision-free runtime binding during parsing, then keep it
@@ -555,6 +557,7 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
     for span in captures {
         builder.owner(span);
     }
+    builder.plan.states = builder.facts.states;
     builder.plan
 }
 

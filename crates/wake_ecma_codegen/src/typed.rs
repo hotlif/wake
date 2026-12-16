@@ -1168,7 +1168,7 @@ impl<'program> TypedEmitter<'program> {
                     self.required_space();
                     self.emit_node(name);
                 }
-                self.emit_parameters(parameters);
+                self.emit_parameters(id, parameters);
                 self.optional_space();
                 if let Some(body) = body {
                     self.emit_node(body);
@@ -1182,8 +1182,10 @@ impl<'program> TypedEmitter<'program> {
         }
     }
 
-    fn emit_parameters(&mut self, parameters: ListId) {
-        self.syntax("(");
+    fn emit_parameters(&mut self, function: NodeId, parameters: ListId) {
+        // V8 CPU profiles identify a function by its opening parenthesis. Keep the
+        // declaration's origin here, including the unmapped origin of synthetic helpers.
+        self.source_token(function, "(");
         self.emit_list(parameters, ", ", Self::emit_node);
         self.syntax(")");
     }
@@ -1903,7 +1905,7 @@ impl<'program> TypedEmitter<'program> {
             self.syntax("*");
         }
         self.emit_property_key(key, computed);
-        self.emit_parameters(parameters);
+        self.emit_parameters(id, parameters);
         self.optional_space();
         if let Some(body) = body {
             self.emit_node(body);
@@ -1967,7 +1969,7 @@ impl<'program> TypedEmitter<'program> {
         if is_generator {
             self.syntax("*");
         }
-        self.emit_parameters(parameters);
+        self.emit_parameters(id, parameters);
         self.optional_space();
         if let Some(body) = body {
             self.emit_node(body);
@@ -2053,7 +2055,7 @@ impl<'program> TypedEmitter<'program> {
                 self.syntax("*");
             }
             self.emit_property_key(key, computed);
-            self.emit_parameters(parameters);
+            self.emit_parameters(id, parameters);
             self.optional_space();
             if let Some(body) = body {
                 self.emit_node(body);

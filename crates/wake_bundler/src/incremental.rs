@@ -2147,6 +2147,10 @@ struct PendingModule {
     parsed_opt: Option<Arc<ParsedModule>>,
 }
 
+// This private runtime marker follows the JSX mode, independently of NODE_ENV,
+// which can also be "development" for a standalone browser bundle.
+const DEBUG_STATE: &str = "globalThis.__WAKE_DEBUG_STATE__";
+
 impl IncrementalBundler {
     /// Options are checked by BuildSession before entering this boundary. Resolver/FS state
     /// stays fresh; the copied tasks capture compiler values and Vc handles, never filesystem I/O.
@@ -2193,6 +2197,7 @@ impl IncrementalBundler {
     fn new_with_lifetime(fs: Arc<dyn FileSystem>, one_shot: bool) -> IncrementalBundler {
         // 默认 define：`process.env.NODE_ENV → "production"`（与旧 codegen 硬编码默认逐字节一致）。
         let default_define: Arc<[(String, String)]> = Arc::from(vec![
+            (DEBUG_STATE.to_owned(), "false".to_owned()),
             (
                 "process.env.NODE_ENV".to_string(),
                 "\"production\"".to_string(),
@@ -2497,7 +2502,9 @@ impl IncrementalBundler {
     /// 设置编译期 define 表（`静态成员链 → 字面量源码`），如
     /// `[("process.env.NODE_ENV", "\"development\"")]`。指纹混入产物缓存键，
     /// dev↔prod 切换自动失效旧产物。WAKE-COMPATIBILITY §M3。
-    pub fn set_define(&mut self, define: Vec<(String, String)>) -> &mut Self {
+    pub fn set_define(&mut self, mut define: Vec<(String, String)>) -> &mut Self {
+        define.retain(|(key, _)| key != DEBUG_STATE);
+        define.push((DEBUG_STATE.to_owned(), self.jsx.dev.to_string()));
         self.define = Arc::from(define);
         self.define_hash = hash_define(&self.define);
         self
@@ -2730,7 +2737,11 @@ impl IncrementalBundler {
             // 长生命周期 bundler 切换 dev/prod 后不能复用另一口径的已加载源码。
             self.load_cache.lock().unwrap().clear();
         }
+        let mode_changed = self.jsx.dev != next.dev;
         self.jsx = next;
+        if mode_changed {
+            self.set_define(self.define.to_vec());
+        }
         self
     }
 
@@ -5313,6 +5324,16 @@ impl IncrementalBundler {
         // aligns module-local mappings through minify's string rewrites and scope concatenation.
         // Mapping collection must never participate in output decisions.
         let want_map = self.sourcemap;
+        let cwd = if want_map && !self.isolated_chunks {
+            std::env::current_dir().ok()
+        } else {
+            None
+        };
+        let map_root = if self.isolated_chunks {
+            self.project_root.as_deref()
+        } else {
+            cwd.as_deref()
+        };
         let mut body_placements = Vec::new();
         // Both layouts report final linker offsets, excluding runtime glue.
         let record_linked = |linked: &mut Vec<crate::LinkedModule>,
@@ -5374,15 +5395,14 @@ impl IncrementalBundler {
                     record_linked(linked, output.entry(), &body_placements);
                 }
                 if want_map {
-                    let cwd = std::env::current_dir().ok();
                     attach_source_map(
                         &mut output.chunks[output.entry_chunk],
                         &body_placements,
                         &modules,
                         &bodies,
                         &map_of,
-                        &self.engine,
-                        cwd.as_deref(),
+                        self,
+                        map_root,
                     );
                 }
                 output
@@ -5430,23 +5450,12 @@ impl IncrementalBundler {
                     }
                 }
                 if want_map {
-                    let cwd = if self.isolated_chunks {
-                        self.project_root.clone()
-                    } else {
-                        std::env::current_dir().ok()
-                    };
                     for chunk in &mut chunks {
                         let Some(placements) = chunk_placements.get(&chunk.chunk_id) else {
                             continue;
                         };
                         attach_source_map(
-                            chunk,
-                            placements,
-                            &modules,
-                            &bodies,
-                            &map_of,
-                            &self.engine,
-                            cwd.as_deref(),
+                            chunk, placements, &modules, &bodies, &map_of, self, map_root,
                         );
                     }
                 }

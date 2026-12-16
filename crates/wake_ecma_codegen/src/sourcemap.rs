@@ -109,7 +109,18 @@ impl SourceMap {
     /// `resolve`：把 `(src_index, src_offset)` 还原为 `(行, 列)`（0 基、UTF-16）。由调用方
     /// 持有各源文件的换行表（[`wake_common::SourceFile`]）后提供，本 crate 属编译核心、
     /// 不直接持有源文本。
-    pub fn to_json(&self, mut resolve: impl FnMut(u32, u32) -> (u32, u32)) -> String {
+    pub fn to_json(&self, resolve: impl FnMut(u32, u32) -> (u32, u32)) -> String {
+        self.to_debug_json(&[], &[], &[], resolve)
+    }
+
+    /// Serialize optional debugger metadata indexed against this map's final sources and names.
+    pub fn to_debug_json(
+        &self,
+        ignored: &[usize],
+        scopes: &[Option<String>],
+        ranges: &[String],
+        mut resolve: impl FnMut(u32, u32) -> (u32, u32),
+    ) -> String {
         // mappings 必须按产物位置有序；调用方通常已有序，这里做一次稳定排序兜底。
         let mut sorted = self.mappings.clone();
         sorted.sort_by_key(|m| (m.gen_line, m.gen_col));
@@ -130,6 +141,37 @@ impl SourceMap {
             out.push_str("\"file\":");
             json_string(&mut out, file);
             out.push(',');
+        }
+        if !ignored.is_empty() {
+            out.push_str("\"ignoreList\":[");
+            for (i, index) in ignored.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{index}");
+            }
+            out.push_str("],");
+        }
+        if !scopes.is_empty() {
+            out.push_str("\"scopes\":[");
+            for (i, scope) in scopes.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if let Some(value) = scope {
+                    json_string(&mut out, value);
+                } else {
+                    out.push_str("null");
+                }
+            }
+            out.push_str("],\"ranges\":[");
+            for (i, range) in ranges.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_string(&mut out, range);
+            }
+            out.push_str("],");
         }
         out.push_str("\"sources\":[");
         for (i, s) in self.sources.iter().enumerate() {
@@ -219,11 +261,16 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 /// 编码：符号位放最低位（负数置 1），其余为绝对值；每 5 bit 一组，高位续接标志 `0x20`。
 pub fn vlq(out: &mut String, value: i64) {
     // 符号位入最低位。用 i64 承接，避免 i32::MIN 取反溢出。
-    let mut v = if value < 0 {
+    let v = if value < 0 {
         ((-value) as u64) << 1 | 1
     } else {
         (value as u64) << 1
     };
+    unsigned_vlq(out, v);
+}
+
+/// Unsigned fields in source map scope trees do not reserve a sign bit.
+pub fn unsigned_vlq(out: &mut String, mut v: u64) {
     loop {
         let mut digit = (v & 0x1f) as usize;
         v >>= 5;

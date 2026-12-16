@@ -24,7 +24,16 @@ impl From<wake_ecma_ast::DependencyKind> for ModuleRequestKind {
 }
 
 /// Bump whenever pass semantics, ordering, or fingerprint inputs change.
-pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v38";
+pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v41";
+
+/// Use lowering's binding identities for debugger previews, including aliases and shadowing.
+pub fn aot_state_bindings(
+    program: &Program<'_>,
+    interner: &Interner,
+    semantic: &wake_ecma_semantic::SemanticModel,
+) -> FxHashSet<wake_ecma_semantic::SymbolId> {
+    wake_aot_dom::analyze(program, interner, semantic).states
+}
 
 /// Project the same helper decisions as typed lowering onto the parser's
 /// reserved imports. No parser spans or semantic IDs enter the link summary.

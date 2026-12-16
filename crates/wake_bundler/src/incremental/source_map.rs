@@ -2,7 +2,7 @@ use super::{BodyPlacement, path_to_slash};
 use super::{ModuleRec, OutputChunk};
 use std::path::Path;
 use std::sync::Arc;
-use wake_turbo::Engine;
+mod dev;
 
 use wake_common::FxHashMap;
 use wake_ecma_codegen::{Mapping, ModuleMappings, SourceMap};
@@ -15,7 +15,7 @@ pub(super) fn attach_source_map(
     modules: &FxHashMap<u32, ModuleRec>,
     bodies: &[(u32, Arc<String>)],
     module_maps: &FxHashMap<u32, Arc<ModuleMappings>>,
-    engine: &Engine,
+    bundler: &super::IncrementalBundler,
     base: Option<&Path>,
 ) {
     let mut sources = FxHashMap::default();
@@ -25,23 +25,43 @@ pub(super) fn attach_source_map(
             continue;
         };
         sources.entry(id).or_insert_with(|| {
-            let name = map_source_name(&module.path, base);
+            let name = if bundler.jsx.dev
+                && let Some(root) = bundler.project_root.as_deref()
+            {
+                let relative = map_source_name(&module.path, Some(root));
+                if module.path.is_absolute() && relative == path_to_slash(&module.path) {
+                    let external = map_source_name(&module.path, base);
+                    format!("wake-workspace:///{}", external.trim_start_matches('/'))
+                } else {
+                    relative
+                }
+            } else {
+                map_source_name(&module.path, base)
+            };
             let content = match &module.parsed {
                 Some(parsed) => parsed.source.to_string(),
-                None => engine.enter(|| module.tracked_content().read().to_string()),
+                None => bundler
+                    .engine
+                    .enter(|| module.tracked_content().read().to_string()),
             };
             (name, Some(content))
         });
     }
-    let map = merge_bundle_map(
+    let mut map = merge_bundle_map(
         &chunk.code,
         placements,
         bodies,
         module_maps,
         &sources,
         Some(chunk.file_name.clone()),
+        bundler.jsx.dev,
     );
-    chunk.source_map = Some(serialize_map(&map, &sources));
+    let debug = if bundler.jsx.dev {
+        dev::annotate(&mut map, modules, &sources, bundler)
+    } else {
+        Default::default()
+    };
+    chunk.source_map = Some(serialize_map(&map, &sources, &debug));
 }
 
 /// 模块路径 → SourceMap `sources` 条目名。
@@ -87,7 +107,11 @@ pub(crate) fn map_source_name(path: &Path, cwd: Option<&Path>) -> String {
 ///
 /// 按源文件批量计算坐标，避免压成一行的依赖被每条映射从行首重新扫描。
 /// 缺源文本时保持已有的 (0, 0) 回退。
-fn serialize_map(sm: &SourceMap, sources: &FxHashMap<u32, (String, Option<String>)>) -> String {
+fn serialize_map(
+    sm: &SourceMap,
+    sources: &FxHashMap<u32, (String, Option<String>)>,
+    debug: &dev::DebugInfo,
+) -> String {
     let _progress = wake_common::progress::step("sourcemap-serialize", || {
         sm.file.clone().unwrap_or_default()
     });
@@ -131,13 +155,18 @@ fn serialize_map(sm: &SourceMap, sources: &FxHashMap<u32, (String, Option<String
             locations
         })
         .collect();
-    sm.to_json(|src_index, offset| {
-        locations
-            .get(src_index as usize)
-            .and_then(|locations| locations.get(&offset))
-            .copied()
-            .unwrap_or((0, 0))
-    })
+    sm.to_debug_json(
+        &debug.ignored,
+        &debug.scopes,
+        &debug.ranges,
+        |src_index, offset| {
+            locations
+                .get(src_index as usize)
+                .and_then(|locations| locations.get(&offset))
+                .copied()
+                .unwrap_or((0, 0))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -185,7 +214,7 @@ mod source_map_serialization_tests {
                 (0, 0)
             }
         });
-        assert_eq!(serialize_map(&sm, &sources), reference);
+        assert_eq!(serialize_map(&sm, &sources, &Default::default()), reference);
     }
 }
 
@@ -551,6 +580,7 @@ fn merge_bundle_map(
     module_maps: &FxHashMap<u32, Arc<ModuleMappings>>,
     sources: &FxHashMap<u32, (String, Option<String>)>,
     file: Option<String>,
+    development: bool,
 ) -> SourceMap {
     let _progress =
         wake_common::progress::step("sourcemap-merge", || file.clone().unwrap_or_default());
@@ -605,7 +635,13 @@ fn merge_bundle_map(
         let emitted_tokens = generated_tokens(&placement.emitted);
         let aligned = align_generated_tokens(&original_tokens, &emitted_tokens);
         let original_token_index = MappingTokenIndex::new(&original_tokens);
+        // Chrome skips a function only when its entire generated range is ignored.
+        // Keep the placement fences but don't punch holes at every synthetic comma.
+        let ignored = development && dev::internal(&sm.sources[si as usize]);
         for m in &mm.mappings {
+            if ignored && m.is_unmapped {
+                continue;
+            }
             let Some(old_token) = original_token_index.find(m) else {
                 continue;
             };

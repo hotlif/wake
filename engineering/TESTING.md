@@ -54,6 +54,14 @@ Wake 运行时和 Node 跨 realm 用例。CI 在已有 Rust CLI 时可直接用�
 | 关键性能对比 | `node scripts/performance/run-performance.mjs --mode key` |
 | Lint 迁移报告 | `node scripts/lint/lint-migration-report.mjs <配置文件>` |
 
+## 开发服务器源码调试
+
+构建 CLI 和 AOT DOM 后，从仓库根运行 `node scripts/conformance/check-devtools.mjs`。
+需要 Node 22 或更新版本和支持 Source Map 作用域的 Chrome，可用 `WAKE_CLI`、`CHROME_PATH`
+指定本地可执行文件。测试使用独立临时配置，通过 Chrome 自带 DevTools 设置 TSX 断点，
+验证单步进入和返回、状态预览、动态导入异常、CPU 采样位置和保存后的断点重绑。
+Chrome 更新后如果前端模块路径变化，请先核对脚本中的 DevTools 接口。
+
 ## 浏览器构建预览
 
 浏览器构建产品的聚焦入口是 `cargo test --locked --offline -p wake_browser --test project`。
