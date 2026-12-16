@@ -95,7 +95,7 @@ PnP 项目的未声明依赖会稳定显示 Yarn/PnP 诊断，损坏安装不会
 - `cargo test -p wake_resolver -p wake_common` 及 Bundler、Library/Token、Wake Test、CSS LSP 聚焦测试
 - `yarn architecture:test`、`yarn architecture:check`、`yarn release:check`
 - `yarn npm:typecheck`、Docs、VSIX、npm pack 和独立 npm/Yarn PnP 消费测试
-- Windows/Linux × Node 22.14/26 的仓库外 `npm ci`、CLI、Node API、workspace、CSS 与 Wake Test 门禁
+- Windows/Linux × Node 26 的仓库外 `npm ci`、CLI、Node API、workspace、CSS 与 Wake Test 门禁
 - `git diff --check`
 
 ## Supersedes

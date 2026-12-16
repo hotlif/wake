@@ -8,6 +8,10 @@ on:
     branches: [canary]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -20,11 +24,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: dtolnay/rust-toolchain@1.95.0
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: corepack yarn lock:check
+      - run: corepack yarn versions:check
       - uses: Swatinem/rust-cache@v2
         with:
           key: wake-js-libraries
@@ -43,10 +48,33 @@ jobs:
           if-no-files-found: error
       - run: corepack yarn pnp:conformance:check
 
+  browser-compiler:
+    name: Browser compiler / wasm32
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fetch --locked --target wasm32-unknown-unknown
+      - run: node scripts/build/build-browser.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-compiler
+          path: npm/wake/dist/browser/wake_browser.wasm
+          if-no-files-found: error
+
   npm-package-artifacts:
     name: npm package artifacts / ${{ matrix.platform }}
-    needs: yarn-pnp
+    needs: [yarn-pnp, browser-compiler]
     runs-on: ${{ matrix.os }}
+    # These tarballs are for CI consumers only. Published binaries retain thin LTO.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
     strategy:
       fail-fast: false
       matrix:
@@ -66,11 +94,9 @@ jobs:
           name: wake-js-libraries
           path: npm
       - uses: dtolnay/rust-toolchain@1.95.0
-        with:
-          targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: Swatinem/rust-cache@v2
         with:
           key: npm-package-${{ matrix.target }}
@@ -86,10 +112,33 @@ jobs:
       - name: Stage matching npm platform package
         run: node scripts/build/stage-test-host.mjs --package-dir npm/${{ matrix.package_dir }}
       - run: node -e "require('node:fs').mkdirSync('artifacts', {recursive:true})"
-      - run: corepack yarn browser:build
+      - uses: actions/download-artifact@v8
+        with:
+          name: browser-compiler
+          path: npm/wake/dist/browser
       - run: corepack yarn npm:pack:check
         env:
           WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/${{ matrix.package_dir }}
+      - name: Select local native binding
+        if: matrix.platform == 'win32-x64-msvc'
+        shell: pwsh
+        run: |
+          "WAKE_NATIVE_PATH=$((Resolve-Path npm/wake/dist/wake.win32-x64-msvc.node).Path)" >> $env:GITHUB_ENV
+      - if: matrix.platform == 'win32-x64-msvc'
+        run: corepack yarn workspace @crab-dev/wake test
+      - if: matrix.platform == 'win32-x64-msvc'
+        run: node --test npm/css/test/realm.node.mjs
+      - if: matrix.platform == 'win32-x64-msvc'
+        run: corepack yarn workspace @crab-dev/wake typecheck
+      - if: matrix.platform == 'win32-x64-msvc'
+        run: corepack yarn workspace @crab-dev/aot-dom test
+      - if: matrix.platform == 'win32-x64-msvc'
+        run: corepack yarn workspace @crab-dev/aot-dom typecheck
+      - if: matrix.platform == 'win32-x64-msvc'
+        run: node scripts/performance/check-startup.mjs
+      - name: Verify Components under Yarn PnP
+        if: matrix.platform == 'win32-x64-msvc'
+        run: corepack yarn pnp:components:check
       - run: npm pack ./npm/wake --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/css --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts
@@ -103,7 +152,7 @@ jobs:
           if-no-files-found: error
 
   npm-consumer:
-    name: npm consumer / ${{ matrix.platform }} / Node ${{ matrix.node }}
+    name: npm consumer / ${{ matrix.platform }} / Node 26
     needs: npm-package-artifacts
     runs-on: ${{ matrix.os }}
     strategy:
@@ -112,21 +161,13 @@ jobs:
         include:
           - os: windows-latest
             platform: win32-x64-msvc
-            node: '22.14.0'
-          - os: windows-latest
-            platform: win32-x64-msvc
-            node: '26'
           - os: ubuntu-latest
             platform: linux-x64-gnu
-            node: '22.14.0'
-          - os: ubuntu-latest
-            platform: linux-x64-gnu
-            node: '26'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
+          node-version: 26
       - uses: actions/download-artifact@v8
         with:
           name: npm-consumer-${{ matrix.platform }}
@@ -151,11 +192,11 @@ jobs:
           path: npm
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
-          key: architecture
+          shared-key: ci-linux-host
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: node --test scripts/build/rusty-v8-archive-path.test.mjs
@@ -197,7 +238,7 @@ jobs:
           components: clippy
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: Swatinem/rust-cache@v2
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
@@ -227,7 +268,7 @@ jobs:
           path: npm
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - run: npm install --global corepack@0.37.0 --force
@@ -254,7 +295,7 @@ jobs:
           path: npm
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -295,11 +336,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
-          key: test262-es2024
+          shared-key: ci-linux-host
+          save-if: false
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
@@ -310,7 +352,7 @@ jobs:
 
   browser-conformance:
     name: Browser evidence / ${{ matrix.target }} / ${{ matrix.browser_evidence }}
-    needs: yarn-pnp
+    needs: [yarn-pnp, browser-compiler]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -354,11 +396,9 @@ jobs:
           path: npm
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: dtolnay/rust-toolchain@1.95.0
         if: matrix.browser_evidence != 'unavailable'
-        with:
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         if: matrix.browser_evidence != 'unavailable'
         with:
@@ -374,7 +414,7 @@ jobs:
             --target "${{ matrix.target }}" \
             --unavailable true > "$RUNNER_TEMP/wake-browser-evidence.json"
       - if: matrix.browser_evidence != 'unavailable'
-        run: cargo fetch --locked --target ${{ matrix.rust_target }} --target wasm32-unknown-unknown
+        run: cargo fetch --locked --target ${{ matrix.rust_target }}
       - if: matrix.browser_evidence != 'unavailable'
         run: node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.rust_target }}
       - name: Require the reviewed post-CDP system browser identity
@@ -394,9 +434,11 @@ jobs:
         run: cargo test --locked --offline -p wake_test_browser --lib -- --ignored --nocapture --test-threads=1
         env:
           CARGO_NET_OFFLINE: "true"
-      - name: Build browser compiler from locked inputs
+      - uses: actions/download-artifact@v8
         if: matrix.browser_evidence != 'unavailable'
-        run: corepack yarn browser:build
+        with:
+          name: browser-compiler
+          path: npm/wake/dist/browser
       - name: Worker WASM and local preview conformance
         if: matrix.browser_evidence != 'unavailable'
         run: cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1
@@ -504,7 +546,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - name: Prove five-target shared exact-major readiness is blocked
         shell: bash
         run: |
@@ -529,7 +571,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: corepack yarn exec pnpify node scripts/conformance/check-typescript-7.mjs
@@ -569,23 +611,16 @@ jobs:
 
   bench-smoke:
     name: performance invariants + benches compile
-    needs: yarn-pnp
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: wake-js-libraries
-          path: npm
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: Swatinem/rust-cache@v2
-      - run: npm install --global corepack@0.37.0 --force
-      - run: corepack yarn install --immutable --check-cache
       - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
-      - run: node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu
+      # The fixture and report tests use only Node built-ins. Standalone benches need no V8.
       # Shared runners are too noisy for a millisecond SLA. Gate deterministic avoided-work counts,
       # then compile Criterion benches so measurement surfaces cannot silently rot.
       - run: node fixtures/2k-modules/verify-project.mjs
@@ -600,7 +635,7 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
       - run: node --test scripts/performance/performance-report.test.mjs scripts/performance/performance-history.test.mjs
-      - run: cargo bench --workspace --locked --offline --no-run
+      - run: cargo bench --workspace --bench '*' --locked --offline --no-run
         env:
           CARGO_NET_OFFLINE: "true"
 
@@ -617,7 +652,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: Swatinem/rust-cache@v2
         with:
           key: docs
@@ -638,11 +673,12 @@ jobs:
           path: npm
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
-          key: css
+          shared-key: ci-linux-host
+          save-if: false
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
@@ -658,55 +694,3 @@ jobs:
       - run: corepack yarn npm:pack:check
         env:
           WAKE_PACK_TARGETS: npm/css
-
-  node:
-    name: node ${{ matrix.node }} / win32-x64
-    needs: yarn-pnp
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: [24, 26]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: wake-js-libraries
-          path: npm
-      - uses: dtolnay/rust-toolchain@1.95.0
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: node-${{ matrix.node }}
-      - run: npm install --global corepack@0.37.0 --force
-      - run: corepack yarn install --immutable --check-cache
-      # napi build invokes offline cargo metadata across the complete locked graph.
-      - run: cargo fetch --locked
-      - run: node scripts/build/prepare-rusty-v8.mjs --target x86_64-pc-windows-msvc
-      - run: corepack yarn versions:check
-      - run: corepack yarn native:build
-        env:
-          CARGO_NET_OFFLINE: "true"
-      - run: git diff --exit-code -- Cargo.lock
-      - run: node scripts/build/stage-test-host.mjs --package-dir npm/wake-win32-x64-msvc
-      - name: Select local native binding
-        shell: pwsh
-        run: |
-          "WAKE_NATIVE_PATH=$((Resolve-Path npm/wake/dist/wake.win32-x64-msvc.node).Path)" >> $env:GITHUB_ENV
-      - run: corepack yarn workspace @crab-dev/wake test
-      - run: node --test npm/css/test/realm.node.mjs
-      - run: corepack yarn workspace @crab-dev/wake typecheck
-      - run: corepack yarn workspace @crab-dev/aot-dom test
-      - run: corepack yarn workspace @crab-dev/aot-dom typecheck
-      - run: node scripts/performance/check-startup.mjs
-      - run: corepack yarn browser:build
-      - run: corepack yarn npm:pack:check
-        env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-win32-x64-msvc
-      - name: Verify Components under Yarn PnP
-        if: matrix.node == 24
-        run: corepack yarn pnp:components:check

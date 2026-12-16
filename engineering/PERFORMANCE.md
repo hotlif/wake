@@ -46,15 +46,16 @@ sample size / warmup:
 | `wake_common` | `interner` | 字符串驻留和并发热点 |
 | `wake_ecma_lexer` | `lexer` | 词法吞吐 |
 | `wake_ecma_parser` | `parser` | 解析吞吐与语法模式 |
+| `wake_lint_core` | `lint` | 16 KiB 和 128 KiB 源码的 lint 吞吐 |
 | `wake_compiler` | `transpile` | TSX 单模块 parse/lower/optimize/emit 端到端吞吐 |
 | `wake_resolver` | `resolve` | 包、目录和缓存解析 |
 | `wake_turbo` | `engine` | 调度、命中、失效与扇出 |
 | `wake_bundler` | `bundle` | 合成模块冷构建与重复构建 |
 
-编译全部基准：
+主 CI 用带引号的 `--bench '*'` 选择工作区所有独立基准目标，避免为每个库和可执行文件额外生成默认 benchmark 测试程序。新增独立目标也会自动编译。
 
 ```bash
-cargo bench --workspace --no-run
+cargo bench --workspace --bench '*' --locked --offline --no-run
 ```
 
 增量架构门禁：
@@ -1590,6 +1591,7 @@ schema 13，超过时写 schema 14。详见 [ADR 0101](decisions/0101-module-cac
 人工复跑。此门禁衡量的是**本次 base/head 相对变化**，不是跨运行的长期历史基线。
 主 CI 的 work-count、benchmark 编译及正确性测试仍独立执行，性能复测不能抵消正确性失败。
 
+完整趋势测试每周一 03:17 UTC 运行，也可以手动触发。两种入口都对比选中提交及其第一父提交。合并到 `canary` 时由主 CI 编译基准并验证工作量，不再逐次启动完整趋势测试。
 完整趋势运行的跨运行记录以 `performance-full-<run id>` 原始 artifact 为审计来源；另外保存仅含
 `report.json` 的轻量快照，供后续 `canary` 运行汇总。历史汇总只取先前成功的完整运行，按相同的
 OS/镜像、CPU 型号和核心数、内存、Node/Rust 工具链分组，并要求 benchmark 源文件、bench profile

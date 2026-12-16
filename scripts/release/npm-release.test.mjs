@@ -64,6 +64,82 @@ test('CI and release jobs use real workspace scripts', () => {
   }
 })
 
+const workflow = name => parseSyml(read('.github/workflows/' + name + '.yml'))
+
+test('only superseded PR runs are cancelled and full measurements stay scheduled or manual', () => {
+  for (const name of ['ci', 'vscode-css', 'performance']) {
+    const { concurrency } = workflow(name)
+    assert.equal(concurrency.group, name + '-${{ github.event.pull_request.number || github.run_id }}')
+    assert.equal(concurrency['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}")
+  }
+  const performance = workflow('performance')
+  assert.deepEqual(Object.keys(performance.on).sort(), ['pull_request', 'schedule', 'workflow_dispatch'])
+  const editor = workflow('vscode-css')
+  for (const trigger of [editor.on.pull_request, editor.on.push]) {
+    assert.ok(trigger.paths.includes('crates/wake_css/**'))
+    assert.ok(!trigger.paths.includes('crates/wake_node/**'))
+  }
+  for (const name of ['package-native', 'package-linux']) {
+    assert.equal(editor.jobs[name].if, "github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'")
+  }
+  assert.deepEqual(editor.jobs['github-release'].needs, ['verify', 'extension-host', 'package-native', 'package-linux'])
+})
+
+test('Actions run one stable Node line and retain browser evidence on every release platform', () => {
+  for (const file of ['ci', 'performance', 'vscode-css', 'release-npm', 'release-browser-diagnostics']) {
+    for (const job of Object.values(workflow(file).jobs)) {
+      assert.equal(job.strategy?.matrix?.node, undefined)
+      for (const step of job.steps) {
+        if (step.uses?.startsWith('actions/setup-node@')) assert.equal(step.with['node-version'], '26', file)
+        assert.doesNotMatch(step.if ?? '', /matrix\.node/)
+      }
+    }
+  }
+  const release = workflow('release-npm')
+  for (const name of ['prepublish-smoke', 'smoke']) {
+    const job = release.jobs[name]
+    assert.deepEqual(job.strategy.matrix.platform.toSorted(), Object.values(PLATFORM_CONTRACTS).map(p => p.suffix).sort())
+    assert.equal(job.steps.find(step => step.run?.includes('--stable-readiness blocked')).if, undefined)
+    assert.equal(job.steps.find(step => step.with?.name?.startsWith('browser-evidence-')).if, 'always()')
+  }
+})
+
+test('CI builds each native package and the portable WASM once and compiles only benchmark targets', () => {
+  const { jobs } = workflow('ci')
+  const owners = command => Object.entries(jobs).flatMap(([name, job]) =>
+    job.steps.filter(step => step.run === command).map(() => name))
+  assert.deepEqual(owners('corepack yarn native:build'), ['npm-package-artifacts'])
+  assert.deepEqual(owners('node scripts/build/build-browser.mjs'), ['browser-compiler'])
+  assert.deepEqual(owners('corepack yarn browser:build'), [])
+  for (const name of ['npm-package-artifacts', 'browser-conformance']) {
+    assert.deepEqual(jobs[name].needs, ['yarn-pnp', 'browser-compiler'])
+    assert.ok(jobs[name].steps.some(step => step.uses?.startsWith('actions/download-artifact@')
+      && step.with.name === 'browser-compiler' && step.with.path === 'npm/wake/dist/browser'))
+  }
+  const packages = jobs['npm-package-artifacts']
+  assert.equal(packages.env.CARGO_PROFILE_RELEASE_LTO, 'false')
+  assert.doesNotMatch(read('.github/workflows/release-npm.yml'), /CARGO_PROFILE_RELEASE_LTO/)
+  assert.deepEqual(packages.strategy.matrix.include.map(row => row.platform).sort(), ['linux-x64-gnu', 'win32-x64-msvc'])
+  for (const command of ['corepack yarn workspace @crab-dev/wake test', 'corepack yarn pnp:components:check']) {
+    assert.equal(packages.steps.find(step => step.run === command).if, "matrix.platform == 'win32-x64-msvc'")
+  }
+  assert.deepEqual(owners("cargo bench --workspace --bench '*' --locked --offline --no-run"), ['bench-smoke'])
+  assert.equal(jobs['bench-smoke'].needs, undefined)
+  assert.ok(!jobs['bench-smoke'].steps.some(step => /corepack|prepare-rusty-v8/.test(step.run)))
+})
+
+test('only architecture writes the shared Linux host dependency cache', () => {
+  const { jobs } = workflow('ci')
+  const cache = name => jobs[name].steps.find(step => step.uses?.startsWith('Swatinem/rust-cache@')).with
+  const key = cache('architecture')['shared-key']
+  assert.ok(key)
+  assert.equal(cache('architecture')['save-if'], undefined)
+  for (const name of ['css', 'test262-es2024']) {
+    assert.equal(cache(name)['shared-key'], key)
+    assert.equal(cache(name)['save-if'], 'false')
+  }
+})
+
 test('npm release consumes successful canary CI and only uses the tested checkout', () => {
   const workflow = parseSyml(read('.github/workflows/release-npm.yml'))
   assert.deepEqual(workflow.on, {
