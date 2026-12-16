@@ -129,7 +129,9 @@ npx wake dev . --port 4173
 本地 HTTP 示例仅用于开发。生产 remote 先发布完整产物与 HTTPS Manifest，host 配置生产 URL 和允许 origin，再运行 `wake federation lock .`，最后构建 host。lock 绑定 build、声明和资源完整性；配置不匹配或 remote 缺失时应修复，不跳过校验。
 
 浏览器接受生产 Manifest 并解析目标 expose 后，会有界并行预检初始 CSS、容器入口、同步
-JavaScript 和 expose 入口。多个 ShadowRoot 可以复用同一资源的预检。样式的挂载顺序、
+JavaScript 和 expose 入口。浏览器内置加载器在各启动资源的 HEAD 预检通过后，可用带有完整性摘要的
+预加载提示提前下载资源。使用 `verified-get` 时已获取响应体，跳过额外提示。
+多个 ShadowRoot 可以复用同一资源的预检。样式的挂载顺序、
 脚本的执行顺序和原生 SHA-384 SRI 均保持原有语义。懒加载资源仍在使用时预检。
 调用 `attachIsolatedStyleTarget` 时可传入 `{ signal }` 来取消等待中的挂载，其他预览可以继续等待同一资源。
 `@crab-dev/wake/federation/dom` 提供的隔离桥在卸载时也会取消尚未完成的样式挂载。

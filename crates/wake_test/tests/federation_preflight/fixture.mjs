@@ -6,7 +6,7 @@ async (sources) => {
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-384', bytes(body)))
     return `sha384-${btoa(String.fromCharCode(...digest))}`
   }
-  const initialize = async (buildId) => {
+  const initialize = async (buildId, assetPreflight = 'verified-get') => {
     const prefix = `${location.origin}/${buildId}`
     const manifestUrl = `${prefix}/manifest.json`
     const byName = Object.fromEntries(await Promise.all(sources.map(async ([name, body]) => [
@@ -48,7 +48,7 @@ async (sources) => {
     globalThis.execution = []
     globalThis.runtime = createFederationRuntime()
     runtime.registerRemote({
-      name: 'catalog', manifestUrl, mode: 'production', assetPreflight: 'verified-get',
+      name: 'catalog', manifestUrl, mode: 'production', assetPreflight,
       lock: {
         buildId, manifestUrl, manifestIntegrity: await integrity(body), hasExposes: true,
         typesIntegrity: types.integrity,
@@ -85,6 +85,10 @@ async (sources) => {
     integrity: installed.length === 8 && installed.every((node) =>
       node.integrity === expected.get(node.src ?? node.href)),
   }
+  await initialize('parallel', 'head')
+  const target = root()
+  await attach(target)
+  const parallel = { value: await load(), execution: [...execution], color: getComputedStyle(target.probe).color }
   await initialize('preflight-tamper')
   const preflightTarget = root()
   const preflight = [await code(attach(preflightTarget)), links(preflightTarget).length]
@@ -96,5 +100,5 @@ async (sources) => {
   await initialize('redirect')
   const redirectTarget = root()
   const redirect = [await code(attach(redirectTarget)), links(redirectTarget).length]
-  return { valid, preflight, nativeCss, nativeJs, redirect }
+  return { valid, parallel, preflight, nativeCss, nativeJs, redirect }
 }
