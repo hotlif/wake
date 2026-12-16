@@ -461,8 +461,8 @@ Linux ARM64 仅记录浏览器不可用的证据。五平台 stable readiness �
 CI 和 Performance 只在 canary 写入 Rust 依赖缓存。PR 读取基线缓存，避免在每个 PR 的合并引用下重复保存。
 缓存未命中时仍按锁文件构建。不同平台、工具链和编译配置保留各自的缓存键。
 
-- Linux 的 architecture 写入 `ci-linux-host`，Yarn PnP、docs、CSS 和 Test262 只读。
-- Windows 两个测试分片共用 workspace 缓存，由 `--workspace --exclude wake_test` 写入。
+- Linux 的 architecture 写入 `ci-linux-host`，CSS 和 Test262 只读。docs 读取 Yarn PnP 单独构建 CLI 时保存的依赖。
+- Windows 的 `wake_test` 与其余 workspace 测试启用的依赖特性不同，分别保存缓存。
 - macOS 冒烟测试读取 Intel 浏览器任务的缓存。VS Code 验证和扩展测试读取 Linux bench-smoke 的 release 依赖。
 - Performance 的 PR 分片读取相同工具链的完整基准缓存，与 CI 的 bench-smoke 分开。
 

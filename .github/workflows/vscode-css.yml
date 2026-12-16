@@ -78,6 +78,9 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    # rust-cache includes RUST_BACKTRACE in the CI bench-smoke key.
+    env:
+      RUST_BACKTRACE: 1
     outputs:
       version: ${{ steps.extension-version.outputs.version }}
     steps:
@@ -132,6 +135,9 @@ jobs:
 
   extension-host:
     runs-on: ubuntu-24.04
+    # rust-cache includes RUST_BACKTRACE in the CI bench-smoke key.
+    env:
+      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
