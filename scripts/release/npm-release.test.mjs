@@ -216,16 +216,45 @@ test('the performance gate requires both PR shards', () => {
   assert.match(gate.steps[0].run, /needs\.benchmark\.result.*= success/)
 })
 
-test('only architecture writes the shared Linux host dependency cache', () => {
-  const { jobs } = workflow('ci')
-  const cache = name => jobs[name].steps.find(step => step.uses?.startsWith('Swatinem/rust-cache@')).with
-  const key = cache('architecture')['shared-key']
-  assert.ok(key)
-  assert.equal(cache('architecture')['save-if'], undefined)
-  for (const name of ['css', 'test262-es2024']) {
-    assert.equal(cache(name)['shared-key'], key)
-    assert.equal(cache(name)['save-if'], 'false')
+const rustCache = job => job.steps.find(step => step.uses?.startsWith('Swatinem/rust-cache@'))?.with
+const canaryOnly = "${{ github.ref == 'refs/heads/canary' }}"
+
+test('PRs restore Rust dependencies without filling the repository with merge-ref caches', () => {
+  for (const file of ['ci', 'performance']) {
+    for (const [name, job] of Object.entries(workflow(file).jobs)) {
+      for (const step of job.steps.filter(step => step.uses?.startsWith('Swatinem/rust-cache@'))) {
+        const save = step.with?.['save-if']
+        if (name === 'test') {
+          assert.equal(save, "${{ github.ref == 'refs/heads/canary' && matrix.packages != '-p wake_test' }}")
+        } else {
+          assert.ok(save === canaryOnly || save === 'false', `${file}/${name}`)
+        }
+      }
+    }
   }
+})
+
+test('compatible Rust jobs restore the same key with one canary writer', () => {
+  const { jobs } = workflow('ci')
+  const editor = workflow('vscode-css').jobs
+  const host = rustCache(jobs.architecture)
+  assert.ok(host['shared-key'])
+  assert.equal(host['save-if'], canaryOnly)
+  for (const name of ['yarn-pnp', 'docs', 'css', 'test262-es2024']) {
+    assert.deepEqual(rustCache(jobs[name]), { ...host, 'save-if': 'false' }, name)
+  }
+  assert.equal(rustCache(jobs.test).key, 'workspace')
+  assert.equal(rustCache(jobs['macos-browser']).key, 'browser-${{ matrix.target }}')
+  assert.deepEqual(rustCache(jobs['macos-smoke']), {
+    key: 'browser-darwin-x64', 'shared-key': 'macos-browser', 'save-if': 'false',
+  })
+  assert.deepEqual(rustCache(jobs['bench-smoke']), { 'save-if': canaryOnly })
+  for (const name of ['verify', 'extension-host']) {
+    assert.deepEqual(rustCache(editor[name]), { 'shared-key': 'bench-smoke', 'save-if': 'false' }, name)
+  }
+  assert.deepEqual(rustCache(workflow('performance').jobs.benchmark), {
+    key: 'performance-all', 'save-if': canaryOnly,
+  })
 })
 
 test('npm release consumes successful canary CI and only uses the tested checkout', () => {
