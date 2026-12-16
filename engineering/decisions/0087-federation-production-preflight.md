@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-11-20
+- Amended by: [ADR 0107](0107-federation-same-origin-credentials.md)
 
 ## Context
 
