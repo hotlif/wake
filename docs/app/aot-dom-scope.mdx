@@ -72,8 +72,22 @@ function ScrollArea(props: { entries: string }) {
 
 ## 稳定事件与外部数据
 
-`useEvent(fn)` 返回身份稳定的事件函数，转发接收者、参数和返回值。
-处理函数可能随 props 更新时，可以写 `useEvent((value: string) => props.onChange(value))`，在事件发生时读取当前的 `onChange`。
+组件实例只初始化一次。直接把普通函数传给事件属性即可。处理器可能随 props 更新时，
+在事件发生时读取它，例如 `const change = (value: string) => props.onChange(value)`。
+要让处理器收到原生按钮作为 `this`，可用普通函数转发事件。
+
+~~~tsx
+type Click = (this: HTMLButtonElement, event: MouseEvent) => void
+
+function Action(props: { onClick: Click }) {
+  function forward(this: HTMLButtonElement, event: MouseEvent) {
+    return props.onClick.call(this, event)
+  }
+  return <button onClick={forward}>执行</button>
+}
+~~~
+
+如果处理器保存在 `useCell` 中，在 `forward` 内用 `readHandler().call(this, event)` 调用最新处理器。
 
 在组件顶层写 `const width = useSyncExternalStore(subscribe, getSnapshot)`，用 `{width}` 读取当前快照。
 subscribe 接收一个通知函数并返回取消订阅函数。组件初始化时先读快照，订阅后立即复核，

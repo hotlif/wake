@@ -1,4 +1,4 @@
-//! Dependency entries retain original symbols, including explicit AOT DOM cell readers.
+//! Dependency entries retain original symbols, including explicit AOT DOM readers.
 use super::Identities;
 use crate::{EffectiveRule, LintDiagnostic, LintError, RuleLevel};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -139,6 +139,10 @@ impl<'s> Facts<'s> {
     }
     fn binding(&self, id: Ident) -> Option<SymbolId> {
         self.identities.bindings.get(&id.span).copied()
+    }
+    fn unchanged_binding(&self, id: Ident) -> Option<SymbolId> {
+        self.binding(id)
+            .filter(|symbol| !self.writes.contains(symbol))
     }
     fn reactive(&self, symbol: SymbolId, owner: Span, callback: Span) -> bool {
         let declaration = self.identities.semantic.model.symbols[symbol as usize].span;
@@ -323,30 +327,29 @@ impl<'a> Collector<'a, '_, '_> {
             let Some((name, true)) = self.facts.identities.callee(call.callee) else {
                 continue;
             };
-            let id = match (name.as_str(), variable.id) {
-                ("useRef", Pattern::Ident(id)) => Some(*id),
-                ("useState" | "useCell", Pattern::Array(array)) => {
-                    if name == "useCell"
-                        && let Some(Some(Pattern::Ident(reader))) = array.elements.first()
-                        && let Some(symbol) = self.facts.binding(**reader)
-                        && !self.facts.writes.contains(&symbol)
+            match (name.as_str(), variable.id) {
+                ("useRef", Pattern::Ident(id)) => {
+                    if let Some(symbol) = self.facts.unchanged_binding(*id) {
+                        self.data.stable.insert(symbol);
+                        self.data.refs.insert(symbol);
+                    }
+                }
+                ("useState" | "useCell" | "useList", Pattern::Array(array)) => {
+                    let output = |index: usize| match array.elements.get(index) {
+                        Some(Some(Pattern::Ident(id))) => self.facts.unchanged_binding(**id),
+                        _ => None,
+                    };
+                    if name != "useState"
+                        && let Some(symbol) = output(0)
                     {
                         self.data.readers.insert(symbol);
                     }
-                    match array.elements.get(1) {
-                        Some(Some(Pattern::Ident(id))) => Some(**id),
-                        _ => None,
+                    self.data.stable.extend(output(1));
+                    if name == "useList" {
+                        self.data.stable.extend(output(2));
                     }
                 }
-                _ => None,
-            };
-            if let Some(symbol) = id.and_then(|id| self.facts.binding(id))
-                && !self.facts.writes.contains(&symbol)
-            {
-                self.data.stable.insert(symbol);
-                if name == "useRef" {
-                    self.data.refs.insert(symbol);
-                }
+                _ => {}
             }
         }
     }

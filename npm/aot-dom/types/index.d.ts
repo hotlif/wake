@@ -77,8 +77,6 @@ export function useEffect(fn: Effect, deps: readonly []): void
 export function useImperativeHandle<T>(
   ref: RefTarget<T> | null | undefined, create: () => T, deps?: Dependencies,
 ): void
-export function useEvent<T extends (...args: any[]) => any>(callback: Binding<T>): T
-export function useEvent<T extends (...args: any[]) => any>(callback: T): T
 export function useSyncExternalStore<T>(
   subscribe: (notify: () => void) => Cleanup, getSnapshot: () => T,
 ): T

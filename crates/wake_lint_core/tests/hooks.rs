@@ -122,6 +122,25 @@ function ordinary(alias) { alias(4); }
 }
 
 #[test]
+fn list_core_hook_requires_the_dom_import_even_under_aliases() {
+    let source = r#"import * as UI from '@crab-dev/aot-dom';
+import {useList as foreign} from './other';
+const rows = UI.useList;
+function App(ok) { if (ok) { rows([]); foreign([]); } }
+function Fake(rows) { if (ok) { rows([]); } }
+"#;
+    assert_eq!(check(source), [("rows([])".into(), "conditional".into())]);
+}
+
+#[test]
+fn use_event_from_a_user_module_follows_custom_hook_rules() {
+    let source = r#"import {useEvent as listen} from './events';
+function App(enabled) { if (enabled) listen(); }
+"#;
+    assert_eq!(check(source), [("listen()".into(), "conditional".into())]);
+}
+
+#[test]
 fn hook_conventions_and_original_ts_bindings_exclude_synthetic_lowering() {
     let source = r#"function useLocal() {} function use1() {}
 function App<T>(p: T) { useLocal(); use1(); const useLocal = () => {}; }

@@ -1,5 +1,5 @@
 import {
-  bind, useBeforeUpdate, useEvent, useImperativeHandle, useLayoutEffect,
+  useBeforeUpdate, useCell, useImperativeHandle, useLayoutEffect,
   useRef, useSyncExternalStore,
 } from '@crab-dev/aot-dom'
 
@@ -11,11 +11,15 @@ const width: number = useSyncExternalStore(notify => {
 useBeforeUpdate(() => { void width }, [width])
 useLayoutEffect(() => { ref.current?.focus() }, [])
 useImperativeHandle(ref, () => ({ focus() {} }), [])
-const direct = useEvent((arg: number) => arg + 1)
-const fromProps = useEvent(bind(() => (arg: number) => String(arg)))
-const value: string = fromProps(direct(1))
-// @ts-expect-error events preserve their arguments
-direct('oops')
+const [readHandler] = useCell(() => function (this: HTMLButtonElement, event: MouseEvent) {
+  return this.title + event.type
+})
+function forward(this: HTMLButtonElement, event: MouseEvent): string {
+  return readHandler().call(this, event)
+}
+const button = <button onClick={forward} />
+// @ts-expect-error forwarding keeps the mouse event type
+forward.call(document.createElement('button'), new KeyboardEvent('keydown'))
 // @ts-expect-error the handle must match the target ref
 useImperativeHandle(ref, () => ({ close() {} }))
 // @ts-expect-error subscriptions must provide an unsubscribe function

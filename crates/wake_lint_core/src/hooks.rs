@@ -27,12 +27,12 @@ fn builtin(name: &str) -> bool {
         name,
         "useState"
             | "useCell"
+            | "useList"
             | "useRef"
             | "useEffect"
             | "useLayoutEffect"
             | "useBeforeUpdate"
             | "useImperativeHandle"
-            | "useEvent"
             | "useSyncExternalStore"
             | "useContext"
             | "useId"

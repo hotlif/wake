@@ -44,8 +44,8 @@ fn core_api(name: &str) -> Option<Api> {
         "useContext" => Api::Context,
         "useSyncExternalStore" => Api::Store,
         "useExternalStoreReader" | "useContextReader" => Api::Reader,
-        "useRef" | "useId" | "useEvent" | "bind" | "createContext" | "createPortal"
-        | "mergeProps" | "mergeRefs" => Api::Ref,
+        "useRef" | "useId" | "bind" | "createContext" | "createPortal" | "mergeProps"
+        | "mergeRefs" => Api::Ref,
         _ => return None,
     })
 }
@@ -482,7 +482,6 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
             "useBeforeUpdate",
             "useImperativeHandle",
             "useRef",
-            "useEvent",
             "bind",
             "createContext",
             "createPortal",
