@@ -107,6 +107,35 @@ test('Actions run one stable Node line and retain browser evidence on every rele
   }
 })
 
+test('PRs run one Intel macOS CDP smoke while scheduled and pre-release CI retain both browsers and lint', () => {
+  const { on, jobs } = workflow('ci')
+  assert.deepEqual(on.push.branches, ['canary'])
+  assert.ok(on.schedule.some(entry => entry.cron))
+  const smoke = jobs['macos-smoke']
+  assert.equal(smoke.if, "github.event_name == 'pull_request'")
+  assert.equal(smoke['runs-on'], 'macos-15-intel')
+  assert.equal(smoke.needs, undefined)
+  const commands = smoke.steps.map(step => step.run).join('\n')
+  assert.match(commands, /--example system_browser_identity/)
+  assert.match(commands, /--target darwin-x64 --identity/)
+  assert.match(commands, /cargo test --locked --offline -p wake_test_browser --lib -- --ignored/)
+  assert.doesNotMatch(commands, /yarn|prepare-rusty-v8|wake_test |wait-for-ci-builds|wake_browser /)
+  assert.ok(!smoke.steps.some(step => step.uses?.startsWith('actions/download-artifact@')))
+  const browser = jobs['browser-conformance']
+  assert.deepEqual(browser.strategy.matrix.include.map(row => row.target),
+    ['win32-x64-msvc', 'linux-x64-gnu', 'linux-arm64-gnu'])
+  const full = jobs['macos-browser']
+  assert.equal(full.if, "github.event_name != 'pull_request'")
+  assert.deepEqual(full.strategy.matrix.include.map(row => row.target).sort(), ['darwin-arm64', 'darwin-x64'])
+  assert.equal(smoke.env.WAKE_SYSTEM_BROWSER_PATH,
+    full.strategy.matrix.include.find(row => row.target === 'darwin-x64').browser_path)
+  assert.deepEqual(full.steps, browser.steps)
+  assert.deepEqual(full.permissions, browser.permissions)
+  assert.deepEqual(full.env, browser.env)
+  assert.equal(jobs['lint-product'].strategy.matrix.os,
+    `\${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-15"]') }}`)
+})
+
 test('CI builds each native package and the portable WASM once and compiles only benchmark targets', () => {
   const { jobs } = workflow('ci')
   const owners = command => Object.entries(jobs).flatMap(([name, job]) =>

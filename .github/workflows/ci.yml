@@ -7,6 +7,8 @@ on:
   push:
     branches: [canary]
   pull_request:
+  schedule:
+    - cron: '23 2 * * 6'
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
@@ -315,7 +317,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-15"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -407,21 +409,9 @@ jobs:
             os: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
             browser_evidence: unavailable
-          - target: darwin-arm64
-            os: macos-15
-            rust_target: aarch64-apple-darwin
-            browser_evidence: reviewed-major-smoke
-            browser_majors: '150,152,157,158'
-            browser_path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-          - target: darwin-x64
-            os: macos-15-intel
-            rust_target: x86_64-apple-darwin
-            browser_evidence: reviewed-major-smoke
-            browser_majors: '150,151,158'
-            browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
     env:
       WAKE_SYSTEM_BROWSER_PATH: ${{ matrix.browser_path }}
-    steps:
+    steps: &browser-steps
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
@@ -583,6 +573,67 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: browser-evidence-ci-${{ matrix.target }}
+          path: ${{ runner.temp }}/wake-browser-evidence.json
+          if-no-files-found: error
+
+  # Full macOS checks gate canary releases and run on the weekly schedule.
+  macos-browser:
+    if: github.event_name != 'pull_request'
+    name: Browser evidence / ${{ matrix.target }} / ${{ matrix.browser_evidence }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            browser_evidence: reviewed-major-smoke
+            browser_majors: '150,152,157,158'
+            browser_path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+          - target: darwin-x64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            browser_evidence: reviewed-major-smoke
+            browser_majors: '150,151,158'
+            browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
+    env:
+      WAKE_SYSTEM_BROWSER_PATH: ${{ matrix.browser_path }}
+    steps: *browser-steps
+
+  macos-smoke:
+    if: github.event_name == 'pull_request'
+    name: macOS smoke / system Chrome and CDP
+    runs-on: macos-15-intel
+    env:
+      WAKE_SYSTEM_BROWSER_PATH: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-cdp-smoke
+      - run: cargo fetch --locked --target x86_64-apple-darwin
+      - name: Verify the installed browser and exercise CDP
+        shell: bash
+        run: |
+          set -euo pipefail
+          identity="$RUNNER_TEMP/wake-system-browser.json"
+          cargo run --locked --offline --quiet -p wake_test_browser --example system_browser_identity > "$identity"
+          node scripts/conformance/check-system-browser-conformance.mjs \
+            --target darwin-x64 --identity "$identity" > "$RUNNER_TEMP/wake-browser-evidence.json"
+          cargo test --locked --offline -p wake_test_browser --lib -- --ignored --nocapture --test-threads=1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-evidence-ci-darwin-x64
           path: ${{ runner.temp }}/wake-browser-evidence.json
           if-no-files-found: error
 

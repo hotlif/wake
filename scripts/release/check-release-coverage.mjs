@@ -174,13 +174,8 @@ const registrySmokeJob = releaseJob('smoke')
 const ciYarnPnpJob = ciJob('yarn-pnp')
 const ciNpmPackageArtifactsJob = ciJob('npm-package-artifacts')
 const ciNpmConsumerJob = ciJob('npm-consumer')
-const ciBrowserJobMatch = ciWorkflow.match(
-  /^  browser-conformance:\r?\n[\s\S]*?(?=^  [a-zA-Z0-9_-]+:\r?$)/m,
-)
-if (!ciBrowserJobMatch) {
-  throw new Error('ci.yml must define the browser-conformance job')
-}
-const ciBrowserJob = ciBrowserJobMatch[0]
+const ciBrowserJob = ciJob('browser-conformance').source
+const ciMacBrowserJob = ciJob('macos-browser').source
 const packRootJob = releaseJob('pack-root')
 requireJobMarkers('audit-tarballs', auditTarballsJob.source, [
   '4194304', 'dist/browser/wake_browser.wasm', 'dist/browser-wasm.mjs', 'verifyBrowserArtifact',
@@ -503,7 +498,7 @@ requireUnconditionalShellStep(
   prepublishSmokeJob.source,
   'Wake Test CLI, runTests and TestContext smoke',
 )
-requireBrowserMatrix('ci.yml browser-conformance', ciBrowserJob, {
+requireBrowserMatrix('ci.yml full browser matrix', ciBrowserJob + ciMacBrowserJob, {
   targetKey: 'target',
   runnerKey: 'os',
   rustTargetKey: 'rust_target',

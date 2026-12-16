@@ -428,9 +428,11 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `fmt` | Ubuntu / Rust 1.95 | rustfmt 无差异 |
 | `clippy` | Ubuntu / Rust 1.95 | workspace 全 target，warnings 视为错误 |
 | `test` | Ubuntu、Windows / Rust 1.95 + Node 26 | 全 workspace 测试。Windows 将 `wake_test` 和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
-| `lint-product` | Ubuntu、Windows、macOS / Rust 1.95 + Node 26 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
+| `lint-product` | Ubuntu、Windows，完整 CI 加 macOS / Rust 1.95 + Node 26 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
 | `test262-es2024` | Ubuntu / Rust 1.95 + Node 26 | checksum 固定的 Test262 ES2024 选择集 |
-| `browser-conformance` | 五个发布目标 / Rust 1.95 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、macOS x64 reviewed major 150/151/158 与 arm64 reviewed major 150/152/157/158 功能 smoke、Linux ARM64 reviewed unavailable 证据 |
+| `browser-conformance` | Windows、Linux / Rust 1.95 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、Linux ARM64 reviewed unavailable 证据 |
+| `macos-smoke` | PR / macOS Intel | 启动镜像预装的 Chrome for Testing，校验真实浏览器身份和版本，运行 CDP 测试并上传证据 |
+| `macos-browser` | 完整 CI / macOS x64、arm64 | 两种架构均执行浏览器身份、CDP、Worker WASM、AOT DOM、截图、Federation 和覆盖率检查 |
 | `browser-stable-readiness` | Ubuntu / Node 26 | 验证五平台共享 exact-major readiness 仍明确 blocked，避免把 experimental 证据误标为 stable |
 | `typescript-7` | Ubuntu、Windows / Node 26 + TypeScript 7 | TS7 CLI 版本、严格类型与 TS/TSX 兼容 fixture |
 | `miri` | Ubuntu / nightly | `wake_ecma_ast` 和 `wake_turbo` 手写 unsafe/内存模型 |
@@ -442,6 +444,10 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `npm-consumer` | Windows、Linux x64 / Node 26 | 在仓库外生成 npm lock、执行全新 `npm ci` 并验证经典解析与发布包运行 |
 | `docs` | Ubuntu / Rust 1.95 + Node 26 | 文档链接检查和生产构建 |
 | `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | PR 与 canary 并行验证语言核心和 Extension Host。扩展标签和手动运行另做五平台 VSIX 打包与归档检查 |
+
+普通 PR 仅在 macOS Intel 上跑浏览器驱动冒烟测试，无需构建内嵌 V8、下载 JS 或 WASM 产物。
+每周六 02:23 UTC 和每次 `canary` 推送运行完整 CI，包含双架构 macOS 浏览器测试及 macOS lint。
+npm 自动发布仍只接受通过完整 CI 的 `canary` 推送，定时检查不触发发布。
 
 同一 PR 更新后，CI、Performance 和 VS Code 分别取消自己的过期运行。canary 推送、标签、定时和手动运行互不取消。
 Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主版本 26，不再自动验证 22.14 和 24。
@@ -723,7 +729,7 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
   进程、端口、profile、page 或 V8 handle；
 - CLI、Node `runTests()` 和 `TestContext` 经过唯一持久 host session，返回同一稳定结果与事件模型；
 - Windows 和 Linux x64 对 reviewed major 151、152、155、156、157 或 158（Windows 另含 159）执行显式 browser path、CDP lifecycle、AOT DOM、
-  screenshot 和 coverage conformance；macOS x64 在具备不可变 runner 清单证据的 reviewed major
+  screenshot 和 coverage conformance；完整 CI 的 macOS x64 在具备不可变 runner 清单证据的 reviewed major
   150、151 或 158、macOS arm64 在 reviewed major 150、152、157 或 158 执行同类功能 smoke，
   但不计入 stable conformance；Linux ARM64 执行完整非 browser 合同并保存 `unavailable` 证据。
   macOS Intel 使用镜像预装的 Chrome for Testing，CI 和发布消费均验证其实际 CDP 身份。
