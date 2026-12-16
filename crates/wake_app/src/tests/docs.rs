@@ -163,6 +163,68 @@ fn install_docs_dom(fixture: &Fixture) {
 }
 
 #[test]
+fn docs_routes_preload_only_their_static_assets_under_the_site_base() {
+    let fixture = Fixture::new("docs-home-preloads");
+    fixture.write(
+        "package.json",
+        r#"{"dependencies":{"@crab-dev/aot-dom":"0.1.58"}}"#,
+    );
+    install_docs_dom(&fixture);
+    fixture.write(
+        "docs/navigation.toml",
+        "[[group]]\nid='start'\ntitle='Start'\npages=['index','other']\n",
+    );
+    for page in ["index", "other"] {
+        fixture.write(
+            &format!("docs/{page}.mdx"),
+            format!("import {{ Shared }} from './shared.tsx'\n\n# {page}\n\n<Shared />\n"),
+        );
+    }
+    fixture.write(
+        "docs/shared.tsx",
+        "import './common.css';export function Shared(){return <span>shared</span>}",
+    );
+    fixture.write("docs/common.css", ".shared {color: red}");
+    fixture.write(
+        "docs/sample.demo.tsx",
+        "export default function Sample(){return <div>Demo</div>}",
+    );
+    build_docs(
+        DocsBuildOptions {
+            project: fixture.project(),
+            base_path: Some("/guide/".into()),
+            outdir: Some("docs-dist".into()),
+            ..DocsBuildOptions::default()
+        },
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let output = fixture.0.join("docs-dist");
+    for (page, own) in [("index.html", "index."), ("other/index.html", "other.")] {
+        let html = std::fs::read_to_string(output.join(page)).unwrap();
+        let hints = html
+            .lines()
+            .filter(|line| line.contains("rel=\"preload\""))
+            .collect::<Vec<_>>();
+        assert_eq!(hints.len(), 3, "{html}");
+        assert!(hints.iter().any(|line| line.contains("as=\"style\" href=\"/guide/") && line.contains(".css\"")), "{html}");
+        for name in [own, "shared."] {
+            assert!(
+                hints
+                    .iter()
+                    .any(|line| line.contains(&format!("as=\"script\" href=\"/guide/{name}"))),
+                "{html}"
+            );
+        }
+    }
+    for page in ["404.html", "__wake_demo.html"] {
+        let shell = std::fs::read_to_string(output.join(page)).unwrap();
+        assert!(!shell.contains("rel=\"preload\""), "{page}");
+        assert!(shell.contains("src=\"/guide/entry."), "{page}");
+    }
+}
+
+#[test]
 fn docs_leaf_publishes_routes_and_public_assets_in_one_owned_inventory() {
     let fixture = Fixture::new("docs-owned-output");
     fixture.write("docs/index.mdx", "+++\ntitle = \"Home\"\n+++\n\n# Home\n");

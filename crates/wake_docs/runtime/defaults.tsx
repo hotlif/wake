@@ -1,5 +1,5 @@
 import "./styles.css";
-import { bind, Fragment, useCell, useEffect, useId, useRef } from "@crab-dev/aot-dom";
+import { Fragment, useCell, useEffect, useRef } from "@crab-dev/aot-dom";
 import type * as UI from "@crab-dev/wake/docs";
 import { siteConfig } from "@@wake/docs/config.tsx";
 import { docsRouteHref } from "./routes.mjs";
@@ -18,32 +18,6 @@ export function DefaultLayout({ header, navigation, mobileNavigation, tableOfCon
     {header}<aside className="sidebar">{navigation}</aside>{mobileNavigation}
     <div className="content">{children}</div><aside className="toc-column">{tableOfContents}</aside>{searchDialog}
   </div>;
-}
-export function DefaultHeader({ site, theme, search, mobileNavigation }: UI.HeaderProps) {
-  return <header className="topbar">
-    <button type="button" className="mobile-menu icon-button" aria-haspopup="dialog" aria-expanded={bind(() => mobileNavigation.open)} aria-controls="wake-docs-drawer" onClick={() => mobileNavigation.setOpen(true)} aria-label={text('Open navigation', '打开导航')}>☰</button>
-    <Logo />
-    <div className="topbar-actions">
-      <button type="button" className="search-trigger" aria-haspopup="dialog" aria-expanded={bind(() => search.open)} aria-controls="wake-search-dialog" aria-keyshortcuts="Control+K Meta+K" onClick={() => search.setOpen(true)}><span>⌕ {text('Search', '搜索')}</span><kbd>{search.shortcut}</kbd></button>
-      {site.repositoryUrl && <a className="icon-link" href={site.repositoryUrl} target="_blank" rel="noreferrer" aria-label={text('Repository', '代码仓库')}>↗</a>}
-      {bind(() => <ThemeButton theme={theme.theme} setTheme={theme.setTheme} />, () => [theme.theme])}
-    </div>
-  </header>;
-}
-export function DefaultNavigation({ groups, current, toggleSection, onNavigate }: UI.NavigationProps) {
-  const root = useRef<HTMLElement>(null);
-  const prefix = useId().replace(/:/g, '');
-  useEffect(() => { void current; root.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'nearest' }); });
-  const link = (page: UI.PageLink, nested = false) => <a key={page.slug} href={page.href} className={(page.slug === current ? 'active' : '') + (nested ? ' nested' : '')} aria-current={page.slug === current ? 'page' : undefined}
-    onClick={event => { if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); onNavigate(page.slug); } }}><span>{page.title}</span></a>;
-  return <nav ref={root} className="sidebar-nav" aria-label={text('Documentation', '文档导航')}>
-    {groups.map(group => <div className="nav-group" key={group.id}><h2>{group.title}</h2>{group.pages.map(page => link(page))}
-      {group.sections.map(section => <div className="nav-section" key={section.id}>
-        <button type="button" className="nav-section-toggle" aria-expanded={section.expanded} aria-controls={prefix + section.id} onClick={() => toggleSection(section.id)}><span>{section.title}</span><i aria-hidden="true">›</i></button>
-        <div className="nav-section-pages" id={prefix + section.id} hidden={!section.expanded}>{section.pages.map(page => link(page, true))}</div>
-      </div>)}
-    </div>)}
-  </nav>;
 }
 export function DefaultMobileNavigation({ open, setOpen, navigation, route }: UI.MobileNavigationProps) {
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -66,9 +40,8 @@ export function DefaultTableOfContents({ headings, activeId, variant }: UI.Table
 }
 export function DefaultPageLoading() { return <div className="page-loading" role="status"><span aria-hidden="true" /><span className="sr-only">{text('Loading page…', '正在加载页面…')}</span></div>; }
 export function DefaultPageError({ error, retry }: UI.PageErrorProps) { return <div className="frame-error" role="alert"><h1>{text('Page compilation failed', '页面编译失败')}</h1><pre>{error}</pre><button type="button" onClick={retry}>{text('Retry', '重试')}</button></div>; }
-type Theme = UI.Theme;
-export const text = (en: string, zh: string) => siteConfig.locale.toLowerCase().startsWith('zh') ? zh : en;
 const isChinese = siteConfig.locale.toLowerCase().startsWith('zh');
+export const text = (en: string, zh: string) => isChinese ? zh : en;
 const docsHref = (slug: string) => docsRouteHref(siteConfig.basePath, slug) || '/';
 function focusableElements(container: HTMLElement) {
   return Array.from(container.querySelectorAll(
@@ -125,15 +98,7 @@ function codeLanguageName(language: string): string {
   return ({ javascript: "JavaScript", typescript: "TypeScript", jsx: "JSX", tsx: "TSX", rust: "Rust", bash: "Shell", powershell: "PowerShell", python: "Python", sql: "SQL", json: "JSON", jsonc: "JSONC", toml: "TOML", yaml: "YAML", css: "CSS", scss: "SCSS", html: "HTML", mdx: "MDX", markdown: "Markdown", text: text("Text", "文本") } as Record<string, string>)[language] || language.toUpperCase();
 }
 
-function ThemeButton({ theme, setTheme }: { theme: Theme; setTheme: (theme: Theme) => void }) {
-  const next: Record<Theme, Theme> = { system: "light", light: "dark", dark: "system" };
-  const icon = theme === "light" ? "☀" : theme === "dark" ? "☾" : "◐";
-  const name = theme === "system" ? text("system", "跟随系统") : theme === "light" ? text("light", "浅色") : text("dark", "深色");
-  const label = text("Theme", "主题") + ": " + name;
-  return <button type="button" className="icon-button" onClick={() => setTheme(next[theme])} aria-label={label} title={label}>{icon}</button>;
-}
-
-function Logo({ onNavigate }: { onNavigate?: () => void }) {
+export function Logo({ onNavigate }: { onNavigate?: () => void }) {
   return <a className="brand" href={docsHref("/")} onClick={onNavigate}>
     {siteConfig.logo ? <img src={siteConfig.logo} alt="" /> : <span className="brand-mark">W</span>}
     <span><strong>{siteConfig.title}</strong>{siteConfig.description && <small>{siteConfig.description}</small>}</span>

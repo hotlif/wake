@@ -38,6 +38,7 @@ accent_color = "#7c3aed"
 | `base_path` | 字符串 | `"/"` | 部署子路径，首尾使用 `/` |
 | `preview` | 字符串 | 不添加用户包装器 | Demo iframe 公共 AOT DOM 包装器模块路径 |
 | `ui` | 字符串 | 全部使用默认组件 | 站点 AOT DOM 展示注册模块，路径相对于项目根目录；只支持 Site 模式 |
+| `required_ui_slots` | 字符串数组 | `[]` | 显式指定由 `ui` 始终提供的组件，支持 `Header`、`Navigation`。省略对应的默认实现和专用样式，缺少必选组件时报告错误 |
 | `theme_css` | 字符串 | 不加载用户主题文件 | 文档外壳主题覆盖文件路径 |
 | `default_theme` | 字符串 | `"system"` | 接受 `light`、`dark` 或 `system`，已持久化的用户选择优先 |
 | `accent_color` | 字符串 | 不覆盖主题 CSS | 六位十六进制强调色，例如 `"#7c3aed"` |

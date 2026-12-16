@@ -5142,6 +5142,48 @@ fn build_docs_leaf_into(
     materialize_docs_leaf(prepared_docs, options, docs_mode, cancellation, outdir)
 }
 
+// Walk static imports only. A dynamic edge belongs to a later user interaction.
+fn docs_route_assets<'a>(
+    output: &BuildOutput,
+    routes: &[wake_docs::RouteInfo],
+    modules: impl Iterator<Item = (&'a str, &'a str)>,
+    base: &str,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let pages = modules.collect::<HashMap<_, _>>();
+    if pages.is_empty() {
+        return Default::default();
+    }
+    let chunks = output
+        .chunks
+        .iter()
+        .filter(|chunk| !chunk.is_entry)
+        .map(|chunk| (chunk.file_name.as_str(), chunk))
+        .collect::<HashMap<_, _>>();
+    routes
+        .iter()
+        .filter_map(|route| {
+            let source = format!(".wake/docs/generated/{}", wake_docs::page_module(&route.id));
+            let mut stack = vec![*pages.get(source.as_str())?];
+            let mut seen = BTreeSet::new();
+            let mut assets = Vec::new();
+            while let Some(name) = stack.pop() {
+                if let Some(chunk) = chunks.get(name)
+                    && seen.insert(name)
+                {
+                    assets.push(format!("{base}{name}"));
+                    for style in &chunk.styles {
+                        if seen.insert(style.as_str()) {
+                            assets.push(format!("{base}{style}"));
+                        }
+                    }
+                    stack.extend(chunk.imports.iter().map(String::as_str));
+                }
+            }
+            Some((route.slug.clone(), assets))
+        })
+        .collect()
+}
+
 fn materialize_docs_leaf(
     prepared_docs: PreparedDocs,
     options: DocsBuildOptions,
@@ -5174,7 +5216,11 @@ fn materialize_docs_leaf(
         generation.file_system_view(),
     )?;
     cancellation.check()?;
-    let output = generation.build_once(bundler_options, request);
+    let (output, linked) = if docs_mode == DocsMode::Site && !routes.is_empty() {
+        generation.build_once_with_linked_modules(bundler_options, request)
+    } else {
+        (generation.build_once(bundler_options, request), Vec::new())
+    };
     cancellation.check()?;
     if output.has_errors() {
         return Err(
@@ -5194,6 +5240,14 @@ fn materialize_docs_leaf(
         &mut generation,
         cancellation,
     )?;
+    let route_assets = docs_route_assets(
+        &output,
+        &routes,
+        linked
+            .iter()
+            .map(|module| (module.source.as_str(), module.file.as_str())),
+        prepared.config.public_path(),
+    );
     let mut application = prepare_application_output(
         &prepared,
         &build_options,
@@ -5218,13 +5272,20 @@ fn materialize_docs_leaf(
             notes: Vec::new(),
         }));
 
-    wake_docs::write_route_shells(
+    if docs_mode == DocsMode::Site && !demos.is_empty() {
+        atomic_write(
+            &outdir.join(wake_docs::DEMO_SHELL),
+            application.html.as_bytes(),
+        )?;
+    }
+    wake_docs::write_route_shells_with_preloads(
         outdir,
         &routes,
         &application.html,
         &docs.title,
         &docs.description,
         &docs.locale,
+        &route_assets,
     )
     .map_err(|error| WakeError::new("WAKE_BUILD", error.to_string()))?;
     wake_docs::copy_public_assets(&prepared.root, outdir)
@@ -6523,6 +6584,7 @@ fn docs_options(
         repository_url: docs.repository_url.clone(),
         base_path: base_path.unwrap_or(&docs.base_path).to_string(),
         preview: docs.preview.as_deref().map(PathBuf::from),
+        required_ui_slots: docs.required_ui_slots.clone(),
         ui: docs.ui.as_deref().map(PathBuf::from),
         theme_css: docs.theme_css.as_deref().map(PathBuf::from),
         default_theme: docs.default_theme.clone(),
