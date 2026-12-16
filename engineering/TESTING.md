@@ -446,9 +446,9 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 同一 PR 更新后，CI、Performance 和 VS Code 分别取消自己的过期运行。canary 推送、标签、定时和手动运行互不取消。
 Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主版本 26，不再自动验证 22.14 和 24。
 `npm-package-artifacts` 用 `native:build --ci` 在同一 Cargo 调用中构建绑定、测试主机和 CLI，共用目标三元组、链接参数和依赖。
-仅这些消费测试包关闭跨 crate LTO 并设置 `opt-level=0`，Windows 测试显式选择该目标目录下的 CLI。
+仅这些消费测试包关闭跨 crate LTO。Windows 设置 `opt-level=0` 并显式选择该目标目录下的 CLI，Linux 设置 `opt-level=1` 以满足解包体积限制。
 发布流程独立构建并审计启用 thin LTO 的正式包。WASM 和性能基准仍使用原有 profile。
-浏览器 CI 的 Worker 测试和后续 `wake_test` 测试按相同的 Cargo 依赖特性编译，Intel macOS 省去调试符号。
+浏览器 CI 单独编译 `wake_browser`，防止 `wake_test` 的依赖特性改变原生与 WASM 的构建标识。Intel macOS 省去调试符号。
 Linux 的 architecture、CSS 和 Test262 共用 Rust 依赖缓存，只有 architecture 写入。缓存未命中时仍从锁文件构建。
 所有需要内嵌 V8 或 fast DOM 的 CI job 先以 `yarn install --immutable --check-cache` 和
 `cargo fetch --locked` 准备 registry 依赖，再单独校验目标 Rusty V8 archive；随后的 Cargo test、clippy、bench 和 build

@@ -121,10 +121,12 @@ test('CI builds each native package and the portable WASM once and compiles only
       && step.with.name === 'browser-compiler' && step.with.path === 'npm/wake/dist/browser'))
   }
   const worker = jobs['browser-conformance'].steps.find(step => step.name === 'Worker WASM and local preview conformance')
-  assert.match(worker.run, /-p wake_test -p wake_browser --test browser -- --ignored/)
+  assert.equal(worker.run, 'cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1')
   const packages = jobs['npm-package-artifacts']
   assert.equal(packages.env.CARGO_PROFILE_RELEASE_LTO, 'false')
-  assert.equal(packages.env.CARGO_PROFILE_RELEASE_OPT_LEVEL, '0')
+  assert.equal(packages.env.CARGO_PROFILE_RELEASE_OPT_LEVEL, '${{ matrix.opt_level }}')
+  assert.deepEqual(Object.fromEntries(packages.strategy.matrix.include.map(row => [row.platform, row.opt_level])),
+    { 'win32-x64-msvc': '0', 'linux-x64-gnu': '1' })
   assert.doesNotMatch(read('.github/workflows/release-npm.yml'), /CARGO_PROFILE_RELEASE_(LTO|OPT_LEVEL)|native:build --ci/)
   assert.deepEqual(packages.strategy.matrix.include.map(row => row.platform).sort(), ['linux-x64-gnu', 'win32-x64-msvc'])
   for (const command of ['corepack yarn workspace @crab-dev/wake test', 'corepack yarn pnp:components:check']) {
