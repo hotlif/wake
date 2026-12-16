@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { PLATFORM_CONTRACTS } from '../shared/native-platforms.mjs'
+import { PLATFORM_CONTRACTS, hostPlatform } from '../shared/native-platforms.mjs'
 
 const root = resolve(import.meta.dirname, '../..')
 const require = createRequire(import.meta.url)
@@ -22,12 +22,17 @@ export function checkFileIdentity(path, handle) {
 export function buildNative(args, run) {
   const { values } = parseArgs({
     args,
-    options: { 'addon-only': { type: 'boolean' }, target: { type: 'string' } },
+    options: { ci: { type: 'boolean' }, 'addon-only': { type: 'boolean' }, target: { type: 'string' } },
   })
-  const { target } = values
-  if (values['addon-only'] || target !== undefined) {
-    if (!values['addon-only'] || !Object.values(PLATFORM_CONTRACTS).some(p => p.target === target)) {
-      throw new Error('Expected --addon-only --target <published Rust target> or no arguments')
+  const { ci, 'addon-only': addonOnly } = values
+  if (ci && (addonOnly || values.target !== undefined)) {
+    throw new Error('--ci builds all binaries for the current host')
+  }
+  const target = ci ? hostPlatform()?.target : values.target
+  if (ci && !target) throw new Error('Unsupported CI host')
+  if (!ci && (addonOnly || target !== undefined)) {
+    if (!addonOnly || !Object.values(PLATFORM_CONTRACTS).some(p => p.target === target)) {
+      throw new Error('Expected --addon-only --target <published Rust target>, --ci or no arguments')
     }
   }
 
@@ -43,9 +48,13 @@ export function buildNative(args, run) {
     '--cwd', 'crates/wake_node', '--output-dir', '../../npm/wake/dist',
     '--package-json-path', '../../npm/wake/package.json', '--no-js', '--dts', 'native.d.ts',
     ...(target ? ['--target', target] : []),
-    '--', ...locked,
+    // NAPI sets its own target and linker flags. Select all CI packages in this
+    // invocation so Cargo can compile their shared dependencies just once.
+    '--', ...(ci ? ['-p', 'wake_node', '-p', 'wake_cli', '-p', 'wake_test_host'] : []), ...locked,
   ])
-  if (!target) run(process.execPath, ['scripts/build/stage-test-host.mjs'])
+  if (!addonOnly) {
+    run(process.execPath, ['scripts/build/stage-test-host.mjs', ...(ci ? ['--target', target] : [])])
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -20,7 +20,11 @@ env:
 
 jobs:
   benchmark:
-    name: ${{ github.event_name == 'pull_request' && 'key performance gate' || 'full performance trend' }}
+    name: ${{ matrix.shard == 'all' && 'full performance trend' || format('key benchmarks / {0}', matrix.shard) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["core","bundler"]' || '["all"]') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -35,7 +39,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
-          key: performance
+          key: performance-${{ matrix.shard }}
       - name: Select comparison revisions and benchmark scope
         id: comparison
         shell: bash
@@ -62,6 +66,7 @@ jobs:
         run: >-
           node scripts/performance/run-performance.mjs
           --mode "${{ steps.comparison.outputs.mode }}"
+          --shard "${{ matrix.shard }}"
           --base "${{ steps.comparison.outputs.base_sha }}"
           --head "${{ steps.comparison.outputs.head_sha }}"
           --output .wake-performance
@@ -98,7 +103,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: performance-${{ steps.comparison.outputs.mode }}-${{ github.run_id }}
+          name: performance-${{ steps.comparison.outputs.mode }}-${{ github.run_id }}${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}
           path: .wake-performance
           include-hidden-files: true
           retention-days: 90
@@ -111,3 +116,11 @@ jobs:
           path: .wake-performance/report.json
           retention-days: 90
           if-no-files-found: error
+
+  gate:
+    name: key performance gate
+    needs: benchmark
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.benchmark.result }}" = success

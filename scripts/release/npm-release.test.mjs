@@ -111,7 +111,7 @@ test('CI builds each native package and the portable WASM once and compiles only
   const { jobs } = workflow('ci')
   const owners = command => Object.entries(jobs).flatMap(([name, job]) =>
     job.steps.filter(step => step.run === command).map(() => name))
-  assert.deepEqual(owners('corepack yarn native:build'), ['npm-package-artifacts'])
+  assert.deepEqual(owners('corepack yarn native:build --ci'), ['npm-package-artifacts'])
   assert.deepEqual(owners('node scripts/build/build-browser.mjs'), ['browser-compiler'])
   assert.deepEqual(owners('cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown'), ['browser-compiler'])
   assert.deepEqual(owners('corepack yarn browser:build'), [])
@@ -120,9 +120,12 @@ test('CI builds each native package and the portable WASM once and compiles only
     assert.ok(jobs[name].steps.some(step => step.uses?.startsWith('actions/download-artifact@')
       && step.with.name === 'browser-compiler' && step.with.path === 'npm/wake/dist/browser'))
   }
+  const worker = jobs['browser-conformance'].steps.find(step => step.name === 'Worker WASM and local preview conformance')
+  assert.match(worker.run, /-p wake_test -p wake_browser --test browser -- --ignored/)
   const packages = jobs['npm-package-artifacts']
   assert.equal(packages.env.CARGO_PROFILE_RELEASE_LTO, 'false')
-  assert.doesNotMatch(read('.github/workflows/release-npm.yml'), /CARGO_PROFILE_RELEASE_LTO/)
+  assert.equal(packages.env.CARGO_PROFILE_RELEASE_OPT_LEVEL, '0')
+  assert.doesNotMatch(read('.github/workflows/release-npm.yml'), /CARGO_PROFILE_RELEASE_(LTO|OPT_LEVEL)|native:build --ci/)
   assert.deepEqual(packages.strategy.matrix.include.map(row => row.platform).sort(), ['linux-x64-gnu', 'win32-x64-msvc'])
   for (const command of ['corepack yarn workspace @crab-dev/wake test', 'corepack yarn pnp:components:check']) {
     assert.equal(packages.steps.find(step => step.run === command).if, "matrix.platform == 'win32-x64-msvc'")
@@ -130,6 +133,23 @@ test('CI builds each native package and the portable WASM once and compiles only
   assert.deepEqual(owners("cargo bench --workspace --bench '*' --locked --offline --no-run"), ['bench-smoke'])
   assert.equal(jobs['bench-smoke'].needs, undefined)
   assert.ok(!jobs['bench-smoke'].steps.some(step => /corepack|prepare-rusty-v8/.test(step.run)))
+})
+
+test('Windows test suites cover the workspace', () => {
+  const { jobs } = workflow('ci')
+  const { include } = jobs.test.strategy.matrix
+  assert.deepEqual(include.filter(row => row.os === 'windows-latest').map(row => row.packages).sort(),
+    ['--workspace --exclude wake_test', '-p wake_test'])
+  assert.deepEqual(include.filter(row => row.os === 'ubuntu-latest').map(row => row.packages), ['--workspace'])
+  assert.ok(jobs.test.steps.some(step => step.run === 'cargo test ${{ matrix.packages }} --locked --offline'))
+})
+
+test('the performance gate requires both PR shards', () => {
+  const { benchmark, gate } = workflow('performance').jobs
+  assert.match(benchmark.strategy.matrix.shard, /'pull_request' && '\["core","bundler"\]' \|\| '\["all"\]'/)
+  assert.ok(benchmark.steps.some(step => step.run?.includes('--shard "${{ matrix.shard }}"')))
+  assert.equal(gate.needs, 'benchmark')
+  assert.match(gate.steps[0].run, /needs\.benchmark\.result.*= success/)
 })
 
 test('only architecture writes the shared Linux host dependency cache', () => {

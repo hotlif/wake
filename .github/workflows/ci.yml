@@ -78,6 +78,7 @@ jobs:
     # These tarballs are for CI consumers only. Published binaries retain thin LTO.
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -109,12 +110,12 @@ jobs:
       # napi build evaluates the complete locked Cargo graph before its offline build.
       - run: cargo fetch --locked
       - run: node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}
-      - run: corepack yarn native:build
+      - run: corepack yarn native:build --ci
         env:
           CARGO_NET_OFFLINE: "true"
       - run: git diff --exit-code -- Cargo.lock
       - name: Stage matching npm platform package
-        run: node scripts/build/stage-test-host.mjs --package-dir npm/${{ matrix.package_dir }}
+        run: node scripts/build/stage-test-host.mjs --package-dir npm/${{ matrix.package_dir }} --target ${{ matrix.target }}
       - run: node -e "require('node:fs').mkdirSync('artifacts', {recursive:true})"
       - uses: actions/download-artifact@v8
         with:
@@ -127,6 +128,7 @@ jobs:
         if: matrix.platform == 'win32-x64-msvc'
         shell: pwsh
         run: |
+          "WAKE_CLI_PATH=$((Resolve-Path target/${{ matrix.target }}/release/wake.exe).Path)" >> $env:GITHUB_ENV
           "WAKE_NATIVE_PATH=$((Resolve-Path npm/wake/dist/wake.win32-x64-msvc.node).Path)" >> $env:GITHUB_ENV
       - if: matrix.platform == 'win32-x64-msvc'
         run: corepack yarn workspace @crab-dev/wake test
@@ -265,8 +267,13 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            packages: --workspace
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            packages: --workspace --exclude wake_test
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            packages: -p wake_test
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -279,13 +286,17 @@ jobs:
           check-latest: true
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.packages == '-p wake_test' && 'wake-test' || 'workspace' }}
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: cargo fetch --locked --target ${{ matrix.target }}
       - run: node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}
-      - run: cargo test --workspace --locked --offline
+      - run: cargo test ${{ matrix.packages }} --locked --offline
         env:
           CARGO_NET_OFFLINE: "true"
+          # Skip PDB generation for the Windows test binaries, keeping debug assertions.
+          CARGO_PROFILE_TEST_DEBUG: ${{ runner.os == 'Windows' && '0' || 'line-tables-only' }}
 
   lint-product:
     name: native lint product / ${{ matrix.os }}
@@ -410,6 +421,9 @@ jobs:
           check-latest: true
       - uses: dtolnay/rust-toolchain@1.95.0
         if: matrix.browser_evidence != 'unavailable'
+      - name: Omit debug symbols on the Intel macOS browser runner
+        if: matrix.target == 'darwin-x64'
+        run: echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         if: matrix.browser_evidence != 'unavailable'
         with:
@@ -452,7 +466,9 @@ jobs:
           path: npm/wake/dist/browser
       - name: Worker WASM and local preview conformance
         if: matrix.browser_evidence != 'unavailable'
-        run: cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1
+        # Select wake_test for the same dependency features as the following
+        # suites. The --test filter still runs only wake_browser/tests/browser.rs.
+        run: cargo test --locked --offline -p wake_test -p wake_browser --test browser -- --ignored --nocapture --test-threads=1
         env:
           WAKE_BROWSER_WASM_PATH: ${{ github.workspace }}/npm/wake/dist/browser/wake_browser.wasm
       - name: AOT DOM, input, source-map and screenshot conformance

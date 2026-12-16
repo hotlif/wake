@@ -427,7 +427,7 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `architecture` | Ubuntu / Rust 1.95 + Node 26 | 构建本轮 Wake CLI/host 后验证架构、来源和发布覆盖合同 |
 | `fmt` | Ubuntu / Rust 1.95 | rustfmt 无差异 |
 | `clippy` | Ubuntu / Rust 1.95 | workspace 全 target，warnings 视为错误 |
-| `test` | Ubuntu、Windows / Rust 1.95 + Node 26 | 全 workspace 测试 |
+| `test` | Ubuntu、Windows / Rust 1.95 + Node 26 | 全 workspace 测试。Windows 将 `wake_test` 和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
 | `lint-product` | Ubuntu、Windows、macOS / Rust 1.95 + Node 26 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
 | `test262-es2024` | Ubuntu / Rust 1.95 + Node 26 | checksum 固定的 Test262 ES2024 选择集 |
 | `browser-conformance` | 五个发布目标 / Rust 1.95 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、macOS x64 reviewed major 150/151/158 与 arm64 reviewed major 150/152/157/158 功能 smoke、Linux ARM64 reviewed unavailable 证据 |
@@ -445,8 +445,10 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 
 同一 PR 更新后，CI、Performance 和 VS Code 分别取消自己的过期运行。canary 推送、标签、定时和手动运行互不取消。
 Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主版本 26，不再自动验证 22.14 和 24。
-仅 `npm-package-artifacts` 关闭跨 crate LTO，减少本轮消费测试用二进制的链接工作。
+`npm-package-artifacts` 用 `native:build --ci` 在同一 Cargo 调用中构建绑定、测试主机和 CLI，共用目标三元组、链接参数和依赖。
+仅这些消费测试包关闭跨 crate LTO 并设置 `opt-level=0`，Windows 测试显式选择该目标目录下的 CLI。
 发布流程独立构建并审计启用 thin LTO 的正式包。WASM 和性能基准仍使用原有 profile。
+浏览器 CI 的 Worker 测试和后续 `wake_test` 测试按相同的 Cargo 依赖特性编译，Intel macOS 省去调试符号。
 Linux 的 architecture、CSS 和 Test262 共用 Rust 依赖缓存，只有 architecture 写入。缓存未命中时仍从锁文件构建。
 所有需要内嵌 V8 或 fast DOM 的 CI job 先以 `yarn install --immutable --check-cache` 和
 `cargo fetch --locked` 准备 registry 依赖，再单独校验目标 Rusty V8 archive；随后的 Cargo test、clippy、bench 和 build

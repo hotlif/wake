@@ -8,6 +8,21 @@ import * as performanceRunner from './run-performance.mjs'
 
 const { compareProbeResults, keyBenchmarks, reportEntries } = performanceRunner
 
+test('PR shards partition every key benchmark and keep the equivalence gate with the bundler', () => {
+  const { benchmarkPlan } = performanceRunner
+  const core = benchmarkPlan('key', 'core')
+  const bundler = benchmarkPlan('key', 'bundler')
+  assert.deepEqual([...core.specs, ...bundler.specs], keyBenchmarks)
+  assert.ok(bundler.specs.every(spec => spec.package === 'wake_bundler'))
+  assert.ok(core.specs.every(spec => spec.package !== 'wake_bundler'))
+  assert.equal(core.probe, false)
+  assert.equal(bundler.probe, true)
+  assert.deepEqual(benchmarkPlan('key'), { specs: keyBenchmarks, probe: true })
+  assert.equal(benchmarkPlan('full').probe, true)
+  assert.throws(() => benchmarkPlan('full', 'core'))
+  assert.throws(() => benchmarkPlan('key', 'unknown'))
+})
+
 test('both revisions build independently and record comparable, isolated Criterion samples', () => {
   const plan = performanceRunner.measurementPlan('/base', '/head/target', '/results')
   assert.notEqual(plan.base.targetDir, plan.head.targetDir)
