@@ -138,6 +138,7 @@
 - [ADR 0102: Windows x64 与 macOS Intel 的 Chrome 158 镜像准入](0102-reviewed-windows-macos-intel-browser-major-158.md) — `accepted`
 - [ADR 0106: Windows x64 的 Chrome 159 镜像准入](0106-reviewed-windows-browser-major-159.md) — `accepted`
 - [ADR 0109: macOS arm64 的 Chrome 159 镜像准入](0109-reviewed-macos-arm64-browser-major-159.md) — `accepted`
+- [ADR 0110: macOS Intel 的 Chrome 159 镜像准入](0110-reviewed-macos-intel-browser-major-159.md) — `accepted`
 
 ### node-release
 

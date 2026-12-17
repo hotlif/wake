@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-12
 - Amended by: [ADR 0106](0106-reviewed-windows-browser-major-159.md)
+- Amended by: [ADR 0110](0110-reviewed-macos-intel-browser-major-159.md)
 
 ## Context
 

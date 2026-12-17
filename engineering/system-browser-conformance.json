@@ -165,7 +165,7 @@
       "rustTarget": "x86_64-apple-darwin",
       "experimental": {
         "mode": "reviewed-major-smoke",
-        "majors": [150, 151, 158]
+        "majors": [150, 151, 158, 159]
       },
       "reviewedRunnerEvidence": [
         {
@@ -189,6 +189,13 @@
           "imageVersion": "20261207.0896.2",
           "browserVersions": {
             "chrome": "158.0.8127.107"
+            }
+          },
+          {
+            "source": "https://github.com/actions/runner-images/blob/d6c8b6f4ab97af8bd0f5c72678fcca2688d87efe/images/macos/macos-15-Readme.md",
+            "imageVersion": "20261215.0925.1",
+            "browserVersions": {
+              "chrome": "159.0.8154.59"
           }
         }
       ]

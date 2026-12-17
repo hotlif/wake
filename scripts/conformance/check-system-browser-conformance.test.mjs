@@ -101,7 +101,7 @@ for (const major of [151, 152, 155, 156, 157, 158]) {
   assert.equal(linuxChromeEvidence.browser.executable, '/usr/bin/google-chrome')
 }
 
-for (const major of [150, 151, 158]) {
+for (const major of [150, 151, 158, 159]) {
   const checked = validateExperimentalBrowserIdentity({
     manifest,
     target: 'darwin-x64',
@@ -148,6 +148,7 @@ for (const [target, version, mode] of [
   ['linux-x64-gnu', 'Chrome/158.0.8127.36', 'reviewed-major-conformance'],
   ['darwin-x64', 'Chrome/151.0.7922.138', 'reviewed-major-smoke'],
   ['darwin-x64', 'Chrome/158.0.8127.107', 'reviewed-major-smoke'],
+  ['darwin-x64', 'Chrome/159.0.8154.59', 'reviewed-major-smoke'],
   ['darwin-arm64', 'Chrome/157.0.8103.39', 'reviewed-major-smoke'],
   ['darwin-arm64', 'Chrome/158.0.8127.37', 'reviewed-major-smoke'],
   ['darwin-arm64', 'Chrome/159.0.8154.59', 'reviewed-major-smoke'],
