@@ -483,6 +483,8 @@ export declare class FederationRuntime {
   attachIsolatedStyleTarget(
     specifier: string, root: ShadowRoot, options?: Readonly<{ signal?: AbortSignal }>,
   ): Promise<() => void>
+  /** Optional v1 chunk hook. Verifies eligible production assets without installing or executing them. */
+  preflightFederatedAsset?(request: FederatedAssetRequest): Promise<void>
   /** Loads an asset only from the previously accepted immutable Manifest for `request.buildId`. */
   loadFederatedAsset(request: FederatedAssetRequest): Promise<void>
   prepareRemote(name: string): Promise<Readonly<{ name: string; buildId: string; generation: number }>>
