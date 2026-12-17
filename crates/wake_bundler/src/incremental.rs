@@ -9757,6 +9757,10 @@ fn render_entry_chunk(
                     if preload { PRELOAD_ASSETS } else { "" },
                 )
                 .replace(
+                    "__WAKE_FEDERATED_PREFLIGHT__",
+                    if scoped { FEDERATED_PREFLIGHT } else { "" },
+                )
+                .replace(
                     "__WAKE_FEDERATED_SCRIPT__",
                     if scoped { FEDERATED_SCRIPT } else { "" },
                 )
@@ -10001,6 +10005,28 @@ const PRELOAD_ASSETS: &str = r#"    if (!W.nreq && typeof document !== "undefine
     }
 "#;
 
+// Only W.d contains prerequisites of this import. The manifest also lists
+// unrelated and nested imports. Keep ensure as the sole owner of native loads.
+const FEDERATED_PREFLIGHT: &str = r#"    var broker = g[Symbol.for("wake.federation.v1")];
+    if (!chunkPromises[cid] && W.federation && !W.federation.developmentLocal &&
+        broker && typeof broker.preflightFederatedAsset === "function") {
+      var seen = new Set(), checks = [];
+      var visit = function (chunk) {
+        if (chunkPromises[chunk] || seen.has(chunk)) return;
+        seen.add(chunk);
+        (W.d[chunk] || []).forEach(visit);
+        var check = function (file, kind) {
+          checks.push(broker.preflightFederatedAsset({ name: W.federation.name, buildId: W.federation.buildId,
+            expose: W.x[chunk], fileName: file, kind: kind }));
+        };
+        (W.s[chunk] || []).forEach(function (file) { if (!stylePromises[file]) check(file, "css"); });
+        if (W.f[chunk] != null) check(W.f[chunk], "javascript");
+      };
+      visit(cid);
+      return Promise.all(checks).then(function () { return ensure(cid); }).then(function () { return nsOf(require(id)); });
+    }
+"#;
+
 const FEDERATED_SCRIPT: &str = r#"    var localDevelopment = W.federation && W.federation.developmentLocal === true && expose === undefined;
     if (W.federation && !localDevelopment) {
       var broker = g[Symbol.for("wake.federation.v1")];
@@ -10120,7 +10146,7 @@ __WAKE_PRELOAD_ASSETS__    var p = Promise.all(deps.map(ensure)).then(function (
   function nsOf(m) { return m && typeof m.then === "function" ? m.then(interopStar) : interopStar(m); }
   function dynImport(cid, id) {
     if (cid == null) return Promise.resolve(nsOf(require(id)));
-    return ensure(cid).then(function () { return nsOf(require(id)); });
+__WAKE_FEDERATED_PREFLIGHT__    return ensure(cid).then(function () { return nsOf(require(id)); });
   }
   require.import = dynImport;
   W.require = require; W.register = register; W.markLoaded = markLoaded;

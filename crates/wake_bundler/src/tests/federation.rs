@@ -243,6 +243,7 @@ fn build_scoped_federation_delegates_remote_and_asset_loads_with_requester_ident
     assert!(!output.has_errors(), "{:?}", output.diagnostics);
     let entry = &output.entry().code;
     assert!(entry.contains("loadFederatedAsset"), "{entry}");
+    assert!(entry.contains("preflightFederatedAsset"), "{entry}");
     assert!(
         entry.contains("fileName: file, kind: \"javascript\""),
         "{entry}"
