@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { hasReactRuntime } from './check-docs-runtime.mjs'
+
+test('the homepage shows the actual Counter and preserves the two different state reads', () => {
+  const read = file => readFileSync(new URL('../../docs/' + file, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+  const home = read('index.mdx')
+  assert.doesNotMatch(home, /React/)
+  const demo = home.split('<CompileDemo>')[1].split('</CompileDemo>')[0]
+  const blocks = [...demo.matchAll(/^```(?:tsx|js) title="(.+?)"\n([\s\S]*?)\n```/gm)]
+  assert.deepEqual(blocks.map(match => match[1]), ['Counter.tsx', 'Counter.js'])
+  assert.equal(blocks[0][2], read('site/Counter.tsx').trimEnd())
+  const output = blocks[1][2].split('\n')
+  assert.match(output[2], /jsxs\("button"/)
+  assert.match(output[3], /setCount\(count\(\) \+ 1\)/)
+  assert.match(output[4], /children: \["点击次数：", count\]/)
+})
 
 test('docs allow benchmark labels, source examples and AOT reactivity', () => {
   assert.equal(hasReactRuntime("const example = \"import App from 'react'\""), false)

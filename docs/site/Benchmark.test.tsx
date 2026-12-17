@@ -70,7 +70,7 @@ test("详情页单独比较脚本中位数，首页仍按点击到提交的总�
   });
 });
 
-test("首页七个实现的交互耗时与详情页的十四次测量一致", async () => {
+test("首页六个实现的交互耗时与详情页的十四次测量一致", async () => {
   await render(<><DomBenchmark /><DomBenchmarkTimes /></>);
   const table = screen.getByRole("table", { name: "框架交互性能对比" });
   const headings = table.querySelectorAll('thead th[scope="col"]');
@@ -78,22 +78,23 @@ test("首页七个实现的交互耗时与详情页的十四次测量一致", as
   expect(headings.length).toBe(labels.length + 1);
   expect(headings[0].textContent).toBe("框架");
   const rows = table.querySelectorAll("tbody tr");
-  const names = ["AOT DOM", "React", "Vue 3", "Vue Vapor Mode", "Angular", "Svelte", "Solid"];
+  const names = ["AOT DOM", "Vue 3", "Vue Vapor Mode", "Angular", "Svelte", "Solid"];
   expect(rows.length).toBe(names.length);
   labels.forEach((label, j) => {
     expect(headings[j + 1].textContent).toContain(label);
     expect(headings[j + 1].textContent).toContain("ms");
     const detail = screen.getByRole("table", { name: label + "（ms）" }).querySelectorAll("tbody tr");
-    expect(detail.length).toBe(names.length);
+    expect(detail.length).toBe(domResults.length);
     const medians = names.map((name, i) => {
       const header = rows[i].querySelector('th[scope="row"]')!;
       const version = header.querySelector("small")!.textContent!;
       expect(version.length > 0).toBe(true);
       expect(header.textContent).toBe(name + version);
       if (name === "Vue Vapor Mode") expect(version).toBe("3.6.0-rc.5");
-      expect(detail[i].querySelector("th")!.textContent).toContain(name);
-      expect(detail[i].querySelector("th")!.textContent).toContain(version);
-      const cells = detail[i].querySelectorAll("td");
+      const row = detail[domResults.findIndex(tool => tool.name === name)];
+      expect(row.querySelector("th")!.textContent).toContain(name);
+      expect(row.querySelector("th")!.textContent).toContain(version);
+      const cells = row.querySelectorAll("td");
       expect(cells.length).toBe(15);
       const sorted = Array.from(cells).slice(1).map(cell => Number(cell.textContent)).sort((a, b) => a - b);
       expect(sorted.every(ms => Number.isFinite(ms) && ms > 0)).toBe(true);

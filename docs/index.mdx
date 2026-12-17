@@ -1,11 +1,12 @@
 +++
 title = "Wake"
-description = "Wake 是面向 JavaScript 和 TypeScript 的一体化前端开发工具链。对比 AOT DOM 与 React、Vue 3、Vue Vapor Mode、Angular、Svelte、Solid 的交互性能，以及 Wake 与 Vite、esbuild、Bun 等构建器的性能。"
+description = "Wake 是面向 JavaScript 和 TypeScript 的一体化前端开发工具链。从一个计数器了解 AOT DOM 如何编译 TSX、建立绑定和更新文本，体验开发、测试与构建流程。"
 kind = "overview"
 status = "beta"
 +++
 
-import { HomeLead, CounterPreview, LearnLink, HandbookFooter } from "./site/home.tsx"
+import { HomeLead, LearnLink, HandbookFooter } from "./site/home.tsx"
+import { CompileDemo } from "./site/CompileDemo.tsx"
 import { Benchmark, DomBenchmark } from "./site/Benchmark.tsx"
 
 # Wake
@@ -31,9 +32,9 @@ import { Benchmark, DomBenchmark } from "./site/Benchmark.tsx"
 
 ## 用 AOT DOM 构建界面
 
-用 TSX 描述组件，Wake 在编译时找出依赖状态的部分。试着点击按钮，只有计数文本会更新。
+试着点击计数器。数字在变，组件函数始终只执行一次。
 
-<div className="wake-playground">
+<CompileDemo>
 
 ```tsx title="Counter.tsx"
 import { useState } from "@crab-dev/aot-dom";
@@ -48,9 +49,17 @@ export function Counter() {
 }
 ```
 
-<CounterPreview />
+```js title="Counter.js"
+function Counter() {
+  const [count, setCount] = useState(0);
+  return jsxs("button", {
+    onClick: () => setCount(count() + 1),
+    children: ["点击次数：", count]
+  });
+}
+```
 
-</div>
+</CompileDemo>
 
 <LearnLink href="/app/aot-dom-intro">了解 AOT DOM 的工作原理</LearnLink>
 
@@ -92,7 +101,7 @@ test("点击一次，更新原按钮上的计数", async () => {
 
 ## AOT DOM 性能对比
 
-七种实现在同一台电脑上用 Chrome 操作 1,000 行表格。每项测 14 次，取从点击到画面提交的耗时中位数。
+六种实现在同一台电脑上用 Chrome 操作 1,000 行表格。每项测 14 次，取从点击到画面提交的耗时中位数。
 
 </div>
 

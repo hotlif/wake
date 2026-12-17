@@ -9,7 +9,7 @@ import { DomBenchmarkTimes, DomScriptBenchmark } from "../site/DomRecords.tsx"
 
 # 框架交互 Benchmark
 
-用户点击按钮后，浏览器要多久才能提交更新后的表格？[首页](/)汇总了七种实现操作 1,000 行表格的耗时中位数。这里列出每轮耗时，并单独比较[数据量扩大十倍](#数据量扩大十倍)后的表现。要比较打包速度和产物体积，请看[构建器 Benchmark](/start/benchmark)。
+用户点击按钮后，浏览器要多久才能提交更新后的表格？[首页](/)展示了其中六种实现操作 1,000 行表格的耗时中位数。这里列出全部七种实现的每轮耗时，并单独比较[数据量扩大十倍](#数据量扩大十倍)后的表现。要比较打包速度和产物体积，请看[构建器 Benchmark](/start/benchmark)。
 
 表中将 [Vue 3](https://github.com/krausest/js-framework-benchmark/tree/e18468299ade0fee7724ca2bc807faf7a191084e/frameworks/keyed/vue) 和 [Vue Vapor Mode](https://github.com/krausest/js-framework-benchmark/tree/e18468299ade0fee7724ca2bc807faf7a191084e/frameworks/keyed/vue-vapor) 分开列出。前者使用 Vue 3.5.39 的 `createApp`，后者使用 Vue 3.6.0-rc.5 的 `createVaporApp` 和 `<script setup vapor>`。局部更新时，前者修改标签后浅复制行数组，后者直接写入每个标签的 `shallowRef`。两行数据也受版本和样例写法影响，不能把差距完全归因于渲染模式。
 

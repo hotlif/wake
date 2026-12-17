@@ -3,6 +3,7 @@
 @import "./header.css";
 @import "./navigation.css";
 @import "./home.css";
+@import "./compile.css";
 
 .wake-preview { min-height: 96px; display: grid; place-items: center; }
 
