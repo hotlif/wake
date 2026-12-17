@@ -455,6 +455,41 @@ test('unmount cancels a pending federated style attachment before loading module
   assert.deepEqual(host.shadowRoot.children, [])
 })
 
+test('unmount cancels pending module acquisition and retires late asynchronous mounts once', async () => {
+  for (const phase of ['load', 'mount']) {
+    const started = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    const calls = []
+    const pending = async (stage) => {
+      if (stage !== phase) return
+      started.resolve()
+      await release.promise
+    }
+    const bridge = await createFederatedIsolatedBridge({
+      async describeRemote() { return { mode: 'isolated', shadow: 'open' } },
+      async attachIsolatedStyleTarget() { return () => calls.push('detach') },
+      async loadRemote() {
+        await pending('load')
+        return {
+          async mount() { calls.push('mount'); await pending('mount'); return 'instance' },
+          unmount(instance) { calls.push(instance) },
+          update() {},
+        }
+      },
+    }, 'catalog/Button')
+    const host = new FakeHost(new FakeDocument())
+    const mounting = bridge.mount(host)
+    await started.promise
+    const stopping = bridge.unmount()
+    release.resolve()
+    await assert.rejects(mounting, { code: FEDERATION_ERROR_CODES.TIMEOUT })
+    await stopping
+    assert.equal(bridge.status, 'unmounted')
+    assert.deepEqual(host.shadowRoot.children, [])
+    assert.deepEqual(calls, phase === 'load' ? ['detach'] : ['mount', 'instance', 'detach'])
+  }
+})
+
 test('federated isolated bridge does not load code when style target attachment fails', async () => {
   const document = new FakeDocument()
   const host = new FakeHost(document)

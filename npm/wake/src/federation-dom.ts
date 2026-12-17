@@ -1,6 +1,7 @@
 import {
   __diagnoseFederatedAssetFailure,
   __preflightFederatedAsset,
+  __waitWithSignal,
   FEDERATION_DEV_UPDATE_SCHEMA,
   FEDERATION_ERROR_CODES,
   FEDERATION_ISOLATED_REMOUNT_EVENT,
@@ -281,7 +282,7 @@ export function createIsolatedBridge(options) {
   let currentSlots
   let ownedNodes = []
   let detachStyleTarget
-  let styleAttachment
+  let mountController
   let mountFlight = null
   let operationTail = Promise.resolve()
   let devEventTarget
@@ -415,7 +416,8 @@ export function createIsolatedBridge(options) {
     }
     status = 'mounting'
     host = target
-    let attachment
+    if (options.attachStyleTarget !== undefined) mountController ??= new AbortController()
+    const signal = mountController?.signal
     try {
       currentProps = cloneStructured(props)
       const document = target.ownerDocument ?? globalThis.document
@@ -428,19 +430,13 @@ export function createIsolatedBridge(options) {
         throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Existing ShadowRoot must be open', {})
       }
       if (options.attachStyleTarget !== undefined) {
-        attachment = styleAttachment ?? new AbortController()
-        styleAttachment = attachment
-        try {
-          attachment.signal.throwIfAborted()
-          const detach = await options.attachStyleTarget(shadowRoot, { signal: attachment.signal })
-          if (typeof detach !== 'function') {
-            throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Style target attachment must return detach()', {})
-          }
-          detachStyleTarget = detach
-          attachment.signal.throwIfAborted()
-        } finally {
-          styleAttachment = undefined
+        signal.throwIfAborted()
+        const detach = await options.attachStyleTarget(shadowRoot, { signal })
+        if (typeof detach !== 'function') {
+          throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Style target attachment must return detach()', {})
         }
+        detachStyleTarget = detach
+        signal.throwIfAborted()
       }
       mountRoot = document.createElement('div')
       mountRoot.setAttribute?.('data-wake-federation-root', '')
@@ -449,18 +445,27 @@ export function createIsolatedBridge(options) {
       shadowRoot.append(mountRoot, portalRoot)
       ownedNodes.push(mountRoot, portalRoot)
       for (const style of styles) await loadOneStyle(style, document)
-      lifecycle = lifecycleFromNamespace(await options.load())
+      signal?.throwIfAborted()
+      lifecycle = lifecycleFromNamespace(await __waitWithSignal(Promise.resolve(options.load()), signal))
+      signal?.throwIfAborted()
       instance = await lifecycle.mount(context())
+      // A remote mount can own resources even if its caller left during import().
+      if (signal?.aborted) {
+        await lifecycle.unmount(instance, context())
+        throw signal.reason
+      }
       status = 'mounted'
       installDevListener(document)
       return instance
     } catch (cause) {
-      status = attachment?.signal.aborted ? 'unmounted' : 'failed'
+      status = signal?.aborted ? 'unmounted' : 'failed'
       removeNodes(ownedNodes)
       ownedNodes = []
       releaseStyleTarget()
       if (cause instanceof FederationError) throw cause
       throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Isolated remote mount() failed', {}, cause)
+    } finally {
+      mountController = undefined
     }
   }
 
@@ -483,7 +488,7 @@ export function createIsolatedBridge(options) {
       if (status !== 'idle') {
         return Promise.reject(bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Bridge instances can only be mounted once', { status }))
       }
-      if (options.attachStyleTarget !== undefined) styleAttachment = new AbortController()
+      if (options.attachStyleTarget !== undefined) mountController = new AbortController()
       mountFlight = enqueue(() => mountInto(target, props, mountOptions))
       return mountFlight
     },
@@ -505,7 +510,7 @@ export function createIsolatedBridge(options) {
     },
 
     async unmount() {
-      styleAttachment?.abort(new FederationError(FEDERATION_ERROR_CODES.TIMEOUT, 'Isolated style attachment was cancelled', {
+      mountController?.abort(new FederationError(FEDERATION_ERROR_CODES.TIMEOUT, 'Isolated mount was cancelled', {
         phase: 'dom-bridge-style-target', retryable: true,
       }))
       if (mountFlight !== null) {
