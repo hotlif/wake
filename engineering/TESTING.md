@@ -458,7 +458,14 @@ Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主�
 需要共享产物的步骤通过本次运行和尝试编号确认两项上游检查成功，再下载 JS 和 WASM。上游失败或等待超过 15 分钟时任务失败。
 Linux ARM64 仅记录浏览器不可用的证据。五平台 stable readiness 只读取仓库清单，独立运行。
 浏览器 CI 单独编译 `wake_browser`，防止 `wake_test` 的依赖特性改变原生与 WASM 的构建标识。Intel macOS 省去调试符号。
-Linux 的 architecture、CSS 和 Test262 共用 Rust 依赖缓存，只有 architecture 写入。缓存未命中时仍从锁文件构建。
+CI 和 Performance 只在 canary 写入 Rust 依赖缓存。PR 读取基线缓存，避免在每个 PR 的合并引用下重复保存。
+缓存未命中时仍按锁文件构建。不同平台、工具链和编译配置保留各自的缓存键。
+
+- Linux 的 architecture 写入 `ci-linux-host`，CSS 和 Test262 只读。docs 读取 Yarn PnP 单独构建 CLI 时保存的依赖。
+- Windows 的 `wake_test` 与其余 workspace 测试启用的依赖特性不同，分别保存缓存。
+- macOS 冒烟测试读取 Intel 浏览器任务的缓存。VS Code 验证和扩展测试读取 Linux bench-smoke 的 release 依赖。
+- Performance 的 PR 分片读取相同工具链的完整基准缓存，与 CI 的 bench-smoke 分开。
+
 所有需要内嵌 V8 或 fast DOM 的 CI job 先以 `yarn install --immutable --check-cache` 和
 `cargo fetch --locked` 准备 registry 依赖，再单独校验目标 Rusty V8 archive；随后的 Cargo test、clippy、bench 和 build
 使用 `--locked --offline`，不会在正式构建阶段联网或从仓库 vendor 第三方源码。

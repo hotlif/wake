@@ -78,6 +78,9 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    # rust-cache includes RUST_BACKTRACE in the CI bench-smoke key.
+    env:
+      RUST_BACKTRACE: 1
     outputs:
       version: ${{ steps.extension-version.outputs.version }}
     steps:
@@ -104,6 +107,10 @@ jobs:
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
       - run: corepack yarn lock:check
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench-smoke
+          save-if: false
       - run: cargo fetch --locked
       - run: node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu
       - run: cargo build --release -p wake_test_host -p wake_cli --locked --offline
@@ -128,6 +135,9 @@ jobs:
 
   extension-host:
     runs-on: ubuntu-24.04
+    # rust-cache includes RUST_BACKTRACE in the CI bench-smoke key.
+    env:
+      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -137,6 +147,10 @@ jobs:
           check-latest: true
       - run: npm install --global corepack@0.37.0 --force
       - run: corepack yarn install --immutable --check-cache
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench-smoke
+          save-if: false
       - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - run: cargo build --release -p wake_css_lsp -p wake_cli --locked --offline
         env:

@@ -39,7 +39,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
-          key: performance-${{ matrix.shard }}
+          # PR shards can restore the full scheduled build with the same toolchain.
+          key: performance-all
+          save-if: ${{ github.ref == 'refs/heads/canary' }}
       - name: Select comparison revisions and benchmark scope
         id: comparison
         shell: bash
