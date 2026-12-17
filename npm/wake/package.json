@@ -79,6 +79,7 @@
     "test:addon": "node --import ./test/select-built-native.mjs --test test/api.test.mjs",
     "test:federation": "node --test test/federation.test.mjs test/federation-dom.test.mjs test/federation-components.test.mjs",
     "test:federation:browser": "node --test test/federation-components.browser.mjs test/federation-auto.browser.mjs",
+    "test:federation:dynamic": "node --import ./test/select-built-native.mjs --test test/federation-dynamic.browser.mjs",
     "typecheck": "yarn run -T pnpify tsc -p test/tsconfig.json && yarn run -T pnpify tsc -p test/tsconfig.browser.json && yarn run -T pnpify tsc -p test/tsconfig.service-worker.json"
   },
   "napi": {

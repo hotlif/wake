@@ -585,7 +585,7 @@ function createAssetPreflightQueue(preflight) {
   return async (asset, context, startup) => {
     const { signal, maxAssetSize, assetPreflight } = context;
     signal?.throwIfAborted();
-    const key = JSON.stringify([asset.url, asset.integrity, asset.kind, asset.mime, asset.size, maxAssetSize, assetPreflight]);
+    const key = JSON.stringify([context.assetContext?.buildId, asset.url, asset.integrity, asset.kind, asset.mime, asset.size, maxAssetSize, assetPreflight]);
     let entry = entries.get(key);
     if (entry === true) return;
     if (entry === undefined) {
@@ -1130,6 +1130,7 @@ function normalizeProvider(raw, defaults) {
 }
 export class FederationRuntime {
   #preflightFailures = new WeakSet();
+  #assetsByFile = new WeakMap();
   #productionPreflight = createAssetPreflightQueue(async (asset, context) => {
     try {
       await this.transport.preflightAsset(asset, context);
@@ -1459,15 +1460,26 @@ export class FederationRuntime {
       this.#releaseIsolatedStyleTarget(bucket, target);
     };
   }
-  async loadFederatedAsset(request) {
+  async #resolveFederatedAsset(request) {
     if (!isRecord(request) || !isValidContainerName(request.name) || !isValidIdentityToken(request.buildId) || !["javascript", "css"].includes(request.kind) || request.expose !== undefined && !isValidExposeKey(request.expose)) {
       fail(FEDERATION_ERROR_CODES.CONFIG_INVALID, "Federated asset request is invalid", { phase: "asset-resolve", retryable: false, details: { request } });
     }
     const fileName = normalizeFederatedFileName(request.fileName);
     const remote = this.#remote(request.name);
     const manifest = await this.#manifestForBuild(remote, request.buildId);
+    let files = this.#assetsByFile.get(manifest);
+    if (!files) {
+      files = new Map();
+      for (const record of manifestAssetRecords(manifest)) {
+        const name = new URL(record.asset.url).pathname.split("/").pop();
+        const matches = files.get(name) ?? [];
+        matches.push(record);
+        files.set(name, matches);
+      }
+      this.#assetsByFile.set(manifest, files);
+    }
     const suffix = `/${fileName}`;
-    const candidates = manifestAssetRecords(manifest).filter(({ asset, exposes }) => {
+    const candidates = (files.get(fileName.split("/").pop()) ?? []).filter(({ asset, exposes }) => {
       if (asset.kind !== request.kind) return false;
       if (request.expose !== undefined && !exposes.has(request.expose)) return false;
       const pathname = new URL(asset.url).pathname;
@@ -1478,19 +1490,30 @@ export class FederationRuntime {
     }
     const [{ asset, exposes }] = candidates;
     const expose = request.expose ?? (exposes.size === 1 ? exposes.values().next().value : undefined);
-    if (request.kind === "javascript") {
-      await this.#script(asset, remote, manifest, expose);
-    } else {
+    if (asset.kind === "css" && expose === undefined) {
       const isolatedOwners = [...exposes].filter((owner) => manifest.exposes[owner]?.mode === "isolated");
-      if (expose === undefined && isolatedOwners.length > 0) {
+      if (isolatedOwners.length > 0) {
         fail(FEDERATION_ERROR_CODES.STYLE_LOAD, "Isolated stylesheet ownership is ambiguous", { phase: "style-target", retryable: false, details: { name: manifest.name, buildId: manifest.buildId, fileName, exposes: isolatedOwners } });
       }
-      if (expose !== undefined && manifest.exposes[expose]?.mode === "isolated") {
-        const bucket = this.#isolatedStyleBucket(manifest, expose, remote);
-        await this.#loadIsolatedStyles(bucket, [asset]);
-      } else {
-        await this.#styles([asset], remote, manifest);
-      }
+    }
+    return { asset, remote, manifest, expose };
+  }
+  async preflightFederatedAsset(request) {
+    const registration = this.remotes.get(request?.name);
+    if (registration?.mode !== "production" || registration.assetPreflight !== "verified-get" || typeof this.transport.preflightAsset !== "function") return;
+    const { asset, remote, manifest, expose } = await this.#resolveFederatedAsset(request);
+    if (!this.#usesVerifiedGet(asset, remote)) return;
+    await this.#withTimeout((signal) => this.#preflight(asset, remote, { signal, maxAssetSize: remote.maxAssetSize, assetContext: runtimeAssetContext(remote, manifest, expose) }), remote.timeoutMs, "asset-fetch", { url: asset.url });
+  }
+  async loadFederatedAsset(request) {
+    const { asset, remote, manifest, expose } = await this.#resolveFederatedAsset(request);
+    if (asset.kind === "javascript") {
+      await this.#script(asset, remote, manifest, expose);
+    } else if (expose !== undefined && manifest.exposes[expose]?.mode === "isolated") {
+      const bucket = this.#isolatedStyleBucket(manifest, expose, remote);
+      await this.#loadIsolatedStyles(bucket, [asset]);
+    } else {
+      await this.#styles([asset], remote, manifest);
     }
   }
   registerContainer(registration, maybeContainer) {
@@ -2439,15 +2462,16 @@ export class FederationRuntime {
       stop();
     };
   }
+  #usesVerifiedGet(asset, remote) {
+    if (remote.mode !== "production" || remote.assetPreflight !== "verified-get") return false;
+    const url = new URL(asset.url);
+    const location = this.global.location;
+    const origin = location?.origin ?? (location?.href ? new URL(location.href).origin : undefined);
+    return url.protocol === "https:" && url.origin === origin;
+  }
   #preflight(asset, remote, { signal, maxAssetSize, assetContext }, startup = false) {
     const mode = remote.mode;
-    let assetPreflight = "head";
-    if (mode === "production" && remote.assetPreflight === "verified-get") {
-      const url = new URL(asset.url);
-      const location = this.global.location;
-      const origin = location?.origin ?? (location?.href ? new URL(location.href).origin : undefined);
-      if (url.protocol === "https:" && url.origin === origin) assetPreflight = "verified-get";
-    }
+    const assetPreflight = this.#usesVerifiedGet(asset, remote) ? "verified-get" : "head";
     const context = { signal, maxAssetSize, assetContext, mode, assetPreflight, startup };
     return mode === "production" ? this.#productionPreflight(asset, context, startup) : this.transport.preflightAsset(asset, context);
   }

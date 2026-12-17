@@ -2823,17 +2823,81 @@ function productionPreflightFixture({
   targetGlobal.window = targetGlobal
   const runtime = createFederationRuntime({ global: targetGlobal })
   runtime.registerRemote({ name: 'catalog', manifestUrl, mode, lock, assetPreflight: strategy })
-  const registerAlias = (name, assetPreflight) => {
+  const registerAlias = (name, assetPreflight, buildId = 'b1', integrity = lazy.integrity) => {
     const url = `${origin}/${name}/manifest.json`
-    const json = JSON.stringify({ ...remoteManifest, name })
+    const json = JSON.stringify({
+      ...remoteManifest, name, buildId, types: { ...remoteManifest.types, buildId },
+      exposes: { './Button': { ...isolated, asynchronousAssets: [{ ...lazy, integrity }] } },
+    })
     manifests.set(url, json)
     runtime.registerRemote({
       name, manifestUrl: url, mode, assetPreflight,
-      lock: { ...lock, manifestUrl: url, manifestIntegrity: sri(json) },
+      lock: {
+        ...lock, buildId, manifestUrl: url, manifestIntegrity: sri(json),
+        allowedAssets: { ...lock.allowedAssets, [lazy.url]: integrity },
+      },
     })
   }
   return { runtime, requests, initial, synchronous, isolated, remoteEntry: remoteManifest.remoteEntry, scripts, registerAlias }
 }
+
+const lazyAsset = { name: 'catalog', buildId: 'b1', fileName: 'lazy.mjs', kind: 'javascript', expose: './Button' }
+
+test('dynamic preflight shares verified bytes with native demand and checks build and integrity', async () => {
+  const { runtime, requests, scripts, registerAlias } = productionPreflightFixture()
+  registerAlias('same', 'verified-get')
+  registerAlias('next', 'verified-get', 'b2')
+  registerAlias('changed', 'verified-get', 'b1', sri('modified'))
+  await Promise.all(['catalog', 'same'].map(name => runtime.preflightFederatedAsset({ ...lazyAsset, name })))
+  assert.equal(scripts.length, 0)
+  await runtime.loadFederatedAsset(lazyAsset)
+  assert.equal(scripts.length, 1)
+  assert.equal(requests.length, 1)
+  await runtime.preflightFederatedAsset({ ...lazyAsset, name: 'next', buildId: 'b2' })
+  assert.equal(requests.length, 2)
+  await assert.rejects(runtime.preflightFederatedAsset({ ...lazyAsset, name: 'changed' }), {
+    code: FEDERATION_ERROR_CODES.ASSET_INTEGRITY,
+  })
+  assert.equal(requests.length, 3)
+  for (const { method, mode, cache, credentials } of requests) {
+    assert.deepEqual([method, mode, cache, credentials], ['GET', 'cors', 'default', 'same-origin'])
+  }
+})
+
+test('dynamic preflight rejects out-of-closure assets and failed checks can retry without execution', async () => {
+  for (const [code, body, mime] of [
+    ['ASSET_SIZE', 'short', 'text/javascript'],
+    ['ASSET_INTEGRITY', 'modified', 'text/javascript'],
+    ['ASSET_MIME', 'lazy.mjs', 'text/plain'],
+  ]) {
+    let corrupt = true
+    const { runtime, requests, scripts } = productionPreflightFixture({
+      respond: (_item, _options, valid) => corrupt ? new Response(body, { headers: { 'content-type': mime } }) : valid(),
+    })
+    for (const invalid of [{ buildId: 'other' }, { expose: './Other' }, { fileName: 'absent.js' }]) {
+      await assert.rejects(runtime.preflightFederatedAsset({ ...lazyAsset, ...invalid }), {
+        code: FEDERATION_ERROR_CODES.ASSET_INTEGRITY,
+      })
+    }
+    assert.equal(requests.length, 0)
+    await assert.rejects(runtime.preflightFederatedAsset(lazyAsset), { code: FEDERATION_ERROR_CODES[code] })
+    assert.equal(scripts.length, 0)
+    corrupt = false
+    await runtime.loadFederatedAsset(lazyAsset)
+    assert.equal(scripts.length, 1)
+    assert.equal(requests.length, 2)
+  }
+})
+
+test('dynamic preflight leaves HEAD, cross-origin and development assets to demand', async () => {
+  for (const options of [{ strategy: 'head' }, { origin: 'https://cdn.test' }, { mode: 'development' }]) {
+    const { runtime, requests } = productionPreflightFixture(options)
+    await runtime.preflightFederatedAsset(lazyAsset)
+    assert.equal(requests.length, 0)
+    await runtime.loadFederatedAsset(lazyAsset)
+    assert.deepEqual(requests.map(r => r.method), ['HEAD'])
+  }
+})
 
 test('production HEAD hints each verified startup asset once without waiting for the remote entry', async () => {
   const hints = []
@@ -3031,7 +3095,7 @@ test('a completed HEAD does not satisfy verified GET for a page-owned stylesheet
   assert.deepEqual(requests.map(({ method }) => method), ['HEAD', 'GET'])
 })
 
-test('the production preflight queue bounds startup concurrency', async () => {
+test('startup and dynamic preflight share the six request limit', async () => {
   const release = Promise.withResolvers()
   const filled = Promise.withResolvers()
   let active = 0
@@ -3047,7 +3111,11 @@ test('the production preflight queue bounds startup concurrency', async () => {
       return valid()
     },
   })
-  const loading = runtime.loadRemote('catalog/Button')
+  const loading = Promise.all([
+    runtime.loadRemote('catalog/Button'),
+    runtime.preflightFederatedAsset(lazyAsset),
+    runtime.preflightFederatedAsset(lazyAsset),
+  ])
   const timer = setTimeout(() => filled.reject(new Error('startup queue did not fill')), 500)
   try {
     await filled.promise
@@ -3058,7 +3126,8 @@ test('the production preflight queue bounds startup concurrency', async () => {
     await loading
   }
   assert.equal(peak, 6)
-  assert.equal(requests.length, 8)
+  assert.equal(requests.length, 9)
+  assert.equal(requests.filter(r => r.url.endsWith('/lazy.mjs')).length, 1)
 })
 
 test('cancelling production mounts keeps other waiters alive and releases abandoned work', async () => {
