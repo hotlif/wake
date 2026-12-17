@@ -51,7 +51,7 @@ export function HomeLead() {
   </section>;
 }
 
-export function CounterPreview() {
+export function CounterPreview({ Example = Counter }: { Example?: typeof Counter }) {
   const [revision, restart] = useCell(0);
   return <div className="wake-sample">
     <div className="wake-sample-bar">
@@ -62,7 +62,7 @@ export function CounterPreview() {
         </svg>
       </button>
     </div>
-    <div className="wake-sample-body">{bind(() => <Counter key={revision()} />, () => [revision()])}</div>
+    <div className="wake-sample-body">{bind(() => <Example key={revision()} />, () => [revision()])}</div>
   </div>;
 }
 
