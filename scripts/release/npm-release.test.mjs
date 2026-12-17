@@ -89,7 +89,7 @@ test('Actions run one stable Node line and retain browser evidence on every rele
   for (const file of ['ci', 'performance', 'vscode-css', 'release-npm', 'release-browser-diagnostics']) {
     for (const job of Object.values(workflow(file).jobs)) {
       assert.equal(job.strategy?.matrix?.node, undefined)
-      for (const step of job.steps) {
+      for (const step of job.steps ?? []) {
         if (step.uses?.startsWith('actions/setup-node@')) {
           assert.equal(step.with['node-version'], '26', file)
           assert.equal(step.with['check-latest'], 'true', file)
@@ -107,13 +107,13 @@ test('Actions run one stable Node line and retain browser evidence on every rele
   }
 })
 
-test('PRs run one Intel macOS CDP smoke while scheduled and pre-release CI retain both browsers and lint', () => {
+test('daily canary and ordinary PRs need only Intel CDP, with full macOS on schedule, opt-in and release', () => {
   const { on, jobs } = workflow('ci')
   assert.deepEqual(on.push.branches, ['canary'])
   assert.ok(on.schedule.some(entry => entry.cron))
   const smoke = jobs['macos-smoke']
-  const ordinaryPR = "github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]')"
-  assert.equal(smoke.if, ordinaryPR)
+  const fullCI = "github.event_name == 'schedule' || contains(github.event.pull_request.title, '[full ci]')"
+  assert.equal(smoke.if, "github.event_name == 'push' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]'))")
   assert.equal(smoke['runs-on'], 'macos-15-intel')
   assert.equal(smoke.needs, undefined)
   const commands = smoke.steps.map(step => step.run).join('\n')
@@ -126,7 +126,7 @@ test('PRs run one Intel macOS CDP smoke while scheduled and pre-release CI retai
   assert.deepEqual(browser.strategy.matrix.include.map(row => row.target),
     ['win32-x64-msvc', 'linux-x64-gnu', 'linux-arm64-gnu'])
   const full = jobs['macos-browser']
-  assert.equal(full.if, "github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[full ci]')")
+  assert.equal(full.if, `inputs.release_macos || ${fullCI}`)
   assert.deepEqual(full.strategy.matrix.include.map(row => row.target).sort(), ['darwin-arm64', 'darwin-x64'])
   assert.equal(smoke.env.WAKE_SYSTEM_BROWSER_PATH,
     full.strategy.matrix.include.find(row => row.target === 'darwin-x64').browser_path)
@@ -134,7 +134,39 @@ test('PRs run one Intel macOS CDP smoke while scheduled and pre-release CI retai
   assert.deepEqual(full.permissions, browser.permissions)
   assert.deepEqual(full.env, browser.env)
   assert.equal(jobs['lint-product'].strategy.matrix.os,
-    `\${{ fromJSON(${ordinaryPR} && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-15"]') }}`)
+    `\${{ fromJSON(inputs.release_macos && '["macos-15"]' || (${fullCI}) && '["ubuntu-latest","windows-latest","macos-15"]' || '["ubuntu-latest","windows-latest"]') }}`)
+})
+
+test('release checks both Mac browsers and lint against verified artifacts without rerunning other CI jobs', () => {
+  const { on, jobs } = workflow('ci')
+  assert.deepEqual(on.workflow_call.inputs.release_macos, { type: 'boolean', required: 'true' })
+  const release = workflow('release-npm').jobs
+  assert.deepEqual(release['macos-validation'], {
+    needs: 'verify',
+    permissions: { contents: 'read', actions: 'read' },
+    uses: './.github/workflows/ci.yml',
+    with: { release_macos: 'true' },
+  })
+  const artifacts = release.verify.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@'))
+    .map(step => step.with.name)
+  for (const [name, job] of Object.entries(jobs)) {
+    if (name === 'macos-smoke') continue
+    if (!['macos-browser', 'lint-product'].includes(name)) {
+      if (!job.needs) assert.equal(job.if, '${{ !inputs.release_macos }}', name)
+      continue
+    }
+    assert.equal(job.needs, undefined)
+    const checkout = job.steps.find(step => step.uses?.startsWith('actions/checkout@'))
+    assert.equal(checkout.with?.ref, undefined) // caller SHA, pinned by prepare-release
+    const wait = job.steps.find(step => step.run?.startsWith('node scripts/build/wait-for-ci-builds.mjs'))
+    assert.match(wait.if, /!inputs\.release_macos/)
+    const downloads = job.steps.filter(step => step.uses?.startsWith('actions/download-artifact@'))
+    for (const step of downloads) {
+      assert.ok(artifacts.includes(step.with.name))
+      assert.equal(step.with['run-id'], undefined)
+      assert.doesNotMatch(step.if ?? '', /release_macos/)
+    }
+  }
 })
 
 test('CI builds each native package and the portable WASM once and compiles only benchmark targets', () => {
@@ -158,7 +190,8 @@ test('CI builds each native package and the portable WASM once and compiles only
     for (const artifact of ['wake-js-libraries', 'browser-compiler']) {
       const download = steps.findIndex(step => step.with?.name === artifact)
       assert.ok(download > gate)
-      assert.equal(steps[download].if, steps[gate].if)
+      assert.equal(steps[gate].if, name === 'browser-conformance'
+        ? `${steps[download].if} && !inputs.release_macos` : steps[download].if)
       assert.equal(steps[download].with['run-id'], undefined)
     }
     assert.ok(jobs[name].steps.some(step => step.uses?.startsWith('actions/download-artifact@')
@@ -307,7 +340,7 @@ test('npm release consumes successful canary CI and only uses the tested checkou
     'github.event.workflow_run.head_sha == github.sha',
   ]) assert.ok(plan.if.includes(guard), guard)
   for (const job of Object.values(workflow.jobs)) {
-    for (const step of job.steps.filter(step => step.uses?.startsWith('actions/checkout@'))) {
+    for (const step of (job.steps ?? []).filter(step => step.uses?.startsWith('actions/checkout@'))) {
       assert.match(step.with.ref, /^\$\{\{ github\.event\.workflow_run\.head_sha(?: \|\| github\.sha)? \}\}$/)
     }
   }
@@ -326,7 +359,7 @@ test('npm release consumes successful canary CI and only uses the tested checkou
     .filter(command => command?.startsWith('corepack yarn ') && command.includes('typecheck'))
   assert.deepEqual(typechecks, ['corepack yarn npm:typecheck'])
   assert.equal(publish.if, "github.event_name == 'workflow_run'")
-  assert.deepEqual(publish.needs, ['verify', 'audit-tarballs', 'prepublish-smoke'])
+  assert.deepEqual(publish.needs, ['verify', 'audit-tarballs', 'prepublish-smoke', 'macos-validation'])
   assert.ok(publish.steps.some(step => step.run === 'node scripts/release/npm-release.mjs publish'))
   assert.equal(tag.needs, 'publish')
 })

@@ -7,6 +7,12 @@ on:
   push:
     branches: [canary]
   pull_request:
+  # release-npm calls only the macOS checks after verify has uploaded JS and WASM.
+  workflow_call:
+    inputs:
+      release_macos:
+        type: boolean
+        required: true
   schedule:
     - cron: '23 2 * * 6'
 
@@ -20,6 +26,7 @@ env:
 
 jobs:
   yarn-pnp:
+    if: &standalone-ci ${{ !inputs.release_macos }}
     name: Yarn PnP provenance
     runs-on: ubuntu-latest
     steps:
@@ -53,6 +60,7 @@ jobs:
       - run: corepack yarn pnp:conformance:check
 
   browser-compiler:
+    if: *standalone-ci
     name: Browser compiler / wasm32
     runs-on: ubuntu-latest
     steps:
@@ -77,6 +85,7 @@ jobs:
           if-no-files-found: error
 
   npm-package-artifacts:
+    if: *standalone-ci
     name: npm package artifacts / ${{ matrix.platform }}
     permissions:
       contents: read
@@ -239,6 +248,7 @@ jobs:
       - run: corepack yarn architecture:check
 
   fmt:
+    if: *standalone-ci
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
@@ -277,6 +287,7 @@ jobs:
           CARGO_NET_OFFLINE: "true"
 
   test:
+    if: *standalone-ci
     name: test
     permissions:
       actions: read
@@ -334,7 +345,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-15"]') }}
+        os: >-
+          ${{ fromJSON(inputs.release_macos && '["macos-15"]' ||
+          (github.event_name == 'schedule' || contains(github.event.pull_request.title, '[full ci]')) &&
+          '["ubuntu-latest","windows-latest","macos-15"]' || '["ubuntu-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -357,6 +371,7 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
       - name: Require the successful JS build from this run
+        if: *standalone-ci
         timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -407,6 +422,7 @@ jobs:
           CARGO_NET_OFFLINE: "true"
 
   browser-conformance:
+    if: *standalone-ci
     name: Browser evidence / ${{ matrix.target }} / ${{ matrix.browser_evidence }}
     permissions:
       contents: read
@@ -484,7 +500,7 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
       - name: Require successful JS and WASM builds from this run
-        if: matrix.browser_evidence != 'unavailable'
+        if: matrix.browser_evidence != 'unavailable' && !inputs.release_macos
         timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -602,7 +618,7 @@ jobs:
 
   # Full macOS checks gate canary releases and run on the weekly schedule.
   macos-browser:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[full ci]')
+    if: inputs.release_macos || github.event_name == 'schedule' || contains(github.event.pull_request.title, '[full ci]')
     name: Browser evidence / ${{ matrix.target }} / ${{ matrix.browser_evidence }}
     permissions:
       contents: read
@@ -629,7 +645,7 @@ jobs:
     steps: *browser-steps
 
   macos-smoke:
-    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]')
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]'))
     name: macOS smoke / system Chrome and CDP
     runs-on: macos-15-intel
     env:
@@ -664,6 +680,7 @@ jobs:
           if-no-files-found: error
 
   browser-stable-readiness:
+    if: *standalone-ci
     name: Stable browser readiness (expected blocked)
     # This checks only the committed manifest. Platform evidence remains mandatory.
     runs-on: ubuntu-latest
@@ -704,6 +721,7 @@ jobs:
       - run: corepack yarn exec pnpify node scripts/conformance/check-typescript-7.mjs
 
   miri:
+    if: *standalone-ci
     name: miri (手写 unsafe 内存模型)
     runs-on: ubuntu-latest
     steps:
@@ -726,6 +744,7 @@ jobs:
           MIRIFLAGS: -Zmiri-disable-isolation
 
   loom:
+    if: *standalone-ci
     name: loom (single-flight 并发协议)
     runs-on: ubuntu-latest
     steps:
@@ -741,6 +760,7 @@ jobs:
           RUSTFLAGS: --cfg loom
 
   bench-smoke:
+    if: *standalone-ci
     name: performance invariants + benches compile
     runs-on: ubuntu-latest
     steps:
