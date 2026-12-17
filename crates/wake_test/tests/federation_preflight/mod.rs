@@ -223,6 +223,11 @@ fn chromium_shares_locked_startup_preflights_and_enforces_native_sri() {
             .collect();
         assert_eq!(preflights.len(), 1, "{requests:#?}");
         assert_eq!(preflights[0][1], "GET");
+        if file.ends_with(".css") {
+            // Both roots must share the verified transfer, even under no-store.
+            let transfers = requests.iter().filter(|r| r[0] == path).count();
+            assert_eq!(transfers, 1, "{path}: {requests:#?}");
+        }
     }
     assert_eq!(result["parallel"]["value"], "ready");
     assert_eq!(result["parallel"]["color"], "rgb(0, 128, 0)");
