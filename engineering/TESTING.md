@@ -639,6 +639,14 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
 
 ### 3.4 Wake Federation
 
+验证生产动态预检时，先构建当前的 npm 模块和原生绑定。设置 `WAKE_SYSTEM_BROWSER_PATH`
+指向系统 Chromium，准备 PATH 中的 OpenSSL 或用 `OPENSSL` 指定可执行文件。运行
+`corepack yarn workspace @crab-dev/wake test:federation:dynamic`。用例仅为本机测试进程
+信任临时证书公钥，在 HTTP/2 服务器上模拟 80 ms 往返和 1 MB/s 共享带宽。每次使用全新浏览器
+配置，交替测试 immutable 和 no-store。设置 `WAKE_FEDERATION_SAMPLES=20` 可记录每种策略
+20 次导航到首个挂载完成的耗时，以及服务端请求和 Resource Timing。回归断言检查请求重叠、
+正文传输次数和样式结果。耗时只用于对照，不设固定阈值。
+
 - Contract JSON 固定 schema/runtime ABI、camelCase 字段、Asset/Type/Shared shape 与稳定 `FED_*` 码；
   unknown field、错误 schema/ABI、类型 build drift、MIME/SHA-384 和 production HTTP lock 必须失败；
 - canonical identity 对 map 插入顺序、set-like shared offer/requirement 顺序和部署 URL 不敏感，但对
