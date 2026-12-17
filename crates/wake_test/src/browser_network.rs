@@ -1,3 +1,4 @@
+use super::BrowserCleanup;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -206,7 +207,6 @@ pub(super) struct BrowserNetworkInterception {
     page: Arc<BrowserPage>,
     cancellation: BrowserCancellationToken,
     worker: Option<std::thread::JoinHandle<Result<(), String>>>,
-    enabled: bool,
 }
 
 impl BrowserNetworkInterception {
@@ -232,43 +232,41 @@ impl BrowserNetworkInterception {
             page,
             cancellation,
             worker: Some(worker),
-            enabled: true,
         })
     }
 
-    pub(super) fn finish(mut self) -> Result<(), String> {
-        self.stop()
+    pub(super) fn finish(mut self, cleanup: BrowserCleanup) -> Result<(), String> {
+        self.stop(cleanup)
     }
 
-    fn stop(&mut self) -> Result<(), String> {
-        if self.worker.is_none() && !self.enabled {
+    fn stop(&mut self, cleanup: BrowserCleanup) -> Result<(), String> {
+        let Some(worker) = self.worker.take() else {
             return Ok(());
-        }
-        self.cancellation.cancel();
-        let _ = self.page.command_with_timeout(
-            "Runtime.terminateExecution",
-            serde_json::json!({}),
-            std::time::Duration::from_millis(500),
-        );
-        let worker_result = self.worker.take().map_or(Ok(()), |worker| {
-            worker
-                .join()
-                .map_err(|_| "browser network interception worker panicked".to_string())?
-        });
-        let disable_result = if self.enabled {
-            self.enabled = false;
-            self.page
-                .disable_fetch_interception()
-                .map_err(|error| format!("could not disable browser network interception: {error}"))
-        } else {
-            Ok(())
         };
-        worker_result.and(disable_result)
+        self.cancellation.cancel();
+        if cleanup == BrowserCleanup::Finalize {
+            let _ = self.page.command_with_timeout(
+                "Runtime.terminateExecution",
+                serde_json::json!({}),
+                Duration::from_millis(500),
+            );
+        }
+        let worker_result = worker
+            .join()
+            .map_err(|_| "browser network interception worker panicked".to_string())?;
+        if cleanup == BrowserCleanup::DiscardContext {
+            return worker_result;
+        }
+        let disabled = self
+            .page
+            .disable_fetch_interception()
+            .map_err(|error| format!("could not disable browser network interception: {error}"));
+        worker_result.and(disabled)
     }
 }
 
 impl Drop for BrowserNetworkInterception {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let _ = self.stop(BrowserCleanup::Finalize);
     }
 }
