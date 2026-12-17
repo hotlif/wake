@@ -30,6 +30,7 @@ import {
   type WakeErrorOptions,
 } from '@crab-dev/wake'
 import * as wakeContract from '@crab-dev/wake'
+import { prepareFederationDelivery, selectFederationResponse } from '@crab-dev/wake/federation/delivery'
 import { installFederationComponents, type ComponentLifecycle } from '@crab-dev/wake/federation/components'
 import { onDispose, signal } from 'wake:federation/instance'
 
@@ -358,8 +359,11 @@ async function api() {
   federationRuntime.registerRemote({
     name: 'production', manifestUrl: 'https://remote.test/manifest.json', mode: 'production',
     assetPreflight: 'verified-get',
-    lock: { buildId: 'production-1', manifestIntegrity: 'sha384-example', hasExposes: false, allowedAssets: {} },
+    lock: { buildId: 'production-1', manifestIntegrity: 'sha384-example', manifestText: '{}', hasExposes: false, allowedAssets: {} },
   })
+  const delivery = await prepareFederationDelivery('dist-federation')
+  const pointer = delivery.get('/lock.json')
+  if (pointer) selectFederationResponse(pointer, 'br, gzip')
   federationRuntime.applyDevUpdate({
     schemaVersion: 'wake.federation.dev-update.v1',
     remote: 'catalog',

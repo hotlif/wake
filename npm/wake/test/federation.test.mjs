@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, webcrypto } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { brotliDecompressSync, gunzipSync } from 'node:zlib'
 import { test } from 'node:test'
 
 import {
@@ -2884,6 +2887,49 @@ test('embedded manifest errors never fall back to fetching or start asset reques
 })
 
 const lazyAsset = { name: 'catalog', buildId: 'b1', fileName: 'lazy.mjs', kind: 'javascript', expose: './Button' }
+
+test('delivery packages trusted build output, preserves decoded hashes and negotiates encodings', async t => {
+  const { prepareFederationDelivery, selectFederationResponse } = await import('@crab-dev/wake/federation/delivery')
+  const directory = await mkdtemp(join(tmpdir(), 'wake-delivery-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const content = 'const text = "中文";\n'.repeat(90)
+  const entry = { ...asset('./entry.mjs'), size: Buffer.byteLength(content), integrity: sri(content) }
+  const raw = manifest('catalog', 'b1', { exposes: {} })
+  delete raw.development
+  raw.types = null
+  raw.remoteEntry = entry
+  raw.shared = { offers: [], requirements: [] }
+  const manifestText = JSON.stringify(raw, null, 2) + '\n'
+  await writeFile(join(directory, 'wake-federation.json'), manifestText)
+  await writeFile(join(directory, 'entry.mjs'), content)
+  const files = await prepareFederationDelivery(directory)
+  const lock = JSON.parse(files.get('/lock.json').identity)
+  assert.equal(lock.manifestText, manifestText)
+  assert.equal(lock.manifestIntegrity, sri(manifestText))
+  assert.deepEqual(lock.allowedAssets, { './entry.mjs': entry.integrity })
+  assert.equal(lock.hasExposes, false)
+  const file = files.get('/entry.mjs')
+  for (const [header, coding, decode] of [
+    ['gzip, br', 'br', brotliDecompressSync],
+    ['br;q=0.5, GZip;q=1', 'gzip', gunzipSync],
+    ['*;q=1,br;q=0', 'gzip', gunzipSync],
+    ['identity;q=1, gzip;q=0.1', undefined, x => x],
+    [undefined, undefined, x => x],
+  ]) {
+    const { body, headers } = selectFederationResponse(file, header)
+    assert.equal(headers['Content-Encoding'], coding)
+    assert.equal(headers['Content-Type'], entry.mime)
+    assert.equal(headers['Vary'], 'Accept-Encoding')
+    assert.equal(Number(headers['Content-Length']), body.length)
+    assert.equal(sri(decode(body)), entry.integrity)
+  }
+  assert.equal(selectFederationResponse(file, 'br;q=0, *;q=0'), undefined)
+  await writeFile(join(directory, 'entry.mjs'), 'x'.repeat(entry.size))
+  await assert.rejects(prepareFederationDelivery(directory), /integrity/i)
+  raw.remoteEntry.url = './../private.mjs'
+  await writeFile(join(directory, 'wake-federation.json'), JSON.stringify(raw))
+  await assert.rejects(prepareFederationDelivery(directory), /path/i)
+})
 
 test('verified object URLs keep original ownership, SRI and release temporary aliases', async () => {
   const bodies = new Map(), revoked = []
