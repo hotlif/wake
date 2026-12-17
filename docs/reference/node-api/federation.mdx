@@ -38,6 +38,33 @@ console.log(result.outputDir, result.files);
 `sourceMap: true` 后随资源公开。构建跳过应用入口、HTML、宿主 bootstrap 和 `public/` 复制。
 切换时请使用新的输出目录，已有应用或文档输出目录不能由独立容器接管。发布全部资源后再更新站点的版本指针。
 
+## 预压缩与单次请求发布
+
+`@crab-dev/wake/federation/delivery` 是 Node.js ESM 入口。在发布阶段对可信的 v1
+`buildFederation` 输出调用一次 `prepareFederationDelivery(result.outputDir)`。
+返回的只读 Map 按以 `/` 开头的 URL 路径索引，包含原清单、清单列出的资源以及带原文的
+`/lock.json`。工具校验文件摘要，在内存中生成较小的 Gzip、Brotli 版本，不写入构建目录。
+
+```js
+import { prepareFederationDelivery, selectFederationResponse } from "@crab-dev/wake/federation/delivery";
+
+const files = await prepareFederationDelivery(result.outputDir);
+function serve(req, res) {
+  const file = files.get(new URL(req.url, "https://localhost").pathname);
+  if (!file) return res.writeHead(404).end();
+  const response = selectFederationResponse(file, req.headers["accept-encoding"]);
+  if (!response) return res.writeHead(406, { Vary: "Accept-Encoding" }).end();
+  res.writeHead(200, response.headers);
+  res.end(req.method === "HEAD" ? undefined : response.body);
+}
+```
+
+协商遵守质量权重、通配符和禁止项。未声明编码时使用原文。响应保留原 MIME 和 URL，提供
+`Vary: Accept-Encoding`、传输长度及适用的 `Content-Encoding`。静态部署也可分别保存
+`file.identity`、`file.gzip`、`file.br`，由服务器在同一 URL 协商。版本化文件部署完成后再
+更新宿主信任的锁指针。按部署策略设置缓存，锁指针应重新验证。独立清单应保留给旧客户端。
+生成物用于自有构建发布，外部 remote 仍需独立审查其锁，不能让未受信任的远端自行授权。
+
 ## `initializeFederation(options)`
 
 ```ts

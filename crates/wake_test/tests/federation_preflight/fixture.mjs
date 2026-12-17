@@ -76,14 +76,17 @@ async (sources) => {
   const roots = [root(), root()]
   await Promise.all(roots.map(attach))
   const value = await load()
-  const installed = [...document.querySelectorAll('script[src]'), ...roots.flatMap(links)]
+  const scripts = [...document.querySelectorAll('script[src]')]
+  // Object URLs are temporary. Match each installed stylesheet to its locked bytes.
+  const styles = new Map([...expected].filter(([url]) => url.endsWith('.css'))
+    .map(([url, digest]) => [digest, url.split('/').at(-1)]))
   const valid = {
     value,
     execution: [...execution],
-    styles: roots.map((target) => links(target).map((node) => node.href.split('/').at(-1))),
+    styles: roots.map((target) => links(target).map((node) => styles.get(node.integrity))),
     colors: roots.map(({ probe }) => getComputedStyle(probe).color),
-    integrity: installed.length === 8 && installed.every((node) =>
-      node.integrity === expected.get(node.src ?? node.href)),
+    integrity: scripts.length === 4 && scripts.every(node => node.integrity === expected.get(node.src)) &&
+      roots.flatMap(links).every(node => node.href.startsWith('blob:') && styles.has(node.integrity)),
   }
   await initialize('parallel', 'head')
   const target = root()
@@ -94,7 +97,16 @@ async (sources) => {
   const preflight = [await code(attach(preflightTarget)), links(preflightTarget).length]
   await initialize('native-css-tamper')
   const cssTarget = root()
-  const nativeCss = [await code(attach(cssTarget)), links(cssTarget).length, getComputedStyle(cssTarget.probe).color]
+  // Exercise the original-URL fallback so Chromium receives the tampered second response.
+  const createObjectURL = URL.createObjectURL
+  let cssError
+  try {
+    URL.createObjectURL = () => { throw new Error('Object URLs unavailable') }
+    cssError = await code(attach(cssTarget))
+  } finally {
+    URL.createObjectURL = createObjectURL
+  }
+  const nativeCss = [cssError, links(cssTarget).length, getComputedStyle(cssTarget.probe).color]
   await initialize('native-js-tamper')
   const nativeJs = [await code(load()), [...execution]]
   await initialize('redirect')

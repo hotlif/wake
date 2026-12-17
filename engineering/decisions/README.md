@@ -121,6 +121,8 @@
 - [ADR 0104: URL 组件工厂与挂载作用域](0104-federation-component-factories.md) — `proposed`
 - [ADR 0107: Federation 浏览器请求的同源凭据](0107-federation-same-origin-credentials.md) — `accepted`
 - [ADR 0108: Federation 动态分块按需并行预检](0108-federation-dynamic-preflight.md) — `proposed`
+- [ADR 0111: Federation 校验正文的页面内复用](0111-federation-verified-bodies.md) — `proposed`
+- [ADR 0112: Federation 生产资源调度与压缩发布](0112-federation-delivery.md) — `proposed`
 
 ### testing
 

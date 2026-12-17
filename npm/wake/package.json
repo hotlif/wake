@@ -45,6 +45,10 @@
       "import": "./dist/federation.mjs",
       "default": "./dist/federation.mjs"
     },
+    "./federation/delivery": {
+      "types": "./types/federation-delivery.d.ts",
+      "import": "./dist/federation-delivery.mjs"
+    },
     "./federation/dom": {
       "types": "./types/federation-dom.d.ts",
       "import": "./dist/federation-dom.mjs",

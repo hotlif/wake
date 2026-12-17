@@ -13,6 +13,8 @@ const DEFAULT_TIMEOUT_MS = 15_000
 const DEFAULT_MAX_MANIFEST_SIZE = 1024 * 1024
 const DEFAULT_MAX_ASSET_SIZE = 64 * 1024 * 1024
 const MAX_CONCURRENT_ASSET_PREFLIGHTS = 6
+const MAX_SMALL_ASSET_PREFLIGHTS = 12
+const SMALL_ASSET_BYTES = 256 * 1024
 const MAX_TIMEOUT_MS = 5 * 60 * 1000
 const MAX_MANIFEST_SIZE = 16 * 1024 * 1024
 const MAX_ASSET_SIZE = 512 * 1024 * 1024
@@ -437,7 +439,7 @@ function normalizeFederatedFileName(value) {
 function manifestAssetRecords(manifest) {
   const records = new Map()
   const add = (asset, expose?: unknown) => {
-    if (asset === undefined) return
+    if (asset == null) return
     const existing = records.get(asset.url)
     if (existing === undefined) {
       records.set(asset.url, { asset, exposes: new Set(expose === undefined ? [] : [expose]) })
@@ -456,7 +458,7 @@ function manifestAssetRecords(manifest) {
   }
   for (const offer of manifest.shared.offers) add(offer.asset)
   for (const requirement of manifest.shared.requirements) add(requirement.fallback)
-  if (manifest.types !== undefined) {
+  if (manifest.types != null) {
     add(Object.freeze({ ...manifest.types, kind: 'other', mime: 'application/json' }))
   }
   return [...records.values()]
@@ -962,33 +964,61 @@ function initialExposeStyles(expose) {
   return [...expose.synchronousAssets.filter((asset) => asset.kind === 'css'), ...expose.css]
 }
 
+function preflightKey(asset, context) {
+  return JSON.stringify([
+    context.assetContext?.buildId,
+    asset.url, asset.integrity, asset.kind, asset.mime, asset.size, context.maxAssetSize, context.assetPreflight,
+  ])
+}
+
+// Keep a second FIFO of eligible jobs so a large file waiting for a regular
+// slot cannot block small files or force a scan of the whole pending graph.
+function preflightQueue() {
+  const all = new Set(), small = new Set()
+  return {
+    add(entry) {
+      all.add(entry)
+      if (entry.small) small.add(entry)
+    },
+    delete(entry) {
+      small.delete(entry)
+      return all.delete(entry)
+    },
+    take(smallOnly) {
+      const entry = (smallOnly ? small : all).values().next().value
+      if (entry) this.delete(entry)
+      return entry
+    },
+  }
+}
+
 function createAssetPreflightQueue(preflight) {
   const entries = new Map()
-  const startupQueue = new Set()
-  const demandQueue = new Set()
+  const startupQueue = preflightQueue()
+  const demandQueue = preflightQueue()
   let active = 0
+  let regularOnly = 0
 
   function drain() {
-    while (active < MAX_CONCURRENT_ASSET_PREFLIGHTS) {
-      const queue = startupQueue.size > 0 ? startupQueue : demandQueue
-      if (queue.size === 0) return
-      const entry = queue.values().next().value
-      queue.delete(entry)
+    while (active < MAX_SMALL_ASSET_PREFLIGHTS) {
+      // Assign small jobs to spare capacity first, regardless of arrival order.
+      const smallOnly = regularOnly >= MAX_CONCURRENT_ASSET_PREFLIGHTS
+      const entry = startupQueue.take(smallOnly) ?? demandQueue.take(smallOnly)
+      if (!entry) return
       active += 1
+      if (!entry.small) regularOnly += 1
       void entry.run().finally(() => {
         active -= 1
+        if (!entry.small) regularOnly -= 1
         drain()
       })
     }
   }
 
-  return async (asset, context, startup) => {
-    const { signal, maxAssetSize, assetPreflight } = context
+  return async (asset, context, startup, small = false) => {
+    const { signal } = context
     signal?.throwIfAborted()
-    const key = JSON.stringify([
-      context.assetContext?.buildId,
-      asset.url, asset.integrity, asset.kind, asset.mime, asset.size, maxAssetSize, assetPreflight,
-    ])
+    const key = preflightKey(asset, context)
     let entry = entries.get(key)
     if (entry === true) return
     if (entry === undefined) {
@@ -996,6 +1026,7 @@ function createAssetPreflightQueue(preflight) {
       let resolve, reject
       const promise = new Promise((yes, no) => { resolve = yes; reject = no })
       entry = {
+        small,
         promise,
         controller,
         reject,
@@ -1079,6 +1110,7 @@ async function preflightAsset(asset, context) {
       await verifyIntegrity(bytes, asset.integrity, context.global, FEDERATION_ERROR_CODES.ASSET_INTEGRITY, {
         url: asset.url,
       })
+      return bytes
     } else {
       responseContentLength(response, { ...limits, requireContentLength: true })
     }
@@ -1172,7 +1204,102 @@ function installAssetExecutionContext(targetGlobal, assetUrl, value) {
   return existing ?? executionContext
 }
 
+// The original URL remains the execution identity. Only the temporary native
+// request uses a blob, and only for bodies that do not require a URL base.
+const VERIFIED_BODY_BUDGET = 64 * 1024 * 1024
+const OBJECT_URL_REJECTED = Symbol('object URL rejected')
+
+function supportsObjectUrl(asset, bytes) {
+  if (asset.kind === 'javascript') {
+    // Emitted by wake_bundler. Never patch the bytes covered by the SRI digest.
+    return new TextDecoder().decode(bytes.subarray(0, 32)).startsWith('/* wake:verified-module.v1 */\n')
+  }
+  // Keep original resolution for relative URLs, imports, image-set strings,
+  // escaped function names and stylesheets with an explicit character set.
+  return !/\\|@(?:import|charset)|(?:url|src|image|image-set)\s*\(/i.test(new TextDecoder().decode(bytes))
+}
+
+function parseManifestBytes(rawBytes, url) {
+  try {
+    return JSON.parse(new TextDecoder().decode(rawBytes))
+  } catch (cause) {
+    fail(FEDERATION_ERROR_CODES.MANIFEST_SCHEMA, 'Federation manifest is not valid JSON', {
+      phase: 'manifest-validate', retryable: false, cause, details: { url },
+    })
+  }
+}
+
+function embeddedManifest(remote) {
+  const { manifestText, maxManifestSize, manifestUrl } = remote
+  const bytes = manifestText.length <= maxManifestSize ? new TextEncoder().encode(manifestText) : null
+  if (!bytes || bytes.byteLength > maxManifestSize) {
+    fail(FEDERATION_ERROR_CODES.ASSET_SIZE, 'Embedded manifest exceeds the allowed size', {
+      phase: 'manifest-validate', retryable: false, details: { url: manifestUrl, maximumBytes: maxManifestSize },
+    })
+  }
+  return { manifest: parseManifestBytes(bytes, manifestUrl), rawBytes: bytes }
+}
+
 function createBrowserTransport(targetGlobal, options) {
+  const bodies = new Map<string, Blob>()
+  let retained = 0
+  function discard(key) {
+    const body = bodies.get(key)
+    if (!body) return
+    bodies.delete(key)
+    retained -= body.size
+  }
+  function remember(asset, context, bytes) {
+    if (!bytes?.byteLength || bytes.byteLength > VERIFIED_BODY_BUDGET || context.signal?.aborted ||
+        typeof targetGlobal.Blob !== 'function' || typeof targetGlobal.URL?.createObjectURL !== 'function' ||
+        typeof targetGlobal.URL?.revokeObjectURL !== 'function' || !supportsObjectUrl(asset, bytes)) return
+    const key = preflightKey(asset, context)
+    let body: Blob
+    try {
+      body = new targetGlobal.Blob([bytes], { type: asset.mime })
+    } catch {
+      // Storage can be unavailable even when the browser exposes Blob.
+      return
+    }
+    discard(key)
+    while (retained + body.size > VERIFIED_BODY_BUDGET) discard(bodies.keys().next().value)
+    bodies.set(key, body)
+    retained += body.size
+  }
+
+  async function install<T>(asset, context, load: (url: string) => Promise<T>): Promise<T> {
+    if (context.assetPreflight !== 'verified-get') return load(asset.url)
+    const key = preflightKey(asset, context)
+    const body = bodies.get(key)
+    if (!body) return load(asset.url)
+    let url
+    try {
+      url = targetGlobal.URL.createObjectURL(body)
+    } catch {
+      discard(key)
+      return load(asset.url)
+    }
+    const contexts = targetGlobal[ASSET_CONTEXTS_SYMBOL]
+    const script = asset.kind === 'javascript'
+    try {
+      if (script) contexts.set(url, Object.freeze({ ...contexts.get(asset.url), sourceUrl: asset.url }))
+      return await load(url)
+    } catch (error) {
+      // A CSP may permit the original HTTPS address only. Never retry an
+      // aborted load or an exception from executing the module.
+      if (error !== OBJECT_URL_REJECTED) throw error
+      discard(key)
+    } finally {
+      if (script) {
+        contexts.delete(url)
+        discard(key)
+      }
+      targetGlobal.URL.revokeObjectURL(url)
+    }
+    context.signal?.throwIfAborted()
+    return load(asset.url)
+  }
+
   return Object.freeze({
     async fetchManifest(url, context) {
       const response = await targetGlobal.fetch(url, {
@@ -1202,22 +1329,12 @@ function createBrowserTransport(targetGlobal, options) {
         url,
         maximumBytes: context.maxManifestSize,
       })
-      let manifest
-      try {
-        manifest = JSON.parse(new TextDecoder().decode(rawBytes))
-      } catch (cause) {
-        fail(FEDERATION_ERROR_CODES.MANIFEST_SCHEMA, 'Federation manifest is not valid JSON', {
-          phase: 'manifest-validate',
-          retryable: false,
-          cause,
-          details: { url },
-        })
-      }
-      return { manifest, rawBytes, contentType }
+      return { manifest: parseManifestBytes(rawBytes, url), rawBytes, contentType }
     },
 
     async preflightAsset(asset, context) {
-      await preflightAsset(asset, { ...context, global: targetGlobal })
+      const bytes = await preflightAsset(asset, { ...context, global: targetGlobal })
+      if (bytes) remember(asset, context, bytes)
       // verified-get already fetched the body. Only hint HEAD-verified startup assets.
       if (!context.startup || context.mode !== 'production' || context.assetPreflight !== 'head'
           || context.signal?.aborted) return
@@ -1239,11 +1356,11 @@ function createBrowserTransport(targetGlobal, options) {
 
     async loadScript(asset, context) {
       installAssetExecutionContext(targetGlobal, asset.url, context.assetContext)
-      await new Promise<void>((resolve, reject) => {
+      await install(asset, context, url => new Promise<void>((resolve, reject) => {
         const script = targetGlobal.document.createElement('script')
         script.type = 'module'
         script.async = true
-        script.src = asset.url
+        script.src = url
         script.integrity = asset.integrity
         script.crossOrigin = 'anonymous'
         if (options.nonce !== undefined) script.nonce = options.nonce
@@ -1268,6 +1385,7 @@ function createBrowserTransport(targetGlobal, options) {
         script.onerror = (cause) => {
           cleanup()
           script.remove()
+          if (url !== asset.url) return reject(OBJECT_URL_REJECTED)
           const fallbackError = new FederationError(FEDERATION_ERROR_CODES.NETWORK, 'Remote entry script failed to load', {
             phase: 'entry-load',
             retryable: true,
@@ -1283,7 +1401,7 @@ function createBrowserTransport(targetGlobal, options) {
         }
         context.signal?.addEventListener('abort', onAbort, { once: true })
         targetGlobal.document.head.append(script)
-      })
+      }))
     },
 
     async loadStyle(asset, context) {
@@ -1293,10 +1411,10 @@ function createBrowserTransport(targetGlobal, options) {
           phase: 'style-load', retryable: false, details: { url: asset.url },
         })
       }
-      return new Promise<HTMLLinkElement>((resolve, reject) => {
+      return install(asset, context, url => new Promise<HTMLLinkElement>((resolve, reject) => {
         const link = targetGlobal.document.createElement('link')
         link.rel = 'stylesheet'
-        link.href = asset.url
+        link.href = url
         link.integrity = asset.integrity
         link.crossOrigin = 'anonymous'
         if (options.nonce !== undefined) link.nonce = options.nonce
@@ -1319,6 +1437,7 @@ function createBrowserTransport(targetGlobal, options) {
         link.onerror = (cause) => {
           cleanup()
           link.remove()
+          if (url !== asset.url) return reject(OBJECT_URL_REJECTED)
           const fallbackError = new FederationError(FEDERATION_ERROR_CODES.STYLE_LOAD, 'Remote stylesheet failed to load', {
             phase: 'style-load',
             retryable: true,
@@ -1334,7 +1453,7 @@ function createBrowserTransport(targetGlobal, options) {
         }
         context.signal?.addEventListener('abort', onAbort, { once: true })
         target.append(link)
-      })
+      }))
     },
   })
 }
@@ -2069,6 +2188,12 @@ export class FederationRuntime {
       })
     }
     const lock = config.lock ?? {}
+    const manifestText = mode === 'production' ? lock.manifestText : undefined
+    if (manifestText !== undefined && typeof manifestText !== 'string') {
+      fail(FEDERATION_ERROR_CODES.LOCK_INVALID, 'lock.manifestText must be a string', {
+        phase: 'remote-register', retryable: false, details: { name: config.name },
+      })
+    }
     if (mode === 'production' && typeof lock.hasExposes !== 'boolean') {
       fail(FEDERATION_ERROR_CODES.LOCK_INVALID, 'Production remotes require lock.hasExposes', {
         phase: 'remote-register', retryable: false, details: { name: config.name },
@@ -2156,6 +2281,7 @@ export class FederationRuntime {
       : boundedPositiveInteger(config.maxManifestSize, 'maxManifestSize', MAX_MANIFEST_SIZE, 'remote-register')
     const registrationSignature = JSON.stringify({
       manifestUrl,
+      embedded: manifestText !== undefined,
       mode,
       assetPreflight,
       allowedOrigins: [...allowedOrigins].sort(),
@@ -2180,6 +2306,7 @@ export class FederationRuntime {
     const state = {
       name: config.name,
       manifestUrl,
+      manifestText,
       mode,
       assetPreflight,
       registrationSignature,
@@ -3203,7 +3330,7 @@ export class FederationRuntime {
       this.#trace(remote, 'manifest-fetch', 'started')
       let result
       try {
-        result = await this.#withTimeout(
+        result = remote.manifestText !== undefined ? embeddedManifest(remote) : await this.#withTimeout(
           (signal) => this.transport.fetchManifest(remote.manifestUrl, {
             signal,
             mode: remote.mode,
@@ -3248,6 +3375,7 @@ export class FederationRuntime {
       this.#acceptDevelopmentManifest(remote, manifest, controlAtStart)
       this.#rememberAcceptedManifest(remote, manifest)
       remote.manifest = manifest
+      remote.manifestText = undefined
       this.#connectDevUpdateSocket(remote, manifest)
       this.#trace(remote, 'manifest-validate', 'accepted', { buildId: manifest.buildId })
       return manifest
@@ -3925,14 +4053,19 @@ export class FederationRuntime {
     const mode = remote.mode
     const assetPreflight: FederationAssetPreflight = this.#usesVerifiedGet(asset, remote) ? 'verified-get' : 'head'
     const context = { signal, maxAssetSize, assetContext, mode, assetPreflight, startup }
-    return mode === 'production'
-      ? this.#productionPreflight(asset, context, startup)
-      : this.transport.preflightAsset(asset, context)
+    if (mode !== 'production') return this.transport.preflightAsset(asset, context)
+    const connection = (this.global.navigator as Navigator & {
+      connection?: { saveData?: boolean; effectiveType?: string }
+    })?.connection
+    const small = assetPreflight === 'verified-get' && asset.size <= SMALL_ASSET_BYTES &&
+      !connection?.saveData && (!connection?.effectiveType || connection.effectiveType === '4g')
+    return this.#productionPreflight(asset, context, startup, small)
   }
 
   async #loadPreparedAsset(method, asset, remote, context) {
     if (typeof this.transport.preflightAsset === 'function') await this.#preflight(asset, remote, context)
     context.signal?.throwIfAborted()
+    if (this.#usesVerifiedGet(asset, remote)) context.assetPreflight = 'verified-get'
     return this.transport[method](asset, context)
   }
 
@@ -4004,6 +4137,7 @@ export function getFederationRuntime(options: FederationRuntimeOptions = {}) {
 export const getFederationBroker = getFederationRuntime
 
 export {
+  manifestAssetRecords as __manifestAssetRecords,
   createAssetPreflightQueue as __createAssetPreflightQueue,
   readBoundedResponseBytes as __readBoundedResponseBytes,
   satisfiesRange as __satisfiesRange,

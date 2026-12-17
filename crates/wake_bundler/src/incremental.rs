@@ -8984,6 +8984,9 @@ fn emit(
 
         let mut out =
             String::with_capacity(final_modules.iter().map(|(_, body)| body.len() + 32).sum());
+        if federation_entry_export_build_scoped {
+            out.push_str(VERIFIED_MODULE_HEADER);
+        }
         if inline_startup {
             // The split runtime's strict prelude covered every factory.
             out.push_str("\"use strict\";");
@@ -9137,6 +9140,9 @@ fn emit(
             .collect();
 
         let mut out = String::new();
+        if federation_entry_export_build_scoped {
+            out.push_str(VERIFIED_MODULE_HEADER);
+        }
         if module_format == ModuleFormat::Esm {
             out.push_str("const __wake_esm_entry__ = ");
         }
@@ -9778,6 +9784,7 @@ fn render_entry_chunk(
                 && let Some((container, _)) = federation_entry_export
             {
                 out = scope_federation_entry_runtime(out, token, container);
+                out.insert_str(0, VERIFIED_MODULE_HEADER);
                 out.push_str("__wake__.federation = __wake_federation_asset_context__;\n");
             }
             out
@@ -9815,7 +9822,7 @@ fn render_entry_chunk(
     // 已由同 token 的先前加载建好（`g.__WAKE_NS__ || (...)`），字面量那次不会再跑。
     if matches!(runtime, SplitRuntime::Global(_)) {
         if federation_entry_export_build_scoped {
-            out.push_str("__wake__.publicPath = new URL(\".\", import.meta.url).href;\n");
+            out.push_str("__wake__.publicPath = new URL(\".\", __wake_federation_asset_context__.sourceUrl || import.meta.url).href;\n");
         } else if federation_entry_export.is_some() {
             out.push_str("__wake__.publicPath = typeof document !== \"undefined\" && document.currentScript ? new URL(\".\", document.currentScript.src).href : \"./\";\n");
         } else {
@@ -9874,6 +9881,7 @@ fn render_async_chunk(
     let mut out = RUNTIME_ASYNC_PRELUDE.replace("__WAKE_NS__", token);
     if let Some(container) = federation_container {
         out = scope_federation_async_runtime(out, token, container);
+        out.insert_str(0, VERIFIED_MODULE_HEADER);
     }
     out.push_str("__wake__.register({\n");
     let entries_offset = out.len();
@@ -10004,6 +10012,10 @@ const PRELOAD_ASSETS: &str = r#"    if (!W.nreq && typeof document !== "undefine
       });
     }
 "#;
+
+// The v1 browser transport checks this signed prefix before using an object URL.
+// Older modules can depend on import.meta.url being their original HTTPS address.
+const VERIFIED_MODULE_HEADER: &str = "/* wake:verified-module.v1 */\n";
 
 // Only W.d contains prerequisites of this import. The manifest also lists
 // unrelated and nested imports. Keep ensure as the sole owner of native loads.

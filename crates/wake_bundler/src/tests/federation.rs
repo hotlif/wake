@@ -244,6 +244,8 @@ fn build_scoped_federation_delegates_remote_and_asset_loads_with_requester_ident
     let entry = &output.entry().code;
     assert!(entry.contains("loadFederatedAsset"), "{entry}");
     assert!(entry.contains("preflightFederatedAsset"), "{entry}");
+    assert!(entry.starts_with("/* wake:verified-module.v1 */"));
+    assert!(entry.contains("__wake_federation_asset_context__.sourceUrl || import.meta.url"));
     assert!(
         entry.contains("fileName: file, kind: \"javascript\""),
         "{entry}"
@@ -260,6 +262,7 @@ fn build_scoped_federation_delegates_remote_and_asset_loads_with_requester_ident
         .iter()
         .find(|chunk| chunk.name == "lazy")
         .unwrap();
+    assert!(lazy.code.starts_with("/* wake:verified-module.v1 */"));
     assert!(
         lazy.code
             .contains("runtimeImport(\"catalog/Other\", \"./Widget\")")
