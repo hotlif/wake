@@ -2722,6 +2722,10 @@ test('default browser transport preflights metadata with HEAD and downloads each
 
 function productionPreflightFixture({
   hints,
+  maxManifestSize,
+  connection,
+  bodyFor = file => file,
+  objectUrls,
   strategy = 'verified-get',
   origin = 'https://host.test',
   respond,
@@ -2735,7 +2739,7 @@ function productionPreflightFixture({
   const source = new Map()
   const makeAsset = (file, kind = 'javascript', mime = 'text/javascript') => {
     const url = `${origin}/catalog/b1/${file}`
-    const body = file
+    const body = bodyFor(file)
     source.set(url, body)
     return { ...asset(url, kind, mime), size: body.length, integrity: sri(body) }
   }
@@ -2774,13 +2778,16 @@ function productionPreflightFixture({
     hasExposes: true, typesIntegrity: typeAsset.integrity,
     allowedAssets: Object.fromEntries([...resources, typeAsset].map((item) => [item.url, item.integrity])),
   }
-  changeLock(lock)
+  changeLock(lock, body)
+  const manifestRequests = []
   const manifests = new Map([[manifestUrl, body]])
   const requests = []
   const scripts = []
   const targetGlobal = {
     crypto: webcrypto,
     location: new URL('https://host.test/page'),
+    navigator: { connection },
+    ...(objectUrls && { URL: objectUrls, Blob }),
     document: {
       createElement: () => Object.assign(ownedStyleNode(null),
         hints ? { relList: { supports: (rel) => rel === 'preload' } } : {}),
@@ -2806,6 +2813,7 @@ function productionPreflightFixture({
       assert.equal(options.credentials, 'same-origin')
       assert.equal(options.redirect, 'error')
       if (manifests.has(url)) {
+        manifestRequests.push(url)
         return new Response(manifests.get(url), { headers: { 'content-type': 'application/json' } })
       }
       const requested = resources.find((item) => item.url === url)
@@ -2822,7 +2830,7 @@ function productionPreflightFixture({
   }
   targetGlobal.window = targetGlobal
   const runtime = createFederationRuntime({ global: targetGlobal })
-  runtime.registerRemote({ name: 'catalog', manifestUrl, mode, lock, assetPreflight: strategy })
+  runtime.registerRemote({ name: 'catalog', manifestUrl, mode, lock, assetPreflight: strategy, maxManifestSize })
   const registerAlias = (name, assetPreflight, buildId = 'b1', integrity = lazy.integrity) => {
     const url = `${origin}/${name}/manifest.json`
     const json = JSON.stringify({
@@ -2838,10 +2846,130 @@ function productionPreflightFixture({
       },
     })
   }
-  return { runtime, requests, initial, synchronous, isolated, remoteEntry: remoteManifest.remoteEntry, scripts, registerAlias }
+  return { runtime, requests, initial, synchronous, isolated, remoteEntry: remoteManifest.remoteEntry, scripts, registerAlias, targetGlobal, manifestRequests }
 }
 
+test('production embedded manifest verifies original UTF-8 bytes without a second request', async () => {
+  const embed = (lock, body) => {
+    lock.manifestText = JSON.stringify({ ...JSON.parse(body), browserTarget: '浏览器' }, null, 2) + '\n'
+    lock.manifestIntegrity = sri(lock.manifestText)
+  }
+  const { runtime, manifestRequests } = productionPreflightFixture({ changeLock: embed })
+  assert.deepEqual(await Promise.all([runtime.loadRemote('catalog/Button'), runtime.loadRemote('catalog/Button')]),
+    ['button', 'button'])
+  assert.deepEqual(manifestRequests, [])
+  for (const mode of ['development', 'production']) {
+    const legacy = productionPreflightFixture({ mode, changeLock(lock) {
+      if (mode === 'development') lock.manifestText = 'ignored'
+    } })
+    await legacy.runtime.describeRemote('catalog/Button')
+    assert.equal(legacy.manifestRequests.length, 1)
+  }
+})
+
+test('embedded manifest errors never fall back to fetching or start asset requests', async () => {
+  for (const [code, changeLock, maxManifestSize] of [
+    ['MANIFEST_INTEGRITY', (lock, body) => { lock.manifestText = body + ' ' }],
+    ['MANIFEST_SCHEMA', lock => { lock.manifestText = '{'; lock.manifestIntegrity = sri('{') }],
+    ['ASSET_SIZE', lock => { lock.manifestText = '中文' }, 4],
+    ['ASSET_INTEGRITY', (lock, body) => { lock.manifestText = body; lock.allowedAssets['./extra.js'] = sri('extra') }],
+    ['LOCK_MISMATCH', (lock, body) => { lock.manifestText = body; lock.buildId = 'other' }],
+  ]) {
+    const { runtime, requests, manifestRequests } = productionPreflightFixture({ changeLock, maxManifestSize })
+    await assert.rejects(runtime.loadRemote('catalog/Button'), { code: FEDERATION_ERROR_CODES[code] })
+    assert.deepEqual([...manifestRequests, ...requests], [])
+  }
+  assert.throws(() => productionPreflightFixture({ changeLock(lock) { lock.manifestText = {} } }),
+    { code: FEDERATION_ERROR_CODES.LOCK_INVALID })
+})
+
 const lazyAsset = { name: 'catalog', buildId: 'b1', fileName: 'lazy.mjs', kind: 'javascript', expose: './Button' }
+
+test('verified object URLs keep original ownership, SRI and release temporary aliases', async () => {
+  const bodies = new Map(), revoked = []
+  const objectUrls = {
+    createObjectURL(blob) {
+      const url = 'blob:https://host.test/' + bodies.size
+      bodies.set(url, blob)
+      return url
+    },
+    revokeObjectURL(url) { revoked.push(url) },
+  }
+  const module = '/* wake:verified-module.v1 */\nexport const result=1'
+  const { runtime, scripts, targetGlobal, initial } = productionPreflightFixture({
+    objectUrls, bodyFor: file => file === 'lazy.mjs' ? module :
+      file === 'base.css' ? 'a{background:url(./asset.png)}' : file,
+  })
+  const root = openShadowRoot()
+  const detach = await runtime.attachIsolatedStyleTarget('catalog/Button', root)
+  assert.equal(root.children[0].href, initial[0].url)
+  assert.equal(await bodies.get(root.children[1].href).text(), 'button.css')
+  const append = targetGlobal.document.head.append
+  const contexts = targetGlobal[Symbol.for('wake.federation.asset-contexts.v1')] = new Map()
+  let alias
+  targetGlobal.document.head.append = script => {
+    alias = contexts.get(script.src)
+    append(script)
+  }
+  await runtime.loadFederatedAsset(lazyAsset)
+  assert.equal(alias.sourceUrl, 'https://host.test/catalog/b1/lazy.mjs')
+  assert.equal(contexts.get(alias.sourceUrl).expose, './Button')
+  assert.equal(contexts.has(scripts[0].src), false)
+  assert.equal(await bodies.get(scripts[0].src).text(), module)
+  assert.equal(scripts[0].integrity, sri(module))
+  assert.deepEqual(revoked, [...bodies.keys()])
+  detach()
+})
+
+test('object URL refusal falls back once with SRI and legacy scripts keep the original address', async () => {
+  const revoked = []
+  const { runtime, targetGlobal, remoteEntry, scripts } = productionPreflightFixture({
+    objectUrls: { createObjectURL: () => 'blob:denied', revokeObjectURL: url => revoked.push(url) },
+    bodyFor: file => file === 'lazy.mjs' ? '/* wake:verified-module.v1 */\n' : file,
+  })
+  const append = targetGlobal.document.head.append
+  targetGlobal.document.head.append = script => {
+    if (script.src === 'blob:denied') return queueMicrotask(() => script.onerror(new Error('blocked')))
+    append(script)
+  }
+  await runtime.loadRemote('catalog/Button')
+  assert.equal(scripts[0].src, remoteEntry.url)
+  await runtime.loadFederatedAsset(lazyAsset)
+  assert.deepEqual(revoked, ['blob:denied'])
+  assert.equal(scripts.at(-1).src, 'https://host.test/catalog/b1/lazy.mjs')
+  assert.equal(scripts.at(-1).integrity, sri('/* wake:verified-module.v1 */\n'))
+})
+
+test('aborting an installed object URL revokes it without a network fallback', async () => {
+  const installed = Promise.withResolvers()
+  const revoked = []
+  const { runtime } = productionPreflightFixture({
+    objectUrls: { createObjectURL: () => 'blob:pending', revokeObjectURL: url => revoked.push(url) },
+  })
+  const root = openShadowRoot()
+  const nodes = []
+  root.append = node => {
+    nodes.push(node.href)
+    installed.resolve()
+  }
+  const controller = new AbortController()
+  const mount = runtime.attachIsolatedStyleTarget('catalog/Button', root, { signal: controller.signal })
+  await installed.promise
+  controller.abort()
+  await assert.rejects(mount, { name: 'AbortError' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(nodes, ['blob:pending'])
+  assert.deepEqual(revoked, nodes)
+})
+
+test('unavailable blob storage preserves verified native demand', async () => {
+  const { runtime, targetGlobal, initial } = productionPreflightFixture({ objectUrls: URL })
+  targetGlobal.Blob = class { constructor() { throw Error('storage unavailable') } }
+  const root = openShadowRoot()
+  const detach = await runtime.attachIsolatedStyleTarget('catalog/Button', root)
+  assert.deepEqual(root.children.map(link => link.href), initial.map(asset => asset.url))
+  detach()
+})
 
 test('dynamic preflight shares verified bytes with native demand and checks build and integrity', async () => {
   const { runtime, requests, scripts, registerAlias } = productionPreflightFixture()
@@ -3095,17 +3223,17 @@ test('a completed HEAD does not satisfy verified GET for a page-owned stylesheet
   assert.deepEqual(requests.map(({ method }) => method), ['HEAD', 'GET'])
 })
 
-test('startup and dynamic preflight share the six request limit', async () => {
+test('startup and dynamic preflight share twelve slots for small verified assets', async () => {
   const release = Promise.withResolvers()
   const filled = Promise.withResolvers()
   let active = 0
   let peak = 0
   const { runtime, requests } = productionPreflightFixture({
-    extraScripts: ['three.mjs', 'four.mjs'],
+    extraScripts: Array.from({ length: 8 }, (_, i) => 'extra-' + i + '.mjs'),
     async respond(_item, _options, valid) {
       active += 1
       peak = Math.max(peak, active)
-      if (active === 6) filled.resolve()
+      if (active === 12) filled.resolve()
       await release.promise
       active -= 1
       return valid()
@@ -3119,15 +3247,61 @@ test('startup and dynamic preflight share the six request limit', async () => {
   const timer = setTimeout(() => filled.reject(new Error('startup queue did not fill')), 500)
   try {
     await filled.promise
-    assert.equal(requests.length, 6)
+    assert.equal(requests.length, 12)
   } finally {
     clearTimeout(timer)
     release.resolve()
     await loading
   }
-  assert.equal(peak, 6)
-  assert.equal(requests.length, 9)
+  assert.equal(peak, 12)
+  assert.equal(requests.length, 15)
   assert.equal(requests.filter(r => r.url.endsWith('/lazy.mjs')).length, 1)
+})
+
+test('small downloads leave six regular slots available and skip a blocked large download', async () => {
+  const release = Promise.withResolvers()
+  const filled = Promise.withResolvers()
+  const { runtime, requests } = productionPreflightFixture({
+    extraScripts: [...Array.from({ length: 7 }, (_, i) => 'large-' + i + '.mjs'), 'last-small.mjs'],
+    bodyFor: file => file.startsWith('large-') ? 'x'.repeat(256 * 1024 + 1) : file,
+    async respond(_item, _options, valid) {
+      if (requests.length === 12) filled.resolve()
+      await release.promise
+      return valid()
+    },
+  })
+  const loading = runtime.loadRemote('catalog/Button')
+  const timer = setTimeout(() => filled.reject(new Error('mixed queue stalled')), 500)
+  try {
+    await filled.promise
+    assert.equal(requests.filter(r => r.url.includes('/large-')).length, 6)
+    assert.ok(requests.some(r => r.url.endsWith('/last-small.mjs')))
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await loading
+  }
+  assert.equal(requests.length, 14)
+})
+
+test('large bodies, HEAD, slow connections and data saving keep the six slot budget', async () => {
+  for (const options of [
+    { strategy: 'head' }, { connection: { saveData: true } }, { connection: { effectiveType: '3g' } },
+    { bodyFor: () => 'x'.repeat(256 * 1024 + 1) },
+  ]) {
+    let active = 0, peak = 0
+    const { runtime } = productionPreflightFixture({
+      ...options, extraScripts: ['three.mjs', 'four.mjs'],
+      async respond(_item, _options, valid) {
+        peak = Math.max(peak, ++active)
+        await new Promise(resolve => setImmediate(resolve))
+        active--
+        return valid()
+      },
+    })
+    await runtime.loadRemote('catalog/Button')
+    assert.equal(peak, 6)
+  }
 })
 
 test('cancelling production mounts keeps other waiters alive and releases abandoned work', async () => {

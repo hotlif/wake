@@ -322,6 +322,8 @@ export interface FederationLockAsset {
 
 export interface FederationRemoteLockBase {
   readonly manifestUrl?: string
+  /** Exact UTF-8 production manifest text. Verified against manifestIntegrity before accepting any asset. */
+  readonly manifestText?: string
   readonly buildId: string
   readonly manifestIntegrity: `sha384-${string}` | string
   readonly allowedAssets?: Readonly<Record<string, string>>
