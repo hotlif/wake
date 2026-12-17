@@ -531,8 +531,13 @@ for (const marker of [
     throw new Error(`ci.yml is missing the explicit blocked stable-browser marker ${marker}`)
   }
 }
+requireJobMarkers('macos-validation', releaseJob('macos-validation').source, [
+  'needs: verify',
+  'uses: ./.github/workflows/ci.yml',
+  'release_macos: true',
+])
 requireJobMarkers('publish', publishJob.source, [
-  'needs: [verify, audit-tarballs, prepublish-smoke]',
+  'needs: [verify, audit-tarballs, prepublish-smoke, macos-validation]',
   "if: github.event_name == 'workflow_run'",
   'environment: npm-release',
   'node scripts/release/npm-release.mjs publish',

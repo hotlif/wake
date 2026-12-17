@@ -431,7 +431,7 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `lint-product` | Ubuntu、Windows，完整 CI 加 macOS / Rust 1.95 + Node 26 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
 | `test262-es2024` | Ubuntu / Rust 1.95 + Node 26 | checksum 固定的 Test262 ES2024 选择集 |
 | `browser-conformance` | Windows、Linux / Rust 1.95 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、Linux ARM64 reviewed unavailable 证据 |
-| `macos-smoke` | PR / macOS Intel | 启动镜像预装的 Chrome for Testing，校验真实浏览器身份和版本，运行 CDP 测试并上传证据 |
+| `macos-smoke` | 普通 PR、canary 推送 / macOS Intel | 启动镜像预装的 Chrome for Testing，校验真实浏览器身份和版本，运行 CDP 测试并上传证据 |
 | `macos-browser` | 完整 CI / macOS x64、arm64 | 两种架构均执行浏览器身份、CDP、Worker WASM、AOT DOM、截图、Federation 和覆盖率检查 |
 | `browser-stable-readiness` | Ubuntu / Node 26 | 验证五平台共享 exact-major readiness 仍明确 blocked，避免把 experimental 证据误标为 stable |
 | `typescript-7` | Ubuntu、Windows / Node 26 + TypeScript 7 | TS7 CLI 版本、严格类型与 TS/TSX 兼容 fixture |
@@ -445,10 +445,10 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `docs` | Ubuntu / Rust 1.95 + Node 26 | 文档链接检查和生产构建 |
 | `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | PR 与 canary 并行验证语言核心和 Extension Host。扩展标签和手动运行另做五平台 VSIX 打包与归档检查 |
 
-普通 PR 仅在 macOS Intel 上跑浏览器驱动冒烟测试，无需构建内嵌 V8、下载 JS 或 WASM 产物。
-每周六 02:23 UTC 和每次 `canary` 推送运行完整 CI，包含双架构 macOS 浏览器测试及 macOS lint。
+普通 PR 和 `canary` 推送的 macOS 任务仅在 Intel 上跑浏览器驱动冒烟测试，无需构建内嵌 V8、下载 JS 或 WASM 产物。
+每周六 02:23 UTC 运行完整 CI，包含双架构 macOS 浏览器测试及 ARM64 原生 lint。
 需要在合并前验证完整矩阵时，在创建 PR 或推送新提交前将 `[full ci]` 加入标题。此时完整检查替代 Intel 冒烟，PR 仍只读缓存。
-npm 自动发布仍只接受通过完整 CI 的 `canary` 推送，定时检查不触发发布。
+只有通过日常 CI 的 `canary` 推送能启动自动发布准备。更新版本 PR 时不调度 macOS 完整验证，定时检查不触发发布。
 
 同一 PR 更新后，CI、Performance 和 VS Code 分别取消自己的过期运行。canary 推送、标签、定时和手动运行互不取消。
 Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主版本 26，不再自动验证 22.14 和 24。
@@ -802,7 +802,8 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
 对于已合并且尚未发布的版本，工作流检出 CI 验证过的 SHA，执行以下门禁。如果构建期间
 `canary` 前移，后续通过 CI 的分支头可在没有待处理 changeset 时接续该版本，并重新构建、审计其产物。
 
-1. 运行 workspace test、clippy 和许可证检查；
+1. 运行 workspace test、clippy 和许可证检查。`verify` 通过后，`macos-validation` 复用同一运行的 JS 和 WASM 产物，
+   与各平台构建并行执行 macOS 双架构完整浏览器测试和 ARM64 原生 lint。手动演练也执行这些检查，自动发布必须等它们全部通过；
 2. 在 Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 构建；
 3. 审计九个不可变 tarball 的版本、许可证、文件和体积；五个平台包必须包含唯一 Node binding、
    `test-host/wake-test-host[.exe]`、可复算 checksum/build ID 的 native manifest、SPDX SBOM 与第三方

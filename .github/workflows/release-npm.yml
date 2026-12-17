@@ -168,6 +168,15 @@ jobs:
         with:
           command: check licenses
 
+  macos-validation:
+    needs: verify
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_macos: true
+
   build-native:
     needs: verify
     strategy:
@@ -669,7 +678,7 @@ jobs:
 
   publish:
     if: github.event_name == 'workflow_run'
-    needs: [verify, audit-tarballs, prepublish-smoke]
+    needs: [verify, audit-tarballs, prepublish-smoke, macos-validation]
     runs-on: ubuntu-latest
     outputs:
       version: ${{ needs.verify.outputs.version }}
