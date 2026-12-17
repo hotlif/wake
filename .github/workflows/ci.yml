@@ -278,7 +278,9 @@ jobs:
 
   test:
     name: test
-    needs: yarn-pnp
+    permissions:
+      actions: read
+      contents: read
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -295,10 +297,6 @@ jobs:
             packages: -p wake_test
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: wake-js-libraries
-          path: npm
       - uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -312,6 +310,15 @@ jobs:
       - run: corepack yarn install --immutable --check-cache
       - run: cargo fetch --locked --target ${{ matrix.target }}
       - run: node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}
+      - name: Require the successful JS build from this run
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/build/wait-for-ci-builds.mjs --js-only
+      - uses: actions/download-artifact@v8
+        with:
+          name: wake-js-libraries
+          path: npm
       - run: cargo test ${{ matrix.packages }} --locked --offline
         env:
           CARGO_NET_OFFLINE: "true"
@@ -320,18 +327,16 @@ jobs:
 
   lint-product:
     name: native lint product / ${{ matrix.os }}
-    needs: yarn-pnp
+    permissions:
+      actions: read
+      contents: read
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-15"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-15"]') }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: wake-js-libraries
-          path: npm
       - uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -351,6 +356,15 @@ jobs:
       - run: cargo build -p wake_cli -p wake_lint_lsp --locked --offline
         env:
           CARGO_NET_OFFLINE: "true"
+      - name: Require the successful JS build from this run
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/build/wait-for-ci-builds.mjs --js-only
+      - uses: actions/download-artifact@v8
+        with:
+          name: wake-js-libraries
+          path: npm
       - run: cargo test -p wake_lint_core -p wake_app --test lint -p wake_lint_lsp --locked --offline
         env:
           CARGO_NET_OFFLINE: "true"
@@ -588,7 +602,7 @@ jobs:
 
   # Full macOS checks gate canary releases and run on the weekly schedule.
   macos-browser:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[full ci]')
     name: Browser evidence / ${{ matrix.target }} / ${{ matrix.browser_evidence }}
     permissions:
       contents: read
@@ -615,7 +629,7 @@ jobs:
     steps: *browser-steps
 
   macos-smoke:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]')
     name: macOS smoke / system Chrome and CDP
     runs-on: macos-15-intel
     env:

@@ -2206,7 +2206,7 @@ fn browser_network_bridge_waits_for_runtime_installation_and_times_out_when_abse
             Some(3_000),
         )
         .unwrap();
-        let result = interception.finish();
+        let result = interception.finish(BrowserCleanup::Finalize);
         if install {
             result.unwrap();
             assert_eq!(page.evaluate("globalThis.bridgeCalls").unwrap(), 1);
@@ -2863,6 +2863,34 @@ fn chromium_executes_the_same_wake_graph_and_returns_browser_metadata() {
     let browser = result.environment.browser.expect("browser metadata");
     assert!(!browser.version.is_empty());
     assert!(browser.headless);
+}
+
+#[test]
+#[ignore = "requires an installed system Chromium browser"]
+fn chromium_discarded_context_does_not_require_a_live_renderer_for_cleanup() {
+    let browser = BrowserDriver::launch(BrowserLaunchOptions {
+        executable: std::env::var_os("WAKE_SYSTEM_BROWSER_PATH").map(Into::into),
+        sandbox: false,
+        ..BrowserLaunchOptions::default()
+    })
+    .unwrap();
+    let context = browser.create_context().unwrap();
+    let page = Arc::new(context.new_page("about:blank").unwrap());
+    let network = BrowserNetworkInterception::start(Arc::clone(&page), 3_000).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let policy = BrowserScreenshotPolicy::new(
+        &directory.path().join("discard.browser.test.ts"),
+        "discard",
+        "__screenshots__",
+        SnapshotUpdate::New,
+        &browser,
+    );
+    let operations = BrowserOperationDispatcher::start(page, 3_000, policy).unwrap();
+
+    // Make renderer commands fail deterministically instead of racing the timeout watchdog.
+    context.dispose().unwrap();
+    operations.finish(BrowserCleanup::DiscardContext).unwrap();
+    network.finish(BrowserCleanup::DiscardContext).unwrap();
 }
 
 #[test]

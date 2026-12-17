@@ -353,7 +353,6 @@ for (const marker of [
 for (const name of [
   'architecture',
   'clippy',
-  'test',
   'test262-es2024',
   'typescript-7',
   'docs',

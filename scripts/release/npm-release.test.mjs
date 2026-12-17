@@ -112,7 +112,8 @@ test('PRs run one Intel macOS CDP smoke while scheduled and pre-release CI retai
   assert.deepEqual(on.push.branches, ['canary'])
   assert.ok(on.schedule.some(entry => entry.cron))
   const smoke = jobs['macos-smoke']
-  assert.equal(smoke.if, "github.event_name == 'pull_request'")
+  const ordinaryPR = "github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]')"
+  assert.equal(smoke.if, ordinaryPR)
   assert.equal(smoke['runs-on'], 'macos-15-intel')
   assert.equal(smoke.needs, undefined)
   const commands = smoke.steps.map(step => step.run).join('\n')
@@ -125,7 +126,7 @@ test('PRs run one Intel macOS CDP smoke while scheduled and pre-release CI retai
   assert.deepEqual(browser.strategy.matrix.include.map(row => row.target),
     ['win32-x64-msvc', 'linux-x64-gnu', 'linux-arm64-gnu'])
   const full = jobs['macos-browser']
-  assert.equal(full.if, "github.event_name != 'pull_request'")
+  assert.equal(full.if, "github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[full ci]')")
   assert.deepEqual(full.strategy.matrix.include.map(row => row.target).sort(), ['darwin-arm64', 'darwin-x64'])
   assert.equal(smoke.env.WAKE_SYSTEM_BROWSER_PATH,
     full.strategy.matrix.include.find(row => row.target === 'darwin-x64').browser_path)
@@ -133,7 +134,7 @@ test('PRs run one Intel macOS CDP smoke while scheduled and pre-release CI retai
   assert.deepEqual(full.permissions, browser.permissions)
   assert.deepEqual(full.env, browser.env)
   assert.equal(jobs['lint-product'].strategy.matrix.os,
-    `\${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-15"]') }}`)
+    `\${{ fromJSON(${ordinaryPR} && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-15"]') }}`)
 })
 
 test('CI builds each native package and the portable WASM once and compiles only benchmark targets', () => {
@@ -181,7 +182,25 @@ test('CI builds each native package and the portable WASM once and compiles only
   assert.ok(!jobs['bench-smoke'].steps.some(step => /corepack|prepare-rusty-v8/.test(step.run)))
 })
 
-test('CI consumers require both successful producers from this run attempt', async () => {
+test('Rust tests and native lint prepare independently and consume only verified JS', () => {
+  const { jobs } = workflow('ci')
+  for (const name of ['test', 'lint-product']) {
+    const { needs, permissions, steps } = jobs[name]
+    assert.equal(needs, undefined)
+    assert.deepEqual(permissions, { actions: 'read', contents: 'read' })
+    const fetch = steps.findIndex(step => step.run?.startsWith('cargo fetch --locked'))
+    const gate = steps.findIndex(step => step.run === 'node scripts/build/wait-for-ci-builds.mjs --js-only')
+    const download = steps.findIndex(step => step.with?.name === 'wake-js-libraries')
+    const test = steps.findIndex(step => step.run?.startsWith('cargo test '))
+    assert.ok(fetch >= 0 && gate > fetch && download > gate && test > download, name)
+    assert.equal(steps[gate].env.GITHUB_TOKEN, '${{ github.token }}')
+    assert.equal(steps[gate]['timeout-minutes'], '15')
+    assert.equal(steps[download].with['run-id'], undefined)
+    assert.equal(steps[download].with.path, 'npm')
+  }
+})
+
+test('native and browser consumers require both successful producers from this run attempt', async () => {
   const { buildsReady, jobsUrl } = await import('../build/wait-for-ci-builds.mjs')
   assert.equal(jobsUrl({
     GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY: 'owner/repo',
@@ -192,8 +211,12 @@ test('CI consumers require both successful producers from this run attempt', asy
   const wasm = { ...js, name: jobs['browser-compiler'].name }
   assert.equal(buildsReady([js, wasm]), true)
   assert.equal(buildsReady([js]), false)
+  assert.equal(buildsReady([js], ['--js-only']), true)
+  assert.equal(buildsReady([wasm], ['--js-only']), false)
+  assert.throws(() => buildsReady([js], ['--typo']), /usage/i)
   assert.equal(buildsReady([js, { ...wasm, status: 'in_progress', conclusion: null }]), false)
   for (const conclusion of ['failure', 'skipped', 'cancelled', 'timed_out']) {
+    assert.throws(() => buildsReady([{ ...js, conclusion }], ['--js-only']), /Yarn PnP provenance/)
     assert.throws(() => buildsReady([{ ...js, conclusion }]), /Yarn PnP provenance/)
     assert.throws(() => buildsReady([js, { ...wasm, conclusion }]), /Browser compiler/)
   }

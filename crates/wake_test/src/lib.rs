@@ -2757,12 +2757,18 @@ fn service_browser_operations(
     }
 }
 
+// A terminated renderer may no longer answer session commands. Its isolated
+// BrowserContext owns the bindings and Fetch state until disposal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserCleanup {
+    Finalize,
+    DiscardContext,
+}
+
 struct BrowserOperationDispatcher {
     page: Arc<BrowserPage>,
     cancellation: BrowserCancellationToken,
     worker: Option<std::thread::JoinHandle<Result<BrowserOperationOutput, String>>>,
-    binding_added: bool,
-    output: Option<BrowserOperationOutput>,
     finalize_screenshots: Arc<AtomicBool>,
 }
 
@@ -2821,54 +2827,43 @@ impl BrowserOperationDispatcher {
             page,
             cancellation,
             worker: Some(worker),
-            binding_added: true,
-            output: None,
             finalize_screenshots,
         })
     }
 
-    fn finish(mut self, reconcile_screenshots: bool) -> Result<BrowserOperationOutput, String> {
+    fn finish(mut self, cleanup: BrowserCleanup) -> Result<BrowserOperationOutput, String> {
         self.finalize_screenshots
-            .store(reconcile_screenshots, Ordering::Release);
-        self.stop()?;
-        Ok(self.output.take().unwrap_or_default())
+            .store(cleanup == BrowserCleanup::Finalize, Ordering::Release);
+        self.stop(cleanup)
     }
 
-    fn stop(&mut self) -> Result<(), String> {
-        if self.worker.is_none() && !self.binding_added {
-            return Ok(());
-        }
-        self.cancellation.cancel();
-        let worker_result = self.worker.take().map_or(Ok(None), |worker| {
-            worker
-                .join()
-                .map_err(|_| "browser operation worker panicked".to_string())?
-                .map(Some)
-        });
-        let remove_result = if self.binding_added {
-            self.binding_added = false;
-            self.page
-                .command(
-                    "Runtime.removeBinding",
-                    serde_json::json!({"name": BROWSER_OPERATION_BINDING}),
-                )
-                .map(|_| ())
-                .map_err(|error| format!("could not remove browser operation binding: {error}"))
-        } else {
-            Ok(())
+    fn stop(&mut self, cleanup: BrowserCleanup) -> Result<BrowserOperationOutput, String> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(BrowserOperationOutput::default());
         };
-        match worker_result {
-            Ok(Some(output)) => self.output = Some(output),
-            Ok(None) => {}
-            Err(error) => return Err(error),
+        self.cancellation.cancel();
+        let output = worker
+            .join()
+            .map_err(|_| "browser operation worker panicked".to_string())?;
+        if cleanup == BrowserCleanup::DiscardContext {
+            return output;
         }
-        remove_result
+        let removed = self
+            .page
+            .command(
+                "Runtime.removeBinding",
+                serde_json::json!({"name": BROWSER_OPERATION_BINDING}),
+            )
+            .map_err(|error| format!("could not remove browser operation binding: {error}"));
+        let output = output?;
+        removed?;
+        Ok(output)
     }
 }
 
 impl Drop for BrowserOperationDispatcher {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let _ = self.stop(BrowserCleanup::DiscardContext);
     }
 }
 
@@ -3216,29 +3211,34 @@ fn execute_browser_graph(
             (Err(error), None)
         }
     };
-    let reconcile_screenshots =
-        result.is_ok() && !browser_context_fatal && !cancellation.is_cancelled();
-    let operation_output = operation_dispatcher
-        .finish(reconcile_screenshots)
-        .map_err(|error| {
-            let (code, message) = error
-                .strip_prefix("WAKE_TEST_SNAPSHOT: ")
-                .map_or(("WAKE_TEST_BROWSER", error.as_str()), |message| {
-                    ("WAKE_TEST_SNAPSHOT", message)
-                });
-            TestError::new(code, message).at(path)
-        })?;
-    network_interception
-        .finish()
-        .map_err(|error| TestError::new("WAKE_TEST_NETWORK", error).at(path))?;
-    let coverage =
-        if coverage_enabled && !browser_context_fatal && !cancellation.is_cancelled() {
-            Some(page.take_precise_coverage().map_err(|error| {
+    let cleanup = if browser_context_fatal || cancellation.is_cancelled() {
+        BrowserCleanup::DiscardContext
+    } else {
+        BrowserCleanup::Finalize
+    };
+    let operation_result = operation_dispatcher.finish(cleanup);
+    let network_result = network_interception.finish(cleanup);
+    let operation_output = operation_result.map_err(|error| {
+        let (code, message) = error
+            .strip_prefix("WAKE_TEST_SNAPSHOT: ")
+            .map_or(("WAKE_TEST_BROWSER", error.as_str()), |message| {
+                ("WAKE_TEST_SNAPSHOT", message)
+            });
+        TestError::new(code, message).at(path)
+    })?;
+    network_result.map_err(|error| TestError::new("WAKE_TEST_NETWORK", error).at(path))?;
+    let coverage = if coverage_enabled
+        && cleanup == BrowserCleanup::Finalize
+        && !cancellation.is_cancelled()
+    {
+        Some(
+            page.take_precise_coverage().map_err(|error| {
                 TestError::new("WAKE_TEST_COVERAGE", error.to_string()).at(path)
-            })?)
-        } else {
-            None
-        };
+            })?,
+        )
+    } else {
+        None
+    };
     if let Some(error) = infrastructure_error {
         return Err(browser_infrastructure_error(error, path));
     }
