@@ -24,8 +24,9 @@ export const operations = [
   { key: "clear", label: "清空" },
 ] as const;
 
+const homeResults = domResults.filter(row => row.name !== "React");
 const domColumns = operations.map(({ key, label }) => ({
-  label, unit: "ms", values: domResults.map(row => median(row[key])),
+  label, unit: "ms", values: homeResults.map(row => median(row[key])),
 }));
 
 export function Benchmark() {
@@ -37,7 +38,7 @@ export function Benchmark() {
 }
 
 export function DomBenchmark() {
-  return <Comparison label="框架交互性能对比" category="框架" groups={[{ tools: domResults, columns: domColumns }]} digits={2} />;
+  return <Comparison label="框架交互性能对比" category="框架" groups={[{ tools: homeResults, columns: domColumns }]} digits={2} />;
 }
 
 export type Tool = { name: string; version: string };

@@ -28,7 +28,7 @@
 当前页面所在分区由现有导航状态展开。顶栏提供学习、AOT DOM、测试、API 参考和 Benchmark 入口。
 左侧只列出当前栏目的页面。两篇基准页互相链接，保留本页目录，把侧栏空间留给数据表。窄屏抽屉保留全部栏目入口，搜索覆盖全站。
 非当前分区支持手动展开，点击链接交给 Wake 路由。键盘展开分区后，焦点留在分区按钮上。
-首页单独比较 AOT DOM、React、Vue 3、Vue Vapor Mode、Angular、Svelte 和 Solid 操作 1,000 行表格的耗时。
+首页比较 AOT DOM、Vue 3、Vue Vapor Mode、Angular、Svelte 和 Solid 操作 1,000 行表格的耗时。详情页保留全部七种实现的测量记录。
 交互表和框架基准页共用 `site/dom-results.ts` 的同机样本，按操作取中位数，注明 CPU 降速、样本数和版本。
 更新时按[框架基准说明](../npm/aot-dom/bench/js-framework-benchmark/README.md)复测并生成数据，同步详情页的环境和结论。
 用同一批产物运行 `scale.mjs`，从 `tables.md` 更新详情页的千行与万行连续操作表。首页保留各项独立预热的结果。
