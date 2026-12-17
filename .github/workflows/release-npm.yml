@@ -522,7 +522,7 @@ jobs:
           - platform: darwin-x64
             runner: macos-15-intel
             browser_evidence: reviewed-major-smoke
-            browser_majors: '150,151,158'
+            browser_majors: '150,151,158,159'
             browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
           - platform: darwin-arm64
             runner: macos-15
@@ -778,7 +778,7 @@ jobs:
           - platform: darwin-x64
             runner: macos-15-intel
             browser_evidence: reviewed-major-smoke
-            browser_majors: '150,151,158'
+            browser_majors: '150,151,158,159'
             browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
           - platform: darwin-arm64
             runner: macos-15
