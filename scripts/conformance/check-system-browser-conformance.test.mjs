@@ -116,7 +116,7 @@ for (const major of [150, 151, 158]) {
   assert.equal(checked.stableConformance, false)
 }
 
-for (const major of [150, 152, 157, 158]) {
+for (const major of [150, 152, 157, 158, 159]) {
   const result = {
     schemaVersion: 'wake.test.v1',
     success: true,
@@ -150,6 +150,7 @@ for (const [target, version, mode] of [
   ['darwin-x64', 'Chrome/158.0.8127.107', 'reviewed-major-smoke'],
   ['darwin-arm64', 'Chrome/157.0.8103.39', 'reviewed-major-smoke'],
   ['darwin-arm64', 'Chrome/158.0.8127.37', 'reviewed-major-smoke'],
+  ['darwin-arm64', 'Chrome/159.0.8154.59', 'reviewed-major-smoke'],
 ]) {
   const checked = validateExperimentalBrowserIdentity({
     manifest,
@@ -164,7 +165,7 @@ for (const [target, version, mode] of [
   assert.throws(() => validateSystemBrowserConformanceManifest(missingEvidence),
     /must cover every reviewed experimental major/)
 }
-for (const major of [151, 153, 154, 155, 156, 159]) {
+for (const major of [151, 153, 154, 155, 156, 160]) {
   assert.throws(() => validateExperimentalBrowserIdentity({
     manifest,
     target: 'darwin-arm64',

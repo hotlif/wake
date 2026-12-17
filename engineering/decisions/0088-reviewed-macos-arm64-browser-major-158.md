@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-11-23
+- Amended by: [ADR 0109](0109-reviewed-macos-arm64-browser-major-159.md)
 
 ## Context
 
