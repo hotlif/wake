@@ -9,7 +9,7 @@ version = "0.4.3"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/hotlif/wake"
-rust-version = "1.95"
+rust-version = "1.100.1"
 
 # ---------------------------------------------------------------------------
 # 外部依赖白名单。编译核心（lexer/parser/transform/codegen）
@@ -22,12 +22,10 @@ rust-version = "1.95"
 bumpalo = { version = "3.20.4", features = ["collections"] }
 rustc-hash = "2.1.4"
 memchr = "2.8.4"
-simdutf8 = "0.1.5"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 cssparser = "0.38.0"
 
 # —— 引擎 / 并发 ——
-dashmap = "6.2.1"
 crossbeam-deque = "0.8.8"
 crossbeam-utils = "0.8.23"
 # 并发正确性模型检查（仅 cfg(loom) 下的测试用）。
@@ -39,7 +37,6 @@ quote = "1.0.47"
 proc-macro2 = "1.0.107"
 
 # —— 持久化 / 序列化 ——
-rkyv = "0.8.18"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
@@ -106,7 +103,6 @@ unicode-width = "=0.2.3"
 wake_aot_dom = { path = "crates/wake_aot_dom" }
 wake_common = { path = "crates/wake_common" }
 wake_compiler_core = { path = "crates/wake_compiler_core" }
-wake_compiler = { path = "crates/wake_compiler" }
 wake_config = { path = "crates/wake_config" }
 wake_scan = { path = "crates/wake_scan" }
 wake_html = { path = "crates/wake_html" }
@@ -128,7 +124,6 @@ wake_bundler = { path = "crates/wake_bundler" }
 wake_css = { path = "crates/wake_css" }
 wake_css_in_js = { path = "crates/wake_css_in_js" }
 wake_css_language = { path = "crates/wake_css_language" }
-wake_css_lsp = { path = "crates/wake_css_lsp" }
 wake_cache = { path = "crates/wake_cache" }
 wake_dev_server = { path = "crates/wake_dev_server" }
 wake_docs = { path = "crates/wake_docs" }

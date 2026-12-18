@@ -10,6 +10,19 @@ import { test } from 'node:test'
 const workspace = new URL('../../', import.meta.url)
 const read = path => readFileSync(new URL(path, workspace), 'utf8')
 
+test('local and CI stable toolchains match the Cargo workspace', () => {
+  const version = read('rust-toolchain.toml').match(/^channel = "([\d.]+)"$/m)[1]
+  assert.equal(read('Cargo.toml').match(/^rust-version = "([\d.]+)"$/m)[1], version)
+  for (const name of readdirSync(new URL('.github/workflows/', workspace))) {
+    if (!/\.ya?ml$/.test(name)) continue
+    const workflow = read('.github/workflows/' + name)
+    for (const [, channel] of workflow.matchAll(/dtolnay\/rust-toolchain@([^\s]+)/g)) {
+      if (channel === 'nightly' && workflow.includes('cargo +nightly miri test')) continue
+      assert.equal(channel, version, name)
+    }
+  }
+})
+
 test('release versions synchronize outside the fixed group without editing Yarn configuration', async t => {
   const root = mkdtempSync(join(tmpdir(), 'wake-version-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))

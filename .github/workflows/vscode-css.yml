@@ -85,7 +85,7 @@ jobs:
       version: ${{ steps.extension-version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: actions/setup-node@v7
@@ -140,7 +140,7 @@ jobs:
       RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -187,7 +187,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.rust_target }}
       - uses: actions/setup-node@v7
@@ -240,7 +240,7 @@ jobs:
       image: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.rust_target }}
       - uses: actions/setup-node@v7

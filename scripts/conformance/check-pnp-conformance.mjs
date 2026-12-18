@@ -348,7 +348,7 @@ assert.ok(
   ['all', '--type-consumer-only', '--local-entries-only'].includes(mode),
   `Unknown PnP conformance mode: ${mode}`,
 )
-run('cargo', ['+1.95.0', 'build', '-p', 'wake_resolver', '--example', 'pnp_probe', '--locked'])
+run('cargo', ['build', '-p', 'wake_resolver', '--example', 'pnp_probe', '--locked'])
 const temporary = await mkdtemp(join(tmpdir(), 'wake-pnp-conformance-'))
 let completed = false
 try {

@@ -36,7 +36,7 @@ jobs:
           node-version: 26
           check-latest: true
       # Both revisions must build with the same compiler, including the Rust 1.100 baseline.
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
           # PR shards can restore the full scheduled build with the same toolchain.

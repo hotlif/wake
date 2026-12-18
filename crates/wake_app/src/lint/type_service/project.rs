@@ -184,7 +184,7 @@ impl TypeProject {
             return Err(failure("compiler omitted a requested configuration"));
         }
         let identity = NEXT_SESSION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| failure("session identity space exhausted"))?;
