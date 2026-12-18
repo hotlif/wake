@@ -39,6 +39,7 @@ type Opened = Vec<(std::ffi::OsString, Handle)>;
 pub(super) struct Preopen {
     root: PathBuf,
     batch_size: usize,
+    scheduled: usize,
     limit: usize,
     pending: Vec<PathBuf>,
     workers: Vec<std::thread::JoinHandle<Opened>>,
@@ -64,6 +65,7 @@ impl Preopen {
         Some(Self {
             root: root.to_path_buf(),
             batch_size,
+            scheduled: 0,
             limit,
             pending: Vec::new(),
             workers: Vec::new(),
@@ -74,8 +76,15 @@ impl Preopen {
         if self.workers.len() == self.limit {
             return;
         }
+        // Let medium graphs overlap opens with scan/codegen. Keep the same
+        // worker and handle bounds, and reserve the remaining slots for large batches.
+        let batch = match self.workers.len() {
+            0 => self.batch_size.min(512),
+            1 if self.limit >= 4 => self.batch_size.min(1024),
+            _ => self.batch_size,
+        };
         self.pending.push(path);
-        if self.pending.len() != self.batch_size {
+        if self.pending.len() != batch {
             return;
         }
         let paths = std::mem::take(&mut self.pending);
@@ -113,6 +122,7 @@ impl Preopen {
                     .collect()
             });
         if let Ok(job) = job {
+            self.scheduled += batch;
             self.workers.push(job);
         } else {
             self.limit = self.workers.len();
@@ -124,7 +134,7 @@ impl Preopen {
             .is_some()
             .then(std::time::Instant::now);
         let mut pins = PreparedPins::default();
-        pins.files.reserve(self.workers.len() * self.batch_size);
+        pins.files.reserve(self.scheduled);
         for job in self.workers.drain(..) {
             if let Ok(files) = job.join() {
                 pins.files.extend(files);
