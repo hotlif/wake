@@ -25,7 +25,6 @@ function compiler() {
   const out = execFileSync(
     'cargo',
     [
-      '+1.95.0',
       'test',
       '--locked',
       '--offline',

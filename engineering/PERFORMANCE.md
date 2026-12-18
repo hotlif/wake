@@ -1873,3 +1873,27 @@ Node 22.15.0、npm 10.9.2、Yarn 4.18.0，GameTurbo 高性能电源计划，时�
 
 Docs CLI 到服务就绪平均缩短 2.118 秒（18.9%），包含项目前置脚本的首页 HTTP 200 平均缩短 2.682 秒。
 54 个工作区刷新本身累计均值为 0.847 秒和 0.878 秒。两个版本各测两次，项目文档生成均约 7.55 秒。
+
+## 15. Node 原生扩展、分发与增量写入（2026-12-18）
+
+对比安装体积时，分别累加主包和目标平台包的 `npm pack --dry-run --ignore-scripts --json` 压缩字节数。
+Windows x64 上，完整版为 38,688,203 字节，构建专用版 `@crab-dev/wake-core` 为 11,515,306 字节。
+两者使用相同的原生扩展。这个口径不含传递依赖，也不代表已有用户升级后的下载量。
+
+复测增量提交时，每轮先用空缓存构建 Northstar，再无修改重建，最后将
+`input/src/core/config.js` 的版本从 `2026.8` 改为 `2026.9` 重建。每次使用新进程并校验输出。
+记录编辑相对无修改重建增加的进程写入字节数。NTFS 上该值从 8,537,748 降至 1,377。
+基础快照仍需读取，统计磁盘占用和清理缓存时应计入同目录的 `.base` 文件。
+适用范围和回退条件见 [ADR 0113](decisions/0113-bounded-cache-deltas.md)。
+
+在安装工作区依赖、备好 Cargo 离线依赖后，可单独运行原生扩展的 PGO 实验。
+
+```sh
+rustup component add llvm-tools-preview
+corepack yarn npm:build
+node scripts/performance/profile-addon.mjs
+```
+
+脚本在 `.tmp/profile-addon-*/` 下编译插桩版、普通版和 PGO 版，使用 Northstar 的压缩与非压缩构建训练，
+执行产物并校验 SHA-256，向 `comparison.json` 写入工具链版本、原始和 gzip 字节数。
+脚本不测延迟，也不替换发布产物。评估速度需要另选未参与训练的输入，交替计时并验证输出。

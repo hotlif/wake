@@ -24,25 +24,7 @@ import {
 } from '../index.js'
 import { parse, tokenize } from '../experimental.js'
 import * as testContextInternal from '../test-context-internal.js'
-import {
-  applyDashboardEvent,
-  createDashboardSession,
-  createDashboardState,
-  createUi,
-  formatBanner,
-  formatBuildResult,
-  formatError,
-  formatDiagnostic,
-  formatFinalSummary,
-  formatGeneratorResult,
-  formatServerReady,
-  observeServer,
-  setDashboardEndpoint,
-  setDashboardStopped,
-  setDashboardStopping,
-  supportsColor,
-  supportsTui,
-} from './terminal.js'
+import { buildSummary, createUi, formatBanner, formatGeneratorResult, supportsColor, supportsTui } from './summary.js'
 
 const HELP = `Wake ${version()}
 
@@ -223,8 +205,13 @@ function resolveFormat(value) {
   return format === 'auto' ? (process.stdout.isTTY ? 'human' : 'json') : format
 }
 
-function printResult(ui, result, label, extra = '') {
-  printLines(formatBuildResult(ui, result, label, extra))
+async function printResult(ui, result, label, extra = '') {
+  if (result.diagnostics?.length) {
+    const { formatBuildResult } = await import('./terminal.js')
+    printLines(formatBuildResult(ui, result, label, extra))
+  } else {
+    printLines([...buildSummary(ui, result, label, extra), ''])
+  }
 }
 
 function formatTestFailure(failure) {
@@ -346,6 +333,10 @@ function metricsFromEvent(event) {
 }
 
 async function runServer(factory, options, command, root, ui, uiMode) {
+  const {
+    applyDashboardEvent, createDashboardSession, createDashboardState, formatFinalSummary,
+    formatServerReady, observeServer, setDashboardEndpoint, setDashboardStopped, setDashboardStopping,
+  } = await import('./terminal.js')
   const controller = new AbortController()
   const useTui = resolveTui(uiMode)
   const state = createDashboardState({
@@ -454,7 +445,7 @@ async function runServer(factory, options, command, root, ui, uiMode) {
   }
 }
 
-function printLintHuman(result, preview = false) {
+function printLintHuman(formatDiagnostic, result, preview = false) {
   const plain = createUi(false)
   for (const file of result.files) {
     for (const diagnostic of file.diagnostics) printLines(formatDiagnostic(plain, diagnostic), console.log)
@@ -470,6 +461,7 @@ function printLintHuman(result, preview = false) {
 }
 
 async function runLintWatch(options, format) {
+  const { formatDiagnostic } = await import('./terminal.js')
   let context, finish
   const stopped = new Promise<number>((resolve) => { finish = resolve })
   const onSigint = () => finish(130)
@@ -478,7 +470,7 @@ async function runLintWatch(options, format) {
   process.once('SIGTERM', onSigterm)
   const report = (event) => {
     if (format === 'json') console.log(JSON.stringify({ schema: 'wake.lint.watch.v1', event }))
-    else if (event.type === 'checked') printLintHuman(event.snapshot.result)
+    else if (event.type === 'checked') printLintHuman(formatDiagnostic, event.snapshot.result)
     else if (event.type === 'diagnostic') console.error(`wake: ${event.error.code}: ${event.error.message}`)
     else console.log('Checking...')
   }
@@ -805,7 +797,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       const result = await lint({ root, paths: args, maxWarnings, fix, printConfig, listRules, cache, baseline, rules, globals, environments,
         stdin: stdin ? { filename, text: readFileSync(0, 'utf8') } : undefined })
       if (printConfig !== undefined || listRules || format === 'json') console.log(JSON.stringify(result, null, 2))
-      else printLintHuman(result, dryRun)
+      else printLintHuman((await import('./terminal.js')).formatDiagnostic, result, dryRun)
       return result.exitCode
     } catch (error) {
       const wrapped = error instanceof WakeError && error.code !== 'WAKE_CONFIG'
@@ -831,7 +823,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (args[0]) options.entry = args.shift()
     if (args.length) throw new Error(`unknown build arguments: ${args.join(' ')}`)
     printLines(formatBanner(ui, 'build', version()))
-    printResult(ui, await build(options), 'Built')
+    await printResult(ui, await build(options), 'Built')
     return 0
   }
 
@@ -860,7 +852,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     }
     if (args.length) throw usageError(`unknown bundle arguments: ${args.join(' ')}`)
     printLines(formatBanner(ui, 'bundle', version()))
-    printResult(ui, await bundle(options), 'Bundled')
+    await printResult(ui, await bundle(options), 'Bundled')
     return 0
   }
 
@@ -879,7 +871,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (args.length) throw usageError(`unknown library ${action} arguments: ${args.join(' ')}`)
     printLines(formatBanner(ui, `library ${action}`, version()))
     if (action === 'build') {
-      printResult(ui, await buildLibrary(modules ? { cwd: options.cwd, modules } : options), 'Built library')
+      await printResult(ui, await buildLibrary(modules ? { cwd: options.cwd, modules } : options), 'Built library')
       return 0
     }
     const result = action === 'token' ? await generateCssToken(options) : await generateDocgen(options)
@@ -899,7 +891,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         throw usageError('usage: wake federation build [root] [--components FILE] [--outdir DIR] [--cache] [--sourcemap]')
       }
       printLines(formatBanner(ui, 'federation build', version()))
-      printResult(ui, await buildFederation({ cwd: args[0], outdir, cache, sourceMap, components }), 'Built federation')
+      await printResult(ui, await buildFederation({ cwd: args[0], outdir, cache, sourceMap, components }), 'Built federation')
       return 0
     }
     if (action !== 'init' && action !== 'lock') {
@@ -1001,7 +993,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       const result = await buildDocs(options)
       const count = components ? (result.demos || []).length : (result.routes || []).length
       const noun = components ? 'demos' : 'routes'
-      printResult(ui, result, components ? 'Component workbench built' : 'Documentation built', `  ${ui.dim('·')} ${count} ${noun}`)
+      await printResult(ui, result, components ? 'Component workbench built' : 'Documentation built', `  ${ui.dim('·')} ${count} ${noun}`)
       return 0
     }
     if (action === 'dev') {
@@ -1063,6 +1055,7 @@ try {
 } catch (error) {
   const noColor = process.argv.includes('--no-color')
   const ui = createUi(!noColor && supportsColor())
+  const { formatError } = await import('./terminal.js')
   printLines(formatError(ui, error))
   process.exitCode = error.exitCode || 1
 }

@@ -50,7 +50,7 @@ jobs:
         run: npm install --global corepack@0.37.0 --force
       - if: github.event_name == 'workflow_run'
         run: corepack yarn install --immutable --check-cache
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         if: github.event_name == 'workflow_run'
       - name: Check the verified canary head
         if: github.event_name == 'workflow_run'
@@ -82,7 +82,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
           targets: wasm32-unknown-unknown
@@ -127,9 +127,10 @@ jobs:
       - run: corepack yarn workspace @crab-dev/wake test:federation
       - run: corepack yarn npm:typecheck
       - run: corepack yarn browser:build
+      - run: node scripts/build/stage-core.mjs
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-lint-sdk
+          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-lint-sdk,npm/wake-core
       - name: Test and build from verified inputs
         run: |
           cargo test --workspace --locked --offline
@@ -205,7 +206,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-node@v7
@@ -250,9 +251,11 @@ jobs:
           $env:WAKE_NATIVE_PATH = (Resolve-Path npm/wake/dist/wake.win32-x64-msvc.node).Path
           corepack yarn pnp:components:check
       - run: node -e "require('node:fs').mkdirSync('artifacts', {recursive:true})"
+      - run: node scripts/build/stage-core.mjs ${{ matrix.suffix }}
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/${{ matrix.package_dir }}
+          WAKE_PACK_TARGETS: npm/${{ matrix.package_dir }},npm/wake-core-${{ matrix.suffix }}
+      - run: npm pack ./npm/wake-core-${{ matrix.suffix }} --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts
       - uses: actions/upload-artifact@v7
         with:
@@ -287,7 +290,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-node@v7
@@ -330,9 +333,11 @@ jobs:
           --host target/${{ matrix.target }}/release/${{ matrix.host_binary }}
       - run: mkdir -p artifacts
       - run: node -e "require('node:fs').mkdirSync('artifacts', {recursive:true})"
+      - run: node scripts/build/stage-core.mjs ${{ matrix.suffix }}
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/${{ matrix.package_dir }}
+          WAKE_PACK_TARGETS: npm/${{ matrix.package_dir }},npm/wake-core-${{ matrix.suffix }}
+      - run: npm pack ./npm/wake-core-${{ matrix.suffix }} --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts
       - uses: actions/upload-artifact@v7
         with:
@@ -362,9 +367,11 @@ jobs:
           name: browser-compiler
           path: npm/wake/dist/browser
       - run: mkdir -p artifacts
+      - run: node scripts/build/stage-core.mjs
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-lint-sdk
+          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-lint-sdk,npm/wake-core
+      - run: npm pack ./npm/wake-core --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/wake --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/css --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts
@@ -406,6 +413,12 @@ jobs:
             '@crab-dev/aot-dom'
             '@crab-dev/wake'
             '@crab-dev/wake-lint-sdk'
+            '@crab-dev/wake-core'
+            '@crab-dev/wake-core-darwin-arm64'
+            '@crab-dev/wake-core-darwin-x64'
+            '@crab-dev/wake-core-linux-arm64-gnu'
+            '@crab-dev/wake-core-linux-x64-gnu'
+            '@crab-dev/wake-core-win32-x64-msvc'
             '@crab-dev/wake-win32-x64-msvc'
             '@crab-dev/wake-linux-x64-gnu'
             '@crab-dev/wake-linux-arm64-gnu'
@@ -469,6 +482,23 @@ jobs:
                 for required in index.mjs index.d.ts; do
                   grep -qx "package/$required" <<<"$list"
                 done
+                ;;
+              '@crab-dev/wake-core')
+                test "$native_count" -eq 0
+                test "$(stat -c%s "$archive")" -le 262144
+                grep -qx 'package/dist/bin/wake.mjs' <<<"$list"
+                grep -qx 'package/dist/index.d.ts' <<<"$list"
+                if grep -Eq '\.wasm$|/test-host/' <<<"$list"; then exit 1; fi
+                ;;
+              '@crab-dev/wake-core-'*)
+                test "$native_count" -eq 1
+                test "$(stat -c%s "$archive")" -le 20971520
+                suffix="${name#@crab-dev/wake-core-}"
+                grep -Fxq "package/wake.$suffix.node" <<<"$list"
+                grep -qx 'package/native-manifest.json' <<<"$list"
+                grep -qx 'package/sbom.spdx.json' <<<"$list"
+                if grep -Eq '\.wasm$|/test-host/' <<<"$list"; then exit 1; fi
+                cmp <(tar -xOzf "$archive" "package/wake.$suffix.node") <(tar -xOzf "artifacts/crab-dev-wake-$suffix-$expected_version.tgz" "package/wake.$suffix.node")
                 ;;
               '@crab-dev/wake-'*)
                 test "$native_count" -eq 1
@@ -560,6 +590,8 @@ jobs:
       - name: Select external npm consumer project
         shell: bash
         run: printf 'WAKE_NPM_PROJECT=%s\n' "$RUNNER_TEMP/wake-npm-consumer" >> "$GITHUB_ENV"
+      - name: Verify isolated build-only installation
+        run: node scripts/release/check-core-consumer.mjs ${{ matrix.platform }}
       - name: Clean install this build's local tarballs
         run: node scripts/release/check-npm-consumer.mjs
       - name: Wake Test CLI, runTests and TestContext smoke

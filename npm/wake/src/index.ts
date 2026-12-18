@@ -1,7 +1,7 @@
 'use strict'
 
 import { EventEmitter } from 'node:events'
-import { loadNative } from './loader.js'
+import { loadNative, testHostPath } from './loader.js'
 import type * as API from '../types/index.js'
 import {
   registerTestContext,
@@ -58,7 +58,7 @@ async function runTests(options?: API.TestOptions & { signal?: AbortSignal }): P
   return invoke(native.runTests(
     JSON.stringify(value),
     signal,
-    native.__wakeTestHostPath,
+    testHostPath(native),
   ))
 }
 
@@ -226,7 +226,7 @@ async function createTestContext(options?: API.TestOptions): Promise<TestContext
   const [value] = splitTestOptions(options)
   try {
     return new TestContext(
-      native.createTestContext(JSON.stringify(value), native.__wakeTestHostPath),
+      native.createTestContext(JSON.stringify(value), testHostPath(native)),
       INTERNAL_CONTEXT_CONSTRUCTOR,
     )
   } catch (error) {
@@ -251,7 +251,7 @@ async function generateDocgen(options?: API.GenerateDocgenOptions): Promise<API.
 
 async function testDocs(options?: API.DocsTestOptions & { signal?: AbortSignal }): Promise<API.TestRunResult> {
   const [value, signal] = splitTestOptions(options)
-  return invoke(native.testDocs(JSON.stringify(value), signal, native.__wakeTestHostPath))
+  return invoke(native.testDocs(JSON.stringify(value), signal, testHostPath(native)))
 }
 
 function validateLintSignal(signal?: AbortSignal) {

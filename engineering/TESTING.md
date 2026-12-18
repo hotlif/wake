@@ -181,8 +181,8 @@ corepack yarn architecture:check
 Federation contract 或其 crate 边界修改至少先运行：
 
 ```bash
-cargo +1.95.0 test -p wake_federation_contract
-cargo +1.95.0 clippy -p wake_federation_contract --all-targets -- -D warnings
+cargo test -p wake_federation_contract
+cargo clippy -p wake_federation_contract --all-targets -- -D warnings
 ```
 
 `architecture:check` 同时校验仓库 `.agents/skills` 中 Skill 的 frontmatter、`agents/openai.yaml`
@@ -288,8 +288,8 @@ CI 统一使用 Node.js 26，开发时建议使用同一主版本的最新正式
 Crab 已发布组件的 runtime compatibility/resolver 修改至少运行：
 
 ```bash
-cargo +1.95.0 test -p wake_resolver
-cargo +1.95.0 test -p wake_bundler
+cargo test -p wake_resolver
+cargo test -p wake_bundler
 corepack yarn architecture:test
 corepack yarn architecture:check
 ```
@@ -424,25 +424,25 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 
 | Job | 平台/工具链 | 目的 |
 | --- | --- | --- |
-| `architecture` | Ubuntu / Rust 1.95 + Node 26 | 构建本轮 Wake CLI/host 后验证架构、来源和发布覆盖合同 |
-| `fmt` | Ubuntu / Rust 1.95 | rustfmt 无差异 |
-| `clippy` | Ubuntu / Rust 1.95 | workspace 全 target，warnings 视为错误 |
-| `test` | Ubuntu、Windows / Rust 1.95 + Node 26 | 全 workspace 测试。Windows 将 `wake_test` 和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
-| `lint-product` | Ubuntu、Windows，完整 CI 加 macOS / Rust 1.95 + Node 26 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
-| `test262-es2024` | Ubuntu / Rust 1.95 + Node 26 | checksum 固定的 Test262 ES2024 选择集 |
-| `browser-conformance` | Windows、Linux / Rust 1.95 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、Linux ARM64 reviewed unavailable 证据 |
+| `architecture` | Ubuntu / Rust 1.100.1 + Node 26 | 构建本轮 Wake CLI/host 后验证架构、来源和发布覆盖合同 |
+| `fmt` | Ubuntu / Rust 1.100.1 | rustfmt 无差异 |
+| `clippy` | Ubuntu / Rust 1.100.1 | workspace 全 target，warnings 视为错误 |
+| `test` | Ubuntu、Windows / Rust 1.100.1 + Node 26 | 全 workspace 测试。Windows 将 `wake_test` 和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
+| `lint-product` | Ubuntu、Windows，完整 CI 加 macOS / Rust 1.100.1 + Node 26 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
+| `test262-es2024` | Ubuntu / Rust 1.100.1 + Node 26 | checksum 固定的 Test262 ES2024 选择集 |
+| `browser-conformance` | Windows、Linux / Rust 1.100.1 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、Linux ARM64 reviewed unavailable 证据 |
 | `macos-smoke` | 普通 PR、canary 推送 / macOS Intel | 启动镜像预装的 Chrome for Testing，校验真实浏览器身份和版本，运行 CDP 测试并上传证据 |
 | `macos-browser` | 完整 CI / macOS x64、arm64 | 两种架构均执行浏览器身份、CDP、Worker WASM、AOT DOM、截图、Federation 和覆盖率检查 |
 | `browser-stable-readiness` | Ubuntu / Node 26 | 验证五平台共享 exact-major readiness 仍明确 blocked，避免把 experimental 证据误标为 stable |
 | `typescript-7` | Ubuntu、Windows / Node 26 + TypeScript 7 | TS7 CLI 版本、严格类型与 TS/TSX 兼容 fixture |
 | `miri` | Ubuntu / nightly | `wake_ecma_ast` 和 `wake_turbo` 手写 unsafe/内存模型 |
-| `loom` | Ubuntu / Rust 1.95 | single-flight 线程交错 |
-| `bench-smoke` | Ubuntu / Rust 1.95 + Node 26 | 验证确定性 Northstar 2k 语料与 committed oracle、增量工作量门禁，并编译全部 benchmark |
-| `css` | Ubuntu / Rust 1.95 + Node 26 | 用本轮构建的 Wake CLI/host 跑 CSS runtime，并单独跑 Node realm 门禁 |
-| `browser-compiler` | Ubuntu / Rust 1.95 + Node 26 | 与 Yarn PnP 并行构建并验证一份 WASM，供本次打包和各平台浏览器测试使用 |
+| `loom` | Ubuntu / Rust 1.100.1 | single-flight 线程交错 |
+| `bench-smoke` | Ubuntu / Rust 1.100.1 + Node 26 | 验证确定性 Northstar 2k 语料与 committed oracle、增量工作量门禁，并编译全部 benchmark |
+| `css` | Ubuntu / Rust 1.100.1 + Node 26 | 用本轮构建的 Wake CLI/host 跑 CSS runtime，并单独跑 Node realm 门禁 |
+| `browser-compiler` | Ubuntu / Rust 1.100.1 + Node 26 | 与 Yarn PnP 并行构建并验证一份 WASM，供本次打包和各平台浏览器测试使用 |
 | `npm-package-artifacts` | Windows、Linux x64 / Node 26 | 各构建一次原生绑定、测试主机和 CLI。Windows 复用本轮产物运行 API、类型、启动和 PnP Components 检查，两个平台均检查并打包 tarball |
 | `npm-consumer` | Windows、Linux x64 / Node 26 | 在仓库外生成 npm lock、执行全新 `npm ci` 并验证经典解析与发布包运行 |
-| `docs` | Ubuntu / Rust 1.95 + Node 26 | 文档链接检查和生产构建 |
+| `docs` | Ubuntu / Rust 1.100.1 + Node 26 | 文档链接检查和生产构建 |
 | `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | PR 与 canary 并行验证语言核心和 Extension Host。扩展标签和手动运行另做五平台 VSIX 打包与归档检查 |
 
 普通 PR 和 `canary` 推送的 macOS 任务仅在 Intel 上跑浏览器驱动冒烟测试，无需构建内嵌 V8、下载 JS 或 WASM 产物。

@@ -313,10 +313,10 @@ fn bad_magic_and_schema_have_distinct_outcomes() {
         CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidMagic)
     ));
     let mut bytes = MAGIC.to_vec();
-    bytes.extend_from_slice(&(STAGE_BUDGET_SCHEMA + 1).to_le_bytes());
+    bytes.extend_from_slice(&(delta::SCHEMA_ID + 1).to_le_bytes());
     assert!(matches!(
         load_bytes(&bytes),
-        CacheLoadOutcome::Incompatible { found_schema } if found_schema == STAGE_BUDGET_SCHEMA + 1
+        CacheLoadOutcome::Incompatible { found_schema } if found_schema == delta::SCHEMA_ID + 1
     ));
 }
 
@@ -1670,4 +1670,120 @@ fn directory_load_is_an_io_outcome() {
         BuildCache::load(directory.path()),
         CacheLoadOutcome::Io(_)
     ));
+}
+
+fn seed_large_snapshot(path: &Path) {
+    let mut cache = BuildCache::new();
+    cache.put_emission(1, Arc::new("x".repeat(1024 * 1024)), Arc::default());
+    cache.store(path).unwrap();
+}
+
+#[test]
+fn large_additive_edits_commit_bounded_deltas_and_compact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.bin");
+    seed_large_snapshot(&path);
+    let mut expected = loaded(BuildCache::load(&path));
+    for key in 2..=6 {
+        let mut cache = loaded(BuildCache::load(&path));
+        cache.put_summary(key, ModuleSummary::default());
+        expected.put_summary(key, ModuleSummary::default());
+        cache.store(&path).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < 4096);
+        assert_eq!(
+            loaded(BuildCache::load(&path)).encode().unwrap(),
+            expected.encode().unwrap()
+        );
+    }
+    let mut cache = loaded(BuildCache::load(&path));
+    cache.put_emission(9, Arc::new("z".repeat(600_000)), Arc::default());
+    let full = cache.encode().unwrap();
+    cache.store(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), full);
+    let mut next = loaded(BuildCache::load(&path));
+    next.put_summary(42, ModuleSummary::default());
+    next.store(&path).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() < 4096);
+    assert_eq!(
+        loaded(BuildCache::load(&path)).encode().unwrap(),
+        next.encode().unwrap()
+    );
+}
+
+#[test]
+fn delta_store_reloads_competitors_and_leaves_prior_generation_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.bin");
+    seed_large_snapshot(&path);
+    let mut a = loaded(BuildCache::load(&path));
+    let mut b = loaded(BuildCache::load(&path));
+    a.put_summary(2, ModuleSummary::default());
+    b.put_summary(3, ModuleSummary::default());
+    a.store(&path).unwrap();
+    let prior = std::fs::read(&path).unwrap();
+    assert!(prior.len() < 4096);
+    assert!(
+        b.store_inner(&path, None, LOCK_WAIT_TIMEOUT, || Err(io::Error::other(
+            "interrupted"
+        )))
+        .is_err()
+    );
+    assert!(b.is_dirty());
+    assert_eq!(std::fs::read(&path).unwrap(), prior);
+    assert!(loaded(BuildCache::load(&path)).summaries.contains_key(&2));
+    b.store(&path).unwrap();
+    let merged = loaded(BuildCache::load(&path));
+    assert!(merged.summaries.contains_key(&2) && merged.summaries.contains_key(&3));
+    assert!(
+        !delta::base_path(&path).exists(),
+        "compaction after a stale write should release the base"
+    );
+    assert!(b.snapshot.is_none());
+}
+
+#[test]
+fn corrupt_or_missing_delta_inputs_do_not_publish_partial_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.bin");
+    seed_large_snapshot(&path);
+    let mut changed = loaded(BuildCache::load(&path));
+    changed.put_summary(7, ModuleSummary::default());
+    changed.store(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() < 4096);
+    let base = delta::base_path(&path);
+    for len in [12, bytes.len() - 1] {
+        std::fs::write(&path, &bytes[..len]).unwrap();
+        assert!(matches!(
+            BuildCache::load(&path),
+            CacheLoadOutcome::Corrupt(_)
+        ));
+    }
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::remove_file(&base).unwrap();
+    assert!(matches!(
+        BuildCache::load(&path),
+        CacheLoadOutcome::Corrupt(_)
+    ));
+    let mut wrong = BuildCache::new();
+    wrong.put_summary(9, ModuleSummary::default());
+    wrong.store(&base).unwrap();
+    assert!(matches!(
+        BuildCache::load(&path),
+        CacheLoadOutcome::Corrupt(_)
+    ));
+}
+
+#[test]
+fn existing_unrelated_companion_is_preserved_on_full_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.bin");
+    seed_large_snapshot(&path);
+    let base = delta::base_path(&path);
+    std::fs::write(&base, b"unrelated").unwrap();
+    let mut changed = loaded(BuildCache::load(&path));
+    changed.put_summary(7, ModuleSummary::default());
+    changed.store(&path).unwrap();
+    assert_eq!(std::fs::read(&base).unwrap(), b"unrelated");
+    assert_eq!(std::fs::read(&path).unwrap(), changed.encode().unwrap());
 }

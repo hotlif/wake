@@ -1,0 +1,50 @@
+{
+  "name": "@crab-dev/wake-core",
+  "version": "0.4.3",
+  "description": "Wake build tools without the bundled test host or browser compiler",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hotlif/wake.git"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "wake": "./dist/bin/wake.mjs"
+  },
+  "engines": {
+    "node": ">=22.14 <27"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "clipboardy": "5.3.2",
+    "open": "11.0.4",
+    "string-width": "9.0.0"
+  },
+  "optionalDependencies": {
+    "@crab-dev/wake-core-darwin-arm64": "0.4.3",
+    "@crab-dev/wake-core-darwin-x64": "0.4.3",
+    "@crab-dev/wake-core-linux-arm64-gnu": "0.4.3",
+    "@crab-dev/wake-core-linux-x64-gnu": "0.4.3",
+    "@crab-dev/wake-core-win32-x64-msvc": "0.4.3"
+  }
+}

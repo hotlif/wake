@@ -611,7 +611,8 @@ for (const { directory, directoryName, manifest } of packages) {
     throw new Error(`${manifest.name} must declare the Wake Git repository for npm provenance`)
   }
 
-  const directoryCovered = workflow.includes(directory)
+  const directoryCovered = (directory.startsWith('npm/wake-core-') && workflow.includes('npm/wake-core-${{ matrix.suffix }}'))
+    || workflow.includes(directory)
     || workflow.includes(`package_dir: ${directoryName}`)
   const nameCovered = workflow.includes(`'${manifest.name}'`)
     || workflow.includes(`"${manifest.name}"`)

@@ -1846,22 +1846,42 @@ impl TypedProgram {
     pub(crate) fn subtree_preorder_pruned(
         &self,
         root: NodeId,
-        mut include: impl FnMut(NodeId) -> bool,
+        include: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<NodeId>, TypedIrError> {
+        self.collect_subtree(root, include, Some)
+    }
+
+    /// Filter and project during traversal so queries need not retain every visited ID.
+    pub(crate) fn collect_subtree<T>(
+        &self,
+        root: NodeId,
+        mut include: impl FnMut(NodeId) -> bool,
+        mut project: impl FnMut(NodeId) -> Option<T>,
+    ) -> Result<Vec<T>, TypedIrError> {
         self.ensure_live(root)?;
+        // Taking the buffer instead of holding a borrow also permits nested walks.
+        thread_local! {
+            static STACK: std::cell::Cell<Vec<NodeId>> = const { std::cell::Cell::new(Vec::new()) };
+        }
+        let mut stack = STACK.take();
+        stack.push(root);
         let mut output = Vec::new();
-        let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             if !include(node) {
                 continue;
             }
-            output.push(node);
             self.nodes
                 .get(node.index())
                 .ok_or_else(|| error(Some(node), "unknown node"))?;
+            if let Some(item) = project(node) {
+                output.push(item);
+            }
             let start = stack.len();
             self.append_child_ids_unchecked(node, &mut stack);
             stack[start..].reverse();
+        }
+        if stack.capacity() <= 4096 {
+            STACK.set(stack);
         }
         Ok(output)
     }

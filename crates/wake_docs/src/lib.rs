@@ -3401,20 +3401,19 @@ fn strip_generation_prefix(root: &Path, path: &Path) -> Option<PathBuf> {
 }
 
 fn generation_component_eq(left: &OsStr, right: &OsStr) -> bool {
-    if left == right {
-        return true;
-    }
     #[cfg(windows)]
     {
-        left.to_str()
-            .zip(right.to_str())
-            .is_some_and(|(left, right)| {
-                windows_component_identity(left) == windows_component_identity(right)
-            })
+        left == right
+            || left
+                .to_str()
+                .zip(right.to_str())
+                .is_some_and(|(left, right)| {
+                    windows_component_identity(left) == windows_component_identity(right)
+                })
     }
     #[cfg(not(windows))]
     {
-        false
+        left == right
     }
 }
 
@@ -3450,19 +3449,15 @@ fn validate_generation_directory_component(
 }
 
 fn metadata_is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
     }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    metadata.file_type().is_symlink()
 }
 
 fn metadata_has_multiple_links(path: &Path, metadata: &fs::Metadata) -> Result<bool, DocsError> {

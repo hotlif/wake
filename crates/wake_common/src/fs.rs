@@ -1130,6 +1130,16 @@ fn normalize_disk_path(path: &Path) -> Option<PathBuf> {
     if !drive.is_ascii_alphabetic() || text[3..].contains(':') {
         return None;
     }
+    // Most resolver inputs already have the canonical rooted spelling. An
+    // ambiguous component still goes through the ordinary normalization below.
+    if drive.is_ascii_uppercase()
+        && !text.contains('/')
+        && !text.ends_with('\\')
+        && !text.contains("\\\\")
+        && !text.contains("\\.")
+    {
+        return Some(path.to_owned());
+    }
     let mut out = String::with_capacity(text.len());
     out.push(char::from(drive.to_ascii_uppercase()));
     out.push_str(":\\");

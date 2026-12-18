@@ -2162,10 +2162,13 @@ impl<'program, 'analysis> CfgBuilder<'program, 'analysis> {
             return Vec::new();
         };
         let boundary = self.scopes[root_scope.index()].function_boundary;
-        same_boundary_preorder(self.program, self.scopes, self.node_scopes, root, boundary)
-            .expect("CFG reads a validated live subtree")
-            .into_iter()
-            .filter_map(|node| {
+        collect_same_boundary(
+            self.program,
+            self.scopes,
+            self.node_scopes,
+            root,
+            boundary,
+            |node| {
                 let IrNodeData::Name { name } = self.program.node(node)?.data() else {
                     return None;
                 };
@@ -2179,26 +2182,28 @@ impl<'program, 'analysis> CfgBuilder<'program, 'analysis> {
                     name: name_use.name,
                     symbol: name_use.symbol?,
                 })
-            })
-            .collect()
+            },
+        )
+        .expect("CFG reads a validated live subtree")
     }
 
     fn declaration_symbols(&self, root: NodeId) -> Vec<SymbolId> {
         let mut symbols = self
             .program
-            .subtree_preorder(root)
-            .expect("CFG declarations read a validated live subtree")
-            .into_iter()
-            .filter_map(|node| {
-                let IrNodeData::Name { name } = self.program.node(node)?.data() else {
-                    return None;
-                };
-                let name_use = self.name_uses[name.index()]?;
-                (name_use.access == NameAccess::Declaration)
-                    .then_some(name_use.symbol)
-                    .flatten()
-            })
-            .collect::<Vec<_>>();
+            .collect_subtree(
+                root,
+                |_| true,
+                |node| {
+                    let IrNodeData::Name { name } = self.program.node(node)?.data() else {
+                        return None;
+                    };
+                    let name_use = self.name_uses[name.index()]?;
+                    (name_use.access == NameAccess::Declaration)
+                        .then_some(name_use.symbol)
+                        .flatten()
+                },
+            )
+            .expect("CFG declarations read a validated live subtree");
         symbols.sort_unstable();
         symbols.dedup();
         symbols
@@ -2608,10 +2613,25 @@ fn same_boundary_preorder(
     root: NodeId,
     boundary: TypedScopeId,
 ) -> Result<Vec<NodeId>, TypedIrError> {
-    program.subtree_preorder_pruned(root, |node| {
-        node_scopes[node.index()]
-            .is_none_or(|scope| scopes[scope.index()].function_boundary == boundary)
-    })
+    collect_same_boundary(program, scopes, node_scopes, root, boundary, Some)
+}
+
+fn collect_same_boundary<T>(
+    program: &TypedProgram,
+    scopes: &[TypedScopeFacts],
+    node_scopes: &[Option<TypedScopeId>],
+    root: NodeId,
+    boundary: TypedScopeId,
+    project: impl FnMut(NodeId) -> Option<T>,
+) -> Result<Vec<T>, TypedIrError> {
+    program.collect_subtree(
+        root,
+        |node| {
+            node_scopes[node.index()]
+                .is_none_or(|scope| scopes[scope.index()].function_boundary == boundary)
+        },
+        project,
+    )
 }
 
 fn solve_definite_initialization(

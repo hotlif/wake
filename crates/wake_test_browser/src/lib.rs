@@ -732,7 +732,7 @@ impl CdpConnection {
         let timeout = nonzero_timeout(timeout);
         let id = self
             .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| BrowserError::new("CDP command identifier space was exhausted"))?;

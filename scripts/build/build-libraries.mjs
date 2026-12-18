@@ -1,3 +1,4 @@
+import { stageCore } from './stage-core.mjs'
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -42,6 +43,7 @@ for (const name of requested.length ? requested : packages) {
   if (!check) {
     run(binary, ['library', 'build', directory, '--modules'])
     if (name === 'wake') {
+      stageCore()
       if (!existsSync(embedded) || !readFileSync(runtime).equals(readFileSync(embedded))) {
         copyFileSync(runtime, embedded)
       }

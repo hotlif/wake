@@ -1101,8 +1101,19 @@ fn execute_bundle(
         .into_iter()
         .filter(|path| !prepared.generation.owns_logical_file(path))
         .collect::<Vec<_>>();
+    // The read log is sorted. Avoid opening and checking the entry and
+    // configuration twice, but keep distinct path spellings for alias checks.
+    let recorded = protected_inputs.len();
+    let mut protect = |path: PathBuf| {
+        if !protected_inputs[..recorded]
+            .binary_search(&path)
+            .is_ok_and(|i| protected_inputs[i].as_os_str() == path.as_os_str())
+        {
+            protected_inputs.push(path);
+        }
+    };
     if !prepared.generation.owns_logical_file(&prepared.entry) {
-        protected_inputs.push(prepared.entry.clone());
+        protect(prepared.entry.clone());
     }
     for path in [
         prepared.config_dir.join(wake_config::CONFIG_FILE),
@@ -1110,7 +1121,7 @@ fn execute_bundle(
         prepared.root.join("package.json"),
     ] {
         if path.is_file() {
-            protected_inputs.push(path);
+            protect(path);
         }
     }
     let mut result = finish_bundle(
@@ -2974,19 +2985,15 @@ fn virtual_entry_in(
 }
 
 fn metadata_is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
     }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    metadata.file_type().is_symlink()
 }
 
 fn resolve_physical_output_path_with_project_root(

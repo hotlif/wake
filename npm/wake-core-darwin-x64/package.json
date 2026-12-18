@@ -1,0 +1,31 @@
+{
+  "name": "@crab-dev/wake-core-darwin-x64",
+  "version": "0.4.3",
+  "description": "Wake build-only Node addon for darwin-x64",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hotlif/wake.git"
+  },
+  "main": "./wake.darwin-x64.node",
+  "files": [
+    "wake.darwin-x64.node",
+    "native-manifest.json",
+    "sbom.spdx.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.14 <27"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

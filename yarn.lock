@@ -367,6 +367,64 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@crab-dev/wake-core-darwin-arm64@npm:0.4.3, @crab-dev/wake-core-darwin-arm64@workspace:npm/wake-core-darwin-arm64":
+  version: 0.0.0-use.local
+  resolution: "@crab-dev/wake-core-darwin-arm64@workspace:npm/wake-core-darwin-arm64"
+  languageName: unknown
+  linkType: soft
+
+"@crab-dev/wake-core-darwin-x64@npm:0.4.3, @crab-dev/wake-core-darwin-x64@workspace:npm/wake-core-darwin-x64":
+  version: 0.0.0-use.local
+  resolution: "@crab-dev/wake-core-darwin-x64@workspace:npm/wake-core-darwin-x64"
+  languageName: unknown
+  linkType: soft
+
+"@crab-dev/wake-core-linux-arm64-gnu@npm:0.4.3, @crab-dev/wake-core-linux-arm64-gnu@workspace:npm/wake-core-linux-arm64-gnu":
+  version: 0.0.0-use.local
+  resolution: "@crab-dev/wake-core-linux-arm64-gnu@workspace:npm/wake-core-linux-arm64-gnu"
+  languageName: unknown
+  linkType: soft
+
+"@crab-dev/wake-core-linux-x64-gnu@npm:0.4.3, @crab-dev/wake-core-linux-x64-gnu@workspace:npm/wake-core-linux-x64-gnu":
+  version: 0.0.0-use.local
+  resolution: "@crab-dev/wake-core-linux-x64-gnu@workspace:npm/wake-core-linux-x64-gnu"
+  languageName: unknown
+  linkType: soft
+
+"@crab-dev/wake-core-win32-x64-msvc@npm:0.4.3, @crab-dev/wake-core-win32-x64-msvc@workspace:npm/wake-core-win32-x64-msvc":
+  version: 0.0.0-use.local
+  resolution: "@crab-dev/wake-core-win32-x64-msvc@workspace:npm/wake-core-win32-x64-msvc"
+  languageName: unknown
+  linkType: soft
+
+"@crab-dev/wake-core@workspace:npm/wake-core":
+  version: 0.0.0-use.local
+  resolution: "@crab-dev/wake-core@workspace:npm/wake-core"
+  dependencies:
+    "@crab-dev/wake-core-darwin-arm64": "npm:0.4.3"
+    "@crab-dev/wake-core-darwin-x64": "npm:0.4.3"
+    "@crab-dev/wake-core-linux-arm64-gnu": "npm:0.4.3"
+    "@crab-dev/wake-core-linux-x64-gnu": "npm:0.4.3"
+    "@crab-dev/wake-core-win32-x64-msvc": "npm:0.4.3"
+    clipboardy: "npm:5.3.2"
+    open: "npm:11.0.4"
+    string-width: "npm:9.0.0"
+  dependenciesMeta:
+    "@crab-dev/wake-core-darwin-arm64":
+      optional: true
+    "@crab-dev/wake-core-darwin-x64":
+      optional: true
+    "@crab-dev/wake-core-linux-arm64-gnu":
+      optional: true
+    "@crab-dev/wake-core-linux-x64-gnu":
+      optional: true
+    "@crab-dev/wake-core-win32-x64-msvc":
+      optional: true
+  bin:
+    wake: ./dist/bin/wake.mjs
+  languageName: unknown
+  linkType: soft
+
 "@crab-dev/wake-darwin-arm64@npm:0.4.3, @crab-dev/wake-darwin-arm64@workspace:npm/wake-darwin-arm64":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-darwin-arm64@workspace:npm/wake-darwin-arm64"

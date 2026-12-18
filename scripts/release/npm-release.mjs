@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 const registry = 'https://registry.npmjs.org'
@@ -51,7 +52,7 @@ function pendingVersion() {
 }
 
 export async function registryHasArchive(name, version, integrity) {
-  const response = await fetch(`${registry}/${encodeURIComponent(name)}/${version}`)
+  const response = await fetch(`${registry}/${encodeURIComponent(name)}/${version}`, { signal: AbortSignal.timeout(15000) })
   if (response.status === 404) return false
   if (!response.ok) throw new Error(`Registry lookup for ${name}@${version} returned ${response.status}`)
   if ((await response.json()).dist?.integrity !== integrity) {
@@ -60,8 +61,20 @@ export async function registryHasArchive(name, version, integrity) {
   return true
 }
 
+// Optional native dependencies can otherwise be silently omitted by a clean
+// install during registry propagation. Only a missing version is retryable.
+export async function waitForArchive(name, version, integrity, pause = delay) {
+  for (const ms of [0, 1000, 2000, 4000, 8000, 16000, 30000]) {
+    if (ms) await pause(ms)
+    if (await registryHasArchive(name, version, integrity)) return
+  }
+  throw new Error(`Published archive ${name}@${version} is not visible in the registry`)
+}
+
 export function publicationOrder(main) {
-  return [...Object.keys(main.optionalDependencies), '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name]
+  const native = Object.keys(main.optionalDependencies)
+  const addons = native.map(name => name.replace('/wake-', '/wake-core-'))
+  return [...native, ...addons, '@crab-dev/wake-core', '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name]
 }
 
 async function publish() {
@@ -77,6 +90,7 @@ async function publish() {
     }
     execFileSync('npm', ['publish', file, '--ignore-scripts', '--access=public',
       `--registry=${registry}`, `--provenance=${repository.visibility === 'public'}`], { stdio: 'inherit' })
+    await waitForArchive(name, main.version, integrity)
   }
 }
 

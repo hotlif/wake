@@ -757,6 +757,18 @@ fn drive_normalization_matches_component_spelling_and_defers_special_paths() {
 
     // Path equality treats alternate separators as equal. Check the exact bytes
     // carried across the resolver, cache and publication boundaries instead.
+    for name in [
+        r"C:\dir\entry.ts",
+        r"D:\nested\..\index.js",
+        r"C:\a\\b",
+        r"X:\.hidden\x",
+    ] {
+        let path = Path::new(name);
+        assert_eq!(
+            normalize(path).as_os_str(),
+            normalize_components(path).as_os_str()
+        );
+    }
     let parts = [
         "",
         ".",
