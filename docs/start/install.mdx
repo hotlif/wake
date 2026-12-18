@@ -37,6 +37,18 @@ npx wake --version
 
 `@crab-dev/aot-dom` 提供 UI API 和 TSX 类型。把 Wake 和 TypeScript 放在开发依赖中。提交 `package.json` 和 `package-lock.json`，在 CI 中运行 `npm ci`。
 
+## 只安装 Node 构建工具
+
+如果项目只在 Node 中构建，可以选用精简包。它包含当前平台的原生扩展，省去测试宿主和浏览器编译器。
+
+```bash
+npm install --save-dev --save-exact @crab-dev/wake-core
+npx wake --version
+```
+
+Node API 从 `@crab-dev/wake-core` 导入。需要运行测试、使用浏览器编译器或导入 Federation 运行时子路径时，
+请安装完整版 `@crab-dev/wake`。两个包都提供 `wake` 命令，建议同一项目只选一个。
+
 ## 使用 Yarn Plug'n'Play 安装
 
 ```bash

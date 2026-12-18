@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseSyml } from '@yarnpkg/parsers'
 import { PLATFORM_CONTRACTS, hostPlatform } from '../shared/native-platforms.mjs'
-import { isVersionPullRequest, matchesVerifiedPush, publicationOrder, registryHasArchive } from './npm-release.mjs'
+import { isVersionPullRequest, matchesVerifiedPush, publicationOrder, registryHasArchive, waitForArchive } from './npm-release.mjs'
 import { test } from 'node:test'
 
 const workspace = new URL('../../', import.meta.url)
@@ -392,6 +392,25 @@ test('Changesets and the publisher cover exactly the public Wake npm packages', 
   assert.deepEqual(order.slice(-4), ['@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name])
 })
 
+test('the build-only entry installs only version-matched addons, never the browser or test runtime', () => {
+  const core = JSON.parse(read('npm/wake-core/package.json'))
+  const main = JSON.parse(read('npm/wake/package.json'))
+  const order = publicationOrder(main)
+  assert.equal(core.version, main.version)
+  assert.ok(!core.dependencies?.[main.name])
+  assert.deepEqual(Object.keys(core.optionalDependencies).sort(),
+    Object.values(PLATFORM_CONTRACTS).map(c => '@crab-dev/wake-core-' + c.suffix).sort())
+  for (const { suffix, directory } of Object.values(PLATFORM_CONTRACTS)) {
+    const platform = JSON.parse(read(directory + '/package.json'))
+    const addon = JSON.parse(read('npm/wake-core-' + suffix + '/package.json'))
+    assert.equal(core.optionalDependencies[addon.name], main.version)
+    assert.equal(addon.main, platform.main)
+    for (const field of ['os', 'cpu', 'libc']) assert.deepEqual(addon[field], platform[field])
+    assert.ok(!addon.files.some(file => /test-host|wasm/.test(file)))
+    assert.ok(order.indexOf(addon.name) < order.indexOf(core.name))
+  }
+})
+
 test('native hosts select exactly the optional packages declared by Wake', () => {
   const main = JSON.parse(read('npm/wake/package.json'))
   const names = Object.keys(main.optionalDependencies)
@@ -453,4 +472,23 @@ test('publication skips only identical registry bytes and fails closed on lookup
     if (expected === undefined) await assert.rejects(result)
     else assert.equal(await result, expected)
   }
+})
+
+test('publication waits for exact platform bytes before dependent packages', async t => {
+  const lookup = t.mock.method(globalThis, 'fetch')
+  const delays = []
+  const wait = () => waitForArchive('@crab-dev/wake-core-darwin-arm64', '1.0.0', 'sha512-ok',
+    async ms => { delays.push(ms) })
+  let calls = 0
+  lookup.mock.mockImplementation(async () => ++calls < 3
+    ? new Response(null, { status: 404 })
+    : Response.json({ dist: { integrity: 'sha512-ok' } }))
+  await wait()
+  assert.equal(calls, 3)
+  assert.equal(delays.length, 2)
+  lookup.mock.mockImplementation(async () => Response.json({ dist: { integrity: 'sha512-wrong' } }))
+  await assert.rejects(wait(), /differ from the audited tarball/)
+  assert.equal(delays.length, 2)
+  lookup.mock.mockImplementation(async () => new Response(null, { status: 404 }))
+  await assert.rejects(wait(), /not visible/)
 })

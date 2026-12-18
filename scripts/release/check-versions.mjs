@@ -28,6 +28,8 @@ const publishedDirectories = [
   'npm/wake',
   'npm/wake-lint-sdk',
   ...platformDirectories,
+  'npm/wake-core',
+  ...platformDirectories.map(dir => dir.replace('/wake-', '/wake-core-')),
 ]
 const manifests = new Map()
 const manifestDirectories = new Map()
@@ -230,30 +232,26 @@ for (const manifest of [workspaceManifest, mainManifest]) {
     )
   }
 }
-const platformNames = [...manifests.keys()]
-  // The lint SDK is a published Wake package, but it is not a native platform
-  // package and must not be mirrored into @crab-dev/wake optionalDependencies.
-  .filter((name) => name.startsWith('@crab-dev/wake-') && name !== '@crab-dev/wake-lint-sdk')
-  .sort()
-const optionalNames = Object.keys(mainManifest.optionalDependencies ?? {}).sort()
-if (JSON.stringify(optionalNames) !== JSON.stringify(platformNames)) {
-  throw new Error(
-    `${mainManifest.name} optional platform packages must be exactly: ${platformNames.join(', ')}`,
-  )
+const platformNames = platformDirectories.map(dir => dir.replace('npm/', '@crab-dev/')).sort()
+function checkPlatforms(owner, expected) {
+  const names = Object.keys(owner.optionalDependencies ?? {}).sort()
+  if (JSON.stringify(names) !== JSON.stringify(expected)) {
+    throw new Error(owner.name + ' must declare the complete platform matrix')
+  }
+  for (const name of names) {
+    if (owner.optionalDependencies[name] !== cargoVersion) throw new Error(name + ' must pin ' + cargoVersion)
+  }
 }
+const corePlatforms = platformNames.map(name => name.replace('/wake-', '/wake-core-'))
+checkPlatforms(mainManifest, platformNames)
+checkPlatforms(manifests.get('@crab-dev/wake-core'), corePlatforms)
 const localOptionalNames = Object.keys(workspaceManifest.optionalDependencies ?? {}).sort()
 if (localOptionalNames.length !== 0) {
   throw new Error(
     `${workspaceManifest.name} must not keep a file: optional dependency bridge`,
   )
 }
-for (const platformName of platformNames) {
-  const pinnedVersion = mainManifest.optionalDependencies[platformName]
-  if (pinnedVersion !== cargoVersion) {
-    throw new Error(
-      `${mainManifest.name} must pin ${platformName} to ${cargoVersion}; found ${pinnedVersion ?? 'missing'}`,
-    )
-  }
+for (const platformName of [...platformNames, ...corePlatforms]) {
   const workspaceResolution = Object.values(lock).find((entry) => (
     entry?.resolution === `${platformName}@workspace:${manifestDirectories.get(platformName)}`
   ))

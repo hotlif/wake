@@ -3,6 +3,10 @@
 Wake is a Rust-native web builder exposed as both a Node.js library and the
 `wake` command.
 
+For Node builds without the bundled test host or browser compiler, install
+`@crab-dev/wake-core` and import `bundle` from that package. Both packages
+provide the `wake` command. Choose one per project.
+
 Interactive `dev` and `docs dev` sessions use the full-screen TUI when stdin
 and stderr are terminals. The command line accepts `help`, `clear`, `open`,
 and `quit` (with optional `/` prefixes), keeps in-memory history, supports

@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import assert from 'node:assert/strict'
+import { addonMetadata, coreModules } from '../build/stage-core.mjs'
 import { platformDirectories } from '../shared/native-platforms.mjs'
 
 import {
@@ -24,6 +26,8 @@ const allPackageDirs = [
   wakePackageDir,
   sdkPackageDir,
   ...platformDirectories,
+  'npm/wake-core',
+  ...platformDirectories.map(dir => dir.replace('/wake-', '/wake-core-')),
 ]
 const packageDirs = process.env.WAKE_PACK_TARGETS
   ? process.env.WAKE_PACK_TARGETS.split(',').map((value) => value.trim())
@@ -91,8 +95,10 @@ for (const { directory, value: packageManifest } of manifests) {
   const isDom = directory === domPackageDir
   const isCss = directory === cssPackageDir
   const isSdk = directory === sdkPackageDir
-  const isJavaScript = isWake || isCss || isSdk || isDom
-  const nativeVerification = isJavaScript
+  const core = directory === 'npm/wake-core'
+  const addon = directory.startsWith('npm/wake-core-')
+  const isJavaScript = isWake || isCss || isSdk || isDom || core
+  const nativeVerification = isJavaScript || addon
     ? undefined
     : verifyNativePackage(resolve(root, directory))
   const output = execFileSync(
@@ -176,7 +182,25 @@ for (const { directory, value: packageManifest } of manifests) {
   if (!isJavaScript && nativeFiles.length !== 1) {
     throw new Error(`${directory} must contain exactly one native binary`)
   }
-  if (!isJavaScript) {
+  if (core) {
+    const required = [...publicPackageFiles(packageManifest), ...coreModules.map(f => 'dist/' + f), 'dist/federation.d.ts']
+    for (const file of required) assert.ok(files.includes(file), 'Missing ' + file)
+    assert.ok(!files.some(file => file.endsWith('.wasm') || file.includes('test-host/')))
+    assert.ok(pack.size <= 256 * 1024, 'Core JavaScript exceeded 256 KiB')
+  }
+  if (addon) {
+    const contract = platformContract(packageManifest.name.replace('/wake-core-', '/wake-'))
+    const file = 'wake.' + contract.suffix + '.node'
+    assert.deepEqual(files.slice().sort(), ['LICENSE', 'README.md', 'native-manifest.json', 'package.json', 'sbom.spdx.json', file].sort())
+    const bytes = readFileSync(resolve(root, directory, file))
+    assert.ok(bytes.equals(readFileSync(resolve(root, contract.directory, file))), 'Core must reuse the audited addon')
+    const { manifest, sbom } = addonMetadata(contract, packageManifest, bytes)
+    for (const [name, expected] of [['native-manifest.json', manifest], ['sbom.spdx.json', sbom]]) {
+      assert.deepEqual(JSON.parse(readFileSync(resolve(root, directory, name), 'utf8')), expected)
+    }
+    assert.ok(pack.size <= 20 * 1024 * 1024, 'Core addon exceeded 20 MiB')
+  }
+  if (!isJavaScript && !addon) {
     const contract = platformContract(packageManifest.name)
     const expected = expectedPlatformFiles(packageManifest, contract)
     const actual = files.slice().sort()
@@ -199,7 +223,25 @@ for (const { directory, value: packageManifest } of manifests) {
   if (pack.size > limit) {
     throw new Error(`${directory} packed size ${pack.size} exceeds ${limit}`)
   }
-  if (!isJavaScript) {
+  if (core) {
+    const required = [...publicPackageFiles(packageManifest), ...coreModules.map(f => 'dist/' + f), 'dist/federation.d.ts']
+    for (const file of required) assert.ok(files.includes(file), 'Missing ' + file)
+    assert.ok(!files.some(file => file.endsWith('.wasm') || file.includes('test-host/')))
+    assert.ok(pack.size <= 256 * 1024, 'Core JavaScript exceeded 256 KiB')
+  }
+  if (addon) {
+    const contract = platformContract(packageManifest.name.replace('/wake-core-', '/wake-'))
+    const file = 'wake.' + contract.suffix + '.node'
+    assert.deepEqual(files.slice().sort(), ['LICENSE', 'README.md', 'native-manifest.json', 'package.json', 'sbom.spdx.json', file].sort())
+    const bytes = readFileSync(resolve(root, directory, file))
+    assert.ok(bytes.equals(readFileSync(resolve(root, contract.directory, file))), 'Core must reuse the audited addon')
+    const { manifest, sbom } = addonMetadata(contract, packageManifest, bytes)
+    for (const [name, expected] of [['native-manifest.json', manifest], ['sbom.spdx.json', sbom]]) {
+      assert.deepEqual(JSON.parse(readFileSync(resolve(root, directory, name), 'utf8')), expected)
+    }
+    assert.ok(pack.size <= 20 * 1024 * 1024, 'Core addon exceeded 20 MiB')
+  }
+  if (!isJavaScript && !addon) {
     if (!Number.isSafeInteger(pack.unpackedSize) || pack.unpackedSize < 0) {
       throw new Error(`${directory} did not report a valid unpacked size`)
     }
