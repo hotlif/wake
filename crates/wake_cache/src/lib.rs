@@ -33,6 +33,7 @@ use tempfile::NamedTempFile;
 use xxhash_rust::xxh3::Xxh3;
 
 mod blobs;
+mod delta;
 mod files;
 mod snapshot;
 mod workers;
@@ -487,7 +488,7 @@ impl BuildCache {
 
     /// Load a bounded cache without collapsing normal misses, corruption, and I/O.
     pub fn load(path: &Path) -> CacheLoadOutcome {
-        load_open_file(File::open(path), MAX_CACHE_BYTES, None)
+        load_open_file(File::open(path), MAX_CACHE_BYTES, None, Some(path))
     }
 
     /// Merge with the latest cache under an OS lock and atomically replace the durable file.
@@ -583,6 +584,9 @@ impl BuildCache {
         let mut report = CacheStoreReport::default();
         // The index is disposable even on failure. All decoded entries and
         // authored keys remain available for the ordinary retry path.
+        if self.snapshot.is_some() {
+            self.materialize_summaries();
+        }
         let mut snapshot = self.snapshot.take().filter(|base| {
             self.pending_summaries.is_empty()
                 && worker_limits.is_none()
@@ -603,6 +607,7 @@ impl BuildCache {
                 && snapshot.is_none()
                 && File::open(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         });
+        let mut retire_base = None;
         let EncodedStore {
             merged,
             bytes,
@@ -613,15 +618,28 @@ impl BuildCache {
             // A competitor, an ordinary store or a retry can change which
             // records survive. Restore every value before reading conflicts.
             self.materialize_summaries();
-            let merged = if snapshot.is_some() {
+            let mut merged = if snapshot.is_some() {
                 None
             } else {
                 self.reload_and_merge(path, worker_limits, limits, &mut report)?
             };
+            // A competing writer may itself have published a delta. Its index
+            // belongs to the pre-merge generation and must never be reused.
+            if let Some(latest) = &mut merged {
+                retire_base = latest.snapshot.take().filter(|s| s.overlay.is_some());
+            }
             let cache = merged.as_ref().unwrap_or(self);
-            let bytes = cache
-                .encode_with_snapshot(snapshot.as_deref())
-                .map_err(CacheStoreError::Encode)?;
+            let bytes =
+                if let Some(bytes) = snapshot.as_ref().and_then(|s| s.encode_delta(path, cache)) {
+                    bytes
+                } else {
+                    if let Some(old) = snapshot.as_ref().filter(|s| s.overlay.is_some()) {
+                        retire_base = Some(Arc::clone(old));
+                    }
+                    cache
+                        .encode_with_snapshot(snapshot.as_deref().filter(|s| s.overlay.is_none()))
+                        .map_err(CacheStoreError::Encode)?
+                };
             EncodedStore {
                 merged,
                 bytes,
@@ -664,6 +682,14 @@ impl BuildCache {
             .map_err(|error| CacheStoreError::io(CacheStoreStage::Replace, error))?;
 
         // Leave the overlay intact on every error, including a failed atomic replace.
+        if let Some(old) = retire_base {
+            // Recheck the companion before retiring it. An unrelated replacement
+            // must survive, and failed publications must leave both files intact.
+            let base = delta::base_path(path);
+            if files::reject_special(&base).is_ok() && old.matches_base(&base).unwrap_or(false) {
+                let _ = std::fs::remove_file(base);
+            }
+        }
         let retired = if let Some(committed) = merged {
             Some(std::mem::replace(self, committed))
         } else {
@@ -688,7 +714,7 @@ impl BuildCache {
         let outcome = if worker_limits.is_some() {
             Self::load_worker_snapshot(path, Some(self))
         } else {
-            load_open_file(File::open(path), MAX_CACHE_BYTES, Some(self))
+            load_open_file(File::open(path), MAX_CACHE_BYTES, Some(self), Some(path))
         };
         let latest = match outcome {
             CacheLoadOutcome::Loaded(cache) => *cache,
@@ -1938,6 +1964,7 @@ fn load_open_file(
     file: io::Result<File>,
     max_payload: usize,
     local: Option<&BuildCache>,
+    delta_path: Option<&Path>,
 ) -> CacheLoadOutcome {
     let mut file = match file {
         Ok(file) => file,
@@ -1956,7 +1983,13 @@ fn load_open_file(
         return CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidMagic);
     }
     let schema = u32::from_le_bytes(prefix[4..8].try_into().expect("fixed schema bytes"));
-    if !matches!(schema, SCHEMA | STAGE_BUDGET_SCHEMA) {
+    let delta = delta_path.filter(|_| schema == delta::SCHEMA_ID);
+    let max_payload = if delta.is_some() {
+        delta::MAX_BYTES
+    } else {
+        max_payload
+    };
+    if delta.is_none() && !matches!(schema, SCHEMA | STAGE_BUDGET_SCHEMA) {
         return CacheLoadOutcome::Incompatible {
             found_schema: schema,
         };
@@ -2014,8 +2047,14 @@ fn load_open_file(
     if envelope_checksum(&checksum_prefix, &payload) != expected {
         return CacheLoadOutcome::Corrupt(CacheDecodeError::ChecksumMismatch);
     }
+    if let Some(path) = delta {
+        let mut header = [0; HEADER_LEN];
+        header[..8].copy_from_slice(&prefix);
+        header[8..].copy_from_slice(&tail);
+        return delta::load(path, header, payload);
+    }
     let mut index = (local.is_none()
-        && max_payload == MAX_CACHE_BYTES
+        && matches!(max_payload, MAX_CACHE_BYTES | snapshot::MAX_REUSE_BYTES)
         && payload_len <= snapshot::MAX_REUSE_BYTES)
         .then(Snapshot::default);
     match BuildCache::decode_payload(&payload, schema, local, &mut index) {

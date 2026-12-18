@@ -10,6 +10,7 @@ pub(super) const MAX_REUSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Snapshot {
+    pub overlay: Option<Box<super::delta::Overlay>>,
     pub header: [u8; HEADER_LEN],
     pub payload: Vec<u8>,
     pub items: usize,
@@ -93,25 +94,42 @@ impl<K: Ord + Copy> Runs<'_, K> {
 
 impl Snapshot {
     pub fn can_extend(&self, cache: &BuildCache, limits: CacheLimits) -> bool {
-        self.summaries
-            .additions_only(cache.summaries.len(), cache.authored_summaries.len())
-            && self
-                .bodies
-                .additions_only(cache.bodies.len(), cache.authored_bodies.len())
-            && self.requests.additions_only(
-                cache.retained_requests.len(),
-                cache.authored_retained_requests.len(),
-            )
-            && self
-                .mappings
-                .additions_only(cache.mappings.len(), cache.authored_mappings.len())
-            && cache.entry_counts().fits(limits.max_entries)
+        let overlay = self.overlay.as_ref().map(|o| &o.cache);
+        self.summaries.additions_only(
+            cache.summaries.len(),
+            cache.authored_summaries.len() + overlay.map_or(0, |c| c.summaries.len()),
+        ) && self.bodies.additions_only(
+            cache.bodies.len(),
+            cache.authored_bodies.len() + overlay.map_or(0, |c| c.bodies.len()),
+        ) && self.requests.additions_only(
+            cache.retained_requests.len(),
+            cache.authored_retained_requests.len()
+                + overlay.map_or(0, |c| c.retained_requests.len()),
+        ) && self.mappings.additions_only(
+            cache.mappings.len(),
+            cache.authored_mappings.len() + overlay.map_or(0, |c| c.mappings.len()),
+        ) && cache.entry_counts().fits(limits.max_entries)
             && cache.usage().fits(limits)
     }
 
     /// Called under the companion writer lock. Compare all bytes and EOF,
     /// never just the header checksum, file size, or modification time.
     pub fn matches(&self, path: &Path) -> io::Result<bool> {
+        let base;
+        let path = if let Some(overlay) = &self.overlay {
+            if !super::delta::matches(path, &overlay.bytes)? {
+                return Ok(false);
+            }
+            base = super::delta::base_path(path);
+            super::files::reject_special(&base)?;
+            &base
+        } else {
+            path
+        };
+        self.matches_base(path)
+    }
+
+    pub(super) fn matches_base(&self, path: &Path) -> io::Result<bool> {
         let mut file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
