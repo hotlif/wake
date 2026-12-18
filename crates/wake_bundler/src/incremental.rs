@@ -1373,9 +1373,79 @@ struct MemoryScanSummary {
 
 #[derive(Clone)]
 struct StableModuleGraph {
+    // Reuse the exact read made while checking a repeated notification.
+    prefetched: Option<(PathBuf, Arc<Loaded>)>,
+    has_resources: bool,
     entry: PathBuf,
     next_id: u32,
     modules: FxHashMap<u32, ModuleRec>,
+}
+
+#[derive(Clone, Default)]
+struct LoadCache {
+    entries: FxHashMap<PathBuf, Arc<Loaded>>,
+    aliases: FxHashMap<PathBuf, FxHashSet<PathBuf>>,
+}
+
+impl LoadCache {
+    fn insert(&mut self, env: &ResolutionEnvironment, path: PathBuf, loaded: Arc<Loaded>) {
+        if let Some(watch) = env.watch_alias(&path) {
+            self.aliases.entry(watch).or_default().insert(path.clone());
+        }
+        self.entries.insert(path, loaded);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.aliases.clear();
+    }
+
+    fn invalidate(
+        &mut self,
+        env: &ResolutionEnvironment,
+        paths: &FxHashSet<PathBuf>,
+        assets: bool,
+    ) -> Option<Recheck> {
+        let mut check = Some(Recheck::Unaffected);
+        for path in paths {
+            let aliases = self.aliases.remove(path).unwrap_or_default();
+            if !self.aliases.is_empty()
+                && let Some(physical) = env.watch_alias(path)
+                && let Some(logical) = self.aliases.get_mut(&physical)
+            {
+                logical.remove(path);
+                if logical.is_empty() {
+                    self.aliases.remove(&physical);
+                }
+            }
+            for target in std::iter::once(path).chain(&aliases) {
+                if let Some((target, previous)) = self.entries.remove_entry(target) {
+                    check = match check {
+                        Some(Recheck::Unaffected) => Some(Recheck::Source(target, previous)),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        if assets {
+            self.entries.retain(|path, _| {
+                !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("css"))
+            });
+            self.aliases.retain(|_, logical| {
+                logical.retain(|p| self.entries.contains_key(p));
+                !logical.is_empty()
+            });
+            return None;
+        }
+        check
+    }
+}
+
+pub(super) enum Recheck {
+    Unaffected,
+    Source(PathBuf, Arc<Loaded>),
 }
 
 #[derive(Clone)]
@@ -1773,7 +1843,7 @@ pub struct IncrementalBundler {
     /// 计数器由已注册的重算闭包长期持有，因此跨 generation 仍能正确归属到同一 bundler。
     codegen_exec_counts: CodegenExecCounts,
     /// watch generation 间复用的 loader 结果。文件事件按路径精确移除，未变模块不再触碰磁盘。
-    load_cache: Arc<Mutex<FxHashMap<PathBuf, Arc<Loaded>>>>,
+    load_cache: Arc<Mutex<LoadCache>>,
     load_exec_count: Arc<AtomicU64>,
     load_cache_enabled: bool,
     resolve_exec_count: Arc<AtomicU64>,
@@ -2267,7 +2337,7 @@ impl IncrementalBundler {
             css_codegen_cells: FxHashMap::default(),
             optimize_options_cells: FxHashMap::default(),
             codegen_exec_counts: new_codegen_exec_counts(),
-            load_cache: Arc::new(Mutex::new(FxHashMap::default())),
+            load_cache: Arc::new(Mutex::new(LoadCache::default())),
             load_exec_count: Arc::new(AtomicU64::new(0)),
             load_cache_enabled: false,
             resolve_exec_count: Arc::new(AtomicU64::new(0)),
@@ -2904,6 +2974,14 @@ impl IncrementalBundler {
     /// 精确失效 watcher 报告的路径。创建/删除/重命名还会使路径解析结果失效；
     /// 普通内容修改保留 resolver cache。
     pub fn invalidate_paths(&self, paths: &[PathBuf], structural: bool) {
+        self.invalidate_and_check(paths, structural);
+    }
+
+    pub(super) fn invalidate_and_check(
+        &self,
+        paths: &[PathBuf],
+        structural: bool,
+    ) -> Option<Recheck> {
         let normalized: FxHashSet<PathBuf> = paths.iter().map(|p| normalize(p)).collect();
         let archive_changed = normalized.iter().any(|path| {
             path.extension()
@@ -2946,20 +3024,68 @@ impl IncrementalBundler {
                 )
             })
         });
-        self.load_cache.lock().unwrap().retain(|path, _| {
-            !(normalized.contains(path)
-                || normalized.contains(&self.resolution_environment.watch_path(path))
-                || asset_changed
-                    && path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("css")))
-        });
+        let check = self.load_cache.lock().unwrap().invalidate(
+            &self.resolution_environment,
+            &normalized,
+            asset_changed,
+        );
         if structural || resolution_metadata_changed || archive_changed {
             self.resolution_environment
                 .invalidate_paths(normalized.iter().map(PathBuf::as_path));
             self.topology_invalidated.store(true, Ordering::Release);
+            return None;
         }
+        // Resources (including worker inputs) can depend on files outside the
+        // main graph. Unknown extensions may also carry loader-specific inputs.
+        if asset_changed
+            || self.topology_invalidated.load(Ordering::Acquire)
+            || self.stable_graph.as_ref()?.has_resources
+            || !normalized.iter().all(|p| {
+                matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
+                )
+            })
+        {
+            return None;
+        }
+        check
+    }
+
+    fn load_options(&self) -> LoadOptions {
+        LoadOptions {
+            stable_assets: self.isolated_chunks,
+            project_root: self.project_root.clone().filter(|_| self.isolated_chunks),
+            extract_css: self.extract_css,
+            asset_inline_limit: self.asset_inline_limit,
+            public_path: self.public_path.clone(),
+        }
+    }
+
+    pub(super) fn confirm_unchanged(&mut self, check: Recheck) -> bool {
+        let Recheck::Source(path, previous) = check else {
+            return true;
+        };
+        // Read at build time, never when the watcher enqueues the event.
+        self.load_exec_count.fetch_add(1, Ordering::Relaxed);
+        let Ok(loaded) = load_source(self.fs.as_ref(), &path, &self.load_options()) else {
+            return false;
+        };
+        if loaded.source == previous.source
+            && loaded.source_type == previous.source_type
+            && loaded.css == previous.css
+            && loaded.assets == previous.assets
+        {
+            self.load_cache
+                .lock()
+                .unwrap()
+                .insert(&self.resolution_environment, path, previous);
+            return true;
+        }
+        if let Some(graph) = &mut self.stable_graph {
+            graph.prefetched = Some((path, Arc::new(loaded)));
+        }
+        false
     }
 
     pub(crate) fn file_system_view(&self) -> Arc<dyn FileSystem> {
@@ -2984,7 +3110,7 @@ impl IncrementalBundler {
             (0..graph.next_id)
                 .filter_map(|id| {
                     let rec = graph.modules.get(&id)?;
-                    (!cache.contains_key(&rec.path)).then(|| (id, rec.path.clone()))
+                    (!cache.entries.contains_key(&rec.path)).then(|| (id, rec.path.clone()))
                 })
                 .collect()
         };
@@ -2993,23 +3119,35 @@ impl IncrementalBundler {
             return Some(());
         }
 
+        let prefetched = graph.prefetched.take();
         let jobs: Vec<_> = dirty
             .into_iter()
             .map(|(id, path)| {
                 let fs = self.fs.clone();
                 let opts = load_opts.clone();
                 let load_cache = self.load_cache.clone();
+                let env = Arc::clone(&self.resolution_environment);
                 let load_exec_count = self.load_exec_count.clone();
+                let ready = prefetched
+                    .as_ref()
+                    .filter(|(p, _)| p == &path)
+                    .map(|(_, data)| Arc::clone(data));
                 move || {
-                    load_exec_count.fetch_add(1, Ordering::Relaxed);
-                    let loaded = load_source(fs.as_ref(), &path, opts.as_ref()).map(|loaded| {
-                        let loaded = Arc::new(loaded);
-                        load_cache
-                            .lock()
-                            .unwrap()
-                            .insert(path.clone(), loaded.clone());
-                        loaded
-                    });
+                    let loaded = ready
+                        .map_or_else(
+                            || {
+                                load_exec_count.fetch_add(1, Ordering::Relaxed);
+                                load_source(fs.as_ref(), &path, opts.as_ref()).map(Arc::new)
+                            },
+                            Ok,
+                        )
+                        .inspect(|loaded| {
+                            load_cache.lock().unwrap().insert(
+                                &env,
+                                path.clone(),
+                                Arc::clone(loaded),
+                            );
+                        });
                     (id, path, loaded)
                 }
             })
@@ -3202,13 +3340,7 @@ impl IncrementalBundler {
 
         // 加载选项（CSS 抽取 / 资源阈值 / publicPath）+ 带外产物收集（WAKE-COMPATIBILITY §M3）。
         // Arc 包裹：每层并行读取时克隆句柄进 worker 闭包（`'static` 约束）。
-        let load_opts = Arc::new(LoadOptions {
-            stable_assets: self.isolated_chunks,
-            project_root: self.project_root.clone().filter(|_| self.isolated_chunks),
-            extract_css: self.extract_css,
-            asset_inline_limit: self.asset_inline_limit,
-            public_path: self.public_path.clone(),
-        });
+        let load_opts = Arc::new(self.load_options());
         // Persistent artifacts never own source bytes. A one-shot build can therefore fuse exact
         // relative resolution with the real source read even when persistent caching is enabled.
         // Only the generation load cache needs the canonical resolver path for future reuse.
@@ -3280,7 +3412,7 @@ impl IncrementalBundler {
                 if let Some(parsed) = &rec.parsed {
                     extend_module_diagnostics(&mut diagnostics, &parsed.diagnostics, &rec.path);
                 }
-                let Some(loaded) = cache.get(&rec.path) else {
+                let Some(loaded) = cache.entries.get(&rec.path) else {
                     continue;
                 };
                 collected_assets.extend(
@@ -3328,7 +3460,7 @@ impl IncrementalBundler {
                         if let Some(loaded) = prefetched {
                             slots[index] = Some((id, path, Ok(loaded), resolution_context));
                         } else if self.load_cache_enabled
-                            && let Some(loaded) = cache.get(&path).cloned()
+                            && let Some(loaded) = cache.entries.get(&path).cloned()
                         {
                             slots[index] = Some((id, path, Ok(loaded), resolution_context));
                         } else {
@@ -3370,7 +3502,11 @@ impl IncrementalBundler {
                         if let Some(cache) = cache.as_mut()
                             && let Ok(value) = &loaded
                         {
-                            cache.insert(path.clone(), value.clone());
+                            cache.insert(
+                                &self.resolution_environment,
+                                path.clone(),
+                                Arc::clone(value),
+                            );
                         }
                         slots[index] = Some((id, path, loaded, resolution_context));
                     }
@@ -5585,6 +5721,8 @@ impl IncrementalBundler {
                 self.topology_invalidated.store(true, Ordering::Release);
             } else {
                 self.stable_graph = Some(StableModuleGraph {
+                    prefetched: None,
+                    has_resources: !resource_urls.is_empty() || !self.worker_artifacts.is_empty(),
                     entry: entry_norm,
                     next_id,
                     modules,

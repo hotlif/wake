@@ -76,6 +76,28 @@ fn pnp_fixture() -> MemoryFileSystem {
     ])
 }
 
+#[test]
+fn repeated_physical_edits_reach_the_virtual_module_after_each_refresh() {
+    let fs = Arc::new(pnp_fixture());
+    let req = crate::BuildRequest::new("src/index.js");
+    let mut session = crate::BuildSession::new(fs.clone(), Default::default());
+    let first = session.build_current(req.clone());
+    assert!(!first.has_errors(), "{:?}", first.diagnostics);
+    let path = PathBuf::from(".pnp-store/dep-b/sub.js");
+    for n in [2, 3] {
+        fs.insert(&path, format!("export function sub() {{ return {n}; }}"));
+        let loads = session.load_exec_count();
+        session.invalidate_paths(std::slice::from_ref(&path), false);
+        let hot = session.build_current(req.clone());
+        let cold =
+            crate::BuildSession::new(fs.clone(), Default::default()).build_current(req.clone());
+        assert!(!hot.has_errors(), "{:?}", hot.diagnostics);
+        assert_ne!(hot.bundle, first.bundle);
+        assert_eq!(hot.bundle, cold.bundle);
+        assert_eq!(session.load_exec_count() - loads, 1);
+    }
+}
+
 fn crab_legacy_pnp_fixture(component_declares_css: bool) -> MemoryFileSystem {
     let mut component_dependencies = vec![serde_json::json!(["@crab-dev/rc-alert", "npm:1.0.0"])];
     if component_declares_css {

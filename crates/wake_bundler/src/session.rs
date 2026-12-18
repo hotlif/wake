@@ -194,6 +194,7 @@ struct CommittedBuild {
     generation: u64,
     entry: PathBuf,
     output: BuildOutput,
+    recheck: Option<crate::incremental::Recheck>,
 }
 
 impl BuildSession {
@@ -315,6 +316,16 @@ impl BuildSession {
     /// `build_current` 的零拷贝形式，供 watch/dev server 直接读取会话内已提交产物。
     pub fn build_current_ref(&mut self, request: BuildRequest) -> &BuildOutput {
         self.assert_retained_api();
+        if let Some(committed) = &mut self.committed
+            && let Some(check) = committed.recheck.take()
+            && committed.entry == request.entry
+            && self.bundler.confirm_unchanged(check)
+        {
+            // The filesystem generation still advances together with the dev server.
+            committed.generation = self.generation;
+            committed.output.cached_module_count += committed.output.updated_module_count;
+            committed.output.updated_module_count = 0;
+        }
         let needs_build = self.committed.as_ref().is_none_or(|committed| {
             committed.generation != self.generation || committed.entry != request.entry
         });
@@ -340,6 +351,7 @@ impl BuildSession {
             generation: self.generation,
             entry: request.entry,
             output,
+            recheck: None,
         });
         &self.committed.as_ref().expect("build committed").output
     }
@@ -348,6 +360,9 @@ impl BuildSession {
     pub fn invalidate_filesystem(&mut self) -> u64 {
         self.assert_retained_api();
         self.generation = self.generation.wrapping_add(1);
+        if let Some(committed) = &mut self.committed {
+            committed.recheck = None;
+        }
         self.bundler.invalidate_filesystem();
         self.generation
     }
@@ -358,8 +373,14 @@ impl BuildSession {
     /// 单纯 modify 只失效对应 loader 快照。
     pub fn invalidate_paths(&mut self, paths: &[PathBuf], structural: bool) -> u64 {
         self.assert_retained_api();
+        let check = self.bundler.invalidate_and_check(paths, structural);
+        if let Some(committed) = &mut self.committed {
+            // Coalesced batches cannot certify an earlier pending change.
+            committed.recheck = check.filter(|_| {
+                committed.generation == self.generation && committed.output.diagnostics.is_empty()
+            });
+        }
         self.generation = self.generation.wrapping_add(1);
-        self.bundler.invalidate_paths(paths, structural);
         self.generation
     }
 

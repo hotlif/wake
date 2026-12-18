@@ -71,8 +71,22 @@ impl PnpFileSystem {
     /// Entries inside a Yarn cache archive are watched through the archive file itself. Virtual
     /// non-archive paths are watched through their `resolveVirtual` target.
     pub fn watch_path(&self, path: &Path) -> PathBuf {
-        let physical = self.physical(path);
-        split_zip(&physical).map_or(physical, |(archive, _)| archive)
+        let normalized = normalize(path);
+        Self::watch_alias(&normalized).unwrap_or(normalized)
+    }
+
+    /// The load cache already owns the normalized logical key. Only virtual
+    /// segments and archive entries need an additional physical watch key.
+    pub(crate) fn watch_alias(normalized: &Path) -> Option<PathBuf> {
+        if !normalized.components().any(|c| {
+            crate::pnp::virtual_marker(&c)
+                || matches!(c, Component::Normal(s) if s.to_str().is_some_and(is_zip_name))
+        }) {
+            return None;
+        }
+        let physical = resolve_virtual(normalized);
+        let watch = split_zip(&physical).map_or(physical, |(archive, _)| archive);
+        (watch != normalized).then_some(watch)
     }
 
     /// 清除 archive 级缓存；PnP 清单或 lock 变化后下一 generation 重新打开归档。
@@ -445,6 +459,26 @@ pub(crate) mod tests {
         assert!(!is_zip_name(".zip"));
         assert!(!is_zip_name("zip"));
         assert!(!is_zip_name("foo.zipx"));
+    }
+
+    #[test]
+    fn watch_aliases_only_index_projected_paths() {
+        let fs = PnpFileSystem::new(Arc::new(wake_common::MemoryFileSystem::new()));
+        assert_eq!(PnpFileSystem::watch_alias(Path::new("src/index.js")), None);
+        assert_eq!(
+            PnpFileSystem::watch_alias(Path::new("dir/module.zip")),
+            None
+        );
+        for logical in ["pkg/__virtual__/x/0/index.js", "pkg/$$virtual/y/0/index.js"] {
+            assert_eq!(
+                PnpFileSystem::watch_alias(Path::new(logical)),
+                Some(PathBuf::from("pkg/index.js"))
+            );
+        }
+        assert_eq!(
+            fs.watch_path(Path::new("src/../dir/pkg.ZIP/index.js")),
+            PathBuf::from("dir/pkg.ZIP")
+        );
     }
 
     #[test]

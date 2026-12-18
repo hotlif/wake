@@ -262,6 +262,85 @@ fn session_reuses_the_incremental_pipeline() {
 }
 
 #[test]
+fn clean_notifications_reuse_the_committed_generation_without_linking() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("entry.js", "import './dep.js';"),
+        ("dep.js", "console.log(1)"),
+        ("unused.js", "console.log('unrelated')"),
+    ]));
+    let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+    let req = BuildRequest::new("entry.js");
+    let initial = session.build_current(req.clone());
+    assert!(!initial.has_errors());
+    let loads = session.load_exec_count();
+    for paths in [vec![], vec!["unused.js".into()], vec!["dep.js".into()]] {
+        let generation = session.generation();
+        assert_eq!(session.invalidate_paths(&paths, false), generation + 1);
+        let out = session.build_current_ref(req.clone());
+        assert_published_outputs_equal(out, &initial);
+        assert_eq!(out.updated_module_count, 0);
+        assert_eq!(out.cached_module_count, 2);
+        assert_eq!(session.topology_reuse_count(), 0, "unnecessary graph walk");
+        assert_eq!(session.link_plan_reuse_count(), 0, "unnecessary link");
+    }
+    assert_eq!(session.load_exec_count() - loads, 1);
+
+    // A subsequent irrelevant notification must not hide pending edits.
+    session.invalidate_paths(&["dep.js".into()], false);
+    fs.insert("dep.js", "console.log(2)");
+    session.invalidate_paths(&["unused.js".into()], false);
+    let edited = session.build_current(req.clone());
+    assert_ne!(edited.bundle, initial.bundle);
+    let cold = BuildSession::new(fs.clone(), BuildOptions::default()).build_current(req.clone());
+    assert_published_outputs_equal(&edited, &cold);
+    session.invalidate_paths(&["dep.js".into()], false);
+    fs.insert("dep.js", "const missing = ;");
+    assert!(session.build_current(req.clone()).has_errors());
+    fs.insert("dep.js", "console.log(3)");
+    session.invalidate_paths(&["dep.js".into()], false);
+    assert!(!session.build_current(req).has_errors());
+}
+
+#[test]
+fn worker_only_edits_cannot_short_circuit_the_main_generation() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.js",
+            "new Worker(new URL('./worker.js', import.meta.url));",
+        ),
+        ("worker.js", "import './value.js';"),
+        ("value.js", "self.postMessage(1);"),
+    ]));
+    let req = BuildRequest::new("index.js");
+    let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+    let first = session.build_current(req.clone());
+    fs.insert("value.js", "self.postMessage(2);");
+    session.invalidate_paths(&["value.js".into()], false);
+    let hot = session.build_current(req.clone());
+    let cold = BuildSession::new(fs, BuildOptions::default()).build_current(req);
+    assert!(!hot.has_errors(), "{:?}", hot.diagnostics);
+    assert_ne!(first.bundle, hot.bundle);
+    assert_published_outputs_equal(&hot, &cold);
+}
+
+#[test]
+fn deleted_source_is_not_a_repeated_notification() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("index.js");
+    std::fs::write(&entry, "console.log(1);").unwrap();
+    let mut session =
+        BuildSession::new(Arc::new(wake_common::OsFileSystem), BuildOptions::default());
+    let req = BuildRequest::new(&entry);
+    assert!(!session.build_current(req.clone()).has_errors());
+    std::fs::remove_file(&entry).unwrap();
+    session.invalidate_paths(std::slice::from_ref(&entry), false);
+    assert!(session.build_current(req.clone()).has_errors());
+    std::fs::write(&entry, "console.log(2);").unwrap();
+    session.invalidate_paths(&[entry], true);
+    assert!(!session.build_current(req).has_errors());
+}
+
+#[test]
 fn current_generation_reuses_committed_output_without_tasks() {
     let fs = MemoryFileSystem::from_files([("src/index.js", "export const value = 1;")]);
     let mut session = BuildSession::new(Arc::new(fs), BuildOptions::default());
