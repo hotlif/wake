@@ -341,6 +341,52 @@ fn deleted_source_is_not_a_repeated_notification() {
 }
 
 #[test]
+fn stable_link_inputs_track_semantic_changes_and_isolate_forks() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "entry.js",
+            "import { a, b } from './dep.js'; console.log(a);",
+        ),
+        ("dep.js", "export const a = 1, b = 2;"),
+    ]));
+    let options = BuildOptions {
+        minify: true,
+        tree_shaking: true,
+        source_map: true,
+        ..Default::default()
+    };
+    let req = BuildRequest::new("entry.js");
+    let mut session = BuildSession::new(fs.clone(), options.clone());
+    let initial = session.build_current(req.clone());
+    let candidate_fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "entry.js",
+            "import { a, b } from './dep.js'; console.log(b);",
+        ),
+        ("dep.js", "export const a = 1, b = 2;"),
+    ]));
+    let mut fork = session.fork(
+        candidate_fs.clone(),
+        options.clone(),
+        Some((&["entry.js".into()], false)),
+    );
+    let forked = fork.build_current(req.clone());
+    let cold = BuildSession::new(candidate_fs, options.clone()).build_current(req.clone());
+    assert_ne!(initial.bundle, forked.bundle);
+    assert_published_outputs_equal(&forked, &cold);
+    assert_eq!(fork.link_plan_reuse_count(), 0);
+    use crate::incremental::{FULL_LINK_HASHES, NEW_LINK_INPUTS};
+    let work = (FULL_LINK_HASHES.get(), NEW_LINK_INPUTS.get());
+    fs.insert("dep.js", "export const a = 3, b = 2;");
+    session.invalidate_paths(&["dep.js".into()], false);
+    let edited = session.build_current(req.clone());
+    assert_eq!(work, (FULL_LINK_HASHES.get(), NEW_LINK_INPUTS.get()));
+    let cold = BuildSession::new(fs, options).build_current(req);
+    assert_published_outputs_equal(&edited, &cold);
+    assert_eq!(session.link_plan_reuse_count(), 1);
+}
+
+#[test]
 fn current_generation_reuses_committed_output_without_tasks() {
     let fs = MemoryFileSystem::from_files([("src/index.js", "export const value = 1;")]);
     let mut session = BuildSession::new(Arc::new(fs), BuildOptions::default());

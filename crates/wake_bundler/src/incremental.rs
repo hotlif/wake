@@ -1376,6 +1376,7 @@ struct StableModuleGraph {
     // Reuse the exact read made while checking a repeated notification.
     prefetched: Option<(PathBuf, Arc<Loaded>)>,
     has_resources: bool,
+    link_hash: Option<u64>,
     entry: PathBuf,
     next_id: u32,
     modules: FxHashMap<u32, ModuleRec>,
@@ -1448,11 +1449,18 @@ pub(super) enum Recheck {
     Source(PathBuf, Arc<Loaded>),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FULL_LINK_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static NEW_LINK_INPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone)]
 struct LinkPlan {
-    fingerprint: u64,
-    keep: FxHashMap<u32, ExportKeep>,
-    export_stars: FxHashMap<u32, Vec<LinkerExportStar>>,
+    fingerprint: (u64, u64),
+    // Ordered by stable module id. A session fork inherits these input ids
+    // through Engine::fork; no engine handles enter persistent cache keys.
+    inputs: Arc<Vec<(Vc<OptimizeLinkerData>, u64)>>,
 }
 
 /// Stable linker facts crossing into one optimizer task. Declaration retention and public-name
@@ -3244,12 +3252,23 @@ impl IncrementalBundler {
                 .ast
                 .with_ast(|program| scan_concat_block_info(program, &self.interner));
 
+            let rec = graph.modules.get_mut(&item.id)?;
             self.memory_parse_vcs.insert(item.content_key, parse_vc);
             if parsed.diagnostics.is_empty() && (self.cache.is_some() || self.load_cache_enabled) {
                 let live = liveness
                     .as_ref()
                     .expect("cache summary always includes liveness");
                 let summary = scan_summary(&parsed, uses, live, block_info, &self.interner);
+                // Dependency targets and path identities survived the shape check.
+                // A summary covers the remaining link facts, including ESM kind,
+                // top-level await and export liveness. Compare before overwriting.
+                if self
+                    .memory_summaries
+                    .get(&rec.content_key)
+                    .is_none_or(|old| old.persisted != summary)
+                {
+                    graph.link_hash = None;
+                }
                 self.memory_summaries.insert(
                     item.content_key,
                     MemoryScanSummary {
@@ -3262,9 +3281,10 @@ impl IncrementalBundler {
                 if let Some(cache) = self.cache.as_mut() {
                     cache.put_shared_summary(item.content_key, summary);
                 }
+            } else {
+                graph.link_hash = None;
             }
 
-            let rec = graph.modules.get_mut(&item.id)?;
             rec.content_key = item.content_key;
             rec.source_type = item.loaded.source_type;
             rec.content_vc = Some(item.content_vc);
@@ -3383,6 +3403,7 @@ impl IncrementalBundler {
         let mut collected_assets: Vec<(u32, String, Vec<u8>)> = Vec::new();
         let mut collected_css: Vec<(u32, String)> = Vec::new();
 
+        let mut stable_link_hash = None;
         // 普通内容编辑：取出上一成功 generation 的图，只刷新 loader snapshot 缺失的模块。
         // 依赖形状不变则 frontier 清空，后续直接进入 link/codegen；否则丢弃候选并走下方完整 BFS。
         if self.load_cache_enabled
@@ -3400,6 +3421,7 @@ impl IncrementalBundler {
                 .is_some()
         {
             next_id = graph.next_id;
+            stable_link_hash = graph.link_hash;
             modules = graph.modules;
             frontier.clear();
 
@@ -4467,21 +4489,28 @@ impl IncrementalBundler {
             wake_common::progress::phase("link", || format!("{} modules", modules.len()));
         let t_link_start = timing.then(crate::timer::BuildTimer::now);
 
-        // A terminal build has no next generation. Neither the whole-graph fingerprint
-        // nor a second copy of both export tables participates in the disk cache.
-        let link_fingerprint =
-            (!self.one_shot).then(|| self.link_plan_fingerprint(&modules, entry_id, next_id));
+        // Distinct resolution contexts can share one filesystem path. Do not
+        // cache path-keyed input handles when this is possible.
+        let link_fingerprint = (!self.one_shot
+            && !self.isolated_chunks
+            && self.federation_shared_fallback_roots.is_empty())
+        .then(|| {
+            let graph = stable_link_hash.unwrap_or_else(|| self.link_graph_hash(&modules));
+            (self.link_options_hash(entry_id, next_id), graph)
+        });
         let parallel_plans =
             cold_single_file && modules.len() >= 1024 && self.exec.num_threads() > 1;
         let mut live_exports = FxHashMap::default();
-        let (mut keep, mut export_stars) = if let Some(plan) = self
+        let reused = self
             .link_plan
             .as_ref()
             .filter(|plan| Some(plan.fingerprint) == link_fingerprint)
-        {
+            .map(|plan| Arc::clone(&plan.inputs));
+        let (mut keep, mut export_stars) = if reused.is_some() {
             self.link_plan_reuse_count.fetch_add(1, Ordering::Relaxed);
-            (plan.keep.clone(), plan.export_stars.clone())
+            (FxHashMap::default(), FxHashMap::default())
         } else {
+            self.link_plan = None;
             // —— Link：Tree Shaking. Top-level-await propagation and chunk ownership are computed
             // only after optimizer-retained dependency edges have converged. ——
             let resolve = static_import_resolver(&modules);
@@ -4499,11 +4528,6 @@ impl IncrementalBundler {
                     .collect()
             };
             let export_stars = self.compute_export_star_lowering(&modules, &resolve);
-            self.link_plan = link_fingerprint.map(|fingerprint| LinkPlan {
-                fingerprint,
-                keep: keep.clone(),
-                export_stars: export_stars.clone(),
-            });
             (keep, export_stars)
         };
         let link_time = t_link_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
@@ -4573,23 +4597,53 @@ impl IncrementalBundler {
             None
         };
         let mut plans: Vec<CgPlan> = Vec::with_capacity(ordered.len());
-        for &id in &ordered {
-            let OptimizerInput {
-                path,
-                content_key,
-                data,
-                optimize_linker_hash,
-            } = match &mut prepared {
-                Some(inputs) => inputs.next().expect("one input per module in plan order"),
-                None => OptimizerInput::new(
-                    id,
-                    &modules,
-                    keep.remove(&id).filter(|_| !duplicates.contains(&id)),
-                    export_stars.remove(&id).unwrap_or_default(),
-                ),
+        let mut recorded = (link_fingerprint.is_some() && reused.is_none())
+            .then(|| Vec::with_capacity(ordered.len()));
+        for (index, &id) in ordered.iter().enumerate() {
+            let module = &modules[&id];
+            let (path, content_key, optimize_linker_hash, optimize_linker) = if let Some(inputs) =
+                &reused
+            {
+                let (cell, hash) = inputs[index];
+                if !css_plan.token_readers.is_empty() {
+                    self.engine
+                        .enter(|| css_plan.record_reader(&cell.read(), module, default_export));
+                }
+                (
+                    module.path.clone(),
+                    module.content_key,
+                    hash,
+                    OptimizerLinker::Tracked(cell),
+                )
+            } else {
+                let OptimizerInput {
+                    path,
+                    content_key,
+                    data,
+                    optimize_linker_hash,
+                } = match &mut prepared {
+                    Some(inputs) => inputs.next().expect("one input per module in plan order"),
+                    None => OptimizerInput::new(
+                        id,
+                        &modules,
+                        keep.remove(&id).filter(|_| !duplicates.contains(&id)),
+                        export_stars.remove(&id).unwrap_or_default(),
+                    ),
+                };
+                debug_assert_eq!(id, data.module_id);
+                css_plan.record_reader(&data, module, default_export);
+                let linker = if self.one_shot && !self.sourcemap {
+                    OptimizerLinker::Direct(data)
+                } else {
+                    let cell =
+                        update_input(&self.engine, &mut self.optimize_linker_cells, &path, *data);
+                    if let Some(inputs) = &mut recorded {
+                        inputs.push((cell, optimize_linker_hash));
+                    }
+                    OptimizerLinker::Tracked(cell)
+                };
+                (path, content_key, optimize_linker_hash, linker)
             };
-            debug_assert_eq!(id, data.module_id);
-            css_plan.record_reader(&data, &modules[&id], default_export);
             let optimize_key = ((content_key as u128) << 64)
                 | ((optimize_linker_hash ^ self.define_hash ^ optimizer_salt) as u128);
             // Persistent keys omit CSS scope and style seed. Emission records omit CSS
@@ -4605,7 +4659,7 @@ impl IncrementalBundler {
                         let mut retained = Vec::with_capacity(requests.len());
                         for request in requests.iter() {
                             let kind = module_request_kind(request.kind);
-                            let dependency = data.deps.iter().find(|dependency| {
+                            let dependency = module.dep_ids.iter().find(|dependency| {
                                 dependency.request.specifier == request.specifier
                                     && dependency.request.kind == kind
                             })?;
@@ -4613,16 +4667,6 @@ impl IncrementalBundler {
                         }
                         Some(Arc::new(retained))
                     })
-            };
-            let optimize_linker = if self.one_shot && !self.sourcemap {
-                OptimizerLinker::Direct(data)
-            } else {
-                OptimizerLinker::Tracked(update_input(
-                    &self.engine,
-                    &mut self.optimize_linker_cells,
-                    &path,
-                    *data,
-                ))
             };
             plans.push(CgPlan {
                 id,
@@ -4643,6 +4687,13 @@ impl IncrementalBundler {
                 cached_map: None,
                 cached_generated_module_requests: None,
                 cached_runtime_names: None,
+            });
+        }
+
+        if let (Some(fingerprint), Some(inputs)) = (link_fingerprint, recorded) {
+            self.link_plan = Some(LinkPlan {
+                fingerprint,
+                inputs: Arc::new(inputs),
             });
         }
 
@@ -5723,6 +5774,7 @@ impl IncrementalBundler {
                 self.stable_graph = Some(StableModuleGraph {
                     prefetched: None,
                     has_resources: !resource_urls.is_empty() || !self.worker_artifacts.is_empty(),
+                    link_hash: link_fingerprint.map(|(_, graph)| graph),
                     entry: entry_norm,
                     next_id,
                     modules,
@@ -6174,12 +6226,7 @@ impl IncrementalBundler {
         compute_live_keep(&live_mods, resolve, entry_id, &force_all)
     }
 
-    fn link_plan_fingerprint(
-        &self,
-        modules: &FxHashMap<u32, ModuleRec>,
-        entry_id: u32,
-        next_id: u32,
-    ) -> u64 {
+    fn link_options_hash(&self, entry_id: u32, next_id: u32) -> u64 {
         debug_assert!(!self.one_shot, "only retained sessions reuse link plans");
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         entry_id.hash(&mut hasher);
@@ -6195,7 +6242,13 @@ impl IncrementalBundler {
         self.component_factories.hash(&mut hasher);
         self.federation_shared.hash(&mut hasher);
         self.federation_shared_fallback_roots.hash(&mut hasher);
+        hasher.finish()
+    }
 
+    fn link_graph_hash(&self, modules: &FxHashMap<u32, ModuleRec>) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        #[cfg(test)]
+        FULL_LINK_HASHES.set(FULL_LINK_HASHES.get() + 1);
         let mut ids = modules.keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();
         for id in ids {
@@ -6389,6 +6442,8 @@ impl OptimizerInput {
         export_stars: Vec<LinkerExportStar>,
     ) -> Self {
         let rec = &modules[&id];
+        #[cfg(test)]
+        NEW_LINK_INPUTS.set(NEW_LINK_INPUTS.get() + 1);
         let mut internal_esm_deps: Vec<_> = rec
             .dep_ids
             .iter()
