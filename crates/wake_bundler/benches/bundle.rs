@@ -63,7 +63,7 @@ fn bench_n(c: &mut Criterion, name: &str, n: usize) {
         group.finish();
     }
 
-    // retained warm：同一 session 预热后，以空变更推进 generation 并重跑缓存管线。
+    // 空通知仍推进 generation，测量已提交结果复用及 owned 输出复制。实际内容编辑见 edit_one。
     {
         let fs = Arc::new(gen_project(n));
         let mut session = BuildSession::new(fs, BuildOptions::default());

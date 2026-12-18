@@ -2103,6 +2103,21 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn medium_bundle_starts_preopening_before_the_large_batch_limit() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let recorder = RecordingFileSystem::new(Arc::new(OsFileSystem));
+        recorder.prepare_pins(&root, 8192);
+        for id in 0..512 {
+            let path = root.join(format!("file-{id}.js"));
+            std::fs::write(&path, "input").unwrap();
+            recorder.read(&path).unwrap();
+        }
+        assert_eq!(recorder.take_pins().files.len(), 512);
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn exact_output_rechecks_preopened_inputs_even_at_the_first_checkpoint() {
         use std::os::windows::io::AsRawHandle;
         let fixture = tempfile::tempdir().unwrap();

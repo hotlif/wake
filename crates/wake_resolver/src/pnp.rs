@@ -549,6 +549,10 @@ fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
     path.starts_with(prefix)
 }
 
+pub(crate) fn virtual_marker(component: &Component<'_>) -> bool {
+    matches!(component, Component::Normal(s) if *s == "__virtual__" || *s == "$$virtual")
+}
+
 /// 把 `.yarn/__virtual__/<hash>/<depth>/<rest>` 虚拟路径映射回真实物理路径。
 ///
 /// 虚拟目录不物理存在；`<depth>` 指明从 `__virtual__` 的父目录再上溯多少级即到 `<rest>` 的真实根。
@@ -558,9 +562,7 @@ pub fn resolve_virtual(path: &Path) -> PathBuf {
     // 防御性上限：现实至多一层虚拟；给足冗余避免异常数据死循环。
     for _ in 0..8 {
         let comps: Vec<Component> = current.components().collect();
-        let Some(vi) = comps.iter().position(
-            |c| matches!(c, Component::Normal(s) if *s == "__virtual__" || *s == "$$virtual"),
-        ) else {
+        let Some(vi) = comps.iter().position(virtual_marker) else {
             return current;
         };
         // 需要 <hash>=comps[vi+1]、<depth>=comps[vi+2]（数字）。

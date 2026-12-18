@@ -188,6 +188,12 @@ impl ResolutionEnvironment {
         Arc::clone(&self.base_fs)
     }
 
+    /// Additional physical watcher key for an already normalized logical path.
+    /// Ordinary paths need no reverse edge or owned path allocation.
+    pub fn watch_alias(&self, normalized: &Path) -> Option<PathBuf> {
+        PnpFileSystem::watch_alias(normalized)
+    }
+
     pub fn watch_path(&self, path: &Path) -> PathBuf {
         self.pnp_fs.watch_path(path)
     }
