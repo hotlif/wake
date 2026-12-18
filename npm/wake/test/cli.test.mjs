@@ -28,6 +28,22 @@ function run(args) {
   })
 }
 
+test('version and successful plain bundles do not initialize the interactive console', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'wake-cli-startup-'))
+  const guard = 'Object.defineProperty(Intl, "Segmenter", { get() { throw Error("eager terminal initialization") } })'
+  try {
+    const entry = join(root, 'entry.js')
+    await writeFile(entry, 'console.log(42)')
+    for (const args of [['--version'], ['bundle', entry, '--outfile', join(root, 'out.js')]]) {
+      const result = spawnSync('node', ['--import', 'data:text/javascript,' + encodeURIComponent(guard), cli, ...args], { encoding: 'utf8' })
+      assert.equal(result.status, 0, result.stderr)
+    }
+    assert.match(await readFile(join(root, 'out.js'), 'utf8'), /42/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('progress reports native phases on stderr and preserves bundle output', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wake-cli-progress-'))
   try {
