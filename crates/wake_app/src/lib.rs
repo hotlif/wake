@@ -1101,8 +1101,19 @@ fn execute_bundle(
         .into_iter()
         .filter(|path| !prepared.generation.owns_logical_file(path))
         .collect::<Vec<_>>();
+    // The read log is sorted. Avoid opening and checking the entry and
+    // configuration twice, but keep distinct path spellings for alias checks.
+    let recorded = protected_inputs.len();
+    let mut protect = |path: PathBuf| {
+        if !protected_inputs[..recorded]
+            .binary_search(&path)
+            .is_ok_and(|i| protected_inputs[i].as_os_str() == path.as_os_str())
+        {
+            protected_inputs.push(path);
+        }
+    };
     if !prepared.generation.owns_logical_file(&prepared.entry) {
-        protected_inputs.push(prepared.entry.clone());
+        protect(prepared.entry.clone());
     }
     for path in [
         prepared.config_dir.join(wake_config::CONFIG_FILE),
@@ -1110,7 +1121,7 @@ fn execute_bundle(
         prepared.root.join("package.json"),
     ] {
         if path.is_file() {
-            protected_inputs.push(path);
+            protect(path);
         }
     }
     let mut result = finish_bundle(
