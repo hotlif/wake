@@ -73,7 +73,8 @@ notify = "9.0.0"
 futures-util = "0.3.34"
 
 # —— Node-API（仅 wake_node 边缘层）——
-napi = { version = "3.17.0", default-features = false, features = ["napi8"] }
+napi = { version = "3.17.0", default-features = false, features = ["napi8", "dyn-symbols"] }
+libloading = "0.9.1"
 napi-derive = "3.8.0"
 napi-build = "2.7.0"
 
@@ -129,6 +130,7 @@ wake_dev_server = { path = "crates/wake_dev_server" }
 wake_docs = { path = "crates/wake_docs" }
 wake_tsdoc = { path = "crates/wake_tsdoc" }
 wake_app = { path = "crates/wake_app" }
+wake_cli = { path = "crates/wake_cli" }
 wake_test = { path = "crates/wake_test" }
 wake_test_contract = { path = "crates/wake_test_contract" }
 wake_test_browser = { path = "crates/wake_test_browser" }
@@ -159,14 +161,24 @@ too_many_arguments = "allow"
 debug = "line-tables-only"
 
 # ---------------------------------------------------------------------------
-# 发布 profile。基准稳定后再评估 fat LTO + codegen-units=1 + PGO + BOLT。
-# 目前保持 thin LTO，兼顾产物质量与迭代速度。
+# 日常 release 和 bench 保留 ThinLTO。发行体积实验独立进行，避免改变基准口径。
 # ---------------------------------------------------------------------------
 [profile.release]
 opt-level = 3
 lto = "thin"
-# codegen-units = 1   # P7 开启（编译慢，迭代期先不开）
-# panic = "abort"     # P7 开启（需同步处理 fuzz/test 的 unwind 需求）
+
+# npm 原生引擎和启动器。保留 unwind，以便在 Node-API 和 CLI 边界捕获 panic。
+[profile.distribution]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Build the MSVC test process separately from the shared engine. Keep unwinding
+# for the existing test-session error boundary.
+[profile.test-host]
+inherits = "distribution"
+opt-level = "s"
 
 [profile.bench]
 opt-level = 3

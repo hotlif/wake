@@ -1,4 +1,4 @@
-// Select the workspace binding before the CLI imports the public Node API.
+// Keep Node API fixtures on the binding produced by this workspace.
 import './select-built-native.mjs'
 
 process.argv.splice(2, 0, 'test')

@@ -116,6 +116,7 @@
     "wake_federation_contract",    "wake_graph",
     "wake_html",
     "wake_js_runtime",
+    "wake_launcher",
     "wake_lint_core",
     "wake_lint_lsp",
     "wake_node",
@@ -144,8 +145,8 @@
       "wake_ecma_transform"
     ],
     "cssLayers": ["wake_css", "wake_css_in_js", "wake_css_language"],
-    "productEdges": ["wake_browser", "wake_federation_build", "wake_dev_server", "wake_docs", "wake_test", "wake_test_browser", "wake_test_contract", "wake_test_host", "wake_app", "wake_cli", "wake_node", "wake_css_lsp", "wake_lint_lsp"],
-    "shells": ["wake_cli", "wake_node"],
+    "productEdges": ["wake_browser", "wake_federation_build", "wake_dev_server", "wake_docs", "wake_test", "wake_test_browser", "wake_test_contract", "wake_test_host", "wake_app", "wake_cli", "wake_launcher", "wake_node", "wake_css_lsp", "wake_lint_lsp"],
+    "shells": ["wake_cli", "wake_launcher", "wake_node"],
     "nonShells": [
       "wake_aot_dom",
       "wake_app", "wake_browser", "wake_federation_build", "wake_bundler", "wake_cache", "wake_common", "wake_compiler", "wake_compiler_core", "wake_config",
@@ -157,9 +158,18 @@
   },
   "cargoTreeRules": [
     {
+      "id": "native-executables-do-not-link-node",
+      "description": "both native executables must start independently of the Node runtime",
+      "from": ["wake_cli", "wake_launcher"],
+      "denyPackages": ["napi", "napi-sys", "napi-derive", "napi-build"],
+      "decision": "engineering/decisions/0115-single-native-cli.md",
+      "suggestion": "Keep N-API dependencies in wake_node and use the private C entry in the launcher."
+    },
+    {
       "id": "product-edges-do-not-link-test-engine",
       "description": "the contract, application and user-facing binaries cannot link the isolated test runner or engine",
-      "from": ["wake_test_contract", "wake_app", "wake_cli", "wake_node"],
+      "from": ["wake_test_contract", "wake_app"],
+      "fromGroups": ["shells"],
       "denyPackages": ["wake_ecma_vm", "wake_js_runtime", "wake_test", "wake_test_browser", "wake_test_host", "deno_core", "deno_v8", "serde_v8", "v8"],
       "decision": "engineering/decisions/0020-react-browser-test-runtime.md",
       "suggestion": "Exchange wake_test_contract values with the separately packaged wake_test_host instead of linking runner or engine crates."
@@ -435,7 +445,7 @@
     },
     {
       "id": "shells-are-terminal-edges",
-      "description": "internal crates cannot depend on CLI or Node shells",
+      "description": "internal crates cannot depend on the CLI, launcher or Node shells",
       "fromGroups": ["nonShells"],
       "denyGroups": ["shells"],
       "decision": "engineering/decisions/0003-compiler-and-shell-boundaries.md",
@@ -443,12 +453,32 @@
     },
     {
       "id": "shells-use-app-or-compiler",
-      "description": "shells reach build and lifecycle behavior through wake_app and only compiler APIs directly",
-      "fromGroups": ["shells"],
+      "description": "the CLI reaches build and lifecycle behavior through wake_app and only compiler APIs directly",
+      "from": ["wake_cli"],
       "allowOnly": ["wake_app"],
       "allowOnlyGroups": ["compilerCore"],
+      "require": ["wake_app"],
       "decision": "engineering/decisions/0003-compiler-and-shell-boundaries.md",
       "suggestion": "Move build behavior into wake_app or keep the shell dependency compiler-only."
+    },
+    {
+      "id": "node-packages-native-cli",
+      "description": "the Node artifact bundles the Rust CLI while the Node API calls wake_app or compiler APIs directly",
+      "from": ["wake_node"],
+      "allowOnly": ["wake_app", "wake_cli"],
+      "allowOnlyGroups": ["compilerCore"],
+      "require": ["wake_app", "wake_cli"],
+      "decision": "engineering/decisions/0115-single-native-cli.md",
+      "suggestion": "Only the private C entry may call wake_cli. Keep build and lifecycle logic in wake_app."
+    },
+    {
+      "id": "launcher-loads-only-the-local-engine",
+      "description": "the native npm launcher loads the packaged engine with libloading",
+      "from": ["wake_launcher"],
+      "allowOnly": [],
+      "allowOnlyExternal": ["libloading"],
+      "decision": "engineering/decisions/0115-single-native-cli.md",
+      "suggestion": "Keep command logic in wake_cli and invoke its versioned C entry from the adjacent library."
     }
   ]
 }

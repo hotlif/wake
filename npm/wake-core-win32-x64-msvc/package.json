@@ -1,7 +1,7 @@
 {
   "name": "@crab-dev/wake-core-win32-x64-msvc",
   "version": "0.4.3",
-  "description": "Wake build-only Node addon for win32-x64-msvc",
+  "description": "Wake Core CLI and Node binding for win32-x64-msvc",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -10,6 +10,7 @@
   "main": "./wake.win32-x64-msvc.node",
   "files": [
     "wake.win32-x64-msvc.node",
+    "bin/wake.exe",
     "native-manifest.json",
     "sbom.spdx.json",
     "README.md",

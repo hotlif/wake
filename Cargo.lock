@@ -4384,6 +4384,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wake_launcher"
+version = "0.4.3"
+dependencies = [
+ "libloading 0.9.1",
+]
+
+[[package]]
 name = "wake_lint_core"
 version = "0.4.3"
 dependencies = [
@@ -4419,6 +4426,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wake_app",
+ "wake_cli",
  "wake_common",
  "wake_ecma_ast",
  "wake_ecma_codegen",

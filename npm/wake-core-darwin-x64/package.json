@@ -1,7 +1,7 @@
 {
   "name": "@crab-dev/wake-core-darwin-x64",
   "version": "0.4.3",
-  "description": "Wake build-only Node addon for darwin-x64",
+  "description": "Wake Core CLI and Node binding for darwin-x64",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -10,6 +10,7 @@
   "main": "./wake.darwin-x64.node",
   "files": [
     "wake.darwin-x64.node",
+    "bin/wake",
     "native-manifest.json",
     "sbom.spdx.json",
     "README.md",

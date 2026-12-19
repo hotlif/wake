@@ -1,0 +1,18 @@
+[package]
+name = "wake_launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Native executable for the npm distribution of Wake"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wake-launcher"
+path = "src/main.rs"
+
+[dependencies]
+libloading.workspace = true

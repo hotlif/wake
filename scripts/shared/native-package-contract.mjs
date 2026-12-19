@@ -579,6 +579,7 @@ export function expectedPlatformFiles(packageManifest, contract) {
     'package.json',
     NATIVE_SBOM_FILE,
     `wake.${contract.suffix}.node`,
+    contract.cliPath,
     contract.hostPath,
   ].sort()
 }

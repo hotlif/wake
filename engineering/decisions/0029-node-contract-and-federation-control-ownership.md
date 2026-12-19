@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-09-02
+- Amended by: [ADR 0115](0115-single-native-cli.md)
 
 ## Context
 

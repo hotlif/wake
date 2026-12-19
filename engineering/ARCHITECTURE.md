@@ -6,7 +6,7 @@
 
 ## 1. 系统定位
 
-Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应用开发服务器、AOT DOM 组件文档系统和实验性的测试系统。工作区当前包含 41 个第一方 workspace crate。`deno_core`、`deno_v8` 等第三方 Rust 包来自 crates.io，JavaScript 包来自 npm registry。npm 主包通过五个平台包加载预编译 Node-API 模块和内部 test host，系统 Chromium 不进入这些平台包。
+Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应用开发服务器、AOT DOM 组件文档系统和实验性的测试系统。工作区当前包含 42 个第一方 workspace crate。`deno_core`、`deno_v8` 等第三方 Rust 包来自 crates.io，JavaScript 包来自 npm registry。npm 主包通过五个平台包分发原生启动器、同时承载 CLI 与 Node-API 的动态库和内部 test host。系统 Chromium 不进入这些平台包。
 
 稳定入口不是各编译 crate 的任意组合，而是：
 
@@ -76,7 +76,8 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
   可选[入口样式热替换](decisions/0105-entry-style-update.md)。Federation 局部 remount 与 development snapshot lease 使用独立版本化协议。
 - `wake_docs`：MDX、Demo、API 表、组件工作台和静态路由生成。
 - `wake_app`：配置、构建会话、文档构建、错误和取消的统一应用层。
-- `wake_cli`、`wake_node`：面向用户的 Rust CLI 与 JavaScript 绑定。
+- `wake_cli` 实现命令行和独立 Cargo 程序。`wake_node` 为 npm 发行包提供 Node-API 与原生 CLI 两个入口。
+- `wake_launcher` 是 npm 平台包的原生启动器，只加载同包动态库并传递参数和退出码。
 - `wake_css_lsp`：增量 LSP 文档、受限依赖缓存和保存时静态分析；`editors/vscode-css` 是启动该服务的薄 VS Code 客户端。
 - `wake_lint_lsp`：Wake lint 的 stdio LSP 边缘，拥有文档快照、完整变更同步、诊断发布、UTF-16 坐标转换和安全 quick-fix 编辑；规则与项目分析继续由 `wake_app`/`wake_lint_core` 负责。
 - `@crab-dev/wake-lint-sdk`：独立扩展协议边缘，只传递冻结的源码事实、UTF-8 编辑和诊断；不持有内部 AST、类型服务句柄或配置执行权。
@@ -113,7 +114,9 @@ deno_v8 (crates.io transitive) → deno_core (crates.io) → wake_ecma_vm → wa
 wake_test_contract → wake_test
 wake_js_runtime + wake_test_browser → wake_test
 wake_test_contract + wake_test → wake_test_host
-wake_test_contract → wake_app → cli / node binding
+wake_test_contract → wake_app → wake_cli → standalone wake
+wake_app + wake_cli → wake_node (.node)
+libloading → wake_launcher (bin/wake)
 ```
 
 必须维持的约束：
@@ -122,11 +125,11 @@ wake_test_contract → wake_app → cli / node binding
 2. `wake_graph` 不读取文件、不解析路径、不写产物。
 3. `wake_cache` 只保存跨进程稳定数据，不保存 arena/Atom 句柄。
 4. `wake_turbo` 不认识 Web 构建领域对象。
-5. CLI 和 Node 的配置、错误、构建、Docs 与服务生命周期经 `wake_app` 共享；显式 compiler/experimental API 可直达 compiler crates，但不得直达 bundler 或其他产品层。
+5. CLI 和 Node 的配置、错误、构建、Docs 与服务生命周期经 `wake_app` 共享。显式 compiler/experimental API 可直达 compiler crates，禁止直接依赖 bundler。壳层之间仅允许 `wake_node` 为私有 C 入口依赖 `wake_cli`。`wake_launcher` 仅使用标准库和 `libloading`。其他 crate 不得依赖这三个壳层。
 6. `wake_ecma_vm` 是 Wake 对 `deno_core` 的唯一直接依赖者；它不读取文件、不解析包，也不认识 DOM 或测试框架。AST、Atom、V8 handle 和 DOM 节点不进入持久缓存或 IPC。
 7. `wake_js_runtime` 拥有 fast DOM 的创建与销毁，但项目解析、timer、network 和脚本求值仍分别经 Wake resolver、clock、host 与 module loader；私有 DOM 内核不得形成第二条执行路径。
 8. `wake_test_contract` 是测试 DTO 与 protocol v3 的唯一 owner，不依赖其他 Wake crate，也不包含执行、文件系统或进程行为。`wake_test` 消费 contract 并拥有全部测试语义；host 同时消费 contract 与 runner。
-9. `wake_test_contract`、`wake_app`、`wake_cli` 与 `wake_node` 的 normal/build 传递依赖闭包不得出现 runner、JavaScript runtime、VM、browser driver 或 V8；这些依赖只终止在独立 test host 中。
+9. `wake_test_contract`、`wake_app`、`wake_cli`、`wake_launcher` 与 `wake_node` 的 normal/build 传递依赖闭包不得出现 runner、JavaScript runtime、VM、browser driver 或 V8。这些依赖只终止在独立 test host 中。
 10. `wake_test_browser` 只适配 Chromium/CDP；允许 `wake_test` 依赖并编排它，禁止 browser driver 反向依赖测试框架。
 11. 每个测试 suite 独占 V8 realm/module registry/Window/Document，或独占 Chromium BrowserContext/page。测试在同一 DOM 内顺序执行，suite 才能跨隔离环境并行。
 12. CLI 和 Node 请求经 `wake_app` 进入唯一持久 `wake_test_host` session；protocol v3 schema 与 frame codec 由 `wake_test_contract` 拥有，host 拥有 transport。协议必须带随机令牌，并在完成、失败、取消或崩溃后关闭 VM、页面、端口和子进程。
@@ -368,6 +371,19 @@ lossy 转成分隔符。Heading metadata 与 renderer 只消费
 
 ## 6. 对外边界
 
+[ADR 0115](decisions/0115-single-native-cli.md) 规定三个调用路径。CLI 的终端状态、信号处理和退出
+都留在独立进程中。Node API 导入不启动命令行，也不会接管终端。
+
+```text
+Cargo wake                  → wake_cli::run
+npm wake → spawn bin/wake   → 同包 .node 的 wake_cli_main_v1 → wake_cli::run
+JavaScript API              → 同包 .node 的 Node-API 入口
+```
+
+原生启动器根据自身位置及编译目标确定动态库的绝对路径，不从当前目录、PATH 或环境变量查找。
+私有 C 入口只借用含程序名的原生参数数组并返回整数状态。启动器保持动态库加载直至进程退出。
+缺少文件或入口时启动失败。Cargo 程序直接链接 Rust 命令库，不依赖平台包。
+
 `wake_app` 是 CLI 与 Node 绑定的稳定内部边界：
 
 - 将底层诊断映射为 `WakeError` 和结构化 `DiagnosticInfo`；
@@ -402,16 +418,24 @@ fixture，也不把 lazy observation cache 描述成全局快照。跨编译所�
 npm registry 包与 Crab CSS VS Code 扩展是两个独立产品边缘：前者只由
 `release-npm.yml` 发布，后者只由 `vscode-css.yml` 发布。Changesets Release PR 同步 npm 和
 Cargo 版本，成功的 `canary` CI 驱动发布。扩展标签必须与扩展 manifest 精确一致。
-发布 job 只消费已经构建和审计的不可变制品。`@crab-dev/aot-dom`、Wake 主包、CSS、Lint SDK
-和五个平台包属于同一个 Changesets 固定版本组。npm 版本事务见
+发布 job 只消费已经构建和审计的不可变制品。`@crab-dev/aot-dom`、Wake 主包、Wake Core、CSS、
+Lint SDK 和十个平台包属于同一个 Changesets 固定版本组。npm 版本事务见
 [ADR 0085](decisions/0085-changesets-npm-release.md) 和 [ADR 0095](decisions/0095-aot-dom.md)。可执行的
 覆盖规则由 `scripts/release/check-release-coverage.mjs` 持有，长期决策见
 [ADR 0011](decisions/0011-release-automation.md)。
 
-五个平台包各自只携带一个 Node binding、`test-host/wake-test-host[.exe]`、原生 manifest、SPDX
-SBOM 和许可证清单；manifest 的 artifact checksum 与跨平台 build ID 必须能从 tarball 内容复算。
+每个目标平台的完整包携带启动器 `bin/wake[.exe]`、共享的 `.node` 动态库、`test-host/wake-test-host[.exe]`、
+原生 manifest、SPDX SBOM 和许可证清单。对应的 `wake-core` 平台包逐字节复用前两个二进制，
+另附独立 manifest 和 SPDX SBOM，不分发 test host。平台包的 checksum 和完整包的 build ID
+必须能从 tarball 内容复算。Unix 安装后启动器和 test host 要保留可执行权限。
+两个跨平台 npm 入口包只分发启动脚本及各自的 API 产物。
 平台包不得包含浏览器、下载器或 install script，测试运行时只连接显式路径或系统发现的 Chromium。
 发布准备步骤必须先校验各 target 固定的 Rusty V8 归档 SHA-256，再通过本地
 `RUSTY_V8_ARCHIVE` 交给 locked/offline 的正式构建消费；仓库、npm 包和 Cargo build script
-均不得保存或下载该归档。平台包预算为 64 MiB packed、192 MiB unpacked，超过 56 MiB packed
-即产生发布 warning。
+均不得保存或下载该归档。完整平台包预算为 64 MiB packed、192 MiB unpacked，超过 56 MiB packed
+即产生发布 warning。核心平台包的 packed 预算为 32 MiB，共享动态库的 gzip 预算为 20 MiB。
+所有平台的原生启动器上限为 1 MiB，防止再次打包完整 Cargo 程序。
+
+独立安装测试还统计用户实际下载的包与安装文件。Windows x64 的完整包下载和安装上限分别为
+41 MiB 和 111 MiB，精简包分别为 15 MiB 和 40 MiB。具体统计口径与平台预算见
+[`package-footprint.mjs`](../scripts/performance/package-footprint.mjs)。

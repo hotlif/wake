@@ -1,8 +1,8 @@
 # @crab-dev/wake-linux-x64-gnu
 
-This package contains the prebuilt linux x64 native binary for
-[@crab-dev/wake](https://www.npmjs.com/package/@crab-dev/wake). Install the
-main package instead of depending on this package directly.
+Install [@crab-dev/wake](https://www.npmjs.com/package/@crab-dev/wake) to
+select this build on linux x64. The native CLI launcher and the Node API
+share `wake.linux-x64-gnu.node`. Keep the engine in the package root and the launcher in `bin/`.
 
 It also contains Wake's internal `wake-test-host`. Browser-mode tests use an
 explicitly selected or system-discovered Chromium-family browser; this package

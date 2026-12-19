@@ -1,5 +1,6 @@
 'use strict'
 
+import { existsSync } from 'node:fs'
 import * as path from 'node:path'
 
 const buildOnly = require(path.join(__dirname, '..', 'package.json')).name === '@crab-dev/wake-core'
@@ -40,12 +41,7 @@ function testHostPath(native: object) {
     process.platform === 'win32' ? 'wake-test-host.exe' : 'wake-test-host')
 }
 
-function loadNative() {
-  if (process.env.WAKE_NATIVE_PATH) {
-    const nativePath = path.resolve(process.env.WAKE_NATIVE_PATH)
-    return loadBinding(nativePath)
-  }
-
+function platformPackage() {
   const key = `${process.platform}-${process.arch}`
   if (
     process.platform === 'linux' &&
@@ -65,6 +61,43 @@ function loadNative() {
     )
   }
 
+  return packageName
+}
+
+// The workspace build stages executables outside the JS tarball. Installed
+// packages resolve their own pinned platform dependency, never a PATH lookup.
+function cliPaths() {
+  const executable = process.platform === 'win32' ? 'wake.exe' : 'wake'
+  const host = process.platform === 'win32' ? 'wake-test-host.exe' : 'wake-test-host'
+  const local = path.join(__dirname, 'native-cli', executable)
+  let cli: string
+  let directory = __dirname
+  if (process.env.WAKE_CLI_PATH) {
+    cli = path.resolve(process.env.WAKE_CLI_PATH)
+  } else if (existsSync(local)) {
+    cli = local
+  } else {
+    const name = platformPackage()
+    try {
+      directory = path.dirname(require.resolve(name + '/package.json'))
+    } catch (cause) {
+      throw unsupported(`Missing ${name}. Reinstall Wake with optional dependencies enabled.`, cause)
+    }
+    cli = path.join(directory, 'bin', executable)
+  }
+  // Windows process creation can fail with ENOENT for deep PnP installations
+  // even when the executable exists. Preserve the resolved absolute path.
+  return {
+    cli: path.toNamespacedPath(cli),
+    host: buildOnly ? undefined : path.toNamespacedPath(path.join(directory, 'test-host', host)),
+  }
+}
+
+function loadNative() {
+  if (process.env.WAKE_NATIVE_PATH) {
+    return loadBinding(path.resolve(process.env.WAKE_NATIVE_PATH))
+  }
+  const packageName = platformPackage()
   try {
     const nativePath = require.resolve(packageName)
     return loadBinding(nativePath)
@@ -78,4 +111,4 @@ function loadNative() {
   }
 }
 
-export { loadNative, testHostPath }
+export { cliPaths, loadNative, testHostPath }
