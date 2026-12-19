@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn automatic_mode_never_opens_a_dashboard() {
+    let cli = Cli::try_parse_from(["wake", "dev"]).unwrap();
+    assert_eq!(cli.ui, UiMode::Auto);
+    assert!(!use_tui(cli.ui).unwrap());
+    assert!(!use_tui(UiMode::Plain).unwrap());
+}
+
+#[test]
 fn worker_cache_flag_is_available_for_application_dev() {
     for (args, expected) in [
         (vec!["wake", "dev", "."], false),
@@ -256,24 +264,58 @@ fn federation_lock_command_parses_default_and_explicit_roots() {
 fn test_error_category_only_applies_to_the_actual_test_subcommand() {
     let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
 
-    assert!(selects_test_command(&args(&["test", "--removed"])));
-    assert!(selects_test_command(&args(&[
-        "--no-color",
-        "--ui=plain",
-        "test",
-        "--removed",
-    ])));
-    assert!(!selects_test_command(&args(&[
-        "build",
-        "test",
-        "--removed"
-    ])));
-    assert!(!selects_test_command(&args(&["--removed", "test"])));
+    for invocation in [
+        vec!["test", "--removed"],
+        vec!["--no-color", "--ui=plain", "test", "--removed"],
+        vec!["docs", "--ui", "plain", "test", "--removed"],
+    ] {
+        assert_eq!(usage_category(&args(&invocation)), "WAKE_TEST_CONFIG");
+    }
+    for invocation in [
+        vec!["build", "test", "--removed"],
+        vec!["--removed", "test"],
+    ] {
+        assert_eq!(usage_category(&args(&invocation)), "WAKE_CONFIG");
+    }
+}
+
+#[test]
+fn test_watch_host_disconnect_preserves_a_user_interrupt() {
+    let cancellation = wake_app::CancellationToken::default();
+    let disconnected = wake_app::WakeError::new("WAKE_TEST_HOST", "connection reset");
+    let ui = Ui::new(false);
+    assert_eq!(test_command_error_exit(ui, &disconnected, &cancellation), 2);
+    cancellation.cancel();
+    assert_eq!(
+        test_command_error_exit(ui, &disconnected, &cancellation),
+        130
+    );
+}
+
+#[test]
+fn test_watch_does_not_claim_input_in_plain_mode_or_when_piped() {
+    let mut ui = Ui::new(false);
+    assert!(!test_watch_interactive(ui, true));
+    ui.light = true;
+    assert!(!test_watch_interactive(ui, false));
+    assert!(test_watch_interactive(ui, true));
+}
+
+#[test]
+fn test_watch_ignores_key_releases_and_repeats_before_shortcuts_and_prompt_echo() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    for character in ['p', 't', 'q', 'a', '1'] {
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            let key = KeyEvent::new_with_kind(KeyCode::Char(character), KeyModifiers::NONE, kind);
+            assert_eq!(test_watch_key_action(Event::Key(key)), None);
+        }
+    }
 }
 
 #[test]
 fn test_watch_keys_map_to_pure_actions() {
-    use crossterm::event::{KeyCode, KeyModifiers};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     for (code, modifiers, expected) in [
         (
@@ -327,7 +369,11 @@ fn test_watch_keys_map_to_pure_actions() {
             TestWatchKeyAction::Ignore,
         ),
     ] {
-        assert_eq!(test_watch_key_action(code, modifiers), expected);
+        let key = KeyEvent::new(code, modifiers);
+        assert_eq!(
+            test_watch_key_action(Event::Key(key)),
+            Some((key, expected))
+        );
     }
 }
 
@@ -517,18 +563,9 @@ fn worker_overrides_preserve_numeric_and_text_protocol_shapes() {
 #[test]
 fn test_exit_codes_follow_the_approved_contract() {
     assert_eq!(test_result_exit(&test_result(true, "completed")), Ok(()));
-    assert_eq!(
-        test_result_exit(&test_result(false, "completed")),
-        Err(ExitCode::FAILURE)
-    );
-    assert_eq!(
-        test_result_exit(&test_result(false, "cancelled")),
-        Err(ExitCode::from(130))
-    );
-    assert_eq!(
-        test_result_exit(&test_result(false, "host-crash")),
-        Err(ExitCode::from(2))
-    );
+    assert_eq!(test_result_exit(&test_result(false, "completed")), Err(1));
+    assert_eq!(test_result_exit(&test_result(false, "cancelled")), Err(130));
+    assert_eq!(test_result_exit(&test_result(false, "host-crash")), Err(2));
 }
 
 #[test]
@@ -638,4 +675,34 @@ fn test_environment() -> serde_json::Value {
         "v8": "15.0",
         "browser": null
     })
+}
+
+#[test]
+fn interactive_views_only_coalesce_the_startup_rescan() {
+    use wake_app::DevServerEvent::{RebuildStart, Rebuilt};
+    let scan = || RebuildStart {
+        changed_paths: vec![],
+        workspace: None,
+        base_path: None,
+    };
+    let built = |initial| Rebuilt {
+        initial,
+        modules: 3,
+        updated_modules: 0,
+        cached_modules: 3,
+        chunks: 1,
+        assets: 0,
+        duration_ms: 3.0,
+        workspace: None,
+        base_path: None,
+    };
+    let mut light = Ui::new(false);
+    light.light = true;
+    for output in [None, Some(&light)] {
+        let mut state = DashboardState::new("dev", Path::new("."), "LOCAL", "watching");
+        apply_server_events([built(true), scan(), built(false)], &mut state, output);
+        assert_eq!(state.rebuilds, 0);
+        apply_server_events([scan(), built(false)], &mut state, output);
+        assert_eq!(state.rebuilds, 1);
+    }
 }

@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn spawn_sync_preserves_the_requested_command_and_output_for_cli_paths() {
+    // Use this test executable as a portable subprocess. Its list mode and
+    // invalid flag produce deterministic success and failure without Node.
+    let command = std::env::current_exe().unwrap();
+    let script = "fixture/npm/wake/dist/bin/wake.mjs";
+    for args in [
+        vec![script, "docs", "storybook", "--list", "--exact"],
+        vec![script, "bundle", "--invalid-test-flag"],
+    ] {
+        let expected = Command::new(&command).args(&args).output().unwrap();
+        let request = serde_json::json!({"op": "spawnSync", "command": command, "args": args});
+        let actual: serde_json::Value =
+            serde_json::from_str(&host_call(&request.to_string()).unwrap()).unwrap();
+        assert_eq!(actual["status"], expected.status.code().unwrap());
+        assert_eq!(
+            actual["stdout"],
+            String::from_utf8(expected.stdout).unwrap()
+        );
+        assert_eq!(
+            actual["stderr"],
+            String::from_utf8(expected.stderr).unwrap()
+        );
+    }
+}
+
+#[test]
 fn transpile_preserves_kind_specific_module_request_rewrites() {
     let source = "import imported from 'dual'; const required = require('dual'); export { imported, required };";
     let code = transpile_module(Path::new("entry.mjs"), source).unwrap();

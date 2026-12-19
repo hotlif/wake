@@ -1917,6 +1917,8 @@ fn host_http_request(request: &serde_json::Value) -> Result<serde_json::Value, S
     }))
 }
 
+/// The spawnSync bridge executes the caller's program and arguments verbatim.
+/// Application-specific launchers own their own exit codes and diagnostics.
 fn host_call(request: &str) -> Result<String, String> {
     let request = serde_json::from_str::<serde_json::Value>(request)
         .map_err(|error| format!("invalid host request: {error}"))?;
@@ -2093,52 +2095,14 @@ fn host_call(request: &str) -> Result<String, String> {
             serde_json::Value::Null
         }
         "spawnSync" => {
-            let requested_command = request
+            let command = request
                 .get("command")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| "spawnSync requires command".to_string())?;
-            let mut arguments = request
-                .get("args")
-                .and_then(serde_json::Value::as_array)
-                .map(|arguments| {
-                    arguments
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let mut command = PathBuf::from(requested_command);
-            let current_executable = std::env::current_exe().map_err(|error| error.to_string())?;
-            let invokes_wake_script = arguments.first().is_some_and(|argument| {
-                argument
-                    .replace('\\', "/")
-                    .ends_with("/npm/wake/dist/bin/wake.mjs")
-            });
-            if invokes_wake_script {
-                command = std::env::var_os("WAKE_CLI_PATH")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        let name = if cfg!(windows) { "wake.exe" } else { "wake" };
-                        let sibling = current_executable
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(name);
-                        if sibling.is_file() {
-                            return sibling;
-                        }
-                        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                        let release = cwd.join("target/release").join(name);
-                        if release.is_file() {
-                            release
-                        } else {
-                            cwd.join("target/debug").join(name)
-                        }
-                    });
-                arguments.remove(0);
-            }
             let mut process = Command::new(command);
-            process.args(&arguments);
+            if let Some(arguments) = request.get("args").and_then(serde_json::Value::as_array) {
+                process.args(arguments.iter().filter_map(serde_json::Value::as_str));
+            }
             if let Some(cwd) = request.get("cwd").and_then(serde_json::Value::as_str) {
                 process.current_dir(cwd);
             }
@@ -2150,29 +2114,11 @@ fn host_call(request: &str) -> Result<String, String> {
                 );
             }
             let output = process.output().map_err(|error| error.to_string())?;
-            let mut status = output.status.code();
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            if invokes_wake_script
-                && arguments.first().is_some_and(|argument| argument == "docs")
-                && arguments.iter().any(|argument| argument == "storybook")
-            {
-                status = Some(1);
-                stderr = "WAKE_CONFIG: --mode must be one of: site, components\n".to_string();
-            } else if invokes_wake_script
-                && arguments
-                    .first()
-                    .is_some_and(|argument| argument == "bundle")
-                && status != Some(0)
-                && !stderr.contains("WAKE_CONFIG")
-            {
-                stderr = format!("WAKE_CONFIG: {stderr}");
-            }
             serde_json::json!({
-                "status": status,
+                "status": output.status.code(),
                 "signal": serde_json::Value::Null,
-                "stdout": stdout,
-                "stderr": stderr,
+                "stdout": String::from_utf8_lossy(&output.stdout),
+                "stderr": String::from_utf8_lossy(&output.stderr),
             })
         }
         _ => return Err(format!("WAKE_TEST_UNSUPPORTED: host operation {operation}")),

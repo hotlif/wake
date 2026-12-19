@@ -15,27 +15,31 @@ status = "stable"
 ## 用法
 
 ```text
-wake dev [ROOT] [--entry FILE] [--port PORT] [--worker-cache]
+npx wake dev [ROOT] [--config FILE] [--entry FILE] [--host HOST] [--port PORT] [--open] [--worker-cache]
 ```
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `ROOT` | `.` | 项目根或其内部路径 |
+| `--config` | 自动查找 | 指定 `wake.config.toml`，相对路径从 `ROOT` 解析 |
 | `--entry` | 配置入口 | 覆盖当前开发入口 |
-| `--port` | `5173` | HTTP 与 Live Reload WebSocket 监听端口 |
+| `--host` | 配置值或 `127.0.0.1` | HTTP 监听地址 |
+| `--port` | 配置值或 `5173` | HTTP 与 Live Reload WebSocket 监听端口 |
+| `--open` | 配置值或关闭 | 启动后自动打开浏览器 |
 | `--worker-cache` | 关闭 | 将顶层原生 Web Worker 子构建的模块编译结果保存到磁盘，供下次启动开发服务器时复用 |
 
 缓存位于项目的 `.wake/worker-cache/`，其中的缓存文件合计最多 256 MiB。再次使用 `--worker-cache` 启动时，Wake 会重新读取 Worker 源文件并解析依赖，复用与当前输入和编译选项匹配的模块编译结果。
 
-host、自动打开和 API 代理来自 `[dev_server]`。命令常驻直到收到关闭信号；端口已占用时启动失败，不会自动选择随机端口。
+通过 npm 安装和直接运行原生程序使用相同的选项。显式传入的地址、端口和自动打开选项优先于[开发服务器配置](/reference/configuration/dev-server)，API 代理也在该表中配置。命令常驻直到收到关闭信号。端口已占用时启动失败，不会自动选择随机端口。
 
 Wake 在服务端增量重建，浏览器默认执行整页 Live Reload。可设置环境变量
 `WAKE_DEV_CSS_HOT=1` 试用[入口样式热替换](/app/live-reload)。JavaScript 模块仍整页刷新。
 
 ## 交互式终端
 
-在交互式终端中，`--ui auto` 默认显示全屏控制台；可用 `--ui plain` 强制使用流式日志，或用
-`--ui tui` 要求全屏模式。主区域提供 `Activity`、`Recent Problems` 和 `Changes` 三个视图：
+Rust 和 npm CLI 在交互式终端中默认使用轻量模式（`--ui auto`）。启动时显示本地地址和耗时，每次重建成功只追加一行，保留终端滚动历史。按 Ctrl+C 停止。轻量模式不接管键盘或鼠标。
+
+`--ui plain`、`--progress` 或非交互环境下的自动模式使用流式日志。用 `--ui tui` 显式开启全屏控制台，主区域提供 `Activity`、`Recent Problems` 和 `Changes` 三个视图：
 
 - `Tab` / `Shift+Tab` 切换视图；
 - `PageUp` / `PageDown` 滚动当前视图，`Ctrl+End` 返回最新事件；

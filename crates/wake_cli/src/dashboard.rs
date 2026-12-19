@@ -235,7 +235,7 @@ impl DashboardState {
         initial: bool,
         workspace: Option<String>,
         base_path: Option<String>,
-    ) {
+    ) -> &[String] {
         self.state = RunState::Ready;
         self.metrics = Some(metrics);
         if !initial {
@@ -265,28 +265,31 @@ impl DashboardState {
         };
         self.push(ActivityLevel::Success, message);
 
-        if !initial {
-            let before = self.change_row_count();
-            if let Some(change) = self.changes.iter_mut().rev().find(|change| {
-                change.metrics.is_none()
-                    && change.workspace.as_ref() == workspace.as_ref()
-                    && change.base_path.as_ref() == base_path.as_ref()
-            }) {
-                change.metrics = Some(metrics);
-            } else {
-                if self.changes.len() == MAX_CHANGES {
-                    self.changes.pop_front();
-                }
-                self.changes.push_back(ChangeRecord {
-                    elapsed: self.runtime(),
-                    changed_paths: Vec::new(),
-                    workspace,
-                    base_path,
-                    metrics: Some(metrics),
-                });
-            }
-            self.note_view_update(DashboardView::Changes, before, self.change_row_count());
+        if initial {
+            return &[];
         }
+        let before = self.change_row_count();
+        let index = self.changes.iter().rposition(|change| {
+            change.metrics.is_none()
+                && change.workspace.as_ref() == workspace.as_ref()
+                && change.base_path.as_ref() == base_path.as_ref()
+        });
+        if let Some(index) = index {
+            self.changes[index].metrics = Some(metrics);
+        } else {
+            if self.changes.len() == MAX_CHANGES {
+                self.changes.pop_front();
+            }
+            self.changes.push_back(ChangeRecord {
+                elapsed: self.runtime(),
+                changed_paths: Vec::new(),
+                workspace,
+                base_path,
+                metrics: Some(metrics),
+            });
+        }
+        self.note_view_update(DashboardView::Changes, before, self.change_row_count());
+        index.map_or(&[], |i| self.changes[i].changed_paths.as_slice())
     }
 
     pub fn error(&mut self, message: impl Into<String>) {
@@ -1023,8 +1026,15 @@ fn render_command_line(
         width: input_area.width,
         height: 1,
     };
-    let hint = notice.map_or(
-        "Tab views · PgUp/PgDn scroll · Enter command · drag copy · Ctrl-C quit",
+    let hint = notice.map_or_else(
+        || match hint_area.width {
+            0..11 => "Ctrl-C",
+            11..18 => "Ctrl-C quit",
+            18..30 => "help · Ctrl-C quit",
+            _ if area.width < 60 || area.height < 14 => "help · Ctrl-C quit",
+            30..70 => "Tab views · help · Ctrl-C quit",
+            _ => "Tab views · PgUp/PgDn scroll · Enter command · drag copy · Ctrl-C quit",
+        },
         |(message, _)| message,
     );
     let hint_style = if notice.is_some_and(|(_, error)| error) {
@@ -1201,29 +1211,35 @@ fn render_minimal(frame: &mut Frame<'_>, area: Rect, state: &DashboardState, pal
     let block = chrome(state, palette);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let last = state
-        .problems
-        .back()
-        .map(|problem| problem.rendered.as_str())
+    let problem = if state.state == RunState::Error {
+        state
+            .problems
+            .iter()
+            .rev()
+            .find(|item| item.diagnostic.severity == "error")
+    } else {
+        None
+    };
+    let last = problem
+        .map(|item| item.rendered.as_str())
         .or_else(|| state.activity.back().map(|item| item.message.as_str()))
         .unwrap_or("Starting Wake…");
-    frame.render_widget(
-        Paragraph::new(vec![
-            header_line(state, palette),
-            Line::raw(if state.endpoint.is_empty() {
-                state.watch_label.clone()
-            } else {
-                state.endpoint.clone()
-            }),
-            Line::styled(last.to_string(), palette.muted()),
-            Line::styled(
-                "Resize for views · type help for commands",
-                palette.accent(),
-            ),
-        ])
-        .wrap(Wrap { trim: true }),
-        inner,
-    );
+    let endpoint = if state.endpoint.is_empty() {
+        &state.watch_label
+    } else {
+        &state.endpoint
+    };
+    let mut lines = vec![
+        header_line(state, palette),
+        Line::styled(endpoint.as_str(), palette.accent()),
+    ];
+    lines.extend(last.lines().map(|line| Line::styled(line, palette.muted())));
+    lines.push(Line::styled("Resize for views", palette.accent()));
+    let body = Rect {
+        height: inner.height.saturating_sub(2),
+        ..inner
+    };
+    frame.render_widget(Paragraph::new(lines), body);
 }
 
 fn metrics_line(state: &DashboardState, palette: Palette) -> Paragraph<'static> {

@@ -15,13 +15,15 @@ status = "stable"
 ## 开发
 
 ```text
-wake docs dev [ROOT] [--port PORT] [--mode site|components]
+npx wake docs dev [ROOT] [--config FILE] [--host HOST] [--port PORT] [--open] [--mode site|components]
 ```
+
+用 `--host` 指定监听地址，`--port` 指定端口，`--open` 自动打开浏览器。省略的选项读取[开发服务器配置](/reference/configuration/dev-server)。开发和构建都可用 `--config` 指定 `wake.config.toml`，相对路径从 `ROOT` 解析。
 
 ## 构建
 
 ```text
-wake docs build [ROOT] [--outdir DIR] [--base PATH] [--mode site|components]
+wake docs build [ROOT] [--config FILE] [--outdir DIR] [--base PATH] [--mode site|components]
 ```
 
 `--base` 临时覆盖 `[docs].base_path`。`site` 构建 MDX 文档站；`components` 启动或构建 Demo 工作台，不扫描 MDX 页面。
@@ -65,7 +67,7 @@ npx wake docs test . --reporter json --output reports/demos.json
 
 ## 开发控制台
 
-交互式终端中的 `docs dev` 默认启用全屏控制台，也可以用 `--ui plain` 强制输出流式日志。控制台的
+`docs dev` 在交互式终端中默认使用轻量模式，按 Ctrl+C 停止。用 `--ui plain` 输出流式日志，或用 `--ui tui` 开启全屏控制台。控制台的
 `Activity`、`Recent Problems` 和 `Changes` 视图分别展示事件时间线、带源码位置的近期诊断，以及
 按 workspace/base path 归属的重建批次。失败的聚合工作区会直接列出名称。
 
