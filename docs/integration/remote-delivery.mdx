@@ -1,5 +1,5 @@
 +++
-title = "远程组件开发与发布"
+title = "发布与回滚远程组件"
 description = "让组件类型跟上开发变化，并锁定生产应用使用的远程版本。"
 kind = "guide"
 status = "stable"
@@ -7,7 +7,7 @@ status = "stable"
 
 import { CompareCards, CompareCard, StepFlow, Step, Callout, NextActions, NextLink } from "../site/components.tsx"
 
-# 远程组件开发与发布
+# 发布与回滚远程组件
 
 组件能在本地加载后，还需要处理两件事：开发时跟上代码和类型变化，发布时明确应用使用哪个远程版本。
 
@@ -18,7 +18,7 @@ import { CompareCards, CompareCard, StepFlow, Step, Callout, NextActions, NextLi
 
 ## 让编辑器认识远程组件
 
-在 host 项目根执行一次：
+已经完成[远程模块教程](/integration/federation)的项目跳过初始化。仅在首次配置 host 时执行一次。
 
 ```bash title="host 项目根"
 npx wake federation init .
@@ -55,6 +55,8 @@ npx wake federation init .
 
 ### 1. 构建并部署 remote
 
+只交付远程容器时运行 `npx wake federation build .`，发布 `dist-federation`。它跳过应用入口和站点静态资源，请与应用输出分开。需要同时部署应用页面时使用下面的命令。
+
 ```bash title="remote 项目根"
 npx wake build
 ```
@@ -77,6 +79,8 @@ lock 记录 Manifest、build、类型摘要和资源集合。公开组件必须�
 将 `wake-federation.lock` 纳入版本管理，部署本次 host 产物。下次升级组件时，重新生成 lock、检查差异，再构建 host。
 
 保留旧 build 的 remote 资源。还在使用旧 host 的页面可能继续请求旧的延迟加载文件，回滚应用也需要这些资源。
+
+[远程加载 API](/reference/federation-runtime)说明了内嵌清单、同源登录、资源预检和缓存失效时的回退条件。
 
 ## 检查部署是否可用
 

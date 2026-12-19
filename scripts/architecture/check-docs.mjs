@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { createSearchIndex, searchDocs } from '../../crates/wake_docs/runtime/search.mjs'
 import { canonicalRoutePath, findPageForPath, routePathFromDecoded } from '../../crates/wake_docs/runtime/routes.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -663,6 +664,62 @@ for (const file of markdownFiles) {
       target.isAsset,
       lineAt(rawSource, target.offset),
     )
+  }
+}
+
+// Use the same matcher as the site, in sidebar order, before the lazy full-text corpus is available.
+const searchIndex = createSearchIndex(placements.flatMap(({ page }) => {
+  const file = pages.get(page)
+  if (!file || hiddenPages.has(page)) return []
+  const source = readFileSync(file, 'utf8')
+  return [{
+    slug: pageSlugs.get(file),
+    title: source.match(/^title = "(.+)"$/m)?.[1],
+    headings: [2, 3].flatMap(depth => headings(source, depth).map(title => ({
+      depth, title: headingText(title), id: slugifyHeading(headingText(title)),
+    }))),
+  }]
+}))
+for (const [query, route] of [
+  ['快速开始', '/start/create-aot-dom-app'], ['创建项目', '/start/create-aot-dom-app'],
+  ['安装', '/start/install'], ['useState', '/app/aot-dom'], ['AOT DOM', '/app/aot-dom-intro'],
+  ['代理', '/app/aliases-and-proxy'], ['反向代理', '/app/aliases-and-proxy'],
+  ['lint', '/reference/cli/lint'], ['缓存', '/app/performance'],
+  ['主题', '/wake-docs/theming'], ['wake build', '/reference/cli/build'],
+]) {
+  const match = searchDocs(searchIndex, query, 1)[0]?.slug
+  if (match?.split('#')[0] !== route) errors.push(`Search "${query}" should lead to ${route}, got ${match}`)
+}
+
+const tutorial = ['start/install', 'start/create-aot-dom-app', 'app/project-structure', 'testing/dom', 'app/production-build', 'app/deployment']
+for (const [index, page] of tutorial.slice(0, -1).entries()) {
+  const file = pages.get(page)
+  if (!file) continue // Missing routes are reported above.
+  const next = withoutFencedCode(readFileSync(file, 'utf8')).split(/^## 下一步\s*$/m)[1] ?? ''
+  const links = [...next.matchAll(/\]\((\/[^)]+)\)/g)]
+  if (links.length !== 1 || links[0][1] !== '/' + tutorial[index + 1]) {
+    errors.push(`${display(file)}: expected one next step to ${tutorial[index + 1]}`)
+  }
+}
+
+// Both component tutorials continue with a host whose dev server has synchronized its type index.
+for (const page of ['integration/remote-aot-dom', 'integration/remote-isolated']) {
+  const source = readFileSync(join(docsRoot, page + '.mdx'), 'utf8')
+  if (source.includes('npx wake federation init')) errors.push(`${page}: do not initialize an already synchronized host`)
+}
+
+// Public errors have two sources. Warnings and native-only diagnostics may have additional rows.
+const errorIndex = readFileSync(join(docsRoot, 'reference/errors.mdx'), 'utf8')
+for (const [file, declaration, prefix] of [
+  ['index.d.ts', 'export type WakeErrorCode =', 'WAKE_'],
+  ['federation.d.ts', 'export declare const FEDERATION_ERROR_CODES:', 'FED_'],
+]) {
+  const types = readFileSync(join(repoRoot, 'npm/wake/types', file), 'utf8')
+  const block = types.split(declaration)[1]?.split(/\r?\n\r?\n/)[0] ?? ''
+  const codes = block.match(new RegExp(prefix + '[A-Z0-9_]+', 'g')) ?? []
+  if (!codes.length) errors.push(`Could not find public error codes in ${file}`)
+  for (const code of codes) {
+    if (!errorIndex.includes('| `' + code + '` |')) errors.push(`docs/reference/errors.mdx: missing entry for ${code}`)
   }
 }
 

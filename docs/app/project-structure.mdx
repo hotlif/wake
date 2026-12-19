@@ -1,11 +1,11 @@
 +++
-title = "项目结构与最小配置"
+title = "拆出可测试的组件"
 description = "把入口、组件和资源放在容易维护的位置。"
 kind = "guide"
 status = "stable"
 +++
 
-# 项目结构与最小配置
+# 拆出可测试的组件
 
 应用入口只负责启动页面，组件单独导出。这样，同一个组件可以用于应用、测试和文档示例。
 
@@ -18,16 +18,16 @@ my-app/
   package.json
   wake.config.toml
   tsconfig.json
-  public/
-    robots.txt
   src/
     entry.tsx
     Counter.tsx
-    Counter.test.tsx
+    assets.d.ts
     style.css
 ```
 
 `entry.tsx` 负责找到 HTML 容器并挂载应用；`Counter.tsx` 只导出组件。测试导入组件即可，不必触发整页挂载。`public` 存放固定 URL 的公开文件，组件专属图片可以和组件放在一起并通过 import 引用。
+
+本步新增 `src/Counter.tsx` 并替换 `src/entry.tsx`。下一步才会创建 `src/Counter.test.tsx`，现在不用写测试文件。
 
 ## 入口原则
 
@@ -36,7 +36,11 @@ import { useState } from "@crab-dev/aot-dom";
 
 export function Counter() {
   const [count, setCount] = useState(0);
-  return <button onClick={() => setCount(value => value + 1)}>点击次数：{count}</button>;
+  return (
+    <button onClick={() => setCount(count + 1)}>
+      点击次数：{count}
+    </button>
+  );
 }
 ```
 
@@ -66,8 +70,8 @@ const dispose = mount(container, <main>
 
 ## 验证方式
 
-从项目根执行类型检查和构建。确认删除入口之外的演示文件不会改变应用；改变实际导入的组件会触发更新。若从子目录运行命令，检查终端识别的配置和根目录是否符合预期。
+运行 `npm run typecheck` 并打开开发页面。点击按钮后仍然从 0 变为 1。单独导入 `Counter` 不应启动整页应用。
 
 ## 下一步
 
-继续[给计数器写测试](/testing/dom)，或深入了解 [AOT DOM 如何更新界面](/app/aot-dom-intro)。
+[给计数器写交互测试](/testing/dom)。

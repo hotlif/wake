@@ -24,9 +24,8 @@ export const operations = [
   { key: "clear", label: "清空" },
 ] as const;
 
-const homeResults = domResults.filter(row => row.name !== "React");
 const domColumns = operations.map(({ key, label }) => ({
-  label, unit: "ms", values: homeResults.map(row => median(row[key])),
+  label, unit: "ms", values: domResults.map(row => median(row[key])),
 }));
 
 export function Benchmark() {
@@ -38,7 +37,7 @@ export function Benchmark() {
 }
 
 export function DomBenchmark() {
-  return <Comparison label="框架交互性能对比" category="框架" groups={[{ tools: homeResults, columns: domColumns }]} digits={2} />;
+  return <Comparison label="框架交互性能对比" category="框架" groups={[{ tools: domResults, columns: domColumns }]} digits={2} />;
 }
 
 export type Tool = { name: string; version: string };
@@ -48,7 +47,7 @@ type ComparisonGroup = { label?: string; tools: Tool[]; columns: ReturnType<type
 export function Comparison({ label, category, groups, digits }: {
   label: string; category: string; groups: ComparisonGroup[]; digits: number;
 }) {
-  return <div className="wake-benchmark">
+  return <div className="table-scroll wake-records wake-comparison-table">
     <table aria-label={label}>
       <thead>
         <tr>

@@ -1,13 +1,13 @@
 +++
-title = "错误码"
+title = "按错误码查询"
 description = "用错误码找到失败阶段，以及接下来应检查什么。"
 kind = "reference"
 status = "stable"
 +++
 
-# 错误码
+# 按错误码查询
 
-首次使用请先阅读[按症状排查](/reference/troubleshooting)。
+先复制错误码，用浏览器的页内查找定位表格。没有代码时，按[症状排查](/reference/troubleshooting)。修复首项问题后，重新执行原来的命令并检查退出码。
 
 ## 错误索引
 
@@ -20,6 +20,42 @@ status = "stable"
 | `WAKE_CANCELLED` | `AbortSignal` 取消操作 | 调用方取消逻辑 |
 | `WAKE_UNSUPPORTED_PLATFORM` | 没有可用原生包 | 操作系统、CPU 与安装树 |
 | `WAKE_INTERNAL` | 资源关闭、panic 或内部不变量失败 | 完整诊断与复现步骤 |
+| `WAKE_OUTPUT_COLLISION` | 多个输出或输入路径相冲突 | 逐个核对入口、目标文件、映射和目录归属 |
+| `WAKE_WATCH_SNAPSHOT_CHANGED` | 构建期间文件快照变化 | 等写入停止再重试，检查生成器是否反复改写源码 |
+
+## 源码检查与修复
+
+| 错误码 | 含义 | 首要检查 |
+| --- | --- | --- |
+| `WAKE_LINT_CONFIG` | 配置或选项无效 | 检查规则名、等级与互斥参数 |
+| `WAKE_LINT_ANALYSIS` | 分析失败 | 缩小到报告的文件和规则，检查资源上限 |
+| `WAKE_LINT_IO` | 读写失败 | 检查项目根、路径与访问权限 |
+| `WAKE_LINT_FIX` | 修复失败 | 先用`--fix-dry-run`检查结果 |
+| `WAKE_LINT_CONFLICT` | 修复冲突 | 核对磁盘内容与分析快照，暂停并发写入 |
+| `WAKE_LINT_WRITE` | 写回失败 | 检查文件权限、链接和目录是否可写 |
+| `WAKE_LINT_WATCH` | 监听失败 | 检查监听路径和系统资源限制 |
+
+## 设计令牌、文档与组件库
+
+| 错误码 | 含义 | 首要检查 |
+| --- | --- | --- |
+| `WAKE_TOKEN_IO` | 读写令牌文件失败 | 核对输入和输出路径 |
+| `WAKE_TOKEN_CONFIG` | 令牌配置无效 | 校验字段和输出格式 |
+| `WAKE_TOKEN_IMPORT` | 导入失败 | 查找依赖文件与相对路径 |
+| `WAKE_TOKEN_CYCLE` | 引用成环 | 沿诊断中的依赖链断开循环 |
+| `WAKE_TOKEN_REF` | 引用无效 | 对照已声明的令牌名和路径 |
+| `WAKE_DOCGEN_IO` | 文档生成读写失败 | 检查输入文件和目标目录权限 |
+| `WAKE_DOCGEN_CONFIG` | 属性表配置无效 | 对照生成选项 |
+| `WAKE_DOCGEN_ENTRY` | 组件入口无效 | 检查导出名和入口文件 |
+| `WAKE_DOCGEN_TYPE` | 无法提取类型 | 检查属性声明和类型依赖 |
+| `WAKE_LIBRARY_BUILD` | 库构建失败 | 先修复首条模块诊断 |
+| `WAKE_LIBRARY_TYPE` | 类型生成失败 | 核对公开导出、声明依赖和类型配置 |
+| `WAKE_LIBRARY_OUTPUT` | 库产物无效 | 检查输出路径、文件结构和冲突 |
+
+## 测试
+
+| 错误码 | 含义 | 首要检查 |
+| --- | --- | --- |
 | `WAKE_TEST_CONFIG` | 测试配置或 CLI 选项无效 | `[test]` 与参数优先级 |
 | `WAKE_TEST_DISCOVERY` | 测试发现失败或没有匹配文件 | include、browser_include、exclude、pattern |
 | `WAKE_TEST_RUNTIME` | suite 模块或测试执行失败 | `suites[].failures` 与源码位置 |
@@ -33,6 +69,65 @@ status = "stable"
 | `WAKE_TEST_BROWSER` | Chromium 发现、CDP 或 BrowserContext 失败 | browser_path、浏览器版本与 sandbox |
 | `WAKE_TEST_NETWORK` | 网络策略、拦截或 allow_hosts 校验失败 | network.mode、allow_hosts 与 route mock |
 | `WAKE_TEST_LEAK` | suite 结束时仍有资源存活 | leaks 策略与返回的 leak 记录 |
+| `WAKE_TEST_BUSY` | 上下文正忙 | 等待当前操作完成再调用 |
+| `WAKE_TEST_UNKNOWN_RUN` | 找不到运行记录 | 使用当前上下文返回的运行 ID |
+| `WAKE_TEST_UNKNOWN_WATCH` | 找不到监听任务 | 检查监听 ID 是否已停止 |
+
+## Federation 初始化
+
+| 错误码 | 含义 | 首要检查 |
+| --- | --- | --- |
+| `WAKE_FED_INIT_CONFIG` | 初始化配置无效 | 核对项目根与远程容器配置 |
+| `WAKE_FED_INIT_IO` | 初始化读写失败 | 检查配置和声明输出文件的权限 |
+| `WAKE_FED_INIT_CONFLICT` | 生成文件冲突 | 比对已有声明，保留手写文件 |
+
+以下 `FED_` 错误由联邦接口定义。先核对[发布顺序](/integration/remote-delivery)，再用相同的 host、remote 和锁复测。
+
+## 远程地址与版本锁
+
+| 错误码 | 含义 | 首要检查 |
+| --- | --- | --- |
+| `FED_INVALID_SPECIFIER` | 模块标识无效 | 检查容器名与公开路径 |
+| `FED_CONFIG_INVALID` | 联邦配置无效 | 对照模式、共享组和样式约束 |
+| `FED_LOCK_REQUIRED` | 缺少生产锁 | 为目标版本生成并注册锁 |
+| `FED_LOCK_INVALID` | 锁格式无效 | 校验结构、字段和来源 |
+| `FED_LOCK_MISMATCH` | 锁与目标不符 | 对照清单摘要、构建和实际配置 |
+| `FED_UNKNOWN_REMOTE` | 未注册远程容器 | 核对注册名和导入前缀 |
+| `FED_MANIFEST_FETCH` | 清单请求失败 | 查看响应状态和访问权限 |
+| `FED_MANIFEST_SCHEMA` | 清单结构无效 | 核对协议版本、字段与声明 |
+| `FED_RUNTIME_ABI` | 运行时接口不兼容 | 对齐宿主和远端使用的运行时 |
+| `FED_ORIGIN_DENIED` | 来源未获准 | 核对协议、域名、端口与允许列表 |
+| `FED_MANIFEST_INTEGRITY` | 清单校验失败 | 对比锁定摘要和实际清单字节 |
+| `FED_ASSET_INTEGRITY` | 资源校验失败 | 确认资源与清单来自同一批部署 |
+| `FED_ASSET_MIME` | 资源类型不匹配 | 检查响应类型与错误页回退 |
+| `FED_ASSET_SIZE` | 大小不符或超过限制 | 对照响应长度、清单和大小上限 |
+
+## 共享依赖与组件
+
+| 错误码 | 含义 | 首要检查 |
+| --- | --- | --- |
+| `FED_UNKNOWN_EXPOSE` | 公开模块不存在 | 对照清单与导入路径大小写 |
+| `FED_CONTAINER_INIT` | 容器初始化失败 | 查看共享范围和原始异常 |
+| `FED_CONTAINER_GET` | 获取公开模块失败 | 核对入口、工厂和加载异常 |
+| `FED_SHARE_UNSATISFIABLE` | 共享版本无法满足 | 比较提供版本和各方版本范围 |
+| `FED_SHARE_SINGLETON_CONFLICT` | 单例冲突 | 核对已选中的单例与新提供者 |
+| `FED_COHERENCE_CONFLICT` | 一致性组冲突 | 检查三个入口的作用域、组和所有者 |
+| `FED_TYPE_BUILD_MISMATCH` | 类型与构建不符 | 同步当前版本的声明 |
+| `FED_TYPES_INVALID` | 声明无效 | 检查公开导出与生成的类型内容 |
+| `FED_TIMEOUT` | 等待超时 | 找到超时阶段，检查服务与网络 |
+| `FED_NETWORK` | 网络请求失败 | 检查可达性、跨域和重定向 |
+| `FED_STATIC_REMOTE_UNSUPPORTED` | 不支持静态远程引用 | 改用字面量动态导入 |
+| `FED_REMOTE_CYCLE` | 远程依赖循环 | 检查互相引用的容器 |
+| `FED_REMOTE_CONFLICT` | 远程注册冲突 | 对照同名容器的地址和配置 |
+| `FED_UNSUPPORTED_ENVIRONMENT` | 环境不支持 | 检查浏览器能力与执行环境 |
+| `FED_CONTAINER_REGISTRATION` | 容器注册失败 | 检查入口脚本是否执行并注册预期容器 |
+| `FED_BRIDGE_LIFECYCLE` | 桥接生命周期失败 | 核对挂载、更新和卸载实现 |
+| `FED_BRIDGE_PROPS` | 跨边界参数无效 | 移除函数和组件值，改传结构化数据 |
+| `FED_STYLE_LOAD` | 样式加载失败 | 检查样式请求、内容策略和挂载目标 |
+
+## 诊断与警告
+
+`WAKE_CACHE` 是非致命缓存警告，先看构建退出码，再检查缓存目录权限与并发写入。`WAKE_LINT_EXTENSION` 是[规则扩展诊断](/reference/configuration/lint#扩展包与-eslint-迁移)，不在主入口直接列举的错误码中。
 
 不要根据英文 `message` 分支。Node.js 调用使用 `WakeError.code`，并把 `diagnostics` 中的路径、范围、notes 和 help 展示给用户。有效源码诊断的 `location` 包含 1 基行列、源码行和标签；没有源码 span 时该字段不存在。
 

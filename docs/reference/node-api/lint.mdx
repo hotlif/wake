@@ -1,0 +1,48 @@
++++
+title = "Node Lint API"
+description = "在脚本中运行一次检查，或为编辑器创建支持未保存文件和监听的上下文。"
+kind = "reference"
+status = "experimental"
++++
+
+# Node Lint API
+
+## lint(options)
+
+```ts
+import { lint } from "@crab-dev/wake";
+const result = await lint({ root: ".", paths: ["src"], maxWarnings: 0 });
+process.exitCode = result.exitCode;
+```
+
+`lint({ root, paths, stdin: { filename, text }, maxWarnings, fix, rules, signal })` 使用同一项目入口；
+`fix` 为 `"off"`（默认）、`"dry-run"` 或 `"write"`。
+`stdin` 与非空 `paths` 互斥。所有字段可省略，`stdin` 一旦提供则其两个字段必填。
+未知字段和显式 `null` 被拒绝。规则失败正常返回结果；配置/路径/读取错误拒绝 Promise。
+取消在开始、发现文件和逐文件边界检查，当前不能中断正在执行的单文件解析。
+
+`lint({ root, printConfig: "src/example.tsx", rules })` 返回相同配置解释；`rules` 为 ID 到等级或
+`{ level, options }` 的对象。参数名保持 TOML 的 snake_case，例如 `allow_null`，不会隐式转换。
+
+## createLintContext
+
+`createLintContext(options)` 创建固定根目录的只读项目上下文。`updateDocument({ filename, version,
+text })` 登记未保存文本（包括新文件），`closeDocument(filename, version)` 恢复磁盘文件。
+同路径版本必须严格递增，关闭后保留最后版本；版本须为 JavaScript 安全整数。
+
+`await context.check({ signal })` 返回 `{ generation, documents, result }`；documents 是本次内存
+文档的路径与版本映射，result 与 `lint()` 的结果一致。更新、关闭文档、`invalidate()` 或新检查会
+取消旧检查。调用方展示结果时须验证代次和文档版本，不能无条件应用迟到的 Promise 结果。
+项目配置每次重读，内存文档覆盖磁盘内容，忽略与路径筛选继续生效。
+
+上下文拒绝 stdin、修复、生成/清理基线、配置解释及规则目录选项。`await context.close()` 和
+`Symbol.asyncDispose` 幂等关闭并等待活动分析退出，关闭后操作失败。省略 `watch` 时只进行手动检查。
+
+## 监听与释放
+
+Node 使用 `createLintContext({ root, watch: true })` 自动监听，也可对已有上下文调用
+`startWatch()`。通过 `checkStart`、`checked`、`diagnostic` 事件读取带代次的结果；快速变化可合并
+中间快照。`await stopWatch()` 停止并回收监听，上下文仍可手动检查；`close()` 同时关闭监听。
+`watching` 表示当前监听状态，`unref()` 允许监听计时器不阻止 Node 进程自然退出。
+
+命令行用法见 [wake lint](/reference/cli/lint)，配置字段见 [Lint 配置与规则](/reference/configuration/lint)。

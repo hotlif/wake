@@ -15,20 +15,52 @@
 :root {
   --wake-site-sans: Inter, "Source Han Sans SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   --wake-site-mono: "JetBrains Mono", Consolas, var(--wake-site-sans);
-  --wake-site-ink: #20242d;
-  --wake-site-copy: #333b49;
-  --wake-site-muted: #606a79;
-  --wake-site-line: #e4e7ed;
-  --wake-site-paper: #fff;
-  --wake-site-tint: #f5f7fa;
-  --wake-site-link: #1b5ccf;
+  --wake-site-ink: #142122;
+  --wake-site-copy: #35494c;
+  --wake-site-muted: #55696c;
+  --wake-site-line: #dce5e7;
+  --wake-site-strong: #bdcccf;
+  --wake-site-paper: #f9fbfb;
+  --wake-site-surface: #fff;
+  --wake-site-raised: #fff;
+  --wake-site-chrome: #fff;
+  --wake-site-highlight: var(--wake-site-tint);
+  --wake-site-tint: #edf3f3;
+  --wake-site-link: #126c5c;
+  --wake-site-selected: #d9f3ec;
+  --wake-nav-active: oklch(94.6% .033 177);
+  --wake-nav-on-active: oklch(24.6% .039 177);
+  --wake-site-action: #176f60;
+  --wake-site-hover: #10594c;
+  --wake-site-on-action: #fff;
+  --wake-site-shadow: 0 10px 30px -12px #103c3930;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) { background: #000; }
 }
 :root[data-theme="dark"] {
-  --wake-site-ink: #eef1f6;
-  --wake-site-copy: #ced5df;
-  --wake-site-muted: #a6b0bf;
-  --wake-site-line: #303846;
-  --wake-site-paper: #14181f;
-  --wake-site-tint: #202630;
-  --wake-site-link: #86b7ff;
+  --wake-site-ink: #f5f5f5;
+  --wake-site-copy: #d4d4d4;
+  --wake-site-muted: #a3a3a3;
+  --wake-site-line: #2b2b2b;
+  --wake-site-strong: #808080;
+  --wake-site-paper: #000000;
+  --wake-site-chrome: var(--wake-site-paper);
+  --wake-site-surface: #0a0a0a;
+  --wake-site-raised: #111111;
+  --wake-site-tint: #171717;
+  --wake-site-highlight: #1c1c1c;
+  --wake-site-selected: #262626;
+  --wake-nav-active: oklch(40% .064 177);
+  --wake-nav-on-active: oklch(94.6% .033 177);
+  --wake-site-link: #70d9bf;
+  --wake-site-action: var(--wake-site-link);
+  --wake-site-hover: #91e8d3;
+  --wake-site-on-action: #000;
+  --wake-site-shadow: 0 12px 32px -10px #0008;
+}
+:root[data-theme="dark"] .wake-mark { filter: brightness(1.35); }
+:root[data-theme="dark"], :root[data-theme="dark"] body { background: var(--wake-site-paper); }
+@scope (:root[data-theme="dark"]) to ([data-wake-demo]) {
+  ::selection { background: var(--wake-site-action); color: var(--wake-site-on-action); }
 }

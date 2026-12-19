@@ -1,5 +1,5 @@
 +++
-title = "创建文档站"
+title = "创建第一个文档站"
 description = "写一个首页和导航清单，启动你的第一个文档站。"
 kind = "tutorial"
 status = "stable"
@@ -7,7 +7,7 @@ status = "stable"
 
 import { ResultPanel } from "../site/components.tsx"
 
-# 创建文档站
+# 创建第一个文档站
 
 <ResultPanel>
 本地出现一个带默认导航、搜索和主题切换的站点，并能够生成静态目录。先按[安装](/start/install)准备 Wake 和 `@crab-dev/aot-dom`。站点和示例使用 AOT DOM 挂载，工作台使用原生表单控件。
@@ -15,7 +15,7 @@ import { ResultPanel } from "../site/components.tsx"
 
 ## 创建三个入口
 
-文档可以放在应用仓库中，也可以独立成项目。在项目根创建配置：
+按代码框标题创建三个文件，只复制框内内容，不复制围栏或文件名。已有 `wake.config.toml` 时合并 `[docs]` 字段，避免重复声明表。已有文档站也要保留原导航与页面。
 
 ```toml title="wake.config.toml"
 [docs]
@@ -49,7 +49,7 @@ status = "stable"
 先运行项目，再逐步添加组件示例。
 ```
 
-上面页面中的围栏以外内容保存为文件；Frontmatter 使用三个加号。配置路径相对项目根，导航中的 `index` 相对 `source_dir` 且不带 `.mdx`。
+保留 `docs/index.mdx` 开头的两行 `+++` 分隔符及其中的页面信息。配置路径相对项目根，导航中的 `index` 相对 `source_dir` 且不带 `.mdx`。
 
 ## 运行并验证
 
@@ -57,7 +57,7 @@ status = "stable"
 npx wake docs dev .
 ```
 
-打开终端显示的 URL，检查站点名、首页、导航和主题。修改首页描述后保存，重建成功时应刷新。然后停止开发服务并执行：
+打开终端显示的 URL，确认“开始”分组中出现 My Docs，搜索“第一步”能定位到首页章节，再切换主题。修改首页描述后保存，重建成功时应刷新。然后停止开发服务并执行：
 
 ```bash
 npx wake docs build . --outdir docs-dist
@@ -73,4 +73,4 @@ npx wake docs build . --outdir docs-dist
 
 ## 下一步
 
-添加[页面与导航](/wake-docs/pages-and-navigation)，再学习[MDX](/wake-docs/mdx)。
+添加[页面与导航](/wake-docs/pages-and-navigation)。

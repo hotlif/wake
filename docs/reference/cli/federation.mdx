@@ -28,8 +28,7 @@ wake federation init [ROOT]
 ```
 
 命令向上查找启用了 Federation 的 `wake.config.toml`，创建 `wake-federation.d.ts` 与
-`.wake/federation/types/index.d.ts`。重复执行保持字节不变；如果同名文件不是 Wake 生成的内容，
-命令会拒绝覆盖。
+`.wake/federation/types/index.d.ts`。仅当已有文件与初始模板完全相同时，重复执行才会保持内容不变。`wake dev` 同步类型后，索引内容已经改变，再次初始化会报告 `WAKE_FED_INIT_CONFLICT`。此时沿用现有声明入口，直接启动开发服务。
 
 把 `wake-federation.d.ts` 纳入项目的 TypeScript include。远程声明按 remote 和 `buildId` 分目录，
 稳定索引只引用当前完整同步的一组声明，因此代码与类型不会悄悄跨 build 混用。

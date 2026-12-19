@@ -1,11 +1,11 @@
 +++
-title = "别名与代理"
+title = "路径别名与反向代理"
 description = "缩短源码导入路径，把本地 API 请求转发给后端。"
 kind = "guide"
 status = "stable"
 +++
 
-# 别名与代理
+# 路径别名与反向代理
 
 用别名缩短组件导入路径，用代理把 `/api` 请求转发给本地后端。下面假设源码位于 `src`，后端监听 3000 端口。
 
@@ -29,6 +29,10 @@ status = "stable"
 Wake 默认已有 `@` 指向项目 `src`、`@@` 指向项目根；这里显式写出映射，便于以后调整源码目录。Yarn PnP 会优先解析形如 `@scope/package` 的包名；不要用 `@app/Counter` 这类包形态的请求绕过依赖声明。项目源码使用 `@/Counter` 等路径别名。
 
 ## API 代理
+
+浏览器访问开发服务器的 `/api` 路径，由 Wake 把请求转发给后端。生产部署时需要单独配置网关。
+
+### 反向代理
 
 ```toml title="wake.config.toml"
 [[dev_server.proxy]]

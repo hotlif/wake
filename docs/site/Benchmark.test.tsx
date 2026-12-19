@@ -6,7 +6,7 @@ import { DomBenchmarkTimes, DomScriptBenchmark } from "./DomRecords";
 import { domResults } from "./dom-results";
 import { frameworks, results } from "./northstar";
 
-test("首页同表列出十款构建器和两个 Next.js 入口，各组独立标出最低值", async () => {
+test("构建基准汇总表列出十款构建器和两个 Next.js 入口，各组独立标出最低值", async () => {
   const { container } = await render(<Benchmark />);
   const table = screen.getByRole("table", { name: "构建性能对比" });
   expect(container.querySelector("svg")).toBeNull();
@@ -51,7 +51,7 @@ test("首页同表列出十款构建器和两个 Next.js 入口，各组独立�
   }
 });
 
-test("详情页单独比较脚本中位数，首页仍按点击到提交的总耗时排名", async () => {
+test("详情页单独比较脚本中位数，交互汇总按点击到提交的总耗时排名", async () => {
   await render(<><DomBenchmark /><DomScriptBenchmark /></>);
   const total = screen.getByRole("table", { name: "框架交互性能对比" });
   const script = screen.getByRole("table", { name: "框架脚本耗时对比" });
@@ -70,7 +70,7 @@ test("详情页单独比较脚本中位数，首页仍按点击到提交的总�
   });
 });
 
-test("首页六个实现的交互耗时与详情页的十四次测量一致", async () => {
+test("交互汇总中七个实现的耗时与十四次测量一致", async () => {
   await render(<><DomBenchmark /><DomBenchmarkTimes /></>);
   const table = screen.getByRole("table", { name: "框架交互性能对比" });
   const headings = table.querySelectorAll('thead th[scope="col"]');
@@ -78,7 +78,7 @@ test("首页六个实现的交互耗时与详情页的十四次测量一致", as
   expect(headings.length).toBe(labels.length + 1);
   expect(headings[0].textContent).toBe("框架");
   const rows = table.querySelectorAll("tbody tr");
-  const names = ["AOT DOM", "Vue 3", "Vue Vapor Mode", "Angular", "Svelte", "Solid"];
+  const names = ["AOT DOM", "React", "Vue 3", "Vue Vapor Mode", "Angular", "Svelte", "Solid"];
   expect(rows.length).toBe(names.length);
   labels.forEach((label, j) => {
     expect(headings[j + 1].textContent).toContain(label);

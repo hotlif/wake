@@ -3,9 +3,9 @@
     --line: var(--wake-docs-border);
     --paper: var(--wake-docs-surface);
     --quiet: var(--wake-docs-text-faint);
-    --blue: light-dark(#1b5edb, #8abaff);
-    --green: light-dark(#007859, #6fe5bd);
-    --ink: var(--blue);
+    --primary: var(--wake-accent);
+    --green: light-dark(#376e24, #abe488);
+    --ink: var(--primary);
     --duration: 4s;
     --play: paused;
     --bar: 48px;
@@ -26,7 +26,7 @@
     border: 1px solid var(--line);
     border-radius: 18px;
     overflow: hidden;
-    box-shadow: 0 12px 36px -14px light-dark(#1d448622, #0007);
+    box-shadow: var(--wake-site-shadow);
   }
   /* Stack both files in the same grid cell so the preview never moves. */
   .compile-editor { display: grid; grid-template-columns: minmax(0, 1fr); position: relative; }
@@ -74,8 +74,8 @@
     padding: 5px 10px;
   }
   .compile-phases button:hover, .compile-phases [aria-current] {
-    background: color-mix(in srgb, var(--blue) 12%, transparent);
-    color: var(--blue);
+    background: var(--wake-site-selected);
+    color: var(--primary);
   }
   .compile-morph pre code { position: relative; }
   .compile-morph .code-line > span { display: inline-block; text-indent: 0; }
@@ -97,9 +97,9 @@
   .compile-preview .wake-sample-body {
     min-height: 260px;
     background:
-      radial-gradient(ellipse 52% 60% at 50% 52%, light-dark(#dceaff, #1b3358), transparent),
-      radial-gradient(circle, light-dark(#b7c7df80, #7899ca38) .85px, transparent 1px) center / 18px 18px,
-      light-dark(#f6f9ff, #151d2b);
+      radial-gradient(ellipse 52% 60% at 50% 52%, var(--wake-site-selected), transparent),
+      radial-gradient(circle, var(--wake-site-line) .85px, transparent 1px) center / 18px 18px,
+      var(--wake-site-paper);
   }
   .compile-preview .wake-sample-body button, .compile-digits {
     font: 600 var(--digit-size)/1 var(--wake-site-sans);
@@ -110,9 +110,9 @@
     min-width: 166px;
     height: 56px;
     padding: 0 22px;
-    border-radius: 14px;
-    background: linear-gradient(160deg, #3983ff, #205ef4 68%, #2851e8);
-    box-shadow: inset 0 1px 1px #ffffff50, 0 8px 22px -5px #1458ef70;
+    border-radius: 9px;
+    background: var(--wake-site-action);
+    box-shadow: inset 0 1px 1px #ffffff50, 0 8px 22px -5px light-dark(#176f6070, #0008);
     cursor: pointer;
   }
   .compile-preview .wake-sample-body button:hover { filter: brightness(1.08); }
@@ -137,7 +137,7 @@
     position: absolute;
     width: calc(50% - 56px);
     height: 51%;
-    stroke: light-dark(#4b8dfc, #5294fe);
+    stroke: var(--wake-accent);
     stroke-width: 1;
     opacity: .38;
     mask-image: linear-gradient(90deg, transparent, #000 60%);
@@ -208,7 +208,7 @@
     gap: 9px;
     min-height: 44px;
   }
-  .compile-controls button:hover, .compile-steps [aria-current] { color: var(--blue); }
+  .compile-controls button:hover, .compile-steps [aria-current] { color: var(--primary); }
   .compile-steps [aria-current] { font-weight: 650; }
   .compile-segments { display: flex; grid-area: 1 / 1; border-radius: 4px; overflow: hidden; }
   .compile-steps .compile-segments i { flex: 1; border-radius: 0; }
@@ -219,9 +219,9 @@
     background: var(--line);
   }
   .compile-steps button::before { content: ""; }
-  .compile-steps [data-past="true"] i { background: color-mix(in srgb, var(--blue) 50%, var(--line)); }
+  .compile-steps [data-past="true"] i { background: color-mix(in srgb, var(--primary) 50%, var(--line)); }
   .compile-steps [aria-current] > i, .compile-steps [aria-current] .compile-segments :is([data-current="true"],[data-past="true"]) {
-    background: var(--blue);
+    background: var(--primary);
     transform-origin: left;
     border-radius: 0;
   }
@@ -354,9 +354,9 @@
 }
 @keyframes compile-connect { to { stroke-dashoffset: -105; } }
 @keyframes compile-invite {
-  45% { box-shadow: 0 0 0 8px #2673ff2b, 0 8px 24px -5px #1458ef88; }
+  45% { box-shadow: 0 0 0 8px #27bc9b2b, 0 8px 24px -5px #176f6088; }
 }
 @keyframes compile-flash {
-  20%, 65% { background-color: #ffffff26; box-shadow: inset 0 0 0 1.5px #bceaff; }
+  20%, 65% { background-color: #ffffff26; box-shadow: inset 0 0 0 1.5px #bcffe9; }
 }
 @keyframes compile-ring { 50% { stroke-width: 10px; stroke: #36dca44d; } }

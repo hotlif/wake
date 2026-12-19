@@ -1,5 +1,5 @@
 +++
-title = "创建 AOT DOM 应用"
+title = "创建第一个应用"
 description = "从三个文件开始，做出一个可以点击的 AOT DOM 计数器。"
 kind = "tutorial"
 status = "stable"
@@ -7,17 +7,17 @@ status = "stable"
 
 import { ResultPanel } from "../site/components.tsx"
 
-# 创建 AOT DOM 应用
+# 创建第一个应用
 
 <ResultPanel>
-用 TSX 写一个计数器。每点击一次按钮，数字就增加 1。你还会看到保存后的自动刷新，并生成可部署的生产目录。
+用 TSX 写一个计数器。每点击一次按钮，数字就增加 1。先让按钮从 0 变为 1，再给项目加上类型检查。
 </ResultPanel>
 
-## 准备项目
+## 快速开始与创建项目
 
-先[安装 Wake](/start/install)，然后在项目根目录创建以下文件。所有命令都在这个目录下运行。
+先[安装 Wake](/start/install)。所有命令都在项目根目录运行。
 
-## 创建三个文件
+在根目录新建 `wake.config.toml`，再建 `src` 目录，放入 `entry.tsx` 和 `style.css`。
 
 ```toml title="wake.config.toml"
 [html]
@@ -36,7 +36,9 @@ function App() {
   const [count, setCount] = useState(0);
   return <main>
     <h1>我的第一个 Wake 应用</h1>
-    <button onClick={() => setCount(value => value + 1)}>点击次数：{count}</button>
+    <button onClick={() => setCount(count + 1)}>
+      点击次数：{count}
+    </button>
   </main>;
 }
 
@@ -54,6 +56,14 @@ button:focus-visible { outline: 3px solid #7c3aed; outline-offset: 3px; }
 ```
 
 未指定 HTML 模板时，Wake 生成包含 `id="root"` 的默认页面。入口负责挂载 AOT DOM，CSS 通过导入进入构建。
+
+## 运行并验证
+
+```bash
+npx wake dev .
+```
+
+打开终端显示的地址。点击“点击次数：0”，按钮应显示“点击次数：1”。修改标题并保存，页面会整页刷新，计数恢复为 0。想了解状态更新的过程，可以阅读 [AOT DOM 入门](/app/aot-dom-intro)。
 
 ## 添加类型检查
 
@@ -90,16 +100,7 @@ declare module "*.css" {}
 }
 ```
 
-## 运行并验证
-
-```bash
-npm run typecheck
-npm run dev
-```
-
-打开终端给出的 URL。连续点击按钮，次数应该增加。把标题文字改掉并保存：重建成功后浏览器整页刷新，标题改变，计数恢复为 0。这是 Live Reload 的预期行为。
-
-另开终端执行 `npm run build`，应得到包含 HTML、JavaScript 和 CSS 的 `dist`。不要直接双击 HTML 判断部署效果；用静态服务器检查，具体步骤见[生产构建](/app/production-build)。
+在另一个终端运行 `npm run typecheck`，确认没有类型错误。之后可用 `npm run dev` 启动同一开发服务。
 
 ## 常见错误
 
@@ -110,4 +111,4 @@ npm run dev
 
 ## 下一步
 
-想知道点击后发生了什么，先读[认识 AOT DOM](/app/aot-dom-intro)。接着按[项目结构](/app/project-structure)拆出可复用的计数器，用 [Wake Test](/testing/dom) 自动验证点击行为。
+[把计数器拆成可测试的组件](/app/project-structure)。

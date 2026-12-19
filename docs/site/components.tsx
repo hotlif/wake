@@ -89,7 +89,7 @@ function Actions({ primaryHref, primaryLabel, secondaryHref, secondaryLabel }: {
   </div>;
 }
 
-function FeatureIcon({ name }: { name: FeatureIconName }) {
+export function FeatureIcon({ name }: { name: FeatureIconName }) {
   let paths: DOMChild;
   switch (name) {
     case "app": paths = <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M8 9v11" /></>; break;

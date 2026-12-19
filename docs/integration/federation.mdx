@@ -1,5 +1,5 @@
 +++
-title = "第一次加载远程模块"
+title = "首次加载远程模块"
 description = "先用两个本地项目，跑通一次远程模块加载。"
 kind = "tutorial"
 status = "stable"
@@ -7,7 +7,7 @@ status = "stable"
 
 import { ResultPanel } from "../site/components.tsx"
 
-# 第一次加载远程模块
+# 首次加载远程模块
 
 <ResultPanel>
 点击 host 页面上的按钮，调用 remote 提供的问候函数，显示“Hello, Wake”。验证连接后，就可以把函数换成 AOT DOM 组件。
@@ -19,7 +19,7 @@ import { ResultPanel } from "../site/components.tsx"
 
 ```bash title="分别在 host 和 remote 执行"
 npm init -y
-npm install -D @crab-dev/wake@0.2.0 typescript
+npm install -D --save-exact @crab-dev/wake@0.4.3 typescript
 ```
 
 此例只使用 TypeScript 和 DOM。以下路径分别相对各自项目根。在两个项目中都创建这份 TypeScript 配置。后续的类型同步步骤会生成 `wake-federation.d.ts`。
@@ -105,7 +105,7 @@ document.body.append(button);
 
 ## 4. 启动与类型
 
-打开两个终端，分别执行：
+打开两个终端。首次接入时在 host 执行一次 `federation init`。以后重启服务时只需运行两条 `dev` 命令。
 
 ```bash title="终端一 · remote 项目根"
 npx wake dev . --port 4174
@@ -120,136 +120,31 @@ npx wake dev . --port 4173
 
 远程模块使用字面量动态 import。不要改成静态 import 或 require；协议也不是其他构建器的 container ABI。开发时类型和代码按 remote build 同步，失败诊断不能通过随意声明 any 模块隐藏。
 
+## 验证方式
+
+1. 在 host 和 remote 各运行 `npx tsc --noEmit`。确认 host 的声明与当前 remote 对应。
+2. 停止 remote，重新打开 host 页面再点击。应出现“远程加载失败”，在控制台检查请求地址。已加载的模块可被复用，所以要用新页面验证。
+3. 重启 remote，再次加载页面并点击。看到 `Hello, Wake` 后再尝试更改问候语，验证开发更新。
+
 ## 从开发走向生产
 
-只部署远程模块时，在 remote 项目运行 `wake federation build`，将 `dist-federation` 中的清单和
-资源一起部署。该命令保留项目根，跳过应用入口和站点静态资源。需要同时部署独立应用页面时继续使用
-`wake build`。已有应用输出目录应与远程容器输出目录分开。
-
-本地 HTTP 示例仅用于开发。生产 remote 先发布完整产物与 HTTPS Manifest，host 配置生产 URL 和允许 origin，再运行 `wake federation lock .`，最后构建 host。lock 绑定 build、声明和资源完整性；配置不匹配或 remote 缺失时应修复，不跳过校验。
-
-浏览器接受生产 Manifest 并解析目标 expose 后，会有界并行预检初始 CSS、容器入口、同步
-JavaScript 和 expose 入口。浏览器内置加载器在各启动资源的 HEAD 预检通过后，可用带有完整性摘要的
-预加载提示提前下载资源。使用 `verified-get` 时已获取响应体，跳过额外提示。
-多个 ShadowRoot 可以复用同一资源的预检。样式的挂载顺序、
-脚本的执行顺序和原生 SHA-384 SRI 均保持原有语义。懒加载资源仍在使用时预检。
-调用 `attachIsolatedStyleTarget` 时可传入 `{ signal }` 来取消等待中的挂载，其他预览可以继续等待同一资源。
-`@crab-dev/wake/federation/dom` 提供的隔离桥在卸载时会取消等待中的挂载，不影响其他实例。
-若远程 `mount()` 已开始，桥会等待它结束并清理返回的实例，原挂载请求不会报告成功。
-
-默认预检通过 `HEAD` 检查 MIME 和 `Content-Length`。如果静态托管的 `HEAD` 响应省略
-`Content-Length`，可在浏览器注册生产 remote 时为已锁定的同源 HTTPS 资源启用直接校验。
-
-```ts
-runtime.registerRemote({
-  name: "catalog",
-  manifestUrl: lock.manifestUrl,
-  mode: "production",
-  lock,
-  assetPreflight: "verified-get",
-});
-```
-
-`verified-get` 跟踪解码后的字节数并校验 MIME、精确大小和 SHA-384。预检拒绝重定向，
-随后浏览器仍用带 `integrity` 的原生标签加载资源。跨源资源、开发和预览模式继续使用
-`HEAD`，开发租约和 `410` 重载语义保持原有行为。
-
-重新构建 remote 并更新宿主运行时后，`verified-get` 在执行动态 `import()` 时，按分块图
-并行预检本次导入及其静态依赖中的同源 HTTPS 脚本和样式。启动和动态预检共享队列。
-默认六个名额之外，同源生产 `verified-get` 的小资源（每个最多 256 KiB）还可使用六个名额，
-总计最多十二个。浏览器报告省流量模式或 3G 及以下网络时保持六个。HEAD 继续使用原限制。
-嵌套导入和其他示例等到各自被调用时才请求。浏览器仍按依赖顺序加载脚本，按原顺序应用样式，
-样式就绪后才交付模块。旧容器或旧宿主继续逐步加载。
-
-同一构建中，请求地址、SHA-384、资源类型、MIME、大小、大小上限和实际预检策略相同的资源
-共享进行中的校验和成功结果。失败后可以重试。升级宿主并重新构建 remote 后，浏览器内置
-`verified-get` 加载器通过临时对象 URL 将校验过的字节交给带 SRI 的原生标签。下载可以并行，
-执行和样式应用仍按原顺序进行。禁用 HTTP 缓存或响应为 `no-store` 时，同一页面也可复用正文。
-运行时不持久化正文，最多保留 64 MiB，脚本加载后释放，样式可供多个 ShadowRoot 使用。
-
-对象 URL 受页面 CSP 约束，无需放宽现有策略。浏览器不支持或拒绝对象 URL、正文被淘汰、
-脚本缺少新版 Wake 标记，或样式可能需要原始 URL 解析资源时，仍通过原地址和 SRI 加载，
-此时可能再次传输正文。清单和锁应按发布策略更新，保留部署所需的缓存指令。
-
-使用[发布工具](/reference/node-api/federation)生成的生产 `lock.json` 可以携带清单原文
-`manifestText`。从宿主信任的发布位置读取并传入 `lock`，仍须传入原 `manifestUrl` 解析资源。
-运行时按 UTF-8 字节数检查清单上限并校验锁定摘要、构建和资源闭包。内嵌清单出错时拒绝加载，
-不会回退到网络。旧锁继续请求独立清单。开发和预览模式不使用内嵌清单。
-
-例如，宿主在同源 `/catalog/` 发布自己审核过的构建，并使用版本化资源路径。发布工具生成的锁
-不绑定部署地址。宿主为这一代资源读取一次锁，多个挂载共用同一个注册结果。
-
-```ts
-const base = new URL("/catalog/", location.origin);
-const response = await fetch(new URL("lock.json", base), { cache: "no-cache", redirect: "error" });
-if (!response.ok) throw new Error("无法加载 catalog 锁");
-runtime.registerRemote({
-  name: "catalog",
-  mode: "production",
-  manifestUrl: new URL("wake-federation.json", base).href,
-  lock: await response.json(),
-  assetPreflight: "verified-get",
-});
-```
-
-在需要登录的预览站点，将组件描述、Manifest 和资源部署到与页面协议、主机和端口都相同的地址。
-浏览器内置加载器使用 `credentials: "same-origin"`，同源请求可携带适用的登录 Cookie。
-跨源请求不携带 Cookie，即使两个地址只相差端口。跨源服务需要允许匿名访问并正确配置 CORS。
-
-具体发布顺序和检查项见[开发与发布](/integration/remote-delivery)。
+本地 HTTP 地址只用于开发。生产环境先[部署 remote 并锁定版本](/integration/remote-delivery)，再构建 host。资源校验见[生产锁注册](/reference/federation-runtime#注册带清单的生产锁)。
 
 ## 接入 AOT DOM 组件
 
-`host-rendered` 组件在宿主的挂载作用域中运行。在同一 scope 中将 `@crab-dev/aot-dom`、
-`@crab-dev/aot-dom/jsx-runtime` 和 `@crab-dev/aot-dom/jsx-dev-runtime` 声明为同组 singleton，
-三者使用同一 owner。开发时可以一起省略 owner。配置和 Manifest 会在加载前检查这三个入口，
-缺失成员或拆分 owner 都会失败。迁移时需要一起更新 host、remote、Manifest 和生产 lock。
-
-`isolated` 使用独立的 ShadowRoot，跨边界只传递结构化数据、事件与 DOM slots。组件、函数和
-ref 不可作为结构化 props 传递。普通模块和隔离组件都无需声明宿主的共享组。
-完整契约见[项目配置](/reference/configuration/project)。
+需要共享 Context 时由宿主渲染。组件自行管理状态和样式时选择隔离挂载。两种方案任选一种。
 
 ## 批量加载 URL 组件
 
-在组件发布 JSON 的各个组件上填写相同的 `loadGroup`（例如 `"orders"`），把常在同一页
-出现的小组件一起传输。也可只填写 `frequency`（非负整数，来自宿主的历史使用次数），
-构建时会在同一 scope 内按频次从高到低自动分组。显式组和自动组分开，每包最多 10 个入口、
-512 KiB 脚本。超大入口、无提示的组件和动态分块保持独立。分组会下载同包的其他工厂，
-适合经常一起使用的组件。每个挂载仍有自己的模块状态。
-使用次数由宿主提供，Wake 不采集访问数据。仅次数变化、分组结果和顺序不变时，发布地址保持稳定。
-
-例如，先在远端配置两个相同 scope 的 isolated 入口，再使用以下 `components.json` 运行
-`wake federation build . --components components.json`。
-
-```json
-{
-  "publisher": "acme",
-  "components": {
-    "./Card": { "path": "orders/Card", "apiMajor": 1, "adapter": "lifecycle", "loadGroup": "orders" },
-    "./Badge": { "path": "orders/Badge", "apiMajor": 1, "adapter": "lifecycle", "loadGroup": "orders" }
-  }
-}
-```
-
-新版构建生成的锁携带描述原文。宿主应通过可信渠道更新锁，运行时会先核对摘要。
-旧锁仍按 URL 请求描述。安装后可用 `await runtime.preloadMany([cardUrl, badgeUrl])`
-预热路由入口，重复 URL 自动去重，预热不会挂载组件。
-
-若同页组件可信且不会修改共享样式表，可在安装时传入 `sharedStyles: true`。
-对于分组中没有共享依赖和延迟分块的简单入口，运行时可在多个 ShadowRoot 间复用同一张
-构造样式表。样式文本随清单下发，总量受限。需要独立可变样式、严格依赖外链 CSP 的页面
-请保留默认设置。未满足条件时仍使用带完整性校验的样式链接。
-
-## 验证方式
-
-验证按钮首次加载、直接刷新及 remote 修改后的更新。停止 remote 并观察明确错误；恢复后重试。检查 host 类型声明和浏览器网络请求的 remote origin。生产 lock 使用[CLI 参考](/reference/cli/federation)和现有回归测试验证。
+多个组件经常同屏出现时，再配置[分组、预热与样式复用](/reference/federation-runtime#批量加载-url-组件)。
 
 ## 常见错误
 
+- `WAKE_FED_INIT_CONFLICT` 表示初始化会覆盖已有内容。若曾同步过类型，确认声明入口仍有效，直接启动开发服务。不要覆盖手写文件。
 - origin 不匹配：`localhost` 和 `127.0.0.1` 不是同一个 origin，配置与访问地址保持一致。
 - 导入名称错误：配置名 catalog 与 expose greeting 组合为 `catalog/greeting`。
 - 生产缺 lock：先发布 remote，再生成匹配生产配置的 lock，不使用开发 HTTP 地址。
 
 ## 下一步
 
-继续[在 AOT DOM 中使用远程组件](/integration/remote-aot-dom)，或让组件使用[独立的挂载作用域](/integration/remote-isolated)。查询命令时再看[Federation CLI](/reference/cli/federation)。
+继续[在 AOT DOM 中使用远程组件](/integration/remote-aot-dom)，或让组件使用[独立的挂载作用域](/integration/remote-isolated)。

@@ -1,11 +1,11 @@
 .wake-nav {
   color: var(--wake-site-copy);
-  font: 400 15px/1.6 var(--wake-site-sans);
+  font: 500 14px/24px var(--wake-site-sans);
 }
 .wake-nav h2 {
-  margin: 22px 12px 6px;
+  margin: 20px 12px 6px;
   color: var(--wake-site-ink);
-  font: 600 15px/1.6 var(--wake-site-sans);
+  font: 600 14px/1.6 var(--wake-site-sans);
 }
 .wake-nav section:first-of-type > h2 { margin-top: 0; }
 .wake-nav a, .wake-nav button {
@@ -14,17 +14,28 @@
   box-sizing: border-box;
   width: 100%;
   padding: 6px 12px;
+  border-radius: 8px;
   color: inherit;
   background: transparent;
   border: none;
-  border-radius: 7px;
   font: inherit;
   text-align: left;
   text-decoration: none;
   overflow-wrap: anywhere;
   cursor: pointer;
 }
-.wake-nav button { justify-content: space-between; gap: 10px; }
+.wake-nav section a {
+  margin-left: 20px;
+  width: calc(100% - 20px);
+  padding-inline: 8px 12px;
+}
+.wake-nav button {
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--wake-site-ink);
+  font-weight: 600;
+}
+.wake-nav section > div { margin-top: 12px; }
 .wake-nav button::after {
   content: "";
   width: 6px;
@@ -35,12 +46,17 @@
   transform: rotate(-45deg);
 }
 .wake-nav button[aria-expanded="true"]::after { transform: rotate(45deg); }
-.wake-nav-nested { margin: 2px 0 8px 12px; border-left: 1px solid var(--wake-site-line); }
-.wake-nav :is(a, button):hover { background: var(--wake-site-tint); }
-.wake-nav a[aria-current] {
-  font-weight: 500;
-  color: var(--wake-site-link);
+.wake-nav :is(a, button):hover {
   background: color-mix(in srgb, var(--wake-site-link) 8%, transparent);
+  color: var(--wake-site-ink);
+}
+.wake-nav a[aria-current] {
+  background: color-mix(in srgb, var(--wake-site-link) 9%, transparent);
+  color: var(--wake-site-link);
+  font-weight: 700;
+}
+.wake-nav section a[aria-current]:hover {
+  background: color-mix(in srgb, var(--wake-site-link) 17%, transparent);
 }
 .wake-nav :focus-visible { outline: 2px solid var(--wake-site-link); outline-offset: 1px; }
 .wake-nav-chapters { display: none; }
@@ -54,5 +70,5 @@
     border-bottom: 1px solid var(--wake-site-line);
   }
   .wake-nav-chapters a { width: auto; font-weight: 500; padding-inline: 10px; }
-  .wake-nav :is(a, button) { min-height: 42px; }
+  .wake-nav :is(a, button) { min-height: 44px; }
 }

@@ -1,5 +1,5 @@
 +++
-title = "在 AOT DOM 中使用远程组件"
+title = "在宿主渲染远程组件"
 description = "把远程按钮放进应用的 AOT DOM 树，并统一 AOT DOM 依赖。"
 kind = "tutorial"
 status = "stable"
@@ -7,7 +7,7 @@ status = "stable"
 
 import { ResultPanel, Callout, NextActions, NextLink } from "../site/components.tsx"
 
-# 在 AOT DOM 中使用远程组件
+# 在宿主渲染远程组件
 
 <ResultPanel>
 在 host 页面点击“远程计数”，数字会递增。按钮代码来自 catalog，渲染仍在 host 的 AOT DOM 树中。
@@ -20,7 +20,7 @@ import { ResultPanel, Callout, NextActions, NextLink } from "../site/components.
 在两个项目根分别安装相同版本的依赖：
 
 ```bash title="分别在 host 和 remote 执行"
-npm install @crab-dev/aot-dom@0.2.0
+npm install --save-exact @crab-dev/aot-dom@0.4.3
 ```
 
 在两边的 `tsconfig.json` 中设置 `compilerOptions.jsx = "preserve"` 和 `compilerOptions.jsxImportSource = "@crab-dev/aot-dom"`。以下文件路径分别相对各自项目根。
@@ -53,15 +53,12 @@ mode = "host-rendered"
 scope = "aot-dom"
 ```
 
-两个项目必须使用同一组 AOT DOM 和 JSX 实例。展开并复制下面的三项配置到两边的配置文件末尾。这是本例的必需步骤，内容可以先保持不变。
-
-<details className="wake-details">
-<summary>必需配置：复制到 host 和 remote 的三项 AOT DOM 共享设置</summary>
+两个项目必须使用同一组 AOT DOM 和 JSX 实例。把下面的三项配置同时追加到 host 和 remote。三个入口都由 catalog 提供，这样宿主树和远程按钮能共用一份状态与 Context 实现。
 
 ```toml title="host/wake.config.toml 与 remote/wake.config.toml"
 [federation.shared."@crab-dev/aot-dom"]
 scope = "aot-dom"
-required_version = "0.2.0"
+required_version = "0.4.3"
 singleton = true
 strict = true
 fallback = true
@@ -70,7 +67,7 @@ owner = "catalog"
 
 [federation.shared."@crab-dev/aot-dom/jsx-runtime"]
 scope = "aot-dom"
-required_version = "0.2.0"
+required_version = "0.4.3"
 singleton = true
 strict = true
 fallback = true
@@ -79,29 +76,26 @@ owner = "catalog"
 
 [federation.shared."@crab-dev/aot-dom/jsx-dev-runtime"]
 scope = "aot-dom"
-required_version = "0.2.0"
+required_version = "0.4.3"
 singleton = true
 strict = true
 fallback = true
 coherence_group = "aot-dom"
 owner = "catalog"
-
 ```
-
-</details>
 
 本例的 `owner = "catalog"` 表示由 catalog 提供共享实现；host 的 AOT DOM 树也使用这一组实例。`scope` 和 `coherence_group` 将三个入口作为整体选择，`fallback = true` 让 remote 发布可加载的共享代码。
 
 <details className="wake-details">
 <summary>以后修改版本或 owner 时，检查哪些地方？</summary>
 
-同时更新两边的 AOT DOM 版本与 `required_version`。三个入口的 scope、coherence_group 和 owner 保持一致。owner 必须是当前容器或已配置的 remote；catalog 没有配置 shell 时，不能直接把 owner 改成 shell。完整限制见[项目配置](/reference/configuration/project)。
+同时更新两边的 AOT DOM 版本与 `required_version`。三个入口的 scope、coherence_group 和 owner 保持一致。owner 必须是当前容器或已配置的 remote；catalog 没有配置 shell 时，不能直接把 owner 改成 shell。完整限制见[Federation 配置](/reference/configuration/federation)。
 
 </details>
 
 ## 3. 在 host 渲染按钮
 
-将 host 配置中的 `[html].entry` 改为 `src/entry.tsx`，用下面的入口替换原普通 DOM 示例：
+把旧的 `host/src/entry.ts` 重命名为 `host/src/entry.tsx`，避免 TypeScript 同时检查两份入口。将 host 配置中的 `[html].entry` 改为 `src/entry.tsx`，用下面的入口替换原普通 DOM 示例：
 
 ```tsx title="host/src/entry.tsx"
 import { mount } from "@crab-dev/aot-dom";
@@ -128,11 +122,12 @@ npx wake dev . --port 4174
 ```
 
 ```bash title="终端二 · host 项目根"
-npx wake federation init .
 npx wake dev . --port 4173
 ```
 
-将生成的 `wake-federation.d.ts` 加入 host 的 TypeScript include。打开 `http://127.0.0.1:4173/`，确认按钮出现、点击递增，再在两个项目分别运行 `npx tsc --noEmit`。
+沿用上一节生成的 `wake-federation.d.ts`，保留 host 的 TypeScript include。开发服务会同步新声明，无需再次初始化。打开 `http://127.0.0.1:4173/`，确认按钮出现、点击递增，再在两个项目分别运行 `npx tsc --noEmit`。
+
+若没有兼容的共享版本，加载会失败。检查[共享依赖错误](/reference/errors#共享依赖与组件)，对齐两边根包和两个 JSX 入口的版本约束，重新构建并同步类型后再点击。
 
 ## 接入实际页面时
 
@@ -158,5 +153,4 @@ npx wake dev . --port 4173
 
 <NextActions>
   <NextLink href="/integration/remote-delivery" title="准备发布" description="同步类型，锁定版本，检查生产资源。" />
-  <NextLink href="/integration/remote-isolated" title="了解隔离组件" description="让组件独立管理 挂载作用域。" />
 </NextActions>

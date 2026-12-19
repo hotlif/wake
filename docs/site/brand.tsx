@@ -5,13 +5,13 @@ export function WakeMark() {
   return <svg className="wake-mark" viewBox="0 0 116 84" fill="none" aria-hidden="true">
     <defs>
       <linearGradient id={id + "down"} x1="0" y1="0" x2=".3" y2="1">
-        <stop stopColor="#44ceff" />
-        <stop offset="1" stopColor="#1665f8" />
+        <stop stopColor="#45d9bd" />
+        <stop offset="1" stopColor="#118777" />
       </linearGradient>
       <linearGradient id={id + "up"} x1="0" y1="1" x2=".85" y2="0">
-        <stop stopColor="#3239dc" />
-        <stop offset=".55" stopColor="#3268ff" />
-        <stop offset="1" stopColor="#3a9bff" />
+        <stop stopColor="#095249" />
+        <stop offset=".55" stopColor="#137968" />
+        <stop offset="1" stopColor="#20ad90" />
       </linearGradient>
     </defs>
     <path fill={"url(#" + id + "down)"} d="M2 10Q0 4 7 4H22Q27 4 29 10L46 62 38 80H31Q25 80 23 73Z"/>

@@ -96,11 +96,15 @@
 | `/reference/compatibility` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/experimental` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
 | `/reference/glossary` | 参考与排错 | 保留 URL 与精确契约，重组说明并链接拆出的教程 |
+| `/reference/configuration/lint` | 参考 | 从 lint 命令拆出规则、预设与抑制 |
+| `/reference/node-api/lint` | 参考 | 从 lint 命令拆出调用与监听 |
+| `/reference/configuration/federation` | 参考 | 合并项目配置与 Node 配置示例 |
+| `/reference/federation-runtime` | 参考 | 从远程模块教程拆出预检、生产锁和批量加载 |
 
 ## 本轮阅读体验调整
 
-保留已有页面 URL。顶栏提供学习、AOT DOM、测试、API 参考和 Benchmark 五个栏目，侧栏只显示当前栏目的内容。
-首页先介绍工具链，再用一个计数器串联组件开发和测试。框架交互和构建器对比表位于测试示例与生产发布之间。
+保留已有页面 URL。顶栏提供指南、AOT DOM、测试、集成、Wake Docs 和参考六个栏目，侧栏只显示当前栏目的内容。
+首页先介绍工具链，再用一个计数器串联组件开发和测试。首页保留两组测量的版本和日期，汇总表与逐轮记录放到对应的基准页。
 新读者可以从 AOT DOM 入门理解一次点击，从 Wake Test 入门验证交互。参考手册按任务关联命令与 API。
 本站通过 `site/ui.tsx` 定制顶栏与分栏目录，首页和正文分别使用 `site/home.css` 与 `site/reading.css`。
 阅读样式覆盖桌面、手机和明暗主题，并排除自定义 UI 与 Demo 边界。
