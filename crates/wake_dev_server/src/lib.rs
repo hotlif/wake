@@ -3,6 +3,8 @@
 //! `wake dev <root>`：以 actix-web 起 HTTP 服务，从**内存**服务增量打包产物；notify 监听源码变更
 //! （25–75ms 自适应静默窗口）→ retained `BuildSession` 增量重建 → 经 WebSocket 广播事件 → 浏览器 client runtime
 //! 触发整页刷新 / 显示错误 overlay / 断连自动重连。SPA fallback：未知路径回退到 HTML。
+//! 一批通知按路径同时保留声明和物理身份，路由时在各挂载与监听项之间共享解析结果。
+//! 解析结果不跨批次复用。结构变化仍须重新检查目录、软链接和监听覆盖。
 //!
 //! 普通应用默认使用整页 Live Reload。可选入口 CSS 热替换不提供 `import.meta.hot` 或 JS 模块替换。
 //! Federation 的版本化 types-only / isolated-remount /
@@ -672,37 +674,7 @@ impl WatchInterest {
     }
 
     pub fn matches(&self, path: &Path) -> bool {
-        let declared_event = wake_common::fs::normalize(path);
-        let resolved_event = normalize_watch_path(path);
-        match self {
-            Self::Tree {
-                declared,
-                resolved,
-                filter,
-                excluded,
-                ..
-            } => {
-                if watch_path_is_excluded(&declared_event, &resolved_event, excluded) {
-                    return false;
-                }
-                let declared_in_tree = path_starts_with(&declared_event, declared)
-                    && !has_internal_generated_component(&declared_event, declared, *filter);
-                let resolved_in_tree = path_starts_with(&resolved_event, resolved)
-                    && !has_internal_generated_component(&resolved_event, resolved, *filter);
-                let in_tree = declared_in_tree || resolved_in_tree;
-                in_tree
-                    && (paths_equal(&declared_event, declared)
-                        || paths_equal(&resolved_event, resolved)
-                        || *filter != WatchTreeFilter::SourceFiles
-                        || declared_event
-                            .extension()
-                            .and_then(|extension| extension.to_str())
-                            .is_some_and(is_watched_ext))
-            }
-            Self::ExactFile { declared, resolved } => {
-                paths_equal(&declared_event, declared) || paths_equal(&resolved_event, resolved)
-            }
-        }
+        self.matches_event(path, false)
     }
 
     pub fn matches_exact_file(&self, path: &Path) -> bool {
@@ -710,14 +682,19 @@ impl WatchInterest {
     }
 
     pub fn matches_event(&self, path: &Path, structural: bool) -> bool {
-        if self.matches(path) {
-            return true;
-        }
-        if !structural {
-            return false;
-        }
-        let declared_event = wake_common::fs::normalize(path);
-        let resolved_event = normalize_watch_path(path);
+        self.matches_paths(
+            &wake_common::fs::normalize(path),
+            &normalize_watch_path(path),
+            structural,
+        )
+    }
+
+    fn matches_paths(
+        &self,
+        declared_event: &Path,
+        resolved_event: &Path,
+        structural: bool,
+    ) -> bool {
         match self {
             Self::Tree {
                 declared,
@@ -726,19 +703,35 @@ impl WatchInterest {
                 excluded,
                 ..
             } => {
-                if watch_path_is_excluded(&declared_event, &resolved_event, excluded) {
+                if watch_path_is_excluded(declared_event, resolved_event, excluded) {
                     return false;
                 }
-                ((path_starts_with(&declared_event, declared)
-                    && !has_internal_generated_component(&declared_event, declared, *filter))
-                    || (path_starts_with(&resolved_event, resolved)
-                        && !has_internal_generated_component(&resolved_event, resolved, *filter)))
-                    || path_starts_with(declared, &declared_event)
-                    || path_starts_with(resolved, &resolved_event)
+                let declared_in_tree = path_starts_with(declared_event, declared)
+                    && !has_internal_generated_component(declared_event, declared, *filter);
+                let resolved_in_tree = path_starts_with(resolved_event, resolved)
+                    && !has_internal_generated_component(resolved_event, resolved, *filter);
+                let in_tree = declared_in_tree || resolved_in_tree;
+                if structural {
+                    return in_tree
+                        || path_starts_with(declared, declared_event)
+                        || path_starts_with(resolved, resolved_event);
+                }
+                in_tree
+                    && (paths_equal(declared_event, declared)
+                        || paths_equal(resolved_event, resolved)
+                        || *filter != WatchTreeFilter::SourceFiles
+                        || declared_event
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(is_watched_ext))
             }
             Self::ExactFile { declared, resolved } => {
-                path_starts_with(declared, &declared_event)
-                    || path_starts_with(resolved, &resolved_event)
+                if structural {
+                    path_starts_with(declared, declared_event)
+                        || path_starts_with(resolved, resolved_event)
+                } else {
+                    paths_equal(declared_event, declared) || paths_equal(resolved_event, resolved)
+                }
             }
         }
     }
@@ -908,19 +901,49 @@ fn normalize_watch_path(path: &Path) -> PathBuf {
     wake_common::fs::resolve_existing_prefix(path)
 }
 
-fn reported_watch_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut reported = Vec::<PathBuf>::with_capacity(paths.len());
-    for path in paths {
-        let identity = normalize_watch_path(path);
-        if !reported
-            .iter()
-            .any(|existing| paths_equal(existing, &identity))
-        {
-            reported.push(identity);
+/// Keep both identities for invalidation, but resolve a notified path only once.
+/// Physical aliases inserted into `changes` already have their final spelling.
+#[derive(Default)]
+struct WatchBatch {
+    changes: BTreeMap<PathBuf, bool>,
+    resolved: HashMap<PathBuf, PathBuf>,
+}
+
+impl WatchBatch {
+    fn new(events: Vec<(PathBuf, bool)>) -> Self {
+        let mut batch = Self::default();
+        for (path, structural) in events {
+            let declared = wake_common::fs::normalize(&path);
+            let resolved = batch
+                .resolved
+                .entry(declared.clone())
+                .or_insert_with(|| normalize_watch_path(&path));
+            if *resolved != declared {
+                *batch.changes.entry(resolved.clone()).or_default() |= structural;
+            }
+            *batch.changes.entry(declared).or_default() |= structural;
         }
+        batch
     }
-    reported.sort();
-    reported
+
+    fn physical<'a>(&'a self, path: &'a Path) -> &'a Path {
+        self.resolved.get(path).map_or(path, PathBuf::as_path)
+    }
+
+    fn reported_paths(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let mut reported = Vec::<PathBuf>::with_capacity(paths.len());
+        for path in paths {
+            let identity = self.physical(path);
+            if !reported
+                .iter()
+                .any(|existing| paths_equal(existing, identity))
+            {
+                reported.push(identity.to_owned());
+            }
+        }
+        reported.sort();
+        reported
+    }
 }
 
 // One physical registration plan observes shared directories once. Reconciliation creates a
@@ -2480,22 +2503,12 @@ fn watch_and_rebuild(
             backend.notification_error(message, &mounts);
             continue;
         }
-        let mut changed = BTreeMap::<PathBuf, bool>::new();
-        for (path, structural) in changed_events {
-            for identity in [
-                wake_common::fs::normalize(&path),
-                normalize_watch_path(&path),
-            ] {
-                changed
-                    .entry(identity)
-                    .and_modify(|current| *current |= structural)
-                    .or_insert(structural);
-            }
-        }
+        let batch = WatchBatch::new(changed_events);
         // A tree may not exist when the server starts (notably `public/`). Its parent is watched
         // non-recursively until the create event arrives; then promote the new tree to a recursive
         // registration before subsequent child events can be missed.
-        let routing_interests = if changed.values().any(|structural| *structural) {
+        let structural = batch.changes.values().any(|structural| *structural);
+        let routing_interests = structural.then(|| {
             workers
                 .iter_mut()
                 .map(|worker| {
@@ -2509,14 +2522,13 @@ fn watch_and_rebuild(
                     union_watch_interests(&previous, &current)
                 })
                 .collect::<Vec<_>>()
-        } else {
-            workers
-                .iter()
-                .map(|worker| worker.watch_interests.clone())
-                .collect::<Vec<_>>()
-        };
-        let desired_interests = collect_interests(&workers);
-        if let Err(message) = backend.reconcile_routing(&desired_interests) {
+        });
+        // Plain writes leave the active registration plan intact. Structural events and
+        // rescans still establish coverage before routing. The post-build reconciliation
+        // below also checks the filesystem after an ordinary write.
+        if (structural || batch_rescan)
+            && let Err(message) = backend.reconcile_routing(&collect_interests(&workers))
+        {
             backend.lease.revoke();
             backend.retry_coverage(message);
             continue;
@@ -2524,16 +2536,21 @@ fn watch_and_rebuild(
         let affected = workers
             .iter()
             .enumerate()
-            .filter_map(|(index, _worker)| {
+            .filter_map(|(index, worker)| {
                 if batch_rescan {
                     return Some((index, Vec::new()));
                 }
-                let mount_changed = changed
+                let interests = routing_interests
+                    .as_ref()
+                    .map_or(&worker.watch_interests, |all| &all[index]);
+                let mount_changed = batch
+                    .changes
                     .iter()
                     .filter(|(path, structural)| {
-                        routing_interests[index]
+                        let resolved = batch.physical(path);
+                        interests
                             .iter()
-                            .any(|interest| interest.matches_event(path, **structural))
+                            .any(|interest| interest.matches_paths(path, resolved, **structural))
                     })
                     .map(|(path, structural)| (path.clone(), *structural))
                     .collect::<Vec<_>>();
@@ -2552,12 +2569,6 @@ fn watch_and_rebuild(
             // only the old resolved interest, so promote it to an authoritative Rescan instead of
             // forwarding an incomplete Paths payload.
             let mount_rescan = batch_rescan || mount_structural;
-            let exact_control_changed = mount_rescan
-                || mount_changed.iter().any(|path| {
-                    routing_interests[index]
-                        .iter()
-                        .any(|interest| interest.matches_exact_file(path))
-                });
             let invalidation = if mount_rescan {
                 WatchInvalidation::Rescan
             } else {
@@ -2589,6 +2600,17 @@ fn watch_and_rebuild(
                 // Lazy mounts defer source regeneration until first request. Exact configuration
                 // inputs still refresh the pending plan so that first request cannot use stale
                 // compile settings.
+                let interests = routing_interests
+                    .as_ref()
+                    .map_or(&workers[index].watch_interests, |all| &all[index]);
+                let exact_control_changed = mount_rescan
+                    || mount_changed.iter().any(|path| {
+                        let resolved = batch.physical(path);
+                        interests.iter().any(|interest| {
+                            matches!(interest, WatchInterest::ExactFile { .. })
+                                && interest.matches_paths(path, resolved, false)
+                        })
+                    });
                 if !exact_control_changed {
                     if workers[index].lazy_retry_on_source
                         || workers[index].pending_candidate.is_some()
@@ -2798,7 +2820,7 @@ fn watch_and_rebuild(
             let mount_base = workers[index].spec.base_path.clone();
             if let Some(handler) = &event_handler {
                 handler(ServerEvent::RebuildStart {
-                    changed_paths: reported_watch_paths(&mount_changed),
+                    changed_paths: batch.reported_paths(&mount_changed),
                     workspace: workspace.clone(),
                     base_path: workspace.as_ref().map(|_| mount_base.clone()),
                 });

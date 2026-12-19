@@ -11,6 +11,8 @@ export const marker = '<!-- wake-performance-v1 -->'
 const labels = new Map([
   ['northstar_app/updated_script', applicationLabels.updated_script],
   ['northstar_app/reload', applicationLabels.reload],
+  ['northstar_app/pnp349_updated_script', applicationLabels.pnp349_updated_script],
+  ['northstar_app/pnp349_reload', applicationLabels.pnp349_reload],
   ['northstar_app/boot', applicationLabels.boot],
   ['northstar/dev_config_map', '开发增量 · Source Map'],
   ['northstar/dev_config', '开发增量 · 无映射'],
@@ -60,7 +62,7 @@ export function buildComment(run, reports) {
   let missing = 0
   for (const [id, label] of labels) {
     const { item, enforce } = rows.get(id) ?? {}
-    const target = summary.length + details.length < 13 ? summary : details
+    const target = summary.length + details.length < 15 ? summary : details
     if (!valid(item?.base) || !valid(item?.head)) {
       missing++
       target.push('| ' + label + ' | — | — | — | 数据缺失 |')
@@ -99,7 +101,7 @@ export function buildComment(run, reports) {
     try {
       const { markdown, summary: npmSummary, failures } = npmComparison(report)
       if (failures) lines.push('', markdown)
-      else lines.push('', npmSummary, '', '<details><summary>安装明细和启动耗时</summary>', '', markdown, '', '</details>')
+      else lines.push('', npmSummary, '', '<details><summary>安装明细、启动与 Northstar 构建</summary>', '', markdown, '', '</details>')
     } catch {
       lines.push('', 'npm · ' + platform + ' 缺少有效报告。')
     }

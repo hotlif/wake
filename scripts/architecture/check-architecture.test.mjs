@@ -3102,24 +3102,29 @@ test('directory and exact products share one reserved cross-process commit lock'
   assert.ok(publishStart >= 0 && publishEnd > publishStart, 'staged publication must remain inspectable')
   const publish = app.slice(publishStart, publishEnd)
   const directoryStageAt = publish.indexOf('.tempdir_in(project_root)')
-  const directoryMaterializeAt = publish.indexOf('materialize(&stage_root)?', directoryStageAt)
+  const directoryMaterializeAt = publish.indexOf('materialize(&stage_root, &mut generated)?', directoryStageAt)
   const directoryCommitAt = publish.indexOf('cancellation.commit(', directoryMaterializeAt)
+  const lockedPublishAt = publish.indexOf('directory_output::commit_with_generated(', directoryCommitAt)
   assert.ok(
     directoryStageAt >= 0
       && directoryMaterializeAt > directoryStageAt
-      && directoryCommitAt > directoryMaterializeAt,
+      && directoryCommitAt > directoryMaterializeAt
+      && lockedPublishAt > directoryCommitAt,
     'application and Docs candidates must materialize in the protected project domain before commit',
   )
   assert.doesNotMatch(publish, /tempdir_in\(parent\)/)
-  assert.match(publish, /commit_staged_output_with\s*\(/)
   assert.match(
-    publish,
-    /\|\|\s*\{[\s\S]*?resolve_safe_output_directory\s*\([\s\S]*?locked_target\s*!=\s*target/,
+    publish.slice(lockedPublishAt),
+    /\|\|\s*\{[\s\S]*?resolve_safe_output_directory\s*\([\s\S]*?locked_target\s*!=\s*target[\s\S]*?Ok\(generated\)/,
     'application and Docs outputs must repeat path and ownership validation after locking',
   )
 
   const directoryOutput = readWorkspace('crates/wake_app/src/directory_output.rs')
-  const commitStart = directoryOutput.indexOf('fn commit_staged_output_with(')
+  const wrapperStart = directoryOutput.indexOf('fn commit_staged_output_with(')
+  const commitStart = directoryOutput.indexOf('fn commit_with_generated<')
+  assert.ok(wrapperStart >= 0 && commitStart > wrapperStart)
+  assert.match(directoryOutput.slice(wrapperStart, commitStart), /commit_with_generated\s*\(/,
+    'disk-only directory commits must use the same locking path as generated files')
   const commitEnd = directoryOutput.indexOf('\nfn commit_staged_output_locked(', commitStart)
   assert.ok(commitStart >= 0 && commitEnd > commitStart, 'the locking commit wrapper must remain inspectable')
   const commit = directoryOutput.slice(commitStart, commitEnd)
@@ -3149,6 +3154,11 @@ test('directory and exact products share one reserved cross-process commit lock'
   const lockedEnd = directoryOutput.indexOf('\nfn rollback_output_tree(', lockedStart)
   assert.ok(lockedEnd > lockedStart, 'the locked commit and rollback boundary must remain inspectable')
   const lockedCommit = directoryOutput.slice(lockedStart, lockedEnd)
+  const verifyGeneratedAt = lockedCommit.indexOf('generated.validate(staging, &staged_set)?')
+  const backupAt = lockedCommit.indexOf('std::fs::copy(&current, &saved)')
+  const installAt = lockedCommit.indexOf('atomic_write(&destination, &bytes)')
+  assert.ok(verifyGeneratedAt >= 0 && backupAt > verifyGeneratedAt && installAt > backupAt,
+    'Windows reservations must be verified under the lock before backup and installation')
   assert.match(
     lockedCommit,
     /rollback_output_tree\s*\(/,

@@ -384,6 +384,22 @@ impl BuildSession {
         self.generation
     }
 
+    /// Application context only. Reports have no create/modify tags. A single
+    /// path must be an ordinary file at its physical project path. Batches
+    /// remain structural even if each script has a known loader snapshot.
+    #[doc(hidden)]
+    pub fn invalidate_reported_paths(&mut self, paths: &[PathBuf]) -> u64 {
+        use crate::incremental::ReportedFile;
+        let known = match self.bundler.classify_reported_files(paths) {
+            ReportedFile::Ambiguous => return self.invalidate_filesystem(),
+            ReportedFile::Structural => false,
+            ReportedFile::CurrentScript => self.committed.as_ref().is_some_and(|committed| {
+                committed.generation == self.generation && committed.output.diagnostics.is_empty()
+            }),
+        };
+        self.invalidate_paths(paths, !known)
+    }
+
     /// Derive an isolated candidate against a new filesystem, with no committed output.
     ///
     /// `None` means authoritative Rescan: reread every source. `Some((paths, structural))`

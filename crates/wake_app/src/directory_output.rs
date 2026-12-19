@@ -1,9 +1,118 @@
+//! Under the directory publication lock, install a complete, validated generation.
+//! On Windows a private application stage may reserve a generated file name while
+//! its immutable bytes remain in memory. A reservation must stay pinned until the
+//! commit finishes, must never publish an empty file, and must not bypass backup,
+//! ownership validation, collision checks, or the destination's atomic writer.
+
 use super::{
     WakeError, acquire_output_commit_lock, atomic_write, is_output_commit_lock_path,
     metadata_is_link_or_reparse_point, resolve_physical_lock_path, resolve_physical_output_path,
 };
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+#[cfg(all(test, windows))]
+mod tests;
+
+#[derive(Default)]
+pub(super) struct GeneratedFiles<'a> {
+    files: BTreeMap<PathBuf, (&'a [u8], std::fs::File)>,
+    expected: BTreeSet<PathBuf>,
+}
+
+impl<'a> GeneratedFiles<'a> {
+    pub(super) fn inventory(&mut self) -> Option<&mut BTreeSet<PathBuf>> {
+        (!self.files.is_empty()).then_some(&mut self.expected)
+    }
+
+    pub(super) fn write(&mut self, path: &Path, bytes: &'a [u8]) -> Result<(), WakeError> {
+        // Keep the number of live handles bounded even for split applications.
+        #[cfg(windows)]
+        if self.files.len() < 64
+            && !bytes.is_empty()
+            && let Some(pin) = reserve(path)
+        {
+            self.files.insert(path.to_path_buf(), (bytes, pin));
+            return Ok(());
+        }
+        atomic_write(path, bytes)
+    }
+
+    #[cfg(windows)]
+    fn validate(&self, staging: &Path, staged: &BTreeSet<PathBuf>) -> Result<(), WakeError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        for (path, (_, pin)) in &self.files {
+            let valid = path
+                .strip_prefix(staging)
+                .is_ok_and(|name| staged.contains(name))
+                && std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)
+                    .ok()
+                    .and_then(|current| reservation_id(&current))
+                    .is_some_and(|id| Some(id) == reservation_id(pin));
+            if !valid {
+                return Err(WakeError::new(
+                    "WAKE_OUTPUT_COLLISION",
+                    "generated output reservation changed before publication",
+                )
+                .at(path));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn reserve(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // Fall back to ordinary staging on filesystems without stable file IDs.
+    reservation_id(&file)?;
+    Some(file)
+}
+
+#[cfg(windows)]
+fn reservation_id(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: the file owns this handle for both queries. The second buffer and
+    // byte count correspond to FileIdInfo (including 128-bit IDs on ReFS).
+    let ok = unsafe {
+        GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0
+            && GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut id).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            ) != 0
+    };
+    (ok && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        && info.nNumberOfLinks == 1
+        && info.nFileSizeHigh == 0
+        && info.nFileSizeLow == 0)
+        .then_some((id.VolumeSerialNumber, id.FileId.Identifier))
+}
 
 #[cfg(test)]
 pub(super) fn commit_output_tree(staging: &Path, target: &Path) -> Result<(), WakeError> {
@@ -37,6 +146,26 @@ pub(super) fn commit_staged_output_with(
     revalidate: impl FnOnce() -> Result<(), WakeError>,
     fail_after_installs: Option<usize>,
 ) -> Result<(), WakeError> {
+    commit_with_generated(
+        staging,
+        target,
+        owned_roots,
+        product,
+        backup_prefix,
+        || revalidate().map(|()| GeneratedFiles::default()),
+        fail_after_installs,
+    )
+}
+
+pub(super) fn commit_with_generated<'a>(
+    staging: &Path,
+    target: &Path,
+    owned_roots: Option<&[&str]>,
+    product: &str,
+    backup_prefix: &str,
+    revalidate: impl FnOnce() -> Result<GeneratedFiles<'a>, WakeError>,
+    fail_after_installs: Option<usize>,
+) -> Result<(), WakeError> {
     let target_identity = resolve_physical_output_path(target)?;
     let output_scopes = resolve_directory_output_scopes(&target_identity, owned_roots)?;
     let commit_lock = acquire_output_commit_lock(product)?;
@@ -57,9 +186,10 @@ pub(super) fn commit_staged_output_with(
         .at(&locked_identity));
     }
     validate_directory_output_commit_scope(&locked_scopes, commit_lock.lock_paths(), product)?;
-    revalidate()?;
+    let generated = revalidate()?;
     commit_staged_output_locked(
         staging,
+        generated,
         &locked_identity,
         owned_roots,
         product,
@@ -115,12 +245,15 @@ pub(super) fn validate_directory_output_commit_scope(
 
 fn commit_staged_output_locked(
     staging: &Path,
+    mut generated: GeneratedFiles<'_>,
     target: &Path,
     owned_roots: Option<&[&str]>,
     product: &str,
     backup_prefix: &str,
     fail_after_installs: Option<usize>,
 ) -> Result<(), WakeError> {
+    #[cfg(all(test, windows))]
+    tests::inspect_staging(staging);
     if !staging.is_dir() {
         return Err(WakeError::new(
             "WAKE_IO",
@@ -133,16 +266,32 @@ fn commit_staged_output_locked(
     }
     let staged_files = collect_scoped_output_files(staging, owned_roots, product, true)?;
     let existing_files = collect_scoped_output_files(target, owned_roots, product, false)?;
-    let staged_set = staged_files.iter().cloned().collect::<BTreeSet<_>>();
+    let staged_set = if let Some(expected) = generated.inventory() {
+        // A copied reservation would otherwise look like another empty asset.
+        // Reuse this inventory as the stale-file filter after comparing names.
+        if staged_files.iter().ne(expected.iter()) {
+            return Err(WakeError::new(
+                "WAKE_OUTPUT_COLLISION",
+                "staged application output does not match its generated file list",
+            )
+            .at(staging));
+        }
+        std::mem::take(expected)
+    } else {
+        staged_files.iter().cloned().collect()
+    };
     let mut replacements = Vec::new();
 
     for relative in staged_files {
         let source = staging.join(&relative);
         let destination = target.join(&relative);
         validate_output_file_shape(target, &relative, product)?;
-        let bytes = std::fs::read(&source).map_err(|error| {
-            output_commit_error(product, "prepare", "read staged file", &source, error)
-        })?;
+        let bytes = match generated.files.get(&source) {
+            Some((bytes, _)) => Cow::Borrowed(*bytes),
+            None => Cow::Owned(std::fs::read(&source).map_err(|error| {
+                output_commit_error(product, "prepare", "read staged file", &source, error)
+            })?),
+        };
         if destination.is_file() {
             let current = std::fs::read(&destination).map_err(|error| {
                 output_commit_error(
@@ -153,12 +302,14 @@ fn commit_staged_output_locked(
                     error,
                 )
             })?;
-            if current == bytes {
+            if current.as_slice() == bytes.as_ref() {
                 continue;
             }
         }
         replacements.push((relative, bytes));
     }
+    #[cfg(windows)]
+    generated.validate(staging, &staged_set)?;
     let stale = existing_files
         .into_iter()
         .filter(|relative| !staged_set.contains(relative))

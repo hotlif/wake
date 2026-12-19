@@ -59,11 +59,9 @@ mod output;
 mod test_session;
 mod topology;
 
+use directory_output::{GeneratedFiles, collect_output_tree_files, commit_staged_output};
 #[cfg(test)]
-use directory_output::commit_output_tree;
-use directory_output::{
-    collect_output_tree_files, commit_staged_output, commit_staged_output_with,
-};
+use directory_output::{commit_output_tree, commit_staged_output_with};
 use docs_workspace::{
     DocsWorkspaceTopology, ResolvedDocsWorkspace, discover_docs_workspaces,
     docs_workspace_topology, scope_workspace_error, validate_workspace_route_mounts,
@@ -2418,7 +2416,25 @@ fn write_application_output(
     application: &PreparedApplicationOutput,
     stage: &Path,
 ) -> Result<(), WakeError> {
-    write_build_output(&application.output, stage, application.release.as_ref())?;
+    write_application_output_with(prepared, application, stage, None)
+}
+
+fn write_application_output_with<'a>(
+    prepared: &PreparedBuild,
+    application: &'a PreparedApplicationOutput,
+    stage: &Path,
+    generated: Option<&mut GeneratedFiles<'a>>,
+) -> Result<(), WakeError> {
+    // Docs, federation and cache-managed releases may consume the staged bytes.
+    if let Some(generated) =
+        generated.filter(|_| application.release.is_none() && !prepared.config.federation.enabled)
+    {
+        write_build_output_with(&application.output, stage, None, |path, bytes| {
+            generated.write(path, bytes)
+        })?;
+    } else {
+        write_build_output(&application.output, stage, application.release.as_ref())?;
+    }
     application.federation.write_public_to(stage)?;
     let html_path = output_file_path(stage, "index.html")?;
     atomic_write(&html_path, application.html.as_bytes())?;
@@ -2476,9 +2492,23 @@ fn finish_output(
             OutputProduct::Application,
             cancellation,
             application.release.as_ref(),
-            |stage| {
-                write_application_output(prepared, &application, stage)?;
-                stage_public_assets(&public, stage)
+            |stage, generated| {
+                write_application_output_with(prepared, &application, stage, Some(generated))?;
+                let mut inventory = generated.inventory();
+                if let Some(paths) = inventory.as_deref_mut() {
+                    for file in &application.result.files {
+                        paths.insert(PathBuf::from(&file.path));
+                    }
+                    // These internal outputs are absent from the application result.
+                    for chunk in &application.output.chunks {
+                        if chunk.source_map.is_some() {
+                            paths.insert(format!("{}.map", chunk.file_name).into());
+                        }
+                    }
+                    paths.insert("manifest.json".into());
+                    paths.insert(OUTPUT_OWNERSHIP_FILE.into());
+                }
+                stage_public_assets(&public, stage, inventory)
             },
         )?;
         application.result.files.extend(public_files);
@@ -2489,12 +2519,17 @@ fn finish_output(
 }
 
 /// Copy fixed-name application assets inside the existing publication transaction.
-fn stage_public_assets(public: &Path, stage: &Path) -> Result<Vec<OutputFile>, WakeError> {
+fn stage_public_assets(
+    public: &Path,
+    stage: &Path,
+    inventory: Option<&mut BTreeSet<PathBuf>>,
+) -> Result<Vec<OutputFile>, WakeError> {
     fn visit(
         base: &Path,
         source: &Path,
         stage: &Path,
         files: &mut Vec<OutputFile>,
+        mut inventory: Option<&mut BTreeSet<PathBuf>>,
     ) -> Result<(), WakeError> {
         let metadata = std::fs::symlink_metadata(source)
             .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(source))?;
@@ -2511,7 +2546,7 @@ fn stage_public_assets(public: &Path, stage: &Path) -> Result<Vec<OutputFile>, W
             {
                 let entry = entry
                     .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(source))?;
-                visit(base, &entry.path(), stage, files)?;
+                visit(base, &entry.path(), stage, files, inventory.as_deref_mut())?;
             }
         } else if metadata.is_file() {
             let relative = source.strip_prefix(base).expect("public descendant");
@@ -2546,6 +2581,9 @@ fn stage_public_assets(public: &Path, stage: &Path) -> Result<Vec<OutputFile>, W
                 .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(source))?;
             let bytes = std::io::copy(&mut input, &mut destination)
                 .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(&target))?;
+            if let Some(paths) = inventory {
+                paths.insert(relative.to_path_buf());
+            }
             files.push(OutputFile {
                 path: relative.to_string_lossy().replace('\\', "/"),
                 kind: OutputFileKind::Asset,
@@ -2562,7 +2600,7 @@ fn stage_public_assets(public: &Path, stage: &Path) -> Result<Vec<OutputFile>, W
         Ok(_) => {}
     }
     let mut files = Vec::new();
-    visit(public, public, stage, &mut files)?;
+    visit(public, public, stage, &mut files, inventory)?;
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
 }
@@ -2808,18 +2846,27 @@ fn write_build_output(
     outdir: &Path,
     release: Option<&cache_publication::Release>,
 ) -> Result<(), WakeError> {
+    write_build_output_with(output, outdir, release, atomic_write)
+}
+
+fn write_build_output_with<'a>(
+    output: &'a BuildOutput,
+    outdir: &Path,
+    release: Option<&cache_publication::Release>,
+    mut write_chunk: impl FnMut(&Path, &'a [u8]) -> Result<(), WakeError>,
+) -> Result<(), WakeError> {
     std::fs::create_dir_all(outdir)
         .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(outdir))?;
     for chunk in &output.chunks {
         let path = output_file_path(outdir, &chunk.file_name)?;
-        atomic_write(&path, chunk.code.as_bytes())?;
+        write_chunk(&path, chunk.code.as_bytes())?;
         if let Some(map) = &chunk.source_map {
             let name = match release {
                 Some(release) => release.maps[&chunk.file_name].clone(),
                 None => format!("{}.map", chunk.file_name),
             };
             let map_path = output_file_path(outdir, name)?;
-            atomic_write(&map_path, map.as_bytes())?;
+            write_chunk(&map_path, map.as_bytes())?;
         }
     }
     for asset in &output.assets {
@@ -3225,18 +3272,18 @@ fn publish_staged_output<T>(
         product,
         cancellation,
         None,
-        materialize,
+        |stage, _| materialize(stage),
     )
 }
 
-fn publish_staged_output_checked<T>(
+fn publish_staged_output_checked<'a, T>(
     project_root: &Path,
     protected_inputs: &[&Path],
     requested: &Path,
     product: OutputProduct,
     cancellation: &CancellationToken,
     release: Option<&cache_publication::Release>,
-    materialize: impl FnOnce(&Path) -> Result<T, WakeError>,
+    materialize: impl FnOnce(&Path, &mut GeneratedFiles<'a>) -> Result<T, WakeError>,
 ) -> Result<(T, PathBuf), WakeError> {
     let _progress = wake_common::progress::phase("publish", || requested.display().to_string());
     let target = resolve_safe_output_directory(project_root, protected_inputs, requested, product)?;
@@ -3250,10 +3297,11 @@ fn publish_staged_output_checked<T>(
     let stage_root = staging.path().join("output");
     std::fs::create_dir_all(&stage_root)
         .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(&stage_root))?;
-    let value = materialize(&stage_root)?;
+    let mut generated = GeneratedFiles::default();
+    let value = materialize(&stage_root, &mut generated)?;
     write_output_ownership_marker(&stage_root, product)?;
     cancellation.commit(|| {
-        commit_staged_output_with(
+        directory_output::commit_with_generated(
             &stage_root,
             &target,
             None,
@@ -3276,7 +3324,7 @@ fn publish_staged_output_checked<T>(
                 if let Some(release) = release {
                     release.check_existing(&stage_root, &locked_target)?;
                 }
-                Ok(())
+                Ok(generated)
             },
             None,
         )
@@ -3882,6 +3930,11 @@ impl BuildContext {
         })
     }
 
+    /// An empty list requests an authoritative rescan. For a complete list of
+    /// changes, a known source that is still an ordinary file can reuse its
+    /// resolution graph while its dependency shape is unchanged. Structural
+    /// changes and uncertain identities retain full discovery. Even a repeated
+    /// notification publishes the application to the requested output directory.
     pub fn rebuild(
         &self,
         changed_paths: Vec<PathBuf>,
@@ -3924,7 +3977,6 @@ impl BuildContext {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(WakeError::closed("BuildContext"));
         }
-        let invalidation = invalidation.normalized();
         let (sender, receiver) = mpsc::channel();
         self.inner
             .sender
@@ -4127,11 +4179,8 @@ fn run_build_context(
                         return Err(watch_coverage_pending_error());
                     }
                     let rescan = invalidation.is_rescan();
-                    let paths = invalidation
-                        .paths()
-                        .iter()
-                        .map(|path| absolute_from(&refresh_state.accepted.root, path))
-                        .collect::<Vec<_>>();
+                    let paths =
+                        context_change_paths(&refresh_state.accepted.root, invalidation.paths());
                     let control_interests = union_watch_interests(
                         &project_control_interests(&refresh_state.accepted),
                         &discovery_floor,
@@ -4444,6 +4493,30 @@ fn run_build_context(
     }
 }
 
+fn context_change_paths(root: &Path, reported: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(reported.len());
+    for path in reported {
+        // Resolve relative paths against the accepted project, never the process cwd.
+        // Keep both keys on a link retarget. The loader may retain the declared
+        // spelling even though the watch interest observes the physical target.
+        let absolute = root.join(path);
+        let declared = wake_common::fs::normalize(&absolute);
+        let resolved = wake_common::fs::resolve_existing_prefix(&absolute);
+        if declared != resolved {
+            paths.push(declared);
+        }
+        paths.push(resolved);
+    }
+    paths
+}
+
+fn is_ordinary_project_file(prepared: &PreparedBuild, path: &Path) -> bool {
+    path.starts_with(&prepared.root)
+        && !prepared.generation.owns_logical_file(path)
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && !metadata_is_link_or_reparse_point(&meta))
+}
+
 fn execute_context_session_build(
     prepared: &PreparedBuild,
     options: &BuildOptions,
@@ -4466,6 +4539,11 @@ fn execute_context_session_build(
     if invalidate {
         if invalidated.is_empty() {
             session.application.invalidate_filesystem();
+        } else if prepared.config.component_scan.is_empty()
+            && !prepared.config.federation.enabled
+            && (invalidated.len() > 1 || is_ordinary_project_file(prepared, &invalidated[0]))
+        {
+            session.application.invalidate_reported_paths(invalidated);
         } else {
             session.application.invalidate_paths(invalidated, true);
         }

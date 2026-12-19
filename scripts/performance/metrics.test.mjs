@@ -51,11 +51,15 @@ test('release budgets cover the whole Windows closure and keep Unix targets inde
   }
 })
 
-test('PR labels cover 30–40 unique, measured indicators and keep details collapsible', () => {
+test('PR labels include the fixed PnP workload and keep details collapsible', () => {
   const names = [...keyBenchmarks.flatMap(spec => spec.gateIds ?? [spec.filter]), ...Object.keys(applicationLabels)]
+  assert.equal(names.length, 42)
   assert.equal(names.length, new Set(names).size)
-  assert.ok(names.length >= 30 && names.length <= 40)
+  for (const key of ['pnp349_boot', 'pnp349_reload', 'pnp349_updated_script']) {
+    assert.ok(applicationLabels[key], key)
+  }
   const body = buildComment({ head_sha: 'a'.repeat(40), conclusion: 'success' }, [])
+  assert.match(body.split('<details>')[0], /PnP 349 ZIP · 读到新脚本/)
   assert.match(body, /<details>/)
   assert.match(body, /常驻/)
   assert.match(body, /缓存文件/)

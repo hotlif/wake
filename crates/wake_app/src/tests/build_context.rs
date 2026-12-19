@@ -1,6 +1,236 @@
 use super::*;
 
 #[test]
+fn build_context_source_edit_and_same_bytes_skip_graph_resolution() {
+    let fixture = Fixture::new("context-source-work");
+    fixture.write(
+        "src/index.js",
+        "import { n } from './value.js'; globalThis.n=n;",
+    );
+    fixture.write("src/value.js", "export const n=1;");
+    fixture.write("src/other.js", "export const n=3;");
+    let options = BuildOptions {
+        project: fixture.project(),
+        write: false,
+        ..BuildOptions::default()
+    };
+    let mut prepared = prepare_build(&options).unwrap();
+    let mut session = create_session(&mut prepared, &options, true).unwrap();
+    let rebuild = |session: &mut ProjectBuildSession, paths: &[PathBuf]| {
+        execute_context_session_build(
+            &prepared,
+            &options,
+            session,
+            paths,
+            true,
+            &CancellationToken::default(),
+        )
+        .unwrap()
+    };
+    let before = rebuild(&mut session, &[]);
+    let resolutions = session.application.resolve_exec_count();
+    assert!(resolutions > 0);
+    let changed = [prepared.root.join("src/value.js")];
+    for expected in [1, 0] {
+        let loads = session.application.load_exec_count();
+        let topology = session.application.topology_reuse_count();
+        fixture.write("src/value.js", "export const n=2;");
+        let result = rebuild(&mut session, &changed);
+        assert_ne!(before.code, result.code);
+        assert_eq!(
+            result.code,
+            build(options.clone(), &CancellationToken::default())
+                .unwrap()
+                .code
+        );
+        assert_eq!(result.updated_module_count, expected);
+        assert_eq!(session.application.load_exec_count() - loads, 1);
+        assert_eq!(session.application.resolve_exec_count(), resolutions);
+        assert_eq!(
+            session.application.topology_reuse_count() - topology,
+            expected as u64
+        );
+    }
+    fixture.write("src/value.js", "export { n } from './other.js';");
+    let result = rebuild(&mut session, &changed);
+    assert!(session.application.resolve_exec_count() > resolutions);
+    assert_eq!(
+        result.code,
+        build(options.clone(), &CancellationToken::default())
+            .unwrap()
+            .code
+    );
+    let loads = session.application.load_exec_count();
+    fixture.write("src/value.js", "export { n } from './other.js'; // edit");
+    fixture.write("src/other.js", "export const n=4;");
+    let result = rebuild(
+        &mut session,
+        &[
+            prepared.root.join("src/other.js"),
+            prepared.root.join("src/value.js"),
+        ],
+    );
+    assert_eq!(session.application.load_exec_count() - loads, 2);
+    assert_eq!(
+        result.code,
+        build(options, &CancellationToken::default()).unwrap().code
+    );
+}
+
+#[test]
+fn build_context_untyped_paths_recheck_shadowing_deletion_rename_and_rescan() {
+    let fixture = Fixture::new("context-shadow");
+    fixture.write(
+        "src/index.js",
+        "import { n } from './value.js'; globalThis.n=n;",
+    );
+    fixture.write("src/value.ts", "export const n=1;");
+    let options = BuildOptions {
+        project: fixture.project(),
+        write: false,
+        ..BuildOptions::default()
+    };
+    let context = BuildContext::create(options.clone()).unwrap();
+    let check = |paths: &[&str]| {
+        let hot = context
+            .rebuild(
+                paths.iter().map(PathBuf::from).collect(),
+                CancellationToken::default(),
+            )
+            .unwrap();
+        let cold = build(options.clone(), &CancellationToken::default()).unwrap();
+        assert!(hot.success && cold.success);
+        assert_eq!(hot.code, cold.code);
+        hot.code
+    };
+    let initial = check(&[]);
+    fixture.write("src/value.js", "export const n=2;");
+    assert_ne!(initial, check(&["src/value.js"]));
+    std::fs::remove_file(fixture.0.join("src/value.js")).unwrap();
+    assert_eq!(initial, check(&["src/value.js"]));
+    std::fs::rename(
+        fixture.0.join("src/value.ts"),
+        fixture.0.join("src/next.ts"),
+    )
+    .unwrap();
+    fixture.write(
+        "src/index.js",
+        "import { n } from './next.js'; globalThis.n=n;",
+    );
+    let renamed = check(&["src/index.js", "src/value.ts", "src/next.ts"]);
+    fixture.write("src/next.ts", "export const n=3;");
+    assert_ne!(renamed, check(&[]));
+    context.close();
+}
+
+#[cfg(windows)]
+#[test]
+fn build_context_refreshes_every_spelling_of_a_windows_source() {
+    for first in ["VALUE.js", "value.js"] {
+        let fixture = Fixture::new("context-case");
+        fixture.write("src/value.js", "export const n=1;");
+        if !fixture.0.join("src/VALUE.js").is_file() {
+            return; // A case-sensitive directory has two distinct names.
+        }
+        assert_context_alias_edits(&fixture, first, "VALUE.js");
+    }
+}
+
+#[test]
+fn build_context_refreshes_hard_links_for_single_and_mixed_reports() {
+    let fixture = Fixture::new("context-hardlink");
+    fixture.write("src/value.js", "export const n=1;");
+    std::fs::hard_link(
+        fixture.0.join("src/value.js"),
+        fixture.0.join("src/alias.js"),
+    )
+    .unwrap();
+    assert_context_alias_edits(&fixture, "value.js", "alias.js");
+}
+
+fn assert_context_alias_edits(fixture: &Fixture, first: &str, second: &str) {
+    fixture.write(
+        "src/index.js",
+        format!(
+            "import {{n as a}} from './{first}'; import {{n as b}} from './{second}'; \
+             import {{other}} from './other.js'; globalThis.values=[a,b,other];"
+        ),
+    );
+    fixture.write("src/other.js", "export const other=0;");
+    let options = BuildOptions {
+        project: fixture.project(),
+        write: false,
+        ..BuildOptions::default()
+    };
+    let context = BuildContext::create(options.clone()).unwrap();
+    let initial = context
+        .rebuild(vec![], CancellationToken::default())
+        .unwrap();
+    for n in [2, 3] {
+        let mut paths = vec![PathBuf::from("src/value.js")];
+        fixture.write("src/value.js", format!("export const n={n};"));
+        if n == 3 {
+            fixture.write("src/other.js", "export const other=4;");
+            paths.push("src/other.js".into());
+        }
+        let cold = build(options.clone(), &CancellationToken::default()).unwrap();
+        assert_ne!(cold.code, initial.code);
+        for _ in 0..2 {
+            let hot = context
+                .rebuild(paths.clone(), CancellationToken::default())
+                .unwrap();
+            assert_eq!(hot.code, cold.code);
+        }
+    }
+    context.close();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn build_context_relative_symlink_retarget_forgets_the_old_source() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
+    let fixture = Fixture::new("context-link");
+    fixture.write(
+        "src/index.js",
+        "import { n } from './alias.js'; globalThis.n=n;",
+    );
+    fixture.write("src/first.js", "export const n=1;");
+    fixture.write("src/second.js", "export const n=2;");
+    let alias = fixture.0.join("src/alias.js");
+    if let Err(error) = symlink(fixture.0.join("src/first.js"), &alias) {
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("creating test link failed: {error}");
+    }
+    let options = BuildOptions {
+        project: fixture.project(),
+        write: false,
+        ..BuildOptions::default()
+    };
+    let context = BuildContext::create(options.clone()).unwrap();
+    let first = context
+        .rebuild(vec![], CancellationToken::default())
+        .unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    symlink(fixture.0.join("src/second.js"), &alias).unwrap();
+    let hot = context
+        .rebuild(vec!["src/alias.js".into()], CancellationToken::default())
+        .unwrap();
+    assert_ne!(first.code, hot.code);
+    assert_eq!(
+        hot.code,
+        build(options, &CancellationToken::default()).unwrap().code
+    );
+    context.close();
+}
+
+#[test]
 fn build_context_rescan_recovers_a_sticky_configuration_error() {
     let fixture = Fixture::new("build-context-rescan-recovery");
     let context = BuildContext::create(BuildOptions {

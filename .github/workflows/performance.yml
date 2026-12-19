@@ -185,7 +185,7 @@ jobs:
             npm
             scripts/build
             scripts/shared
-      - name: Compare clean npm installations and process startup
+      - name: Compare npm installations, startup and Northstar builds
         shell: bash
         run: >-
           node scripts/performance/npm-compare.mjs .wake-npm

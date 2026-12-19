@@ -405,10 +405,13 @@ fn reported_watch_paths_coalesce_windows_verbatim_aliases() {
     let verbatim = PathBuf::from(format!(r"\\?\{}", normalized.display()));
     let uppercase = PathBuf::from(normalized.to_string_lossy().to_uppercase());
 
-    assert_eq!(
-        reported_watch_paths(&[verbatim, uppercase, normalized.clone()]),
-        vec![normalized]
-    );
+    let batch = WatchBatch::new(vec![
+        (verbatim, false),
+        (uppercase, false),
+        (normalized.clone(), false),
+    ]);
+    let paths: Vec<_> = batch.changes.keys().cloned().collect();
+    assert_eq!(batch.reported_paths(&paths), vec![normalized]);
 }
 
 #[test]
@@ -466,6 +469,121 @@ fn exact_file_registration_stays_on_parent_across_replacements() {
         std::fs::write(&control, contents).unwrap();
         assert_eq!(interest.registrations(), expected);
     }
+}
+
+#[test]
+fn watch_batch_structural_match_resolves_the_event_only_once() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("pending");
+    let control =
+        WatchInterest::exact_file(parent.join("wake.config.toml")).resolve_against(root.path());
+    let before = WATCH_PATH_RESOLUTIONS.get();
+    assert!(control.matches_event(&parent, true));
+    assert_eq!(WATCH_PATH_RESOLUTIONS.get() - before, 1);
+}
+
+#[test]
+fn watch_batch_repeated_paths_share_one_resolution_and_keep_structural_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let source = normalize_watch_path(root.path()).join("missing.js");
+    let before = WATCH_PATH_RESOLUTIONS.get();
+    let batch = WatchBatch::new(vec![
+        (source.clone(), false),
+        (source.clone(), true),
+        (source.clone(), false),
+    ]);
+    assert_eq!(batch.changes, BTreeMap::from([(source.clone(), true)]));
+    assert_eq!(
+        batch.reported_paths(std::slice::from_ref(&source)),
+        vec![source]
+    );
+    assert_eq!(WATCH_PATH_RESOLUTIONS.get() - before, 1);
+}
+
+#[test]
+fn watch_batch_observes_new_symlinks_and_keeps_both_invalidation_identities() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = normalize_watch_path(fixture.path());
+    let link = root.join("link");
+    let target = root.join("target");
+    let declared = link.join("missing.js");
+    let resolved = target.join("missing.js");
+    let before = WatchBatch::new(vec![(declared.clone(), false)]);
+    std::fs::create_dir(&target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_dir(&target, &link) {
+        // Windows CI can lack SeCreateSymbolicLinkPrivilege.
+        if error.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("cannot create directory symlink: {error}");
+    }
+    let after = WatchBatch::new(vec![(declared.clone(), true), (resolved.clone(), false)]);
+    assert_eq!(before.physical(&declared), declared);
+    assert_eq!(after.physical(&declared), resolved);
+    assert_eq!(
+        after.changes,
+        BTreeMap::from([(declared.clone(), true), (resolved.clone(), true)])
+    );
+    assert_eq!(
+        after.reported_paths(&[declared, resolved.clone()]),
+        vec![resolved]
+    );
+}
+
+#[test]
+fn watch_batch_eager_save_does_not_resolve_the_source_per_dependency() {
+    let _guard = lock_network_test();
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let cache = root.path().join("cache");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    let source = project.join("index.js");
+    std::fs::write(&source, "export default 1").unwrap();
+    let expected = normalize_watch_path(&source);
+    let interests = (0..64)
+        .flat_map(|id| {
+            [
+                WatchInterest::exact_file(cache.join(format!("package-{id}.zip"))),
+                WatchInterest::all_files_tree(cache.join(format!("dependency-{id}"))),
+            ]
+        })
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let server = start(
+        &project,
+        port,
+        ServeOptions {
+            entry: source.clone(),
+            quiet: true,
+            watch_interests: interests,
+            event_handler: Some(Arc::new(move |event| match event {
+                ServerEvent::Rebuilt { .. } => WATCH_PATH_RESOLUTIONS.set(0),
+                ServerEvent::RebuildStart { changed_paths, .. } if !changed_paths.is_empty() => {
+                    let _ = tx.send((changed_paths, WATCH_PATH_RESOLUTIONS.get()));
+                }
+                _ => {}
+            })),
+            ..ServeOptions::default()
+        },
+    )
+    .unwrap();
+    std::fs::write(&source, "export default 2").unwrap();
+    let (paths, resolutions) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    server.close().unwrap();
+    assert_eq!(paths, vec![expected]);
+    // Include startup's final registration and coverage checks as well as the
+    // save itself. Only two distinct directories exist across 128 interests.
+    assert!(
+        resolutions <= 16,
+        "resolved watch paths {resolutions} times"
+    );
 }
 
 #[test]
