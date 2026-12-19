@@ -58,8 +58,10 @@ export function buildNative(args, run, platform = hostPlatform()) {
     '--cwd', 'crates/wake_node', '--output-dir', '../../npm/wake/dist',
     '--package-json-path', '../../npm/wake/package.json', '--no-js', '--dts', 'native.d.ts',
     ...(target ? ['--target', target] : []),
-    // Only combine packages that use the same runtime and profile.
-    '--', ...(ci ? ['-p', 'wake_node', '-p', 'wake_launcher', ...hostArgs] : []), ...locked,
+    '--',
+    // The published distribution already optimizes the entire engine with fat LTO.
+    ...(profile === 'release' ? ['--config', resolve(root, 'scripts/build/npm-shell.toml')] : []),
+    ...(ci ? ['-p', 'wake_node', '-p', 'wake_launcher', ...hostArgs] : []), ...locked,
   ])
   if (!addonOnly) {
     run(process.execPath, [

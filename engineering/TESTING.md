@@ -99,9 +99,11 @@ Git 忽略三个包的 `dist/`。CI 和发布验证先构建这些模块，再�
 Wake 的本地原生绑定、测试主机和 WASM 也放在 `dist/` 下，分别通过 `native:build` 和 `browser:build` 生成。
 本地和发布构建共用 `scripts/build/build-native.mjs`。发布作业单独构建目标测试宿主和 `wake_launcher` 后，通过
 `corepack yarn node scripts/build/build-native.mjs --addon-only --target <目标三元组>` 只生成指定目标的绑定。
-本地和 PR 的默认配置是 `release`。npm 正式发布时，五个目标平台都用
+本地和 PR 的默认配置是 `release`。构建 npm 共享引擎时，通过
+`scripts/build/npm-shell.toml` 仅对命令解析与终端显示相关的三个包启用尺寸优化。
+独立 Cargo CLI、编译器和应用层保留原配置。npm 正式发布时，五个目标平台都用
 `--profile distribution` 构建启动器和共享引擎。暂存时指定同一 profile，
-用 `--host` 指向单独使用 `--release` 构建的测试宿主。
+用 `--host` 指向独立构建的测试宿主，Windows 使用 `test-host`，其余平台使用 `release`。
 两条路径均向 Cargo 传递 `--locked --offline`。Yarn 4.19 的 PnP 文件句柄尚未实现
 `sync()`，仅在该 CLI 进程内用 Node 的 `fsync` 同步同一文件描述符。同步失败必须中断构建。
 Windows 构建前会核对同一文件通过路径和句柄读取的设备号与文件编号。两者不一致时，

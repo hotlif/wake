@@ -3,12 +3,14 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { hostPlatform } from '../shared/native-platforms.mjs'
 
 import './napi-pnp.mjs'
 
 const windows = 'x86_64-pc-windows-msvc'
+const shellConfig = ['--config', fileURLToPath(new URL('./npm-shell.toml', import.meta.url))]
 const targetFlags = 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS'
 
 test('the MSVC test host must have a readable import table without dynamic CRT DLLs', async () => {
@@ -71,11 +73,11 @@ test('local and release builds use the same offline addon build without staging 
   assert.equal(local[0], process.execPath)
   assert.equal(local[1], '--import')
   assert.match(local[2], /napi-pnp\.mjs$/)
-  assert.deepEqual(local.slice(-3), ['--', '--locked', '--offline'])
+  assert.deepEqual(local.slice(-5), ['--', ...shellConfig, '--locked', '--offline'])
   const target = 'aarch64-unknown-linux-gnu'
   calls.length = 0
   buildNative(['--addon-only', '--target', target], run)
-  assert.deepEqual(calls, [[...local.slice(0, -3), '--target', target, ...local.slice(-3)]])
+  assert.deepEqual(calls, [[...local.slice(0, -5), '--target', target, ...local.slice(-5)]])
   assert.throws(() => buildNative(['--target', target], run))
   assert.throws(() => buildNative(['--addon-only'], run))
   assert.equal(calls.length, 1)
@@ -90,8 +92,8 @@ test('Unix CI builds the shared engine, launcher and test host in one locked Car
   buildNative(['--ci'], run, platform)
   assert.equal(calls.length, 2)
   assert.ok(calls[0].includes('--strip'))
-  assert.deepEqual(calls[0].slice(-11), [
-    '--target', target, '--', '-p', 'wake_node', '-p', 'wake_launcher', '-p', 'wake_test_host', '--locked', '--offline',
+  assert.deepEqual(calls[0].slice(-13), [
+    '--target', target, '--', ...shellConfig, '-p', 'wake_node', '-p', 'wake_launcher', '-p', 'wake_test_host', '--locked', '--offline',
   ])
   assert.deepEqual(calls[1], [process.execPath, 'scripts/build/stage-test-host.mjs', '--target', target])
   assert.throws(() => buildNative(['--ci', '--addon-only', '--target', target], run))
@@ -112,7 +114,7 @@ test('Windows local and CI builds keep the V8 host out of the engine and launche
     const [addon, stage] = calls
     assert.equal(calls.length, 2)
     assert.deepEqual(addon.slice(addon.indexOf('--')), [
-      '--', ...(extra.length ? ['-p', 'wake_node', '-p', 'wake_launcher'] : []), '--locked', '--offline',
+      '--', ...shellConfig, ...(extra.length ? ['-p', 'wake_node', '-p', 'wake_launcher'] : []), '--locked', '--offline',
     ])
     assert.deepEqual(stage, [process.execPath, 'scripts/build/stage-test-host.mjs', ...(extra.length ? ['--target', windows] : [])])
   }
@@ -133,6 +135,7 @@ test('the distribution profile selects the engine and launcher output independen
         continue
       }
       assert.ok(!args.includes('--release'))
+      assert.ok(!args.includes('--config'))
       const flag = args.indexOf('--profile')
       assert.ok(flag !== -1 && args[flag + 1] === 'distribution', args.join(' '))
     }
