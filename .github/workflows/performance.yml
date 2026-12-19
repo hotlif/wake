@@ -62,8 +62,8 @@ jobs:
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
       - name: Test performance report and history policy
-        run: node --test scripts/performance/performance-report.test.mjs scripts/performance/performance-history.test.mjs
-      - name: Compare Criterion benchmarks
+        run: node --test scripts/performance/*.test.mjs
+      - name: Compare benchmarks and validate outputs
         id: performance
         run: >-
           node scripts/performance/run-performance.mjs
@@ -101,6 +101,16 @@ jobs:
           elif [[ "$PERFORMANCE_MODE" == "full" && "$HISTORY_OUTCOME" == "failure" ]]; then
             echo "Historical trend collection failed; inspect the collector step. Criterion comparison remains separate." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Upload small PR comparison for the trusted comment workflow
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: wake-pr-${{ github.run_id }}-${{ matrix.shard }}
+          path: .wake-performance/report.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
       - name: Upload Criterion report and raw data
         if: always()
         uses: actions/upload-artifact@v7
