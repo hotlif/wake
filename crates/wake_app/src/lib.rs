@@ -3882,6 +3882,11 @@ impl BuildContext {
         })
     }
 
+    /// An empty list requests an authoritative rescan. For a complete list of
+    /// changes, a known source that is still an ordinary file can reuse its
+    /// resolution graph while its dependency shape is unchanged. Structural
+    /// changes and uncertain identities retain full discovery. Even a repeated
+    /// notification publishes the application to the requested output directory.
     pub fn rebuild(
         &self,
         changed_paths: Vec<PathBuf>,
@@ -3924,7 +3929,6 @@ impl BuildContext {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(WakeError::closed("BuildContext"));
         }
-        let invalidation = invalidation.normalized();
         let (sender, receiver) = mpsc::channel();
         self.inner
             .sender
@@ -4127,11 +4131,8 @@ fn run_build_context(
                         return Err(watch_coverage_pending_error());
                     }
                     let rescan = invalidation.is_rescan();
-                    let paths = invalidation
-                        .paths()
-                        .iter()
-                        .map(|path| absolute_from(&refresh_state.accepted.root, path))
-                        .collect::<Vec<_>>();
+                    let paths =
+                        context_change_paths(&refresh_state.accepted.root, invalidation.paths());
                     let control_interests = union_watch_interests(
                         &project_control_interests(&refresh_state.accepted),
                         &discovery_floor,
@@ -4444,6 +4445,30 @@ fn run_build_context(
     }
 }
 
+fn context_change_paths(root: &Path, reported: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(reported.len());
+    for path in reported {
+        // Resolve relative paths against the accepted project, never the process cwd.
+        // Keep both keys on a link retarget. The loader may retain the declared
+        // spelling even though the watch interest observes the physical target.
+        let absolute = root.join(path);
+        let declared = wake_common::fs::normalize(&absolute);
+        let resolved = wake_common::fs::resolve_existing_prefix(&absolute);
+        if declared != resolved {
+            paths.push(declared);
+        }
+        paths.push(resolved);
+    }
+    paths
+}
+
+fn is_ordinary_project_file(prepared: &PreparedBuild, path: &Path) -> bool {
+    path.starts_with(&prepared.root)
+        && !prepared.generation.owns_logical_file(path)
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && !metadata_is_link_or_reparse_point(&meta))
+}
+
 fn execute_context_session_build(
     prepared: &PreparedBuild,
     options: &BuildOptions,
@@ -4466,6 +4491,11 @@ fn execute_context_session_build(
     if invalidate {
         if invalidated.is_empty() {
             session.application.invalidate_filesystem();
+        } else if prepared.config.component_scan.is_empty()
+            && !prepared.config.federation.enabled
+            && (invalidated.len() > 1 || is_ordinary_project_file(prepared, &invalidated[0]))
+        {
+            session.application.invalidate_reported_paths(invalidated);
         } else {
             session.application.invalidate_paths(invalidated, true);
         }

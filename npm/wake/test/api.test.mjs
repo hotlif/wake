@@ -1754,6 +1754,45 @@ test('builds, bundles, and serializes context rebuilds', async () => {
   await rm(outputRoot, { recursive: true, force: true })
 })
 
+test('build context resolves edits under the project and republishes identical bytes', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'wake-context-source-'))
+  // This name also exists in the package cwd. It must resolve inside the project.
+  const source = 'test/api.test.mjs'
+  const file = join(cwd, source)
+  let context
+  try {
+    await mkdir(join(cwd, 'test'))
+    await writeFile(join(cwd, 'wake.config.toml'), '[html]\nentry = "entry.js"\n')
+    await writeFile(join(cwd, 'entry.js'), "import { n } from './test/api.test.mjs'; globalThis.n=n;")
+    await writeFile(file, 'export const n=1;')
+    context = await createBuildContext({ cwd, entry: 'entry.js' })
+    const first = await context.rebuild()
+    const bundleFile = join(first.outputDir, 'bundle.js')
+    const readValue = async () => {
+      const scope = {}
+      runInNewContext(await readFile(bundleFile, 'utf8'), scope)
+      return scope.n
+    }
+    assert.equal(await readValue(), 1)
+    await writeFile(file, 'export const n=2;')
+    const changed = await context.rebuild([source])
+    assert.equal(changed.updatedModuleCount, 1)
+    assert.equal(await readValue(), 2)
+    await rm(bundleFile)
+    await writeFile(file, 'export const n=2;')
+    const same = await context.rebuild([file])
+    assert.equal(same.updatedModuleCount, 0)
+    assert.equal(same.cachedModuleCount, same.moduleCount)
+    assert.equal(await readValue(), 2)
+    await writeFile(file, 'export const n=3;')
+    await context.rebuild([])
+    assert.equal(await readValue(), 3)
+  } finally {
+    await context?.close()
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
 test('programmatic defines survive build context and dev configuration reloads', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'wake-define-contract-'))
   let context

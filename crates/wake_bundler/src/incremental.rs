@@ -1451,6 +1451,19 @@ pub(super) enum Recheck {
     Source(PathBuf, Arc<Loaded>),
 }
 
+pub(super) enum ReportedFile {
+    CurrentScript,
+    Structural,
+    Ambiguous,
+}
+
+fn is_script_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
+    )
+}
+
 #[cfg(test)]
 thread_local! {
     pub(super) static MAP_ALIGNMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2992,6 +3005,58 @@ impl IncrementalBundler {
         self.invalidate_and_check(paths, structural);
     }
 
+    pub(super) fn classify_reported_files(&self, paths: &[PathBuf]) -> ReportedFile {
+        let cache = self.load_cache.lock().unwrap();
+        // An ordinary script can be imported under another spelling (links,
+        // junctions or case). Missing or identical prior text cannot rule this
+        // out. Drop all snapshots in that case, including ones outside the live
+        // graph. Independent files with identical text may also take this path.
+        let mut reported = FxHashSet::default();
+        let mut lengths = FxHashSet::default();
+        let mut sources = FxHashSet::default();
+        for path in paths {
+            if !is_script_path(path)
+                || path.file_name().is_some_and(|name| name == ".pnp.cjs")
+                || self.resolution_environment.watch_alias(path).is_some()
+                || cache.aliases.contains_key(path)
+            {
+                continue;
+            }
+            let Some((key, previous)) = cache.entries.get_key_value(&normalize(path)) else {
+                return ReportedFile::Ambiguous;
+            };
+            reported.insert(key.as_os_str());
+            lengths.insert(previous.source.len());
+            sources.insert(previous.source.as_str());
+        }
+        let Some(&name) = reported.iter().next() else {
+            return ReportedFile::Structural;
+        };
+        // One pass per batch. Only hash source text in matching length buckets.
+        if cache.entries.iter().any(|(key, loaded)| {
+            lengths.contains(&loaded.source.len())
+                && !reported.contains(key.as_os_str())
+                && sources.contains(loaded.source.as_str())
+        }) {
+            return ReportedFile::Ambiguous;
+        }
+        // The loader may still know a script after its import was removed.
+        if paths.len() == 1
+            && !self.topology_invalidated.load(Ordering::Acquire)
+            && self.stable_graph.as_ref().is_some_and(|graph| {
+                !graph.has_resources
+                    && graph
+                        .modules
+                        .values()
+                        .any(|module| module.path.as_os_str() == name)
+            })
+        {
+            ReportedFile::CurrentScript
+        } else {
+            ReportedFile::Structural
+        }
+    }
+
     pub(super) fn invalidate_and_check(
         &self,
         paths: &[PathBuf],
@@ -3055,12 +3120,7 @@ impl IncrementalBundler {
         if asset_changed
             || self.topology_invalidated.load(Ordering::Acquire)
             || self.stable_graph.as_ref()?.has_resources
-            || !normalized.iter().all(|p| {
-                matches!(
-                    p.extension().and_then(|s| s.to_str()),
-                    Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
-                )
-            })
+            || !normalized.iter().all(|path| is_script_path(path))
         {
             return None;
         }
