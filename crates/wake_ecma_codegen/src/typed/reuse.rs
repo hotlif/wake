@@ -13,7 +13,8 @@ type Output = (
     GeneratedModuleRuntimeNames,
 );
 
-type LayoutShard = Mutex<FxHashMap<(usize, bool), Arc<Layout>>>;
+// A layout captured without a map cannot satisfy a later mapped emission.
+type LayoutShard = Mutex<FxHashMap<(usize, bool, bool), Arc<Layout>>>;
 
 /// Bounded by the lifetime of a prepared optimizer batch. The weak key pins only
 /// the allocation identity, never the optimizer's program or the interner.
@@ -131,8 +132,9 @@ impl OneShotEmitter {
         program: &TypedProgram,
         minify: bool,
         ids: &Arc<[NodeId]>,
+        want_map: bool,
     ) -> Option<Output> {
-        let key = (Arc::as_ptr(ids).addr(), minify);
+        let key = (Arc::as_ptr(ids).addr(), minify, want_map);
         let layout = self.layouts[(key.0 >> 5) % self.layouts.len()]
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -147,18 +149,23 @@ impl OneShotEmitter {
         Some(output)
     }
 
-    pub(crate) fn emit_finalized(&self, program: &FinalizedTypedProgram, minify: bool) -> Output {
+    pub(crate) fn emit_finalized(
+        &self,
+        program: &FinalizedTypedProgram,
+        minify: bool,
+        want_map: bool,
+    ) -> Output {
         let Some(ids) = program.emission_parameters().filter(|ids| ids.len() <= 512) else {
-            return codegen_finalized_typed_with_requests(program, minify);
+            return codegen_finalized_typed_with_requests(program, minify, want_map);
         };
-        let key = (Arc::as_ptr(ids).addr(), minify);
+        let key = (Arc::as_ptr(ids).addr(), minify, want_map);
         let shard = &self.layouts[(key.0 >> 5) % self.layouts.len()];
         if shard
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .contains_key(&key)
         {
-            return codegen_finalized_typed_with_requests(program, minify);
+            return codegen_finalized_typed_with_requests(program, minify, want_map);
         }
 
         let mut capture = Capture {
@@ -169,13 +176,13 @@ impl OneShotEmitter {
         let (code, mappings, requests) = emit_tokens(
             program.program(),
             minify,
-            true,
+            want_map,
             program.generated_module_requests(),
             Some(&mut capture),
         );
         let output = (
             code,
-            mappings.expect("mapping collection was requested"),
+            mappings.unwrap_or_default(),
             requests,
             generated_module_runtime_names(program.program(), program.plan()),
         );

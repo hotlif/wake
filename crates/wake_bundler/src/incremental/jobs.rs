@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use wake_cache::{BuildCache, CachedModuleMappings};
 use wake_common::{Diagnostic, FxHashMap, Span};
-use wake_compiler_core::PreparedDefines;
+use wake_compiler_core::{MapMode, PreparedDefines};
 use wake_turbo::{Engine, TaskOutput, Vc};
 
 use super::{
@@ -233,6 +233,7 @@ impl IncrementalBundler {
         let linker = plan.optimize_linker_hash;
         let defines = self.define_hash;
         let persist = plan.cache_codegen && self.cache.is_some();
+        let map_mode = self.direct_map_mode();
         move |artifact| {
             let key = body_key_of(
                 content,
@@ -243,9 +244,19 @@ impl IncrementalBundler {
             );
             let _progress =
                 wake_common::progress::task("codegen", || progress_path.unwrap_or_default());
-            let mut body = Arc::new(emit_body(artifact, &data, &compiler, &counts, shard));
+            let mut body = Arc::new(emit_body(
+                artifact, &data, &compiler, &counts, shard, map_mode,
+            ));
             let mappings = EmittedBody::prepare_streamed(&mut body, persist);
             (key, DirectArtifact::Emitted { body, mappings })
+        }
+    }
+
+    fn direct_map_mode(&self) -> MapMode {
+        if self.one_shot && !self.sourcemap && self.cache.is_none() {
+            MapMode::None
+        } else {
+            MapMode::SourceMap
         }
     }
 
@@ -312,6 +323,7 @@ impl IncrementalBundler {
         };
         let optimized_vc = plan.optimized_vc;
         let emit_linker_vc = plan.emit_linker_vc;
+        let map_mode = self.direct_map_mode();
         let compiler = self.compiler.clone();
         let counts = self.codegen_exec_counts.clone();
         let shard = plan.id as usize & (CODEGEN_COUNTER_SHARDS - 1);
@@ -322,7 +334,14 @@ impl IncrementalBundler {
             if let Some((mut artifact, data)) = direct {
                 (
                     None,
-                    Arc::new(emit_body(&mut artifact, &data, &compiler, &counts, shard)),
+                    Arc::new(emit_body(
+                        &mut artifact,
+                        &data,
+                        &compiler,
+                        &counts,
+                        shard,
+                        map_mode,
+                    )),
                 )
             } else {
                 let (vc, body) = emit_body_request(
@@ -459,6 +478,23 @@ impl IncrementalBundler {
 mod tests {
     use super::*;
     use wake_common::MemoryFileSystem;
+
+    #[test]
+    fn one_shot_omits_mapping_collection_only_without_consumers() {
+        let fs = Arc::new(MemoryFileSystem::new());
+        let mut terminal = IncrementalBundler::new_one_shot(fs.clone());
+        assert_eq!(terminal.direct_map_mode(), MapMode::None);
+        terminal.enable_sourcemap();
+        assert_eq!(terminal.direct_map_mode(), MapMode::SourceMap);
+        let mut cached = IncrementalBundler::new_one_shot(fs.clone());
+        let dir = tempfile::tempdir().unwrap();
+        cached.enable_persistent_cache(dir.path().join("bundle.bin"));
+        assert_eq!(cached.direct_map_mode(), MapMode::SourceMap);
+        assert_eq!(
+            IncrementalBundler::new(fs).direct_map_mode(),
+            MapMode::SourceMap
+        );
+    }
 
     #[test]
     fn one_shot_wide_layers_emit_confirmed_leaves_in_the_optimizer() {

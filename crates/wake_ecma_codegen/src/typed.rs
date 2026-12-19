@@ -40,10 +40,11 @@ pub(crate) fn codegen_finalized_typed_with_map(
     (code, mappings.expect("mapping collection was requested"))
 }
 
-/// Bundler-only mapped emission which carries semantic request proofs into exact byte ranges.
+/// Bundler-only emission which carries semantic request proofs into exact byte ranges.
 pub(crate) fn codegen_finalized_typed_with_requests(
     program: &FinalizedTypedProgram,
     minify: bool,
+    want_map: bool,
 ) -> (
     String,
     ModuleMappings,
@@ -53,12 +54,12 @@ pub(crate) fn codegen_finalized_typed_with_requests(
     let (code, mappings, requests) = emit_validated(
         program.program(),
         minify,
-        true,
+        want_map,
         program.generated_module_requests(),
     );
     (
         code,
-        mappings.expect("mapping collection was requested"),
+        mappings.unwrap_or_default(),
         requests,
         generated_module_runtime_names(program.program(), program.plan()),
     )

@@ -792,6 +792,42 @@ fn one_shot_emits_fresh_literal_tokens_only_for_the_same_validated_layout() {
         hits.push(emitter.hits());
     }
     assert_eq!(hits, [0, 0, 0, 1, 1, 1, 1, 2]);
+
+    // Reuse the same layout identity in both directions. The JS request proof
+    // must survive unmapped emission, and mapped emission must retain its facts.
+    let source = "import {f} from 'dep';export function run(p){return f({key:'完成'},p*8765)}";
+    let mut options = OptimizeInput::new(source);
+    options.set_bundled_commonjs(true);
+    options.set_compact_bundled_loader(true);
+    options.linker_liveness = Some(LinkerExportLiveness::new(7, ["run"]));
+    let parsed = parse(source, &interner, SourceType::Module);
+    let independent =
+        wake_ecma_minify::optimize_one_shot(parsed.module.clone(), &interner, &options).unwrap();
+    let expected =
+        crate::codegen_optimized_with_map_and_requests(&independent, &interner, &Link(8), true);
+    assert!(!expected.1.mappings.is_empty());
+    assert!(!expected.2.is_empty());
+    for mapped in [false, true, false] {
+        let actual = optimizer
+            .optimize(parsed.module.clone(), &interner, &options)
+            .unwrap();
+        let output = crate::codegen_owned_optimized_with_requests(
+            actual,
+            &Link(8),
+            true,
+            Some(&emitter),
+            mapped,
+        );
+        assert_eq!(output.0, expected.0);
+        assert_eq!(output.2, expected.2);
+        assert_eq!(output.3, expected.3);
+        if mapped {
+            assert_eq!(output.1.names, expected.1.names);
+            assert_eq!(output.1.mappings, expected.1.mappings);
+        } else {
+            assert!(output.1.names.is_empty() && output.1.mappings.is_empty());
+        }
+    }
 }
 
 /// M4b 用的最简 linker。
