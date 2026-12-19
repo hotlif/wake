@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -30,8 +30,15 @@ export function restoreCore(dir, source, version) {
   if (existsSync(archive(dir, 'wake-core', version))) return
   const options = { cwd: source, env: consumerEnvironment(), encoding: 'utf8' }
   for (const [pkg, entry] of [['wake', 'dist'], ['wake-' + suffix, 'wake.' + suffix + '.node']]) {
-    execFileSync('tar', ['-xzf', archive(dir, pkg, version), '--strip-components=1',
-      '-C', join(source, 'npm', pkg), 'package/' + entry], options)
+    // GNU tar treats Windows drive letters as remote hosts. Pass the archive
+    // as stdin so the checkout and artifacts may even be on different drives.
+    const fd = openSync(archive(dir, pkg, version), 'r')
+    try {
+      execFileSync('tar', ['-xzf', '-', '--strip-components=1', 'package/' + entry],
+        { ...options, cwd: join(source, 'npm', pkg), stdio: [fd, 'pipe', 'pipe'] })
+    } finally {
+      closeSync(fd)
+    }
   }
   for (const args of [[], [suffix]]) {
     execFileSync(process.execPath, ['scripts/build/stage-core.mjs', ...args], options)

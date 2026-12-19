@@ -34,7 +34,9 @@ export async function withLocalRegistry({ artifacts, name, version }, callback) 
   for (const pkg of pending) {
     const archive = archiveFor(artifacts, pkg, version)
     if (!existsSync(archive)) continue
-    const manifest = JSON.parse(execFileSync('tar', ['-xOf', archive, 'package/package.json'], { encoding: 'utf8' }))
+    // Keep Windows drive letters out of GNU tar's remote archive syntax.
+    const manifest = JSON.parse(execFileSync('tar', ['-xOf', basename(archive), 'package/package.json'],
+      { cwd: artifacts, encoding: 'utf8' }))
     assert.equal(manifest.name, pkg)
     assert.equal(manifest.version, version)
     const dependencies = { ...manifest.dependencies, ...manifest.optionalDependencies, ...manifest.peerDependencies }

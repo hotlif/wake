@@ -5,14 +5,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { hostPlatform } from '../shared/native-platforms.mjs'
-import { installDistribution } from './check-default-install.mjs'
+import { installDistribution, withLocalRegistry } from './check-default-install.mjs'
 
 const name = '@crab-dev/wake-core'
 const version = '0.0.1'
 const platform = name + '-' + hostPlatform().suffix
 
 function fixture(t, optionalDependencies) {
-  const root = mkdtempSync(join(tmpdir(), 'wake-default-test-'))
+  const root = mkdtempSync(join(tmpdir(), 'wake default test-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const cwd = join(root, 'consumer')
   mkdirSync(cwd)
@@ -32,6 +32,17 @@ function fixture(t, optionalDependencies) {
   }
   return { artifacts: root, name, version, cwd }
 }
+
+test('the local registry reads host manifests from absolute archive paths with spaces', async t => {
+  const options = fixture(t)
+  await withLocalRegistry(options, async registry => {
+    const response = await fetch(registry + platform)
+    assert.equal(response.status, 200)
+    const manifest = (await response.json()).versions[version]
+    assert.equal(manifest.name, platform)
+    assert.deepEqual(manifest.cpu, [process.arch])
+  })
+})
 
 test('default npm install resolves just the host from the entry optional dependencies', async t => {
   const options = fixture(t)

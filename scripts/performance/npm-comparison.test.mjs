@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -7,7 +8,8 @@ import test from 'node:test'
 import { buildComment } from './pr-comment.mjs'
 import { npmComparison } from './npm-report.mjs'
 import { artifactRun, pickRun, validateRevision } from './npm-artifacts.mjs'
-import { cachedArchive, measurePair, sample } from './npm-compare.mjs'
+import { hostPlatform } from '../shared/native-platforms.mjs'
+import { cachedArchive, measurePair, restoreCore, sample } from './npm-compare.mjs'
 
 const baseSha = 'a'.repeat(40), headSha = 'b'.repeat(40), revision = 'c'.repeat(40)
 const samples = (a, b = a) => [Array(7).fill(a), Array(7).fill(b)]
@@ -114,6 +116,40 @@ test('CI selection waits for the exact platform, never blocks on a missing base,
   assert.equal(await artifactRun(ref, 'push', null, 'absent', get, pause), undefined)
   run.status = 'completed'
   await assert.rejects(artifactRun(ref, 'pull_request', 8, 'absent', get, pause), /Missing/)
+})
+
+test('restoreCore extracts legacy JS and addon archives into a separate checkout with spaces', t => {
+  const root = mkdtempSync(join(tmpdir(), 'wake core restore-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const source = join(root, 'base checkout')
+  const artifacts = join(root, 'CI archives')
+  const version = '0.0.1'
+  const { suffix } = hostPlatform()
+  const addon = 'wake.' + suffix + '.node'
+  const files = [['wake', 'dist/entry.js', 'legacy JS'], ['wake-' + suffix, addon, 'legacy addon']]
+  for (const [pkg, entry, content] of files) {
+    const file = join(artifacts, 'package', entry)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, content)
+    execFileSync('tar', ['-czf', 'crab-dev-' + pkg + '-' + version + '.tgz', 'package/' + entry.split('/')[0]],
+      { cwd: artifacts })
+    mkdirSync(join(source, 'npm', pkg), { recursive: true })
+    const core = pkg.replace('wake', 'wake-core')
+    mkdirSync(join(source, 'npm', core))
+    writeFileSync(join(source, 'npm', core, 'package.json'), JSON.stringify({ name: '@crab-dev/' + core, version }))
+  }
+  mkdirSync(join(source, 'scripts/build'), { recursive: true })
+  writeFileSync(join(source, 'scripts/build/stage-core.mjs'), `
+    import { cpSync } from 'node:fs'
+    const suffix = process.argv[2]
+    const path = suffix ? '-' + suffix + '/wake.' + suffix + '.node' : '/dist'
+    cpSync('npm/wake' + path, 'npm/wake-core' + path, { recursive: true })
+  `)
+  restoreCore(artifacts, source, version)
+  for (const [pkg, entry, content] of files) {
+    const filename = 'crab-dev-' + pkg.replace('wake', 'wake-core') + '-' + version + '.tgz'
+    assert.equal(execFileSync('tar', ['-xOf', filename, 'package/' + entry], { cwd: artifacts, encoding: 'utf8' }), content)
+  }
 })
 
 test('legacy external tarballs are rehashed and cannot silently become estimates', t => {
