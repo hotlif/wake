@@ -973,6 +973,12 @@ export function validatePolicy({ policy, packages, adrRecords, policyPath = 'eng
     }
     const deniedSet = new Set(denied)
     const allowedSet = allowOnly === null ? null : new Set(allowOnly)
+    const external = rule.allowOnlyExternal
+    if (external !== undefined && (!Array.isArray(external) || external.some(name =>
+      typeof name !== 'string' || !name || declaredSet.has(name)))) {
+      errors.push(`rule ${rule.id}: allowOnlyExternal must list external package names`)
+    }
+    const allowedExternal = Array.isArray(external) ? new Set(external) : null
     for (const dependency of required) {
       if (deniedSet.has(dependency)) {
         errors.push(`rule ${rule.id}: ${dependency} cannot be both denied and required`)
@@ -984,8 +990,9 @@ export function validatePolicy({ policy, packages, adrRecords, policyPath = 'eng
     for (const source of from) {
       const dependencies = packages.get(source) ?? new Set()
       for (const dependency of dependencies) {
-        if (!declaredSet.has(dependency)) continue
-        const blocked = deniedSet.has(dependency) || (allowedSet !== null && !allowedSet.has(dependency))
+        const blocked = declaredSet.has(dependency)
+          ? deniedSet.has(dependency) || (allowedSet !== null && !allowedSet.has(dependency))
+          : allowedExternal !== null && !allowedExternal.has(dependency)
         if (blocked) {
           errors.push(`[${rule.id}] ${source} -> ${dependency}: ${rule.description}. ${rule.suggestion}`)
         }
@@ -1050,14 +1057,11 @@ function cargoTreePackages(repoRoot, packageName) {
 
 function cargoPackages(metadata) {
   const packages = new Map()
-  const workspaceIds = new Set(metadata.workspace_members)
-  const workspaceNames = new Set(metadata.packages.filter((pkg) => workspaceIds.has(pkg.id)).map((pkg) => pkg.name))
-  for (const pkg of metadata.packages) {
-    if (!workspaceIds.has(pkg.id)) continue
+  // Cargo's name identifies the package even when a manifest renames a dependency.
+  for (const pkg of workspacePackages(metadata)) {
     packages.set(pkg.name, new Set(pkg.dependencies
       .filter((dependency) => dependency.kind !== 'dev')
-      .map((dependency) => dependency.name)
-      .filter((name) => workspaceNames.has(name))))
+      .map((dependency) => dependency.name)))
   }
   return packages
 }

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-import { PLATFORM_CONTRACTS } from '../shared/native-platforms.mjs'
+import { PLATFORM_CONTRACTS, launcherMaxBytes } from '../shared/native-platforms.mjs'
 import { expectedPlatformFiles } from '../shared/native-package-contract.mjs'
 import { readSystemBrowserConformanceManifest } from '../conformance/check-system-browser-conformance.mjs'
 
@@ -146,6 +146,10 @@ for (const required of [
   'node scripts/build/stage-test-host.mjs',
   'node scripts/build/prepare-rusty-v8.mjs',
   'package/test-host/wake-test-host',
+  'package/bin/wake',
+  'wake_cli_main_v1',
+  'test "$launcher_size" -le ' + launcherMaxBytes,
+  '33554432',
   'package/native-manifest.json',
   'package/sbom.spdx.json',
   'package/THIRD_PARTY_LICENSES.txt',
@@ -251,12 +255,12 @@ for (const marker of [
   'corepack yarn native:build',
   'git diff --exit-code -- Cargo.lock',
   'node scripts/build/stage-test-host.mjs --package-dir npm/${{ matrix.package_dir }}',
+  'node scripts/build/stage-core.mjs ${{ matrix.platform }}',
   'node scripts/build/wait-for-ci-builds.mjs',
   'name: wake-js-libraries',
   'name: browser-compiler',
   'path: npm/wake/dist/browser',
   'corepack yarn npm:pack:check',
-  'WAKE_NATIVE_PATH=',
   'corepack yarn workspace @crab-dev/wake test\n',
   'node --test npm/css/test/realm.node.mjs',
   'corepack yarn workspace @crab-dev/wake typecheck',
@@ -268,7 +272,10 @@ for (const marker of [
   'npm pack ./npm/css --ignore-scripts --pack-destination artifacts',
   'npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts',
   'npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts',
+  'npm pack ./npm/wake-core --ignore-scripts --pack-destination artifacts',
+  'npm pack ./npm/wake-core-${{ matrix.platform }} --ignore-scripts --pack-destination artifacts',
   'node scripts/release/pack-npm-lock-platforms.mjs --artifacts artifacts --exclude ${{ matrix.platform }}',
+  'artifacts/revision.json',
   'name: npm-consumer-${{ matrix.platform }}',
 ]) {
   const index = ciNpmPackageArtifactsJob.source.indexOf(marker)
@@ -288,6 +295,8 @@ for (const marker of [
   'platform: linux-x64-gnu',
   'name: npm-consumer-${{ matrix.platform }}',
   'Clean npm ci consumer outside the PnP source tree',
+  'node scripts/release/check-default-install.mjs ${{ matrix.platform }}',
+  'node scripts/release/check-core-consumer.mjs ${{ matrix.platform }}',
   'node scripts/release/check-npm-consumer.mjs',
   'WAKE_NPM_PROJECT: ${{ runner.temp }}/wake-npm-consumer',
 ]) {
@@ -304,7 +313,7 @@ for (const row of [
     throw new Error(`ci.yml npm-consumer is missing matrix row ${row.join(' / ')}`)
   }
 }
-for (const forbidden of ['corepack', 'yarn install', 'cargo ', 'npm pack', 'WAKE_NATIVE_PATH']) {
+for (const forbidden of ['corepack', 'yarn install', 'cargo ', 'npm pack', 'WAKE_NATIVE_PATH', 'WAKE_CLI_PATH']) {
   if (ciNpmConsumerJob.source.includes(forbidden)) {
     throw new Error(`ci.yml npm-consumer must not use source/build fallback ${forbidden}`)
   }
@@ -411,6 +420,8 @@ requireJobMarkers('audit-tarballs', auditTarballsJob.source, [
 if (/workspace @crab-dev\/css test|corepack yarn npm:test\b/.test(verifyJob.source)) {
   throw new Error('release verify must use the freshly built Wake CLI and host for CSS tests')
 }
+const nativeHostBuild = 'node scripts/build/build-test-host.mjs --target ${{ matrix.target }}'
+const linuxHostBuild = 'cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}'
 for (const [name, job, lockMarkers] of [
   ['build-native', buildNativeJob, [
     'git diff --exit-code -- Cargo.lock',
@@ -424,10 +435,15 @@ for (const [name, job, lockMarkers] of [
     'cargo fetch --locked',
     'node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}',
     ...lockMarkers.slice(0, -1),
-    'cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}',
-    'corepack yarn node scripts/build/build-native.mjs --addon-only --target ${{ matrix.target }}',
+    name === 'build-native' ? nativeHostBuild : linuxHostBuild,
+    'cargo build -p wake_launcher --profile distribution --locked --offline --target ${{ matrix.target }}',
+    'corepack yarn node scripts/build/build-native.mjs --addon-only --profile distribution --target ${{ matrix.target }}',
     lockMarkers.at(-1),
     'node scripts/build/stage-test-host.mjs',
+    name === 'build-native'
+      ? '--host target/${{ matrix.target }}/${{ matrix.host_profile }}/${{ matrix.host_binary }}'
+      : '--host target/${{ matrix.target }}/release/${{ matrix.host_binary }}',
+    'npm/${{ matrix.package_dir }}/bin/wake --version',
   ])
   if (job.source.includes('cargo fetch --locked --target')) {
     throw new Error(`${name} must fetch the complete locked graph before offline napi metadata`)
@@ -449,6 +465,8 @@ requireJobMarkers('prepublish-smoke', prepublishSmokeJob.source, [
   'Select external npm consumer project',
   'WAKE_NPM_PROJECT=%s\\n',
   '$RUNNER_TEMP/wake-npm-consumer',
+  'node scripts/release/check-default-install.mjs ${{ matrix.platform }} artifacts --release-budget',
+  'node scripts/release/check-core-consumer.mjs ${{ matrix.platform }}',
   'node scripts/release/check-npm-consumer.mjs',
   'Wake Test CLI, runTests and TestContext smoke',
   'cd "$WAKE_NPM_PROJECT"',
@@ -514,7 +532,7 @@ requireJobMarkers('ci browser-conformance', ciBrowserJob, [
   "matrix.browser_evidence == 'unavailable'",
   "matrix.browser_evidence != 'unavailable'",
   'cargo test --locked --offline -p wake_test_browser --lib -- --ignored --nocapture --test-threads=1',
-  'cargo test --locked --offline -p wake_test --lib -- --ignored --nocapture --test-threads=1',
+  'cargo test --locked --offline -p wake_test ${{ matrix.v8_target }} --lib -- --ignored --nocapture --test-threads=1',
   '--identity "$identity" > "$RUNNER_TEMP/wake-browser-evidence.json"',
   '--unavailable true > "$RUNNER_TEMP/wake-browser-evidence.json"',
   'browser-evidence-ci-${{ matrix.target }}',
@@ -575,14 +593,18 @@ if (workflow.includes('test-host/node')) {
   throw new Error('release-npm.yml must use the canonical wake-test-host name')
 }
 for (const [marker, expectedCount] of [
-  ['cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}', 2],
-  ['corepack yarn node scripts/build/build-native.mjs --addon-only --target ${{ matrix.target }}', 2],
+  [nativeHostBuild, 1],
+  [linuxHostBuild, 1],
+  ['host_profile: test-host', 1],
+  ['host_profile: release', 2],
+  ['cargo build -p wake_launcher --profile distribution --locked --offline --target ${{ matrix.target }}', 2],
+  ['corepack yarn node scripts/build/build-native.mjs --addon-only --profile distribution --target ${{ matrix.target }}', 2],
   ['git diff --exit-code -- Cargo.lock', 1],
   ['cp Cargo.lock "$RUNNER_TEMP/Cargo.lock.before"', 1],
   ['cmp Cargo.lock "$RUNNER_TEMP/Cargo.lock.before"', 1],
   ['archive_details="$(tar -tvzf "$archive")"', 1],
-  ['<<<"$archive_details"', 2],
-  ['CARGO_NET_OFFLINE: "true"', 6],
+  ['<<<"$archive_details"', 4],
+  ['CARGO_NET_OFFLINE: "true"', 8],
 ]) {
   const count = workflow.split(marker).length - 1
   if (count !== expectedCount) {
@@ -639,7 +661,7 @@ for (const { directory, manifest } of packages) {
   const actualFiles = (manifest.files ?? []).slice().sort()
   if (JSON.stringify(actualFiles) !== JSON.stringify(expectedFiles)) {
     throw new Error(
-      `${directory} must stage only the canonical binding, test host, provenance and license files`,
+      `${directory} must stage only the canonical CLI, binding, test host, provenance and license files`,
     )
   }
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'scripts']) {

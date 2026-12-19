@@ -68,6 +68,7 @@ export function verifyNativePackage(packageDirectory) {
   const engine = readEngineProvenance(root, contract)
   const artifacts = [
     artifactRecord('node-binding', bindingPath, resolve(directory, bindingPath)),
+    artifactRecord('cli', contract.cliPath, resolve(directory, contract.cliPath)),
     artifactRecord(
       'test-host',
       contract.hostPath,

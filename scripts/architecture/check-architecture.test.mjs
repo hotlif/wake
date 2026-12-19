@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from '@crab-dev/wake/test'
+import { platformSuffixes } from '../shared/native-platforms.mjs'
 import {
   parseCargoTreePackages,
   parseCargoLock,
@@ -109,6 +110,7 @@ const activeAdrRecords = new Map([
   ['0055-content-addressed-lint-cache.md', indexed()],
   ['0084-browser-preview-builds.md', indexed()],
   ['0095-aot-dom.md', indexed()],
+  ['0115-single-native-cli.md', indexed()],
 ])
 
 test('lint source fixes use snapshot validation and the shared publication owner', () => {
@@ -325,7 +327,7 @@ test('persistent cache remains derived, transactional, and non-fatal', () => {
   const incremental = rustModuleSource('crates/wake_bundler/src/incremental')
   const loader = readWorkspace('crates/wake_bundler/src/loader.rs')
   const app = readWorkspace('crates/wake_app/src/lib.rs')
-  const cli = readWorkspace('crates/wake_cli/src/main.rs')
+  const cli = readWorkspace('crates/wake_cli/src/lib.rs')
 
   assert.match(cache, /const SCHEMA:\s*u32\s*=\s*15;/)
   assert.match(cache, /const HEADER_LEN:\s*usize\s*=\s*32;/)
@@ -722,10 +724,62 @@ test('filesystem canonical identity follows the active immutable generation', ()
   )
 })
 
+test('the Cargo binary and platform launcher call the same Rust CLI without using Node', () => {
+  const standalone = readWorkspace('crates/wake_cli/src/main.rs')
+  const cli = readWorkspace('crates/wake_cli/src/lib.rs')
+  const entry = readWorkspace('crates/wake_node/src/cli.rs')
+  const launcher = readWorkspace('crates/wake_launcher/src/main.rs')
+  assert.match(standalone, /wake_cli::run\(/)
+  assert.match(cli, /pub fn run\(\w+: Vec<OsString>\)/)
+  assert.doesNotMatch(cli, /\bargs_os\(/, 'the command parser must use caller-supplied arguments')
+  assert.match(entry, /unsafe extern "C" fn wake_cli_main_v1\(argc: usize, argv: \*const \*const ArgUnit\) -> i32/)
+  assert.match(entry, /catch_unwind[\s\S]*wake_cli::run\(/)
+  assert.doesNotMatch(entry, /\bnapi\b|\bnapi_derive\b/)
+  for (const { path, repositoryPath } of rustSources(join(workspaceRoot, 'crates/wake_node/src'))) {
+    if (repositoryPath === 'cli.rs') continue
+    assert.doesNotMatch(readFileSync(path, 'utf8'), /\bwake_cli\b|wake_cli_main_v1/, repositoryPath)
+  }
+  assert.match(launcher, /unsafe extern "C" fn\(usize, \*const \*const ArgUnit\) -> i32/)
+  for (const source of [entry, launcher]) {
+    assert.match(source, /#\[cfg\(windows\)\]\s*type ArgUnit = u16;/)
+    assert.match(source, /#\[cfg\(not\(windows\)\)\]\s*type ArgUnit = u8;/)
+  }
+  for (const suffix of platformSuffixes) assert(launcher.includes('wake.' + suffix + '.node'), suffix)
+  assert.match(launcher, /wake_cli_main_v1/)
+  assert.match(launcher, /current_exe\(/)
+  assert.doesNotMatch(launcher, /\b(?:current_dir|var_os|var)\(|Command::new|WAKE_NATIVE_PATH/)
+  for (const source of ['index.ts', 'experimental.ts']) {
+    assert.doesNotMatch(readWorkspace('npm/wake/src/' + source), /wake_cli_main_v1|wakeCliMainV1/)
+  }
+})
+
+test('npm forwards the original arguments and terminal to the Rust CLI', () => {
+  for (const path of ['npm/wake/src/bin/wake.ts', 'npm/wake/dist/bin/wake.mjs']) {
+    const launcher = readWorkspace(path)
+    assert.match(launcher, /from ['"]node:child_process['"]/, path)
+    assert.match(launcher, /\bspawn\(/, path)
+    assert.match(launcher, /process\.argv\.slice\(2\)/, path)
+    assert.match(launcher, /stdio:\s*['"]inherit['"]/, path)
+    assert.doesNotMatch(launcher, /\bshell:\s*true\b|\bsetRawMode\b|\bloadNative\b/, path)
+    assert.doesNotMatch(launcher, /['"]\.\.\/(?:index|experimental)\.|['"]\.\/(?:console|terminal|summary)\./, path)
+    assert.doesNotMatch(launcher, /\bHMR\b|Live [Rr]eload/, 'the native CLI owns capability descriptions')
+  }
+  for (const module of ['console', 'terminal', 'summary']) {
+    assert.equal(existsSync(join(workspaceRoot, 'npm/wake/src/bin', module + '.ts')), false)
+  }
+  for (const [owner, fixture] of [
+    ['console.rs', 'console'],
+    ['dashboard/tests.rs', 'dashboard'],
+    ['ui.rs', 'diagnostic'],
+    ['dashboard/tests.rs', 'display'],
+  ]) {
+    assert.ok(readWorkspace('crates/wake_cli/src/' + owner).includes('fixtures/terminal-' + fixture + '-contract.json'))
+  }
+})
+
 test('Node owns exact closed request and Docs response DTOs', () => {
   const node = readWorkspace('crates/wake_node/src/lib.rs')
   const nodeTypes = readWorkspace('npm/wake/types/index.d.ts')
-  const nodeCli = readWorkspace('npm/wake/src/bin/wake.ts')
 
   const rustFields = (name) => {
     const block = new RegExp(`struct ${name}\\s*\\{([\\s\\S]*?)\\n\\}`).exec(node)
@@ -813,16 +867,15 @@ test('Node owns exact closed request and Docs response DTOs', () => {
   ].sort()
   assert.deepEqual(typeFields('TestOptions'), testOptionFields)
 
-  const nativeOptions = /const nativeOptions: [^\n=]*TestOptions = \{([\s\S]*?)\n    \}/.exec(nodeCli)?.[1]
-  assert.ok(nativeOptions, 'the CLI native test request must remain inspectable')
-  const cliNativeOptionFields = [...nativeOptions.matchAll(/^\s+([A-Za-z][A-Za-z0-9]*)(?:,|:\s)/gm)]
-    .map((match) => match[1])
-    .sort()
-  assert.deepEqual(
-    cliNativeOptionFields,
-    testOptionFields,
-    'CLI-only watch/reporter/output state must not cross the closed native test boundary',
-  )
+  // The Node API constructs this request independently of CLI argument parsing.
+  const intoApp = /impl RawTestOptions\s*\{[\s\S]*?wake_app::TestOptions\s*\{([\s\S]*?)\n\s*\}\)/.exec(node)?.[1]
+  assert.ok(intoApp, 'the native Node test request must remain inspectable')
+  for (const field of rustFields('RawTestOptions')) {
+    assert.match(intoApp, new RegExp('\\b' + field + ':\\s*self\\s*\\.' + field + '\\b'))
+  }
+  assert.match(intoApp, /watch:\s*false,/)
+  assert.match(intoApp, /reporter:\s*None,/)
+  assert.match(intoApp, /output:\s*None,/)
 
   assert.match(node, /struct NodeDocsRoute\b/)
   assert.match(node, /struct NodeDocsBuildResult\b/)
@@ -1263,7 +1316,7 @@ test('Federation development snapshots are retained only by bounded typed leases
 
 test('Federation build, init and lock stay application-owned across Rust and npm frontends', () => {
   const app = readWorkspace('crates/wake_app/src/federation_init.rs')
-  const rustCliPath = 'crates/wake_cli/src/main.rs'
+  const rustCliPath = 'crates/wake_cli/src/lib.rs'
   const rustCli = beforeCfgTestModule(
     readWorkspace(rustCliPath),
     rustCliPath,
@@ -1285,10 +1338,11 @@ test('Federation build, init and lock stay application-owned across Rust and npm
     assert.match(node, new RegExp(`#\\[napi\\(js_name = "${exportName}"\\)\\]`))
     assert.match(node, new RegExp(`wake_app::${appCall}\\s*\\(`))
     assert.match(nodeSource, new RegExp(`native\\.${exportName}\\s*\\(`))
-    assert.match(npmCli, new RegExp(`await ${exportName}\\s*\\(`))
+    assert.doesNotMatch(npmCli, new RegExp(`\\b${exportName}\\b`))
   }
-  assert.match(npmCli, /command === 'federation'/)
-  assert.match(npmCli, /action !== 'init' && action !== 'lock'/)
+  for (const action of ['Build', 'Init', 'Lock']) {
+    assert.match(rustCli, new RegExp('FederationCommand::' + action + '\\b'))
+  }
 })
 
 test('ordinary browser updates expose only the ADR 0030 Live Reload contract', () => {
@@ -1362,10 +1416,8 @@ test('ordinary browser updates expose only the ADR 0030 Live Reload contract', (
 
   const currentCapabilitySurfaces = [
     'README.md',
-    'crates/wake_cli/src/main.rs',
+    'crates/wake_cli/src/lib.rs',
     'crates/wake_cli/src/dashboard.rs',
-    'npm/wake/dist/bin/wake.mjs',
-    'npm/wake/dist/bin/terminal.mjs',
     'docs/index.mdx',
     'docs/app/dev-server.mdx',
     'docs/app/live-reload.mdx',
@@ -1393,6 +1445,7 @@ test('ordinary browser updates expose only the ADR 0030 Live Reload contract', (
 
 const publicTestContractFiles = [
   '.github/workflows/release-npm.yml',
+  'crates/wake_cli/src/lib.rs',
   'crates/wake_test/Cargo.toml',
   'docs/reference/cli/test.mdx',
   'docs/reference/compatibility.mdx',
@@ -1497,7 +1550,8 @@ test('embedded V8 conformance uses one immutable selected Test262 ES2024 manifes
     assert.match(ci, new RegExp(platform.replaceAll('.', '\\.')))
   }
   assert.match(ci, /cargo test --locked --offline -p wake_test_browser --lib -- --ignored/)
-  assert.match(ci, /cargo test --locked --offline -p wake_test --lib -- --ignored/)
+  assert.match(ci, /cargo test --locked --offline -p wake_test \$\{\{ matrix\.v8_target \}\} --lib -- --ignored/)
+  assert.match(ci, /v8_target: --target x86_64-pc-windows-msvc/)
 })
 
 test('system browser evidence separates experimental publication from stable readiness', () => {
@@ -1637,10 +1691,13 @@ test('npm packages own independent runtime and consumer checks', () => {
     assert.doesNotMatch(wake[task], /&&|\byarn\b/)
   }
   assert.match(wake['test:cli'], /^node test\/run\.mjs --root test\b/)
-  for (const name of ['cli', 'components-state', 'console', 'terminal']) {
+  for (const name of ['cli', 'components-state']) {
     assert.ok(wake['test:cli'].split(' ').includes(name + '.test.mjs'), name)
   }
-  assert.match(wake['test:addon'], /--test test\/api\.test\.mjs$/)
+  const cliSuite = readWorkspace('npm/wake/test/cli.test.mjs')
+  assert.match(cliSuite, /\.\.\/dist\/bin\/wake\.mjs/)
+  assert.match(cliSuite, /spawnSync\([^,]+,\s*\[[^\]]*\bcli,\s*\.\.\.args\]/)
+  assert.match(wake['test:addon'], /--test test\/api\.test\.mjs test\/shared-engine\.test\.mjs$/)
   assert.match(scripts('css').test, /runtime\.test\.mjs .*node --test test\/realm\.node\.mjs/)
 })
 
@@ -1859,7 +1916,7 @@ test('repository policy rejects foundation, parser, and shell boundary regressio
   assert(errors.some((error) => error.includes('[shells-use-app-or-compiler] wake_cli -> wake_bundler')))
 })
 
-test('repository policy keeps the public compiler facade above one pure backend', () => {
+function repositoryPackageFixture() {
   const repositoryPolicy = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
   const packages = new Map(repositoryPolicy.crates.map((name) => [name, new Set()]))
   packages.set('wake_aot_dom', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_semantic']))
@@ -1875,88 +1932,88 @@ test('repository policy keeps the public compiler facade above one pure backend'
   packages.get('wake_test_host').add('wake_test_contract')
   packages.get('wake_test_host').add('wake_test')
   packages.get('wake_app').add('wake_test_contract')
+  packages.set('wake_cli', new Set(['wake_app', 'wake_common']))
+  packages.set('wake_node', new Set(['wake_app', 'wake_common', 'wake_cli', 'napi']))
+  packages.set('wake_launcher', new Set(['libloading']))
+  return { policy: repositoryPolicy, packages, adrRecords: activeAdrRecords }
+}
 
-  assert.deepEqual(validatePolicy({
-    policy: repositoryPolicy,
-    packages,
-    adrRecords: activeAdrRecords,
-  }), [])
+test('only the Node artifact may compose the Rust CLI and the native launcher stays independent', () => {
+  const fixture = repositoryPackageFixture()
+  const { policy, packages } = fixture
+  assert.deepEqual(validatePolicy(fixture), [])
+  const shells = ['wake_cli', 'wake_launcher', 'wake_node']
+  assert.deepEqual([...policy.groups.shells].sort(), shells)
+  assert.deepEqual([...policy.groups.nonShells].sort(), policy.crates.filter(name => !shells.includes(name)).sort())
+  const deny = (source, dependency) => {
+    packages.get(source).add(dependency)
+    const errors = validatePolicy(fixture)
+    assert(errors.some(error => error.includes('] ' + source + ' -> ' + dependency + ':')), source + ' -> ' + dependency)
+    packages.get(source).delete(dependency)
+  }
+  for (const shell of shells) {
+    assert(policy.groups.productEdges.includes(shell))
+    for (const caller of ['wake_app', 'wake_dev_server', ...shells]) {
+      if (caller === shell || (caller === 'wake_node' && shell === 'wake_cli')) continue
+      deny(caller, shell)
+    }
+    deny(shell, 'wake_bundler')
+  }
+  for (const dependency of ['wake_app', 'wake_common', 'napi', 'clap']) deny('wake_launcher', dependency)
+  const launcher = policy.rules.find(rule => rule.id === 'launcher-loads-only-the-local-engine')
+  launcher.allowOnlyExternal.push('wake_app')
+  assert(validatePolicy(fixture).some(error => error.includes('allowOnlyExternal must list external package names')))
+  launcher.allowOnlyExternal.pop()
+  packages.get('wake_node').delete('wake_cli')
+  assert(validatePolicy(fixture).some(error => error.includes('wake_node must directly depend on wake_cli')))
+
+  const packageTrees = new Map([
+    ['wake_launcher', new Set(['wake_launcher', 'libloading'])],
+    ['wake_cli', new Set(['wake_cli', 'wake_app'])],
+  ])
+  assert.deepEqual(validateCargoTreeRules({ policy, packageTrees }), [])
+  for (const [source, dependencies] of packageTrees) {
+    dependencies.add('napi-sys')
+    assert(validateCargoTreeRules({ policy, packageTrees }).some(error =>
+      error.includes(source + ' transitive cargo tree contains forbidden package napi-sys')))
+  }
+  packageTrees.get('wake_launcher').add('deno_core')
+  assert(validateCargoTreeRules({ policy, packageTrees }).some(error =>
+    error.includes('wake_launcher transitive cargo tree contains forbidden package deno_core')))
+})
+
+test('repository policy keeps the public compiler facade above one pure backend', () => {
+  const fixture = repositoryPackageFixture()
+  const { packages } = fixture
+  assert.deepEqual(validatePolicy(fixture), [])
 
   packages.get('wake_compiler_core').add('wake_bundler')
   packages.get('wake_compiler').add('wake_ecma_parser')
-  const errors = validatePolicy({
-    policy: repositoryPolicy,
-    packages,
-    adrRecords: activeAdrRecords,
-  })
+  const errors = validatePolicy(fixture)
   assert(errors.some((error) => error.includes('[compiler-core-owns-pure-module-phases] wake_compiler_core -> wake_bundler')))
   assert(errors.some((error) => error.includes('[compiler-facade-depends-on-core-only] wake_compiler -> wake_ecma_parser')))
 })
 
 test('repository policy keeps browser policy above the driver', () => {
-  const repositoryPolicy = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
-  const packages = new Map(repositoryPolicy.crates.map((name) => [name, new Set()]))
-  packages.set('wake_aot_dom', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_semantic']))
-  packages.set('wake_browser', new Set(['wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_federation_build']))
-  packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract']))
-  packages.set('wake_lint_core', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_parser', 'wake_ecma_semantic']))
+  const fixture = repositoryPackageFixture()
+  const { packages } = fixture
   packages.get('wake_test').add('wake_test_browser')
-  packages.get('wake_test').add('wake_test_contract')
-  packages.get('wake_test_host').add('wake_test_contract')
-  packages.get('wake_test_host').add('wake_test')
-  packages.get('wake_app').add('wake_test_contract')
-  packages.get('wake_tsdoc').add('wake_ecma_parser')
-  packages.get('wake_compiler_core').add('wake_ecma_parser')
-  packages.get('wake_compiler_core').add('wake_ecma_minify')
-  packages.get('wake_compiler_core').add('wake_ecma_codegen')
-  packages.get('wake_compiler').add('wake_compiler_core')
-
-  assert.deepEqual(validatePolicy({
-    policy: repositoryPolicy,
-    packages,
-    adrRecords: activeAdrRecords,
-  }), [])
+  assert.deepEqual(validatePolicy(fixture), [])
 
   packages.get('wake_test_browser').add('wake_test')
-  const errors = validatePolicy({
-    policy: repositoryPolicy,
-    packages,
-    adrRecords: activeAdrRecords,
-  })
+  const errors = validatePolicy(fixture)
   assert(errors.some((error) => error.includes('[browser-driver-does-not-own-tests] wake_test_browser -> wake_test')))
 })
 
 test('repository policy separates the test contract, runner, host, and app', () => {
-  const repositoryPolicy = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
-  const packages = new Map(repositoryPolicy.crates.map((name) => [name, new Set()]))
-  packages.set('wake_aot_dom', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_semantic']))
-  packages.set('wake_browser', new Set(['wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_federation_build']))
-  packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract']))
-  packages.set('wake_lint_core', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_parser', 'wake_ecma_semantic']))
-  packages.get('wake_test').add('wake_test_contract')
-  packages.get('wake_test_host').add('wake_test_contract')
-  packages.get('wake_test_host').add('wake_test')
-  packages.get('wake_app').add('wake_test_contract')
-  packages.get('wake_tsdoc').add('wake_ecma_parser')
-  packages.get('wake_compiler_core').add('wake_ecma_parser')
-  packages.get('wake_compiler_core').add('wake_ecma_minify')
-  packages.get('wake_compiler_core').add('wake_ecma_codegen')
-  packages.get('wake_compiler').add('wake_compiler_core')
-
-  assert.deepEqual(validatePolicy({
-    policy: repositoryPolicy,
-    packages,
-    adrRecords: activeAdrRecords,
-  }), [])
+  const fixture = repositoryPackageFixture()
+  const { packages } = fixture
+  assert.deepEqual(validatePolicy(fixture), [])
 
   packages.get('wake_app').add('wake_test')
   packages.get('wake_test_contract').add('wake_common')
   packages.get('wake_test_host').delete('wake_test_contract')
-  const errors = validatePolicy({
-    policy: repositoryPolicy,
-    packages,
-    adrRecords: activeAdrRecords,
-  })
+  const errors = validatePolicy(fixture)
   assert(errors.some((error) => error.includes('[app-uses-test-contract-not-runner] wake_app -> wake_test')))
   assert(errors.some((error) => error.includes('[test-contract-is-data-only] wake_test_contract -> wake_common')))
   assert(errors.some((error) => error.includes('[test-host-owns-session-isolation-only] wake_test_host must directly depend on wake_test_contract')))

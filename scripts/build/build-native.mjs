@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { PLATFORM_CONTRACTS, hostPlatform } from '../shared/native-platforms.mjs'
+import { PLATFORM_CONTRACTS, hostPlatform, nativeProfile, windowsHostTarget } from '../shared/native-platforms.mjs'
 
 const root = resolve(import.meta.dirname, '../..')
 const require = createRequire(import.meta.url)
@@ -19,16 +19,21 @@ export function checkFileIdentity(path, handle) {
   }
 }
 
-export function buildNative(args, run) {
+export function buildNative(args, run, platform = hostPlatform()) {
   const { values } = parseArgs({
     args,
-    options: { ci: { type: 'boolean' }, 'addon-only': { type: 'boolean' }, target: { type: 'string' } },
+    options: {
+      ci: { type: 'boolean' }, 'addon-only': { type: 'boolean' },
+      target: { type: 'string' }, profile: { type: 'string' },
+    },
   })
   const { ci, 'addon-only': addonOnly } = values
+  const profile = nativeProfile(values.profile)
+  const profileArgs = profile === 'release' ? ['--release'] : ['--profile', profile]
   if (ci && (addonOnly || values.target !== undefined)) {
     throw new Error('--ci builds all binaries for the current host')
   }
-  const target = ci ? hostPlatform()?.target : values.target
+  const target = ci ? platform?.target : values.target
   if (ci && !target) throw new Error('Unsupported CI host')
   if (!ci && (addonOnly || target !== undefined)) {
     if (!addonOnly || !Object.values(PLATFORM_CONTRACTS).some(p => p.target === target)) {
@@ -40,20 +45,27 @@ export function buildNative(args, run) {
   const manifest = require.resolve('@napi-rs/cli/package.json')
   const napi = resolve(dirname(manifest), require(manifest).bin.napi)
   const locked = ['--locked', '--offline']
+  const separateHost = platform?.target === windowsHostTarget
+  const hostArgs = separateHost ? [] : ['-p', 'wake_test_host']
+  if (!addonOnly && separateHost) {
+    run(process.execPath, ['scripts/build/build-test-host.mjs', '--target', platform.target])
+  }
   if (!target) {
-    run('cargo', ['build', '-p', 'wake_test_host', '-p', 'wake_cli', '--release', ...locked])
+    run('cargo', ['build', ...hostArgs, '-p', 'wake_launcher', ...profileArgs, ...locked])
   }
   run(process.execPath, [
-    '--import', './scripts/build/napi-pnp.mjs', napi, 'build', '--platform', '--release', '--strip',
+    '--import', './scripts/build/napi-pnp.mjs', napi, 'build', '--platform', ...profileArgs, '--strip',
     '--cwd', 'crates/wake_node', '--output-dir', '../../npm/wake/dist',
     '--package-json-path', '../../npm/wake/package.json', '--no-js', '--dts', 'native.d.ts',
     ...(target ? ['--target', target] : []),
-    // NAPI sets its own target and linker flags. Select all CI packages in this
-    // invocation so Cargo can compile their shared dependencies just once.
-    '--', ...(ci ? ['-p', 'wake_node', '-p', 'wake_cli', '-p', 'wake_test_host'] : []), ...locked,
+    // Only combine packages that use the same runtime and profile.
+    '--', ...(ci ? ['-p', 'wake_node', '-p', 'wake_launcher', ...hostArgs] : []), ...locked,
   ])
   if (!addonOnly) {
-    run(process.execPath, ['scripts/build/stage-test-host.mjs', ...(ci ? ['--target', target] : [])])
+    run(process.execPath, [
+      'scripts/build/stage-test-host.mjs', ...(ci ? ['--target', target] : []),
+      ...(profile === 'release' ? [] : profileArgs),
+    ])
   }
 }
 

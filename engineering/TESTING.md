@@ -27,7 +27,7 @@ Node 绑定或 JavaScript 测试 host 时，先确认产物与当前相关源码
 | 任务 | 入口 | 范围和前置条件 |
 | --- | --- | --- |
 | 生成 npm 模块 | `npm:build` | 构建 CSS、AOT DOM 和 Wake，同时同步内嵌的 Federation 运行时 |
-| 生成原生产物 | `native:build` | 离线构建当前平台的 CLI、测试主机和 Node 绑定，组装本地测试主机 |
+| 生成原生产物 | `native:build` | 离线构建当前平台的 npm 原生启动器、测试宿主和共享引擎，组装到本地 `dist` |
 | 生成浏览器产物 | `browser:build` | 构建 npm 包中的 WASM，需要 wasm32 目标 |
 | 检查生成文件 | `npm:build:check` | 在临时目录重建并比对现有模块，运行库构建测试 |
 | 检查类型 | `npm:typecheck:src`、`npm:typecheck` | 前者只检查实现和 Worker，后者还运行各包的消费端类型检查 |
@@ -97,8 +97,11 @@ AOT DOM 和 Wake 的手写声明放在各自的 `types/`，其中还包括编译
 
 Git 忽略三个包的 `dist/`。CI 和发布验证先构建这些模块，再将生成的文件传给依赖它们的作业。
 Wake 的本地原生绑定、测试主机和 WASM 也放在 `dist/` 下，分别通过 `native:build` 和 `browser:build` 生成。
-本地和发布构建共用 `scripts/build/build-native.mjs`。发布作业单独构建目标测试主机后，通过
+本地和发布构建共用 `scripts/build/build-native.mjs`。发布作业单独构建目标测试宿主和 `wake_launcher` 后，通过
 `corepack yarn node scripts/build/build-native.mjs --addon-only --target <目标三元组>` 只生成指定目标的绑定。
+本地和 PR 的默认配置是 `release`。npm 正式发布时，五个目标平台都用
+`--profile distribution` 构建启动器和共享引擎。暂存时指定同一 profile，
+用 `--host` 指向单独使用 `--release` 构建的测试宿主。
 两条路径均向 Cargo 传递 `--locked --offline`。Yarn 4.19 的 PnP 文件句柄尚未实现
 `sync()`，仅在该 CLI 进程内用 Node 的 `fsync` 同步同一文件描述符。同步失败必须中断构建。
 Windows 构建前会核对同一文件通过路径和句柄读取的设备号与文件编号。两者不一致时，
@@ -108,8 +111,32 @@ NAPI 无法确认锁文件归属，构建会在调用 Cargo 前退出。请先�
 运行 `corepack yarn npm:build:check` 在临时目录重建比对，
 再用 `corepack yarn npm:typecheck` 检查源码和消费端类型。
 CLI 测试以 `npm/wake/test` 为发现根，避免把 `.tmp/` 下历史构建的同名测试一起执行。
-通过 npm CLI 运行源码树中的包测试、`architecture:test` 和 `docs:ui:test` 时，统一选择
-`native:build` 写入 `npm/wake/dist` 的本机绑定。无需暂存平台发布包，继承的旧绑定路径也会被替换。
+运行 `corepack yarn native:build` 会把本机启动器、测试宿主和共享引擎写入 `npm/wake/dist`。
+源码树的 npm 脚本运行 `dist/native-cli/wake[.exe]`。该程序由 `wake_launcher` 构建，
+从启动器目录的上一级加载 `wake.<平台>.node` 的 `wake_cli_main_v1`。
+测试使用暂存后的实际路径验证导出在 strip 后仍可调用。单独运行 `cargo build -p wake_cli`
+可构建独立 CLI。调试时可指定
+`WAKE_CLI_PATH` 和 `WAKE_TEST_HOST_PATH`。包测试、`architecture:test` 和 `docs:ui:test`
+会为 Node API 夹具选择本次构建的绑定，覆盖继承的旧绑定路径。无需暂存平台发布包。
+
+Windows x64 的 Rusty V8 预编译归档使用静态 MSVC 运行库。测试宿主及其依赖必须单独以
+`+crt-static` 构建。准备好校验过的 `RUSTY_V8_ARCHIVE` 和 Cargo 离线依赖后，可单独构建宿主并
+供本地调试的 CLI 使用。以下 PowerShell 示例采用默认 Cargo 输出目录。
+
+```powershell
+node scripts/build/build-test-host.mjs --target x86_64-pc-windows-msvc
+$env:WAKE_TEST_HOST_PATH = (Resolve-Path target/x86_64-pc-windows-msvc/test-host/wake-test-host.exe).Path
+```
+
+本地和 CI 的 `native:build` 自动完成这一步，使用 `CARGO_TARGET_DIR` 时同步调整路径。
+Windows 的 `test-host` profile 仅用于宿主。目标运行库参数只传给宿主构建进程，
+不得传给独立 CLI、npm 启动器、Node 绑定或整个工作区。链接器警告应使该构建失败。
+构建脚本通过 Visual Studio 的 `dumpbin /dependents` 检查宿主 PE 的直接导入表。
+若无法读取依赖，或仍导入动态 MSVC、UCRT 运行库，则不进入打包步骤。
+其他平台的独立宿主发布构建保持 `release`。运行 `corepack yarn node --test scripts/build/napi-pnp.test.mjs`
+检查构建参数、环境隔离及文件暂存。
+
+检查帮助时，根命令应在常用的 80 列终端内显示分组和选项，子命令应解释参数用途。
 独立 tarball 消费测试仍走已安装的平台包。Windows 上已加载的 `.node` 文件可能被锁定，
 先等构建完成再启动测试，重建前先退出加载该绑定的测试进程。
 
@@ -165,6 +192,23 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+Windows x64 上将上面的 `cargo test --workspace` 拆成以下两次运行，分别覆盖普通包和
+链接 V8 的四个包。先按上文准备离线依赖和 Rusty V8。示例使用 PowerShell 7，
+在干净的子进程中设置目标参数，避免改变后续命令的运行库。单独测试 V8 相关包时
+保留第二条命令的 `--target` 和运行库参数，按需缩小 `-p` 范围。
+
+```powershell
+cargo test --workspace --exclude wake_ecma_vm --exclude wake_js_runtime --exclude wake_test --exclude wake_test_host --locked --offline
+pwsh -NoProfile -Command {
+  $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-Ctarget-feature=+crt-static -Dlinker-messages'
+  cargo test -p wake_ecma_vm -p wake_js_runtime -p wake_test -p wake_test_host --target x86_64-pc-windows-msvc --locked --offline
+  exit $LASTEXITCODE
+}
+```
+
+以上示例假定未设置优先级更高的 `CARGO_ENCODED_RUSTFLAGS` 或 `RUSTFLAGS`。
+显式 `--target` 让构建脚本和过程宏继续使用默认运行库。
 
 模块导出/linker 修改还必须覆盖 readable/minified、tree-shaking 开/关、显式导出与 star 的两种源码顺序、
 不同 star binding 的歧义、同一最终 binding 的多路径、循环晚声明，以及 CommonJS/external opaque fallback。
@@ -254,6 +298,11 @@ node scripts/conformance/run-test262.mjs
 corepack yarn architecture:test
 wake test npm/wake/test
 ```
+
+Windows 按上文运行 V8 四包测试，另行运行 `cargo test -p wake_test_browser`。
+Test262 在同样的 PowerShell 子进程内设置目标运行库参数，再设置
+`$env:CARGO_BUILD_TARGET = 'x86_64-pc-windows-msvc'` 并运行 `node scripts/conformance/run-test262.mjs`，
+使其内部的 `cargo run` 使用显式目标。下文其他 `wake_test` 浏览器测试也使用相同的目标和运行库参数。
 
 需要 Node 宿主语义的用例单独运行。`corepack yarn workspace @crab-dev/wake test:addon` 加载真实
 `.node` 绑定，覆盖 Node Worker、socket 与 cleanup-hook 生命周期。`node --test npm/css/test/realm.node.mjs`
@@ -404,7 +453,9 @@ WAKE_BIN="$PWD/target/release/wake" corepack yarn workspace crab-css check
 cargo test -p wake_css_language -p wake_css_lsp --locked --offline
 ```
 
-Windows 使用对应 MSVC target、`wake.exe` 和 PowerShell 环境变量语法。Manifest 测试只由显式
+Windows 按上文单独构建 MSVC 测试宿主，再用 `cargo build --release -p wake_cli --locked --offline`
+构建独立 CLI。把两次构建的 `wake-test-host.exe` 与 `wake.exe` 放到同一个临时目录，
+将 `WAKE_BIN` 指向其中的 `wake.exe`。Manifest 测试只由显式
 `WAKE_BIN` 启动本轮 CLI，并解析同目录的 `wake-test-host[.exe]`；不得加载 optional `.node`、从
 `node_modules` staging host，或调用 Cargo/下载 fallback。
 VSIX `verify` 因末尾执行 all-target `architecture:check`，必须先 `cargo fetch --locked` 获取完整
@@ -427,7 +478,7 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `architecture` | Ubuntu / Rust 1.100.1 + Node 26 | 构建本轮 Wake CLI/host 后验证架构、来源和发布覆盖合同 |
 | `fmt` | Ubuntu / Rust 1.100.1 | rustfmt 无差异 |
 | `clippy` | Ubuntu / Rust 1.100.1 | workspace 全 target，warnings 视为错误 |
-| `test` | Ubuntu、Windows / Rust 1.100.1 + Node 26 | 全 workspace 测试。Windows 将 `wake_test` 和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
+| `test` | Ubuntu、Windows / Rust 1.100.1 + Node 26 | 全 workspace 测试。Windows 将四个 V8 相关包和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
 | `lint-product` | Ubuntu、Windows，完整 CI 加 macOS / Rust 1.100.1 + Node 26 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
 | `test262-es2024` | Ubuntu / Rust 1.100.1 + Node 26 | checksum 固定的 Test262 ES2024 选择集 |
 | `browser-conformance` | Windows、Linux / Rust 1.100.1 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、Linux ARM64 reviewed unavailable 证据 |
@@ -440,8 +491,8 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `bench-smoke` | Ubuntu / Rust 1.100.1 + Node 26 | 验证确定性 Northstar 2k 语料与 committed oracle、增量工作量门禁，并编译全部 benchmark |
 | `css` | Ubuntu / Rust 1.100.1 + Node 26 | 用本轮构建的 Wake CLI/host 跑 CSS runtime，并单独跑 Node realm 门禁 |
 | `browser-compiler` | Ubuntu / Rust 1.100.1 + Node 26 | 与 Yarn PnP 并行构建并验证一份 WASM，供本次打包和各平台浏览器测试使用 |
-| `npm-package-artifacts` | Windows、Linux x64 / Node 26 | 各构建一次原生绑定、测试主机和 CLI。Windows 复用本轮产物运行 API、类型、启动和 PnP Components 检查，两个平台均检查并打包 tarball |
-| `npm-consumer` | Windows、Linux x64 / Node 26 | 在仓库外生成 npm lock、执行全新 `npm ci` 并验证经典解析与发布包运行 |
+| `npm-package-artifacts` | Windows、Linux x64 / Node 26 | 构建共享引擎、测试宿主和启动器。Windows 复用本轮产物运行 API、类型、启动和 PnP Components 检查，两个平台均打包两种发行包并记录所测 Git 版本 |
+| `npm-consumer` | Windows、Linux x64 / Node 26 | 在仓库外验证两种发行包的默认安装、平台选择和原生启动，再验证 npm lock、全新 `npm ci` 与经典解析 |
 | `docs` | Ubuntu / Rust 1.100.1 + Node 26 | 文档链接检查和生产构建 |
 | `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | PR 与 canary 并行验证语言核心和 Extension Host。扩展标签和手动运行另做五平台 VSIX 打包与归档检查 |
 
@@ -452,9 +503,13 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 
 同一 PR 更新后，CI、Performance 和 VS Code 分别取消自己的过期运行。canary 推送、标签、定时和手动运行互不取消。
 Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主版本 26，不再自动验证 22.14 和 24。
-`npm-package-artifacts` 用 `native:build --ci` 在同一 Cargo 调用中构建绑定、测试主机和 CLI，共用目标三元组、链接参数和依赖。
-仅这些消费测试包关闭跨 crate LTO。Windows 设置 `opt-level=0` 并显式选择该目标目录下的 CLI，Linux 设置 `opt-level=1` 以满足解包体积限制。
-发布流程独立构建并审计启用 thin LTO 的正式包。WASM 和性能基准仍使用原有 profile。
+`npm-package-artifacts` 用 `native:build --ci` 在同一 Cargo 调用中构建共享引擎和启动器。
+Linux 同时构建测试宿主，Windows 单独构建静态运行库的测试宿主。
+CI 的 `release` 构建关闭跨 crate LTO。Windows 设置 `opt-level=0`，Linux 设置 `opt-level=1` 以满足解包体积限制。
+两个平台均使用本轮暂存的启动器，禁止通过 `WAKE_CLI_PATH` 绕开测试。
+发布流程独立构建并审计正式包。共享引擎和启动器使用 Fat LTO、`opt-level=3` 和单代码生成单元，
+Windows 测试宿主使用 `test-host`，继承发行配置并设置 `opt-level="s"`。其他平台的
+测试宿主使用 Thin LTO。WASM 和性能基准仍使用原有 profile。
 原生打包和浏览器任务与 JS、WASM 构建同时进入队列。前者先构建原生文件，后者先验证系统浏览器和 CDP。
 Rust 测试与原生 lint 也同时进入队列，先准备工具链和 Cargo 依赖，lint 还会预先构建 CLI 和语言服务器。
 下载前按本次运行和尝试编号确认所需上游成功。原生打包与浏览器任务需要 JS 和 WASM，Rust 测试和 lint 只需要 JS。
@@ -465,7 +520,7 @@ CI 和 Performance 只在 canary 写入 Rust 依赖缓存。PR 读取基线缓�
 缓存未命中时仍按锁文件构建。不同平台、工具链和编译配置保留各自的缓存键。
 
 - Linux 的 architecture 写入 `ci-linux-host`，CSS 和 Test262 只读。docs 读取 Yarn PnP 单独构建 CLI 时保存的依赖。
-- Windows 的 `wake_test` 与其余 workspace 测试启用的依赖特性不同，分别保存缓存。
+- Windows 的 V8 相关包与其余 workspace 测试使用不同的运行库和依赖特性，分别保存缓存。
 - macOS 冒烟测试读取 Intel 浏览器任务的缓存。VS Code 验证和扩展测试读取 Linux bench-smoke 的 release 依赖。
 - Performance 的 PR 分片读取相同工具链的完整基准缓存，与 CI 的 bench-smoke 分开。
 
@@ -720,7 +775,7 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
 - build、bundle、BuildContext、应用/文档服务器和事件，包括 CLI/Node 的 `minify + sourceMap` 组合；
 - AbortSignal、关闭幂等、async dispose 和结构化错误；
 - experimental 句柄 dispose、字符串便捷入口和 TypeScript 声明；
-- 主包与五个平台包的版本、文件清单和可选依赖一致。
+- Wake 与 Wake Core 的版本、文件清单和可选依赖分别匹配各自的五个平台包。
 
 ### 3.7 AOT DOM 测试系统
 
@@ -827,9 +882,11 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
 1. 运行 workspace test、clippy 和许可证检查。`verify` 通过后，`macos-validation` 复用同一运行的 JS 和 WASM 产物，
    与各平台构建并行执行 macOS 双架构完整浏览器测试和 ARM64 原生 lint。手动演练也执行这些检查，自动发布必须等它们全部通过；
 2. 在 Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 构建；
-3. 审计九个不可变 tarball 的版本、许可证、文件和体积；五个平台包必须包含唯一 Node binding、
-   `test-host/wake-test-host[.exe]`、可复算 checksum/build ID 的 native manifest、SPDX SBOM 与第三方
-   许可证清单；独立准备步骤中的 Rusty V8 target 归档必须先匹配固定 SHA-256，再以本地 archive
+3. 审计 15 个不可变 tarball 的版本、许可证、文件和体积。五个完整平台包必须包含唯一 Node binding、
+   `bin/wake[.exe]`、`test-host/wake-test-host[.exe]`、可复算 checksum/build ID 的 native manifest、
+   SPDX SBOM 与第三方许可证清单。五个精简平台包逐字节复用对应共享引擎和启动器，不带测试宿主。
+   两种发行包都将 `wake-launcher[.exe]` 重命名为 `bin/wake[.exe]`，启动器不得超过 1 MiB。
+   两种入口包的 `dist/bin` 都只保留 `wake.mjs`。独立准备步骤中的 Rusty V8 target 归档必须先匹配固定 SHA-256，再以本地 archive
    输入 locked/offline Cargo build；仓库和平台包不得包含第三方源码、浏览器、下载器、install
    script 或该归档；
 4. 在 Windows 原生发布 leg 中把主包、AOT DOM、CSS 和五个平台包打成本地 tarball，以 Yarn 4.19 PnP 构建 Components fixture，并检查工作台控件与图标导出、带哈希的 CSS 链接和工作台样式；
@@ -837,7 +894,12 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
    platform package 本地 tarball 先生成 lock、再执行 `npm ci --ignore-scripts`；外部已发布依赖可以来自 registry，
    但四个待发布包必须保持可验证的 `file:` 来源，消费项目必须位于源码 PnP 根之外。每个组合检查
    `wake lint` 与 CommonJS/ESM Node `lint()` 对同一错误源码的诊断、退出状态，并执行 `wake test`、
-   `runTests()` 和长期 `TestContext` lifecycle；Unix 目标还需核实安装后的 `wake-test-host` 可执行位。
+   `runTests()` 和长期 `TestContext` lifecycle。两种发行包均比较 npm 启动器与原生 CLI 解析同一
+   TypeScript 样例的 JSON 结果。将启动器复制到缺少共享引擎的目录后，应退出 2，
+   输出 `WAKE_CLI_ENGINE` 和所需文件名。Unix 目标还需核实启动器和完整包测试宿主的可执行位。
+   另用 `scripts/release/check-default-install.mjs` 在回环地址提供本轮 tarball，
+   分别只安装 `@crab-dev/wake` 或 `@crab-dev/wake-core`，保留默认可选依赖，禁用安装脚本。
+   核实只解析匹配的本机平台包，并通过实际命令和 Node API 检查版本。发布时另校验安装体积预算。
    Node 26 在 Windows/Linux x64 上以系统 Chrome、Edge 或 Chromium，分别针对
    Windows 与 Linux x64 对 reviewed major 151、152、155、156、157 或 158（Windows 另含 159）执行 blocking conformance；在 macOS x64 上以 reviewed major 150、151、158 或 159、macOS arm64
    上以 reviewed major 150、152、157、158 或 159 执行
@@ -847,8 +909,12 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
    仍必须成功。任何可用目标找不到浏览器或版本不匹配都阻止发布，不得放宽范围或下载自愈；
 6. 只有上述本地 tarball matrix 全绿后，才先发布平台包、最后发布主包；
 7. 发布后在全部目标平台使用 Node 26 执行注册表干净安装与构建 smoke，同步复核上述
-   per-target browser evidence，并再次证明 stable readiness 仍为 blocked。平台包的硬上限为 64 MiB
-   packed / 192 MiB unpacked，56 MiB packed 起发布 warning；运行期不得下载 host 或浏览器。
+   per-target browser evidence，并再次证明 stable readiness 仍为 blocked。完整平台包的硬上限为 64 MiB
+   packed / 192 MiB unpacked，超过 56 MiB packed 发布 warning。精简平台包上限为 32 MiB packed，
+   binding 单独上限为 20 MiB gzip。正式发布的 Windows x64 默认安装还按实际安装的包集合核算，
+   完整版上限为 41 MiB 压缩 / 111 MiB 安装，精简版为 15 MiB 压缩 / 40 MiB 安装。
+   PR 使用快速编译配置，检查启动器体积、依赖选择和消费行为，单独对比前后版本。
+   运行期不得下载 CLI、host 或浏览器。
 
 注册表写入前再次确认该 SHA 仍是 `canary` 分支头。中途失败时可重跑失败 job，继续使用本次已审计的
 tarball。已存在的包须与本地产物的 SHA-512 相同才会跳过。内容冲突时提交修复 changeset，由下一份

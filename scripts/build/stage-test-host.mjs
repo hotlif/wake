@@ -3,11 +3,12 @@ import {
   copyFileSync,
   mkdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 
-import { PLATFORM_CONTRACTS, hostPlatform } from '../shared/native-platforms.mjs'
+import { PLATFORM_CONTRACTS, assertLauncherSize, hostPlatform, nativeProfile, windowsHostTarget } from '../shared/native-platforms.mjs'
 import {
   NATIVE_MANIFEST_FILE,
   NATIVE_SBOM_FILE,
@@ -28,7 +29,9 @@ function parseArguments(values) {
   const supported = new Set([
     'binding',
     'host',
+    'launcher',
     'package-dir',
+    'profile',
     'suffix',
     'target',
     'v8-archive',
@@ -109,35 +112,35 @@ if (isPlatformPackage) {
   verifyRustyV8Archive(resolve(root, rustyV8Archive), contract)
 }
 
-const hostName = contract.hostPath.endsWith('.exe')
-  ? 'wake-test-host.exe'
-  : 'wake-test-host'
-const targetedBuild = argumentsMap.has('target')
-const hostSource = resolve(
-  root,
-  argumentsMap.get('host') ?? (
-    targetedBuild
-      ? `target/${target}/release/${hostName}`
-      : `target/release/${hostName}`
-  ),
-)
-const bindingSource = resolve(
-  root,
-  argumentsMap.get('binding') ?? `npm/wake/dist/wake.${suffix}.node`,
-)
+const profile = nativeProfile(argumentsMap.get('profile'))
+const targetDir = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target')
+const output = resolve(targetDir, argumentsMap.has('target') ? target : '', profile)
+// The MSVC host always has an explicit target, even in local native:build.
+const hostOutput = target === windowsHostTarget ? resolve(targetDir, target, 'test-host') : output
+const hostSource = resolve(root, argumentsMap.get('host') ?? resolve(hostOutput, basename(contract.hostPath)))
+const cliName = basename(contract.cliPath)
+const launcherName = cliName.endsWith('.exe') ? 'wake-launcher.exe' : 'wake-launcher'
+const cliSource = resolve(root, argumentsMap.get('launcher') ?? resolve(output, launcherName))
+assertLauncherSize(statSync(cliSource).size)
 const bindingRelativePath = `wake.${suffix}.node`
-const bindingDestination = resolve(packageDirectory, bindingRelativePath)
-const hostDestination = resolve(packageDirectory, isPlatformPackage ? '.' : 'dist', contract.hostPath)
+const engineDirectory = resolve(packageDirectory, isPlatformPackage ? '.' : 'dist')
+const bindingDestination = resolve(engineDirectory, bindingRelativePath)
+const bindingSource = resolve(root, argumentsMap.get('binding') ?? (
+  isPlatformPackage ? `npm/wake/dist/${bindingRelativePath}` : bindingDestination
+))
+if (!statSync(bindingSource).isFile()) throw new Error(`Missing shared engine at ${bindingSource}`)
+const hostDestination = resolve(engineDirectory, contract.hostPath)
+const cliDestination = resolve(engineDirectory, isPlatformPackage ? contract.cliPath : `native-cli/${cliName}`)
 
-if (isPlatformPackage) {
-  copyArtifact(bindingSource, bindingDestination, false)
-}
+copyArtifact(bindingSource, bindingDestination, false)
 copyArtifact(hostSource, hostDestination, true)
+copyArtifact(cliSource, cliDestination, true)
 
 if (isPlatformPackage) {
   const engine = readEngineProvenance(root, contract)
   const artifacts = [
     artifactRecord('node-binding', bindingRelativePath, bindingDestination),
+    artifactRecord('cli', contract.cliPath, cliDestination),
     artifactRecord('test-host', contract.hostPath, hostDestination),
   ]
   const nativeManifest = createNativeManifest({
@@ -163,5 +166,5 @@ if (isPlatformPackage) {
     `Staged ${packageManifest.name} ${nativeManifest.build.id} at ${packageDirectory}`,
   )
 } else {
-  console.log(`Staged Wake test host at ${hostDestination}`)
+  console.log(`Staged Wake launcher at ${cliDestination}, engine at ${bindingDestination} and test host at ${hostDestination}`)
 }

@@ -189,16 +189,19 @@ jobs:
             suffix: win32-x64-msvc
             package_dir: wake-win32-x64-msvc
             host_binary: wake-test-host.exe
+            host_profile: test-host
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             suffix: darwin-x64
             package_dir: wake-darwin-x64
             host_binary: wake-test-host
+            host_profile: release
           - runner: macos-15
             target: aarch64-apple-darwin
             suffix: darwin-arm64
             package_dir: wake-darwin-arm64
             host_binary: wake-test-host
+            host_profile: release
     runs-on: ${{ matrix.runner }}
     env:
       SOURCE_DATE_EPOCH: ${{ needs.verify.outputs.source_date_epoch }}
@@ -223,22 +226,32 @@ jobs:
         run: cargo fetch --locked
       - name: Verify pinned Rusty V8 input
         run: node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}
-      - run: cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}
+      - run: node scripts/build/build-test-host.mjs --target ${{ matrix.target }}
+        env:
+          CARGO_NET_OFFLINE: "true"
+      - run: cargo build -p wake_launcher --profile distribution --locked --offline --target ${{ matrix.target }}
         env:
           CARGO_NET_OFFLINE: "true"
       - run: >-
-          corepack yarn node scripts/build/build-native.mjs --addon-only --target ${{ matrix.target }}
+          corepack yarn node scripts/build/build-native.mjs --addon-only --profile distribution --target ${{ matrix.target }}
         env:
           CARGO_NET_OFFLINE: "true"
       - run: git diff --exit-code -- Cargo.lock
       - name: Stage platform package
         run: >-
           node scripts/build/stage-test-host.mjs
+          --profile distribution
           --package-dir npm/${{ matrix.package_dir }}
           --target ${{ matrix.target }}
           --suffix ${{ matrix.suffix }}
           --binding npm/wake/dist/wake.${{ matrix.suffix }}.node
-          --host target/${{ matrix.target }}/release/${{ matrix.host_binary }}
+          --host target/${{ matrix.target }}/${{ matrix.host_profile }}/${{ matrix.host_binary }}
+      - name: Run the staged launcher on macOS
+        if: runner.os == 'macOS'
+        run: npm/${{ matrix.package_dir }}/bin/wake --version
+      - name: Run the staged launcher on Windows
+        if: runner.os == 'Windows'
+        run: ./npm/${{ matrix.package_dir }}/bin/wake.exe --version
       - uses: actions/download-artifact@v8
         if: matrix.target == 'x86_64-pc-windows-msvc'
         with:
@@ -246,10 +259,7 @@ jobs:
           path: npm
       - name: Verify Components under Yarn PnP
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        shell: pwsh
-        run: |
-          $env:WAKE_NATIVE_PATH = (Resolve-Path npm/wake/dist/wake.win32-x64-msvc.node).Path
-          corepack yarn pnp:components:check
+        run: corepack yarn pnp:components:check
       - run: node -e "require('node:fs').mkdirSync('artifacts', {recursive:true})"
       - run: node scripts/build/stage-core.mjs ${{ matrix.suffix }}
       - run: corepack yarn npm:pack:check
@@ -309,8 +319,11 @@ jobs:
       - run: cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}
         env:
           CARGO_NET_OFFLINE: "true"
+      - run: cargo build -p wake_launcher --profile distribution --locked --offline --target ${{ matrix.target }}
+        env:
+          CARGO_NET_OFFLINE: "true"
       - run: >-
-          corepack yarn node scripts/build/build-native.mjs --addon-only --target ${{ matrix.target }}
+          corepack yarn node scripts/build/build-native.mjs --addon-only --profile distribution --target ${{ matrix.target }}
         env:
           CARGO_NET_OFFLINE: "true"
       - name: Verify locked dependency graph stayed unchanged
@@ -321,17 +334,22 @@ jobs:
           test "$(printf '%s\n' "$highest" 'GLIBC_2.28' | sort -V | tail -1)" = 'GLIBC_2.28'
           highest_host="$(readelf --version-info target/${{ matrix.target }}/release/${{ matrix.host_binary }} | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
           test "$(printf '%s\n' "$highest_host" 'GLIBC_2.28' | sort -V | tail -1)" = 'GLIBC_2.28'
+          highest_cli="$(readelf --version-info target/${{ matrix.target }}/distribution/wake-launcher | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+          test "$(printf '%s\n' "$highest_cli" 'GLIBC_2.28' | sort -V | tail -1)" = 'GLIBC_2.28'
+          readelf --dyn-syms --wide npm/wake/dist/wake.${{ matrix.suffix }}.node | grep -E 'GLOBAL +DEFAULT +[0-9]+ +wake_cli_main_v1$'
       - name: Run native binding on glibc 2.28
         run: WAKE_NATIVE_PATH="$PWD/npm/wake/dist/wake.${{ matrix.suffix }}.node" node -e "console.log(require(process.env.WAKE_NATIVE_PATH).version())"
       - name: Stage platform package
         run: >-
           node scripts/build/stage-test-host.mjs
+          --profile distribution
           --package-dir npm/${{ matrix.package_dir }}
           --target ${{ matrix.target }}
           --suffix ${{ matrix.suffix }}
           --binding npm/wake/dist/wake.${{ matrix.suffix }}.node
           --host target/${{ matrix.target }}/release/${{ matrix.host_binary }}
-      - run: mkdir -p artifacts
+      - name: Run the staged launcher and shared engine on glibc 2.28
+        run: npm/${{ matrix.package_dir }}/bin/wake --version
       - run: node -e "require('node:fs').mkdirSync('artifacts', {recursive:true})"
       - run: node scripts/build/stage-core.mjs ${{ matrix.suffix }}
       - run: corepack yarn npm:pack:check
@@ -440,6 +458,21 @@ jobs:
             test -z "${seen[$name]:-}"
             seen["$name"]=1
             native_count="$(grep -Ec '\.node$' <<<"$list" || true)"
+            cli_count="$(grep -Ec '/wake(\.exe)?$' <<<"$list" || true)"
+            test "$native_count" -eq "$cli_count"
+            if test "$native_count" -eq 1; then
+              archive_details="$(tar -tvzf "$archive")"
+              cli_path=package/bin/wake
+              if [[ "$name" == *-win32-x64-msvc ]]; then
+                cli_path+=.exe
+              else
+                grep -Eq '^-..x..x..x .*package/bin/wake$' <<<"$archive_details"
+              fi
+              grep -Fxq "$cli_path" <<<"$list"
+              launcher_size="$(awk -v path="$cli_path" '$NF == path {print $3}' <<<"$archive_details")"
+              test "$launcher_size" -gt 0
+              test "$launcher_size" -le 1048576
+            fi
             case "$name" in
               '@crab-dev/aot-dom')
                 test "$native_count" -eq 0
@@ -492,13 +525,14 @@ jobs:
                 ;;
               '@crab-dev/wake-core-'*)
                 test "$native_count" -eq 1
-                test "$(stat -c%s "$archive")" -le 20971520
+                test "$(stat -c%s "$archive")" -le 33554432
                 suffix="${name#@crab-dev/wake-core-}"
                 grep -Fxq "package/wake.$suffix.node" <<<"$list"
                 grep -qx 'package/native-manifest.json' <<<"$list"
                 grep -qx 'package/sbom.spdx.json' <<<"$list"
                 if grep -Eq '\.wasm$|/test-host/' <<<"$list"; then exit 1; fi
                 cmp <(tar -xOzf "$archive" "package/wake.$suffix.node") <(tar -xOzf "artifacts/crab-dev-wake-$suffix-$expected_version.tgz" "package/wake.$suffix.node")
+                cmp <(tar -xOzf "$archive" "$cli_path") <(tar -xOzf "artifacts/crab-dev-wake-$suffix-$expected_version.tgz" "$cli_path")
                 ;;
               '@crab-dev/wake-'*)
                 test "$native_count" -eq 1
@@ -507,7 +541,6 @@ jobs:
                 if test "$packed_size" -gt 58720256; then
                   echo "::warning file=$archive::Platform package is above the 56 MiB packed warning threshold ($packed_size bytes)"
                 fi
-                archive_details="$(tar -tvzf "$archive")"
                 unpacked_size="$(awk '{total += $3} END {print total + 0}' <<<"$archive_details")"
                 test "$unpacked_size" -le 201326592
                 host_count="$(grep -Ec 'package/test-host/wake-test-host(\.exe)?$' <<<"$list" || true)"
@@ -518,7 +551,7 @@ jobs:
                 grep -qx 'package/native-manifest.json' <<<"$list"
                 grep -qx 'package/sbom.spdx.json' <<<"$list"
                 grep -qx 'package/THIRD_PARTY_LICENSES.txt' <<<"$list"
-                unexpected="$(grep -Ev '^package/(LICENSE|README\.md|THIRD_PARTY_LICENSES\.txt|native-manifest\.json|package\.json|sbom\.spdx\.json|wake\.[^/]+\.node|test-host/wake-test-host(\.exe)?)$' <<<"$list" || true)"
+                unexpected="$(grep -Ev '^package/(LICENSE|README\.md|THIRD_PARTY_LICENSES\.txt|native-manifest\.json|package\.json|sbom\.spdx\.json|wake\.[^/]+\.node|bin/wake(\.exe)?|test-host/wake-test-host(\.exe)?)$' <<<"$list" || true)"
                 test -z "$unexpected"
                 extracted="$(mktemp -d)"
                 tar -xzf "$archive" -C "$extracted"
@@ -590,6 +623,8 @@ jobs:
       - name: Select external npm consumer project
         shell: bash
         run: printf 'WAKE_NPM_PROJECT=%s\n' "$RUNNER_TEMP/wake-npm-consumer" >> "$GITHUB_ENV"
+      - name: Verify default package selection and installation budgets
+        run: node scripts/release/check-default-install.mjs ${{ matrix.platform }} artifacts --release-budget
       - name: Verify isolated build-only installation
         run: node scripts/release/check-core-consumer.mjs ${{ matrix.platform }}
       - name: Clean install this build's local tarballs

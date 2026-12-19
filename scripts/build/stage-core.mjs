@@ -1,7 +1,7 @@
 // Reuse the exact JavaScript and native build shipped in the full distribution.
 // Explicit allowlists prevent a previous test-host or WASM build entering core.
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { PLATFORM_CONTRACTS } from '../shared/native-platforms.mjs'
@@ -10,7 +10,7 @@ const root = resolve(import.meta.dirname, '../..')
 const read = file => JSON.parse(readFileSync(file, 'utf8'))
 const write = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2) + '\n')
 export const coreModules = [
-  'bin/wake.mjs', 'bin/summary.mjs', 'bin/terminal.mjs', 'bin/console.mjs',
+  'bin/wake.mjs',
   'index.cjs', 'index.mjs', 'experimental.cjs', 'experimental.mjs',
   'loader.cjs', 'errors.cjs', 'test-context-internal.cjs',
 ]
@@ -27,35 +27,51 @@ export function stageCore() {
   copyFileSync(join(source, 'types/federation.d.ts'), join(dest, 'federation.d.ts'))
 }
 
-export function addonMetadata(contract, pkg, bytes) {
-  const file = 'wake.' + contract.suffix + '.node'
-  const hash = createHash('sha256').update(bytes).digest('hex')
+export function addonMetadata(contract, pkg, addon, cli) {
+  const binaries = [
+    { id: 'SPDXRef-Addon', file: 'wake.' + contract.suffix + '.node', bytes: addon },
+    { id: 'SPDXRef-CLI', file: contract.cliPath, bytes: cli },
+  ]
+  const records = binaries.map(({ file, bytes }) => ({
+    file, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+  }))
   const manifest = {
     schemaVersion: 1, name: pkg.name, version: pkg.version, target: contract.target,
-    addon: { file, bytes: bytes.length, sha256: hash },
+    addon: records[0], cli: records[1],
   }
+  const hash = createHash('sha256').update(JSON.stringify(manifest)).digest('hex')
   const sbom = {
     spdxVersion: 'SPDX-2.3', dataLicense: 'CC0-1.0', SPDXID: 'SPDXRef-DOCUMENT',
     name: pkg.name + '@' + pkg.version,
     documentNamespace: 'https://github.com/hotlif/wake/spdx/' + pkg.version + '/' + hash,
     creationInfo: { creators: ['Tool: wake-core-pack'], created: new Date(Number(process.env.SOURCE_DATE_EPOCH ?? 0) * 1000).toISOString().replace('.000Z', 'Z') },
-    documentDescribes: ['SPDXRef-Addon'],
-    files: [{ fileName: './' + file, SPDXID: 'SPDXRef-Addon', fileTypes: ['BINARY'],
-      checksums: ['sha1', 'sha256'].map(algorithm => ({ algorithm: algorithm.toUpperCase(), checksumValue: createHash(algorithm).update(bytes).digest('hex') })),
-      licenseConcluded: 'NOASSERTION', copyrightText: 'NOASSERTION' }],
+    documentDescribes: binaries.map(binary => binary.id),
+    files: binaries.map(({ file, id, bytes }, index) => ({
+      fileName: './' + file, SPDXID: id, fileTypes: ['BINARY'],
+      checksums: [
+        { algorithm: 'SHA1', checksumValue: createHash('sha1').update(bytes).digest('hex') },
+        { algorithm: 'SHA256', checksumValue: records[index].sha256 },
+      ],
+      licenseConcluded: 'NOASSERTION', copyrightText: 'NOASSERTION',
+    })),
   }
   return { manifest, sbom }
 }
 
-export function stageAddon(suffix) {
+export function stageAddon(suffix, workspace = root) {
   const contract = PLATFORM_CONTRACTS['@crab-dev/wake-' + suffix]
   if (!contract) throw new Error('Unknown native target ' + suffix)
   const file = 'wake.' + suffix + '.node'
-  const from = join(root, contract.directory, file)
-  const destination = join(root, 'npm/wake-core-' + suffix, file)
+  const from = join(workspace, contract.directory, file)
+  const destination = join(workspace, 'npm/wake-core-' + suffix, file)
   const pkg = read(join(dirname(destination), 'package.json'))
-  const { manifest, sbom } = addonMetadata(contract, pkg, readFileSync(from))
+  const cli = join(workspace, contract.directory, contract.cliPath)
+  const cliDestination = join(dirname(destination), contract.cliPath)
+  const { manifest, sbom } = addonMetadata(contract, pkg, readFileSync(from), readFileSync(cli))
   copyFileSync(from, destination)
+  mkdirSync(dirname(cliDestination), { recursive: true })
+  copyFileSync(cli, cliDestination)
+  if (!contract.cliPath.endsWith('.exe')) chmodSync(cliDestination, 0o755)
   write(join(dirname(destination), 'native-manifest.json'), manifest)
   write(join(dirname(destination), 'sbom.spdx.json'), sbom)
 }

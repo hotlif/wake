@@ -5,14 +5,14 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { hostPlatform } from '../shared/native-platforms.mjs'
 import { recordInstallation } from '../performance/package-footprint.mjs'
+import { checkInstalledCli, consumerEnvironment } from './npm-consumer-lint-smoke.mjs'
 
 const suffix = hostPlatform(process.platform, process.arch)?.suffix
 assert.ok(suffix)
 assert.equal(process.argv[2], suffix)
 const { version } = JSON.parse(readFileSync(new URL('../../npm/wake-core/package.json', import.meta.url)))
 const cwd = mkdtempSync(join(tmpdir(), 'wake-core-smoke-'))
-const env = { ...process.env }
-for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'WAKE_NATIVE_PATH', 'WAKE_TEST_HOST_PATH']) delete env[key]
+const env = consumerEnvironment()
 const run = (args) => execFileSync(process.execPath, args, { cwd, env, encoding: 'utf8' }).trim()
 try {
   const dependencies = {}
@@ -38,6 +38,9 @@ try {
   assert.equal(run(['--input-type=module', '-e', "import { version } from '@crab-dev/wake-core'; console.log(version())"]), version)
   const shim = join('node_modules', '.bin', process.platform === 'win32' ? 'wake.cmd' : 'wake')
   assert.ok(existsSync(join(cwd, shim)), 'Missing installed wake CLI')
+  const launcher = join(cwd, pkg, 'dist/bin/wake.mjs')
+  checkInstalledCli(cwd, '@crab-dev/wake-core-' + suffix, launcher)
+  assert.equal(run([launcher, '--version']), version)
   execFileSync(shim, ['bundle', 'entry.js', '--outfile', 'out.js', '--minify'],
     { cwd, env, shell: process.platform === 'win32', stdio: 'inherit' })
   assert.equal(run(['out.js']), '42')

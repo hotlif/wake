@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseSyml } from '@yarnpkg/parsers'
-import { PLATFORM_CONTRACTS, hostPlatform } from '../shared/native-platforms.mjs'
+import { PLATFORM_CONTRACTS, assertLauncherSize, hostPlatform } from '../shared/native-platforms.mjs'
+import { addonMetadata, stageAddon } from '../build/stage-core.mjs'
 import { isVersionPullRequest, matchesVerifiedPush, publicationOrder, registryHasArchive, waitForArchive } from './npm-release.mjs'
 import { test } from 'node:test'
 
@@ -275,21 +276,51 @@ test('native and browser consumers require both successful producers from this r
   }
 })
 
-test('Windows test suites cover the workspace', () => {
+test('Windows isolates V8 tests with the static MSVC runtime and covers the workspace', () => {
   const { jobs } = workflow('ci')
   const { include } = jobs.test.strategy.matrix
-  assert.deepEqual(include.filter(row => row.os === 'windows-latest').map(row => row.packages).sort(),
-    ['--workspace --exclude wake_test', '-p wake_test'])
+  const v8 = ['wake_ecma_vm', 'wake_js_runtime', 'wake_test', 'wake_test_host']
+  const v8Packages = v8.map(pkg => '-p ' + pkg).join(' ')
+  const windows = include.filter(row => row.os === 'windows-latest')
+  assert.deepEqual(windows.map(row => row.packages).sort(), [
+    '--workspace ' + v8.map(pkg => '--exclude ' + pkg).join(' '),
+    v8Packages,
+  ])
+  assert.deepEqual(include.filter(row => row.v8 === 'true').map(row => row.packages), [v8Packages])
   assert.deepEqual(include.filter(row => row.os === 'ubuntu-latest').map(row => row.packages), ['--workspace'])
-  assert.ok(jobs.test.steps.some(step => step.run === 'cargo test ${{ matrix.packages }} --locked --offline'))
+  const ordinary = jobs.test.steps.find(step => step.run === 'cargo test ${{ matrix.packages }} --locked --offline')
+  assert.equal(ordinary.if, '!matrix.v8')
+  assert.equal(ordinary.env.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS, undefined)
+  const isolated = jobs.test.steps.find(step => step.run === 'cargo test ${{ matrix.packages }} --target ${{ matrix.target }} --locked --offline')
+  assert.equal(isolated.if, 'matrix.v8')
+  assert.equal(isolated.env.CARGO_NET_OFFLINE, 'true')
+  assert.equal(isolated.env.CARGO_PROFILE_TEST_DEBUG, '0')
+  assert.equal(isolated.env.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS, '-Ctarget-feature=+crt-static -Dlinker-messages')
 })
 
-test('the performance gate requires both PR shards', () => {
-  const { benchmark, gate } = workflow('performance').jobs
+test('browser conformance targets the MSVC runtime only for Windows V8 tests', () => {
+  const { jobs } = workflow('ci')
+  const browser = jobs['browser-conformance']
+  for (const job of [browser, jobs['macos-browser']]) {
+    for (const row of job.strategy.matrix.include) {
+      assert.equal(row.v8_target ?? '', row.os === 'windows-latest' ? '--target x86_64-pc-windows-msvc' : '')
+    }
+  }
+  const v8 = browser.steps.filter(step => step.run?.includes('-p wake_test ${{ matrix.v8_target }}'))
+  assert.equal(v8.length, 4)
+  for (const step of v8) {
+    assert.equal(step.env.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS, '-Ctarget-feature=+crt-static -Dlinker-messages')
+  }
+})
+
+test('the performance gate requires both PR shards and both native package comparisons', () => {
+  const { benchmark, npm, gate } = workflow('performance').jobs
   assert.match(benchmark.strategy.matrix.shard, /'pull_request' && '\["core","bundler"\]' \|\| '\["all"\]'/)
   assert.ok(benchmark.steps.some(step => step.run?.includes('--shard "${{ matrix.shard }}"')))
-  assert.equal(gate.needs, 'benchmark')
+  assert.deepEqual(npm.strategy.matrix.include.map(row => row.platform).sort(), ['linux-x64-gnu', 'win32-x64-msvc'])
+  assert.deepEqual(gate.needs, ['benchmark', 'npm'])
   assert.match(gate.steps[0].run, /needs\.benchmark\.result.*= success/)
+  assert.match(gate.steps[0].run, /needs\.npm\.result.*= success/)
 })
 
 const rustCache = job => job.steps.find(step => step.uses?.startsWith('Swatinem/rust-cache@'))?.with
@@ -320,7 +351,7 @@ test('compatible Rust jobs restore the same key with one canary writer', () => {
   assert.ok(yarn.key)
   assert.deepEqual(rustCache(jobs.docs), { 'shared-key': `${yarn.key}-yarn-pnp`, 'save-if': 'false' })
   assert.deepEqual(rustCache(jobs.test), {
-    key: "${{ matrix.packages == '-p wake_test' && 'wake-test' || 'workspace' }}",
+    key: "${{ matrix.v8 && 'wake-test' || 'workspace' }}",
     'save-if': canaryOnly,
   })
   assert.equal(rustCache(jobs['macos-browser']).key, 'browser-${{ matrix.target }}')
@@ -431,6 +462,110 @@ test('native hosts select exactly the optional packages declared by Wake', () =>
   }
   assert.equal(hostPlatform('linux', 'ia32'), undefined)
   assert.equal(hostPlatform('freebsd', 'x64'), undefined)
+})
+
+test('every target ships an executable CLI beside its addon with independently verifiable metadata', () => {
+  for (const contract of Object.values(PLATFORM_CONTRACTS)) {
+    const { suffix, directory, hostPath } = contract
+    const cli = suffix.startsWith('win32-') ? 'bin/wake.exe' : 'bin/wake'
+    const full = JSON.parse(read(directory + '/package.json'))
+    const core = JSON.parse(read('npm/wake-core-' + suffix + '/package.json'))
+    assert.equal(contract.cliPath, cli)
+    for (const pkg of [full, core]) {
+      assert.deepEqual(pkg.files.filter(file => file.startsWith('bin/')), [cli])
+      assert.equal(pkg.files.includes(hostPath), pkg === full)
+    }
+    const addon = Buffer.from('binding')
+    const { manifest, sbom } = addonMetadata(contract, core, addon, Buffer.from('CLI'))
+    const changed = addonMetadata(contract, core, addon, Buffer.from('new CLI'))
+    assert.equal(manifest.cli.file, cli)
+    assert.equal(manifest.cli.bytes, 3)
+    assert.notEqual(manifest.cli.sha256, changed.manifest.cli.sha256)
+    assert.equal(manifest.addon.sha256, changed.manifest.addon.sha256)
+    assert.notEqual(sbom.documentNamespace, changed.sbom.documentNamespace)
+    assert.deepEqual(sbom.files.map(file => file.fileName), [full.main, './' + cli])
+    assert.deepEqual(sbom.files.map(file => file.SPDXID), sbom.documentDescribes)
+    assert.equal(sbom.files[1].checksums.find(item => item.algorithm === 'SHA256').checksumValue, manifest.cli.sha256)
+  }
+})
+
+test('release builds and stages the host from its own platform profile', () => {
+  const { jobs } = workflow('release-npm')
+  for (const name of ['build-native', 'build-linux']) {
+    const native = name === 'build-native'
+    const commands = jobs[name].steps.map(step => step.run).filter(Boolean)
+    const host = native ? 'node scripts/build/build-test-host.mjs --target ${{ matrix.target }}'
+      : 'cargo build -p wake_test_host --release --locked --offline --target ${{ matrix.target }}'
+    assert.equal(jobs[name].steps.find(step => step.run === host)?.env?.CARGO_NET_OFFLINE, 'true')
+    for (const row of jobs[name].strategy.matrix.include) {
+      const windows = row.target === 'x86_64-pc-windows-msvc'
+      assert.equal(row.host_binary, windows ? 'wake-test-host.exe' : 'wake-test-host')
+      if (native) assert.equal(row.host_profile, windows ? 'test-host' : 'release')
+    }
+    assert.ok(commands.some(cmd => cmd.includes('cargo build -p wake_launcher --profile distribution --locked --offline --target')))
+    assert.ok(commands.some(cmd => cmd.includes('build-native.mjs --addon-only --profile distribution --target')))
+    assert.ok(!commands.some(cmd => cmd.includes('WAKE_CLI_PATH')))
+    const stage = commands.findIndex(cmd => cmd.includes('stage-test-host.mjs'))
+    assert.ok(commands.indexOf(host) < stage)
+    assert.match(commands[stage], /--profile distribution/)
+    assert.ok(commands[stage].includes(native
+      ? '--host target/${{ matrix.target }}/${{ matrix.host_profile }}/${{ matrix.host_binary }}'
+      : '--host target/${{ matrix.target }}/release/${{ matrix.host_binary }}'))
+    assert.ok(commands.slice(stage + 1).some(cmd => /npm\/.*\/bin\/wake --version/.test(cmd)))
+    if (name === 'build-linux') {
+      assert.ok(commands.some(cmd => /readelf --version-info .*\/distribution\/wake-launcher /.test(cmd)))
+      assert.ok(commands.some(cmd => /readelf --dyn-syms .*wake_cli_main_v1/.test(cmd)))
+    } else {
+      assert.ok(commands.slice(stage + 1).some(cmd => /bin\/wake\.exe --version/.test(cmd)))
+    }
+  }
+})
+
+test('PR and release exercise both default installations without redirecting the native launcher', () => {
+  const ci = workflow('ci').jobs
+  const producer = ci['npm-package-artifacts'].steps.map(step => step.run ?? '').join('\n')
+  assert.doesNotMatch(producer, /WAKE_CLI_PATH/)
+  assert.match(producer, /npm pack \.\/npm\/wake-core /)
+  assert.match(producer, /npm pack \.\/npm\/wake-core-\$\{\{ matrix\.platform \}\}/)
+  assert.match(producer, /artifacts\/revision\.json/)
+  const smoke = ci['npm-consumer'].steps.find(step => step.run?.includes('check-default-install.mjs'))
+  assert.ok(smoke)
+  assert.doesNotMatch(smoke.run, /--release-budget/)
+  const release = workflow('release-npm').jobs['prepublish-smoke']
+  assert.ok(release.steps.some(step => /check-default-install\.mjs .*--release-budget/.test(step.run)))
+})
+
+test('the complete and build-only platforms reject an empty or oversized native launcher', () => {
+  assertLauncherSize(1024 * 1024)
+  for (const size of [undefined, 0, -1, 1024 * 1024 + 1]) {
+    assert.throws(() => assertLauncherSize(size), /launcher/i)
+  }
+})
+
+test('core staging reuses the full native files, keeps Unix permissions, and omits the host', t => {
+  const root = mkdtempSync(join(tmpdir(), 'wake-core-staging-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const contract of Object.values(PLATFORM_CONTRACTS)) {
+    const { suffix, cliPath, hostPath, directory } = contract
+    const core = 'npm/wake-core-' + suffix
+    const pkg = JSON.parse(read(core + '/package.json'))
+    const source = join(root, directory)
+    const dest = join(root, core)
+    mkdirSync(join(source, 'bin'), { recursive: true })
+    mkdirSync(join(source, 'test-host'))
+    mkdirSync(dest)
+    writeFileSync(join(dest, 'package.json'), JSON.stringify(pkg))
+    writeFileSync(join(source, pkg.main), 'binding')
+    writeFileSync(join(source, cliPath), 'cli')
+    writeFileSync(join(source, hostPath), 'host')
+    stageAddon(suffix, root)
+    assert.equal(readFileSync(join(dest, cliPath), 'utf8'), 'cli')
+    assert.equal(readFileSync(join(dest, pkg.main), 'utf8'), 'binding')
+    assert.ok(!readdirSync(dest).includes('test-host'))
+    if (process.platform !== 'win32' && !cliPath.endsWith('.exe')) {
+      assert.equal(statSync(join(dest, cliPath)).mode & 0o111, 0o111)
+    }
+  }
 })
 
 test('AOT DOM is built, audited and installed from the same local release as Wake', () => {
