@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { hostPlatform } from '../shared/native-platforms.mjs'
+import { recordInstallation } from '../performance/package-footprint.mjs'
 
 const suffix = hostPlatform(process.platform, process.arch)?.suffix
 assert.ok(suffix)
@@ -15,15 +16,19 @@ for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'WAKE_NATIVE_PATH', 'WAKE_TEST_H
 const run = (args) => execFileSync(process.execPath, args, { cwd, env, encoding: 'utf8' }).trim()
 try {
   const dependencies = {}
+  const archives = []
   for (const name of ['wake-core', 'wake-core-' + suffix]) {
     const archive = resolve(process.argv[3] ?? 'artifacts', 'crab-dev-' + name + '-' + version + '.tgz')
     assert.ok(existsSync(archive), archive)
+    archives.push(archive)
     dependencies['@crab-dev/' + name] = 'file:' + archive.replaceAll('\\', '/')
   }
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ private: true, dependencies }))
+  const start = performance.now()
   execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
     ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--fetch-retries=1'],
     { cwd, env, shell: process.platform === 'win32', stdio: 'inherit' })
+  recordInstallation(cwd, Object.keys(dependencies), archives, performance.now() - start, 'Wake Core')
   const pkg = 'node_modules/@crab-dev/wake-core'
   for (const path of ['node_modules/@crab-dev/wake', pkg + '/dist/browser', pkg + '-' + suffix + '/test-host']) {
     assert.ok(!existsSync(join(cwd, path)), path)
