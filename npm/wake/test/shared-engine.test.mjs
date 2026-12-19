@@ -38,6 +38,27 @@ test('the packaged Rust launcher requires its own engine and preserves OS argume
   assert.equal(run('test', '--help').status, 0)
 })
 
+test('the native launcher resolves the bundled test host and respects explicit overrides', t => {
+  const root = mkdtempSync(join(tmpdir(), 'wake direct '))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const name = process.platform === 'win32' ? 'wake.exe' : 'wake'
+  const cli = fileURLToPath(new URL('../dist/native-cli/' + name, import.meta.url))
+  const env = { ...process.env }
+  delete env.WAKE_TEST_HOST_PATH
+  writeFileSync(join(root, 'package.json'), '{}')
+  writeFileSync(join(root, 'direct.test.mjs'),
+    "import {test, expect} from '@crab-dev/wake/test'; test('direct', () => expect(42).toBe(42))")
+  const run = () => spawnSync(cli, ['test', 'direct.test.mjs', '--serial', '--reporter', 'json'],
+    { cwd: root, env, encoding: 'utf8', timeout: 60000 })
+  const result = run()
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(JSON.parse(result.stdout).counts.tests.passed, 1)
+  env.WAKE_TEST_HOST_PATH = join(root, 'missing')
+  const missing = run()
+  assert.notEqual(missing.status, 0)
+  assert.match(missing.stderr + missing.stdout, /WAKE_TEST_HOST/)
+})
+
 test('the CLI entry stays private to the native launcher', async () => {
   const api = await import('../dist/index.mjs')
   const { createRequire } = await import('node:module')

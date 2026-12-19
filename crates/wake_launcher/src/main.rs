@@ -45,6 +45,20 @@ fn encode(arg: OsString) -> Vec<ArgUnit> {
 
 fn launch() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let path = engine_path(&std::env::current_exe()?.canonicalize()?)?;
+    // A direct invocation bypasses the npm wrapper. The full package keeps
+    // test-host/ next to bin/ (native-cli/ in local builds). Core omits it.
+    if std::env::var_os("WAKE_TEST_HOST_PATH").is_none_or(|value| value.is_empty()) {
+        let host = path.with_file_name("test-host").join(if cfg!(windows) {
+            "wake-test-host.exe"
+        } else {
+            "wake-test-host"
+        });
+        if host.is_file() {
+            // SAFETY: This dedicated executable is still single-threaded.
+            // Set the default before loading the engine or starting workers.
+            unsafe { std::env::set_var("WAKE_TEST_HOST_PATH", host) };
+        }
+    }
     // SAFETY: Use only the version-matched library next to this executable.
     // Never look it up via PATH, the working directory or a Node API override.
     let engine = unsafe { Library::new(&path) }

@@ -747,7 +747,12 @@ test('the Cargo binary and platform launcher call the same Rust CLI without usin
   for (const suffix of platformSuffixes) assert(launcher.includes('wake.' + suffix + '.node'), suffix)
   assert.match(launcher, /wake_cli_main_v1/)
   assert.match(launcher, /current_exe\(/)
-  assert.doesNotMatch(launcher, /\b(?:current_dir|var_os|var)\(|Command::new|WAKE_NATIVE_PATH/)
+  // Only the host can be overridden, after the package's engine path is fixed.
+  const hostOverride = 'std::env::var_os("WAKE_TEST_HOST_PATH")'
+  assert.match(launcher, /let path = engine_path\(&std::env::current_exe\(\)\?\.canonicalize\(\)\?\)\?;/)
+  assert.ok(launcher.indexOf(hostOverride) > launcher.indexOf('let path = engine_path('))
+  assert.match(launcher, /Library::new\(&path\)/)
+  assert.doesNotMatch(launcher.replace(hostOverride, ''), /\b(?:current_dir|var_os|var)\(|Command::new|WAKE_NATIVE_PATH/)
   for (const source of ['index.ts', 'experimental.ts']) {
     assert.doesNotMatch(readWorkspace('npm/wake/src/' + source), /wake_cli_main_v1|wakeCliMainV1/)
   }
