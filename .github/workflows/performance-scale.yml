@@ -1,0 +1,38 @@
+name: Project scale
+
+on:
+  schedule:
+    - cron: '39 3 * * 2-6,0'
+    - cron: '39 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      weekly:
+        description: Include the 50k graph and long sessions
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  scale:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release -p wake_bundler --example performance_scale
+      - run: node scripts/performance/scale.mjs scale-results ${{ (github.event.schedule == '39 3 * * 1' || inputs.weekly) && '--weekly' || '' }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scale-${{ matrix.os }}
+          path: scale-results
+          retention-days: 90
