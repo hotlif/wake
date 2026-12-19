@@ -26,6 +26,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
       - uses: actions/download-artifact@v8
         with:
           pattern: wake-pr-${{ github.event.workflow_run.id }}-*
