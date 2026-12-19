@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { availableParallelism, cpus, totalmem } from 'node:os'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { applicationEntries, measureApplications } from './northstar-app.mjs'
+import { applicationEntries, measureApplications, sampleEstimate } from './northstar-app.mjs'
 
 import {
   PERFORMANCE_SCHEMA,
@@ -43,7 +43,9 @@ export const keyBenchmarks = [
   },
   { package: 'wake_compiler', bench: 'transpile', filter: 'compiler/transpile_tsx_module' },
   { package: 'wake_turbo', bench: 'engine', filter: 'shallow_green/request_1000_memoized' },
+  { package: 'wake_resolver', bench: 'resolve', filter: 'resolve_os/', gateIds: ['resolve_os/cold', 'resolve_os/warm_cached'] },
   { package: 'wake_bundler', bench: 'bundle', filter: 'bundle_2k/cold' },
+  { package: 'wake_bundler', bench: 'bundle', filter: 'bundle_2k/incremental_cached' },
   { package: 'wake_bundler', bench: 'bundle', filter: 'bundle_2k/edit_one' },
   northstarSpec,
 ]
@@ -171,6 +173,11 @@ function cargoBench(worktree, spec, run) {
   })
 }
 
+export function criterionStats({ times, iters }) {
+  if (times.length !== iters.length) throw new Error('incomplete Criterion samples')
+  return sampleEstimate(times.map((time, i) => time / iters[i])).stats
+}
+
 function readCriterionSnapshot(directory, snapshot) {
   const benchmarks = new Map()
   if (!existsSync(directory)) return benchmarks
@@ -183,7 +190,9 @@ function readCriterionSnapshot(directory, snapshot) {
         const estimatePath = join(path, 'estimates.json')
         if (!existsSync(benchmarkPath) || !existsSync(estimatePath)) continue
         const metadata = JSON.parse(readFileSync(benchmarkPath, 'utf8'))
-        benchmarks.set(metadata.full_id, JSON.parse(readFileSync(estimatePath, 'utf8')))
+        const estimate = JSON.parse(readFileSync(estimatePath, 'utf8'))
+        estimate.stats = criterionStats(JSON.parse(readFileSync(join(path, 'sample.json'), 'utf8')))
+        benchmarks.set(metadata.full_id, estimate)
       } else {
         visit(path)
       }
@@ -333,15 +342,21 @@ async function compareApplications(worktree, plan, outputDir, raw) {
     })
     return join(target, 'release', process.platform === 'win32' ? 'wake.exe' : 'wake')
   })
+  const count = process.env.WAKE_PERF_LONG === '1' ? 100 : 20
+  const definition = createHash('sha256').update(benchmarkDefinitionSha256(northstarSpec)).update(String(count))
+  for (const path of ['scripts/performance/northstar-app.mjs', 'benchmarks/bundlers/resources.py', 'fixtures/2k-modules/wake.config.toml']) {
+    definition.update(readFileSync(join(root, path)))
+  }
+  const definitionSha256 = definition.digest('hex')
   const sample = async reverse => {
-    const rows = await measureApplications(worktree, plan.head.northstarInput, binaries, reverse)
+    const rows = await measureApplications(worktree, plan.head.northstarInput, binaries, reverse, count)
     writeFileSync(join(outputDir, reverse ? 'application-retest.json' : 'application.json'), JSON.stringify(rows))
-    return applicationEntries(rows)
+    return applicationEntries(rows).map(entry => ({ ...entry, definitionSha256 }))
   }
   const entries = await sample(false)
   const candidates = evaluateReport({ ...raw, benchmarks: entries }).benchmarks
-    .filter(item => item.first?.changePercent >= raw.failureThresholdPercent)
-  if (candidates.length) {
+    .filter(item => item.gate && item.first?.changePercent >= raw.failureThresholdPercent)
+  if (raw.mode === 'pull-request' && candidates.length) {
     const retest = await sample(true)
     for (const { id } of candidates) {
       const item = entries.find(row => row.id === id)
@@ -446,7 +461,7 @@ export async function runPerformance(args = process.argv.slice(2)) {
       raw.outputEquivalence = runEquivalenceProbe(baseWorktree, plan, outputDir)
     }
 
-    if (mode === 'key' && northstar) {
+    if (northstar) {
       try {
         await compareApplications(baseWorktree, plan, outputDir, raw)
       } catch (error) {

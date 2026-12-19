@@ -18,7 +18,7 @@ export function normalizeEstimate(raw, description = 'estimate') {
     const lower = finiteNumber(raw.min, description + ' minimum')
     const upper = finiteNumber(raw.max, description + ' maximum')
     if (lower > point || point > upper) throw new Error(description + ' range must contain its median')
-    return { point, lower, upper }
+    return { point, lower, upper, ...(raw.stats && { stats: raw.stats }) }
   }
   const mean = raw?.mean
   const interval = mean?.confidence_interval
@@ -28,7 +28,7 @@ export function normalizeEstimate(raw, description = 'estimate') {
   if (lower > point || point > upper) {
     throw new Error(`${description} confidence interval must contain its point estimate`)
   }
-  return { point, lower, upper, confidenceLevel: interval.confidence_level ?? 0.95 }
+  return { point, lower, upper, confidenceLevel: interval.confidence_level ?? 0.95, ...(raw.stats && { stats: raw.stats }) }
 }
 
 export function changePercent(before, after) {
@@ -108,7 +108,9 @@ export function evaluateReport(report) {
 }
 
 export function formatMeasurement(nanoseconds, unit) {
-  if (unit === 'bytes') return (nanoseconds / 1024).toFixed(2) + ' KiB'
+  if (unit === 'bytes') return nanoseconds >= 1048576
+    ? (nanoseconds / 1048576).toFixed(2) + ' MiB'
+    : (nanoseconds / 1024).toFixed(2) + ' KiB'
   if (nanoseconds < 1_000) return `${nanoseconds.toFixed(1)} ns`
   if (nanoseconds < 1_000_000) return `${(nanoseconds / 1_000).toFixed(2)} us`
   if (nanoseconds < 1_000_000_000) return `${(nanoseconds / 1_000_000).toFixed(2)} ms`
@@ -174,6 +176,21 @@ export function renderMarkdown(report) {
       : ''
     const format = value => formatMeasurement(value.point, benchmark.unit)
     lines.push(`| \`${benchmark.id}\` | ${format(benchmark.base)} | ${format(benchmark.head)} | ${range}${retest} | ${STATUS[benchmark.status]} |`)
+  }
+  const distributions = report.benchmarks.filter(row => row.unit !== 'bytes' && row.base?.stats && row.head?.stats)
+  if (distributions.length) {
+    lines.push('', '<details><summary>Samples, percentiles and variability (base → head)</summary>', '',
+      '| Benchmark | Samples | P50 | P95 | P99 | CV |', '| --- | ---: | ---: | ---: | ---: | ---: |')
+    for (const { id, base, head } of distributions) {
+      const pair = key => [base, head].map(({ stats }) => {
+        const value = stats[key]
+        if (!Number.isFinite(value)) return '—'
+        if (key === 'n') return String(value)
+        return key === 'cv' ? value.toFixed(1) + '%' : formatMeasurement(value)
+      }).join(' → ')
+      lines.push('| ' + [id, ...['n', 'p50', 'p95', 'p99', 'cv'].map(pair)].join(' | ') + ' |')
+    }
+    lines.push('', 'Criterion samples are batch averages. P95 requires 20 samples and P99 requires 100.', '', '</details>')
   }
   lines.push('', report.blockingEquivalenceError
     ? 'Output and diagnostic equivalence is missing or different: this pull request is blocked.'

@@ -4,20 +4,19 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { changePercent, formatMeasurement, PERFORMANCE_SCHEMA } from './performance-report.mjs'
 import { keyBenchmarks } from './run-performance.mjs'
+import { applicationLabels } from './northstar-app.mjs'
 
 export const marker = '<!-- wake-performance-v1 -->'
 const labels = new Map([
-  ['northstar_app/updated_script', 'Live Reload · 读到新脚本'],
-  ['northstar_app/reload', 'Live Reload · 刷新通知'],
+  ['northstar_app/updated_script', applicationLabels.updated_script],
+  ['northstar_app/reload', applicationLabels.reload],
+  ['northstar_app/boot', applicationLabels.boot],
   ['northstar/dev_config_map', '开发增量 · Source Map'],
   ['northstar/dev_config', '开发增量 · 无映射'],
   ['northstar/edit_config', '生产增量 · 单文件'],
   ['northstar/edit_16_operations', '生产增量 · 16 文件'],
-  ['northstar_app/uncached', 'CLI · 无持久缓存'],
-  ['northstar_app/cached', 'CLI · 缓存命中'],
-  ['northstar_app/peak_rss_bytes', 'CLI · 采样峰值 RSS'],
-  ['northstar_app/cli_bytes', 'CLI · 二进制体积'],
-  ['northstar_app/gzip_bytes', 'Northstar · gzip 体积'],
+  ['northstar_app/dev_end_bytes', applicationLabels.dev_end_bytes],
+  ...Object.entries(applicationLabels).map(([key, label]) => ['northstar_app/' + key, label]),
 ])
 for (const spec of keyBenchmarks) {
   for (const id of spec.gateIds ?? [spec.filter]) {
@@ -53,12 +52,16 @@ export function buildComment(run, reports) {
     }
   }
   const lines = [marker, '## Wake 性能对比', '',
-    '目标分支 `' + (revision?.slice(0, 12) ?? '未知') + '` → 当前提交 `' + run.head_sha.slice(0, 12) + '`',
-    '', '| 指标 | 之前 | 当前 | 变化 | 判断 |', '| --- | ---: | ---: | ---: | --- |']
+    '目标分支 `' + (revision?.slice(0, 12) ?? '未知') + '` → 当前提交 `' + run.head_sha.slice(0, 12) + '`']
+  const header = ['', '| 指标 | 之前 | 当前 | 变化 | 判断 |', '| --- | ---: | ---: | ---: | --- |']
+  const summary = [], details = [], distributions = []
+  let missing = 0
   for (const [id, label] of labels) {
     const { item, enforce } = rows.get(id) ?? {}
+    const target = summary.length + details.length < 13 ? summary : details
     if (!valid(item?.base) || !valid(item?.head)) {
-      lines.push('| ' + label + ' | — | — | — | 数据缺失 |')
+      missing++
+      target.push('| ' + label + ' | — | — | — | 数据缺失 |')
       continue
     }
     const unit = id.endsWith('_bytes') ? 'bytes' : 'ns'
@@ -72,10 +75,24 @@ export function buildComment(run, reports) {
       if (enforce && first.direction !== second.direction) verdict = '不确定'
     }
     if (enforce && item.status === 'failure') verdict = '退化 · 阻断'
-    lines.push('| ' + [label, format(item.base), format(item.head), delta, verdict].join(' | ') + ' |')
+    const display = verdict.startsWith('退化') ? summary : target
+    display.push('| ' + [label, format(item.base), format(item.head), delta, verdict].join(' | ') + ' |')
+    if (unit === 'ns' && item.base.stats && item.head.stats) {
+      const pair = key => [item.base.stats[key], item.head.stats[key]].map(n => {
+        if (!Number.isFinite(n) || n < 0) return '—'
+        if (key === 'n') return String(n)
+        return key === 'cv' ? n.toFixed(1) + '%' : formatMeasurement(n, unit)
+      }).join(' → ')
+      distributions.push('| ' + [label, ...['n', 'p50', 'p95', 'p99', 'cv'].map(pair)].join(' | ') + ' |')
+    }
   }
+  lines.push('', '已比较 ' + (labels.size - missing) + ' / ' + labels.size + ' 项，退化项优先展示。', ...header, ...summary,
+    '', '<details><summary>阶段、内存、体积与其他基准（' + details.length + ' 项）</summary>', ...header, ...details, '', '</details>')
+  if (distributions.length) lines.push('', '<details><summary>样本分布与波动（之前 → 当前）</summary>', '',
+    '| 指标 | 样本数 | P50 | P95 | P99 | 变异系数 |', '| --- | ---: | ---: | ---: | ---: | ---: |',
+    ...distributions, '', 'P95 至少需要 20 个样本，P99 至少需要 100 个。Criterion 样本为每批的单次平均值。', '', '</details>')
   lines.push('', '耗时和体积越低越好。±5% 内标为基本不变，超出后区间重叠或复测方向不一致标为不确定。',
-    'Criterion 取均值和置信区间，CLI 与刷新取中位数和实测范围。RSS 来自无持久缓存构建。',
+    'Criterion 取均值和置信区间，CLI 与刷新取中位数和实测范围。开发服务 RSS 在启动和编辑后分别读取。',
     '性能工作流' + (run.conclusion === 'success' ? '通过' : '未通过，请检查缺失数据、等价性和复测结果') + '。')
   return lines.join('\n')
 }
