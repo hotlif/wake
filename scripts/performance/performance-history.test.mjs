@@ -78,6 +78,22 @@ test('repeat measurements of one commit remain useful, but duplicate run ids are
   assert.equal(history.benchmarks[0].historicalMedianNs, 200)
 })
 
+test('10 and 30 commit windows deduplicate reruns, exclude HEAD and preserve size units', () => {
+  const current = report({ headSha: sha('f'), point: 4096 })
+  current.benchmarks[0].unit = 'bytes'
+  const samples = Array.from({ length: 31 }, (_, i) =>
+    snapshot(i + 1, 1024 * (i + 1), { headSha: String(i).padStart(40, '0') }))
+  samples.push(snapshot(32, 999, { headSha: samples.at(-1).report.headSha }), snapshot(33, 111, { headSha: sha('f') }))
+  for (const item of samples) item.report.benchmarks[0].unit = 'bytes'
+  const history = buildHistory(current, samples)
+  const [row] = history.benchmarks
+  assert.equal(row.windows[10].count, 10)
+  assert.equal(row.windows[30].count, 30)
+  assert.equal(row.windows[10].median, 25.5 * 1024)
+  assert.match(renderHistoryMarkdown(history), /4.00 KiB/)
+  assert.match(renderHistoryMarkdown(history), /25.50 KiB/)
+})
+
 test('missing environment or benchmark definition cannot establish a historical comparison', () => {
   const current = report({ headSha: sha('f'), point: 100, env: { ...environment, cpuModel: null } })
   const history = buildHistory(current, [snapshot(1, 90)])

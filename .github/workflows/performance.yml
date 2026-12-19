@@ -2,6 +2,8 @@ name: Performance
 
 on:
   pull_request:
+  push:
+    branches: [canary]
   schedule:
     - cron: '17 3 * * 1'
   workflow_dispatch:
@@ -65,6 +67,8 @@ jobs:
         run: node --test scripts/performance/*.test.mjs
       - name: Compare benchmarks and validate outputs
         id: performance
+        env:
+          WAKE_PERF_LONG: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: >-
           node scripts/performance/run-performance.mjs
           --mode "${{ steps.comparison.outputs.mode }}"
@@ -92,6 +96,7 @@ jobs:
           HISTORY_OUTCOME: ${{ steps.history.outcome }}
         run: |
           if [[ -f .wake-performance/summary.md ]]; then
+            cat .wake-performance/summary.md
             node -e "require('node:fs').appendFileSync(process.env.GITHUB_STEP_SUMMARY, require('node:fs').readFileSync('.wake-performance/summary.md'))"
           else
             echo "Performance run did not produce a summary." >> "$GITHUB_STEP_SUMMARY"
