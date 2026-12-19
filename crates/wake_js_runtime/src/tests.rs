@@ -670,6 +670,35 @@ globalThis.result = branch(true);"#;
 }
 
 #[test]
+fn embedded_modules_reuse_compilation_but_never_override_supplied_source() {
+    let entry = virtual_module_path("probe.js");
+    let source = "import * as p from './lib/PropertySymbol.js'; export default p;";
+    let first = compile_module_graph(&entry, source).unwrap();
+    let second = compile_module_graph(&entry, source).unwrap();
+    let find = |graph: &ModuleGraphCompilation| {
+        graph
+            .modules
+            .iter()
+            .position(|m| m.id.ends_with("/lib/PropertySymbol.js"))
+            .unwrap()
+    };
+    let a = &first.modules[find(&first)];
+    let b = &second.modules[find(&second)];
+    assert!(!a.body.mappings.mappings.is_empty());
+    assert!(
+        Arc::ptr_eq(&a.body, &b.body),
+        "recompiled an immutable DOM dependency"
+    );
+    let replacement = "export const value = '用户脚本';";
+    let overridden = compile_module_graph(&a.source_path, replacement).unwrap();
+    assert_eq!(overridden.modules[0].original_source, replacement);
+    assert_ne!(overridden.modules[0].body.code, a.body.code);
+    let expected = transpile_module_with_mappings(&a.source_path, &a.original_source).unwrap();
+    assert_eq!(expected.code, a.body.code);
+    assert_eq!(expected.mappings, a.body.mappings);
+}
+
+#[test]
 fn embeds_the_pinned_npm_happy_dom_dependency_graph() {
     let entry = virtual_module_path(HAPPY_DOM_ENTRY);
     assert!(virtual_module_source(&entry).is_some());

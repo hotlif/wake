@@ -1358,6 +1358,34 @@ fn host_hashes_use_standard_algorithms_and_reject_unsupported_semantics() {
 }
 
 #[test]
+fn cached_dom_modules_do_not_share_suite_or_session_state() {
+    let source = r#"
+        import {expect, test} from '@crab-dev/wake/test'
+        test('fresh DOM', () => {
+            expect(window.__wakeSeen).toBe(undefined)
+            expect(document.getElementById('previous')).toBe(null)
+            expect(HTMLElement.prototype.__wakeSeen).toBe(undefined)
+            window.__wakeSeen = true
+            HTMLElement.prototype.__wakeSeen = true
+            const node = document.createElement('main')
+            node.id = 'previous'
+            document.body.appendChild(node)
+        })
+    "#;
+    let fixture = fixture(source);
+    fs::write(fixture.path().join("other.test.ts"), source).unwrap();
+    let request = options(fixture.path());
+    let mut session = TestWorkspaceSession::new(request.clone());
+    for _ in 0..2 {
+        let result = session
+            .run(request.clone(), TestCancellationToken::default())
+            .unwrap();
+        assert!(result.success, "{result:#?}");
+        assert_eq!(result.suites.len(), 2);
+    }
+}
+
+#[test]
 fn fast_dom_uses_the_npm_locked_same_realm_window() {
     let fixture = fixture(
         r#"
