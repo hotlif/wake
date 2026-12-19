@@ -122,18 +122,15 @@ impl SourceMap {
         mut resolve: impl FnMut(u32, u32) -> (u32, u32),
     ) -> String {
         // mappings 必须按产物位置有序；调用方通常已有序，这里做一次稳定排序兜底。
-        let mut sorted = self.mappings.clone();
-        sorted.sort_by_key(|m| (m.gen_line, m.gen_col));
-        for mapping in &mut sorted {
-            if !mapping.is_unmapped
-                && mapping
-                    .name_index
-                    .is_some_and(|index| index as usize >= self.names.len())
-            {
-                debug_assert!(false, "source-map name index is out of bounds");
-                mapping.name_index = None;
-            }
-        }
+        let position = |m: &Mapping| (m.gen_line, m.gen_col);
+        let mut scratch;
+        let sorted = if self.mappings.is_sorted_by_key(position) {
+            &self.mappings
+        } else {
+            scratch = self.mappings.clone();
+            scratch.sort_by_key(position);
+            &scratch
+        };
 
         let mut out = String::with_capacity(sorted.len() * 8 + 256);
         out.push_str("{\"version\":3,");
@@ -198,7 +195,7 @@ impl SourceMap {
             json_string(&mut out, name);
         }
         out.push_str("],\"mappings\":\"");
-        out.push_str(&encode_mappings(&sorted, &mut resolve));
+        encode_mappings(&mut out, sorted, self.names.len(), &mut resolve);
         out.push_str("\"}");
         out
     }
@@ -209,8 +206,12 @@ impl SourceMap {
 /// 分号分隔产物行、逗号分隔段；unmapped 段只有 1 个 VLQ 字段（产物列），普通段有
 /// 4 个字段（产物列、源下标、源行、源列），命名段追加第 5 个原名下标字段。除产物列在换行时重置外，
 /// 其余字段**跨行连续**做差分；unmapped 段不改变任何源侧差分基准。
-fn encode_mappings(sorted: &[Mapping], resolve: &mut impl FnMut(u32, u32) -> (u32, u32)) -> String {
-    let mut out = String::new();
+fn encode_mappings(
+    out: &mut String,
+    sorted: &[Mapping],
+    name_count: usize,
+    resolve: &mut impl FnMut(u32, u32) -> (u32, u32),
+) {
     // 差分基准（规范：产物列每行归零，其余三者全局连续）。
     let mut prev_gen_col: i64 = 0;
     let mut prev_src_index: i64 = 0;
@@ -233,25 +234,30 @@ fn encode_mappings(sorted: &[Mapping], resolve: &mut impl FnMut(u32, u32) -> (u3
         }
         first_in_line = false;
 
-        vlq(&mut out, m.gen_col as i64 - prev_gen_col);
+        vlq(out, m.gen_col as i64 - prev_gen_col);
         prev_gen_col = m.gen_col as i64;
         if m.is_unmapped {
             continue;
         }
 
         let (src_line, src_col) = resolve(m.src_index, m.src_offset);
-        vlq(&mut out, m.src_index as i64 - prev_src_index);
-        vlq(&mut out, src_line as i64 - prev_src_line);
-        vlq(&mut out, src_col as i64 - prev_src_col);
-        if let Some(name_index) = m.name_index {
-            vlq(&mut out, name_index as i64 - prev_name_index);
+        vlq(out, m.src_index as i64 - prev_src_index);
+        vlq(out, src_line as i64 - prev_src_line);
+        vlq(out, src_col as i64 - prev_src_col);
+        if let Some(name_index) = m.name_index.filter(|&index| {
+            debug_assert!(
+                (index as usize) < name_count,
+                "source-map name index is out of bounds"
+            );
+            (index as usize) < name_count
+        }) {
+            vlq(out, name_index as i64 - prev_name_index);
             prev_name_index = name_index as i64;
         }
         prev_src_index = m.src_index as i64;
         prev_src_line = src_line as i64;
         prev_src_col = src_col as i64;
     }
-    out
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

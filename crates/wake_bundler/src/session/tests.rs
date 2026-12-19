@@ -4,6 +4,80 @@ use wake_common::MemoryFileSystem;
 
 use super::*;
 
+#[test]
+fn incremental_map_rebases_unchanged_modules_after_unicode_and_line_edits() {
+    use crate::incremental::MAP_ALIGNMENTS;
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "entry.js",
+            "import './a.js'; import './b.js'; console.log('end');",
+        ),
+        ("a.js", "console.log(1);"),
+        ("b.js", "const emoji = '😀'; console.log(emoji);"),
+    ]));
+    let mut options = BuildOptions {
+        source_map: true,
+        code_splitting: true,
+        ..Default::default()
+    };
+    options.jsx.development = true;
+    let req = BuildRequest::new("entry.js");
+    let mut session = BuildSession::new(fs.clone(), options.clone());
+    let initial = session.build_current(req.clone());
+    assert!(!initial.has_errors());
+    for source in [
+        "console.log('中文😀');\r\nconsole.log(20);",
+        "console.log(1);",
+    ] {
+        fs.insert("a.js", source);
+        let before = MAP_ALIGNMENTS.get();
+        session.invalidate_paths(&["a.js".into()], false);
+        let hot = session.build_current(req.clone());
+        let count = MAP_ALIGNMENTS.get() - before;
+        let cold = BuildSession::new(fs.clone(), options.clone()).build_current(req.clone());
+        assert_published_outputs_equal(&hot, &cold);
+        assert!(hot.entry().source_map.is_some());
+        assert_eq!(hot.entry().source_map, cold.entry().source_map);
+        assert_eq!(
+            count, 1,
+            "only the rewritten fragment needs token alignment"
+        );
+    }
+}
+
+#[test]
+fn map_fork_reuses_accepted_fragments_and_tracks_source_only_changes() {
+    use crate::incremental::MAP_ALIGNMENTS;
+    let project = |source: &'static str| {
+        Arc::new(MemoryFileSystem::from_files([
+            ("entry.js", "import './dep.js'; console.log(2);"),
+            ("dep.js", source),
+        ]))
+    };
+    let options = BuildOptions {
+        source_map: true,
+        ..Default::default()
+    };
+    let request = BuildRequest::new("entry.js");
+    let mut accepted = BuildSession::new(project("console.log(1);"), options.clone());
+    let initial = accepted.build_current(request.clone());
+    assert!(!initial.has_errors());
+    let candidate = project("// 😀 中文\r\nconsole.log(1);");
+    let mut fork = accepted.fork(
+        candidate.clone(),
+        options.clone(),
+        Some((&["dep.js".into()], false)),
+    );
+    let before = MAP_ALIGNMENTS.get();
+    let hot = fork.build_current(request.clone());
+    assert_eq!(MAP_ALIGNMENTS.get() - before, 1);
+    let cold = BuildSession::new(candidate, options).build_current(request.clone());
+    assert_published_outputs_equal(&hot, &cold);
+    assert_ne!(initial.entry().source_map, hot.entry().source_map);
+    assert_eq!(hot.entry().source_map, cold.entry().source_map);
+    assert_published_outputs_equal(&accepted.build_current(request), &initial);
+}
+
 fn virtual_startup_options() -> BuildOptions {
     BuildOptions {
         minify: true,
