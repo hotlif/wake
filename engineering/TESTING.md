@@ -781,7 +781,7 @@ cargo bench --locked --offline -p wake_bundler --bench northstar -- --test
 Lint 的专用基线为 `cargo bench -p wake_lint_core --bench lint`，覆盖 16 KiB 与 128 KiB
 源码的冷解析/规则执行吞吐；`scripts/performance/run-performance.mjs --mode key` 会把该基线纳入
 跨 revision 的 Criterion 报告，并与 parser/compiler 等关键路径共同执行回归判定。
-  独立 Performance 工作流的完整 `canary` 运行另外从既有 artifact 汇总最多 12 份相同记录环境与
+  独立 Performance 工作流的完整 `canary` 运行另外从既有 artifact 汇总最多 30 份相同记录环境与
   benchmark 定义的历史样本，报告中位数/MAD。该历史汇总只报告；它尚无可验证的固定物理
   runner 和逐 benchmark 噪声阈值，因此不作为阻断门禁。原始 Criterion artifact 与轻量
   `report.json` 快照保留 90 天，查询失败会在 Performance job summary 标出。
@@ -802,6 +802,7 @@ node scripts/performance/run-performance.mjs --mode key --shard bundler --base o
 在 `.wake-performance/` 查看 `summary.md`、`report.json`、`criterion/` 和 `application.json`。
 每次 PR 更新完成后由[独立工作流](../.github/workflows/performance-comment.yml)合并两份报告并更新同一条评论。
 相对阈值、复测和启用条件见[性能对比](PERFORMANCE.md#7-性能对比与历史基线)。
+样本下限、跨平台规模测试、真实消费体积和可选的 Avatar 浏览器验证见[分层报告](PERFORMANCE.md#18-分层性能报告)。
 
 `typed_pipeline_owned_payload_never_grows_and_shrinks_in_aggregate` 使用四个
 完全自有的源码 body、冻结旧实现 body/字节数和 typed ceiling；它直接比较 optimized-program emitter 的
