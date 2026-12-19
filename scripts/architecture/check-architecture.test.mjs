@@ -3001,29 +3001,38 @@ test('directory and exact products share one reserved cross-process commit lock'
   const exactEnd = output.indexOf('\nfn rollback_exact_outputs(', exactStart)
   assert.ok(exactStart >= 0 && exactEnd > exactStart, 'exact publication must remain inspectable')
   const exact = output.slice(exactStart, exactEnd)
-  assert.match(exact, /pins\.attach\(&inputs\);\s*validate_exact_output_set\(candidates, &inputs\)\?;/)
   assert.match(exact, /let inputs: Vec<_> = protected_inputs\s*\.iter\(\)\s*\.map\(\|path\| ProtectedInput::new\(path\)\)\s*\.collect\(\)/)
-  const exactLockAt = exact.indexOf('acquire_output_commit_lock("exact-file")')
-  const exactPreStageRevalidateAt = exact.indexOf('validate_exact_output_set(candidates, &inputs)?', exactLockAt)
-  const exactParentAt = exact.indexOf('std::fs::create_dir_all(parent)', exactPreStageRevalidateAt)
-  const exactPreStageReservationAt = exact.indexOf('validate_exact_output_commit_scope(', exactPreStageRevalidateAt)
+  assert.match(exact, /pins\.attach\(&inputs\);\s*let \(_commit, mut staged\) = thread::scope\(\|scope\| \{\s*let checks = InputChecks::new\(scope, &inputs\);\s*checks\.validate\(candidates\)\?;/)
+  assert.match(output, /fn validate\(&self, candidates: &\[ExactOutput<'_>\]\) -> Result<\(\), WakeError> \{\s*let inputs = self\.identify\(\)\?;\s*compare_exact_outputs\(candidates, &inputs\)\?;/)
+  const checks = [...exact.matchAll(/checks\.validate\(candidates\)\?;/g)].map(match => match.index)
+  assert.equal(checks.length, 4, 'all four validations must recheck the protected inputs')
+  const [beforeLock, beforeParent, beforeStage, beforeMutation] = checks
+  const exactLockNamesAt = exact.indexOf('validate_exact_output_lock_names(candidates)?')
+  const exactLockAt = exact.indexOf('let commit = acquire_output_commit_lock("exact-file")?')
+  const exactParentAt = exact.indexOf('std::fs::create_dir_all(parent)')
+  const reservationCheck = 'validate_exact_output_commit_scope(candidates, commit.lock_paths())?'
+  const exactPreStageReservationAt = exact.indexOf(reservationCheck)
   const exactStageAt = exact.indexOf('.prefix(".wake-exact-stage-")')
-  const exactHookAt = exact.indexOf('after_staging()', exactStageAt)
-  const exactFinalRevalidateAt = exact.indexOf('validate_exact_output_set(candidates, &inputs)?', exactHookAt)
-  const exactFinalReservationAt = exact.indexOf('validate_exact_output_commit_scope(', exactFinalRevalidateAt)
-  const exactMutationAt = exact.indexOf('std::fs::rename(&path, &backup)', exactFinalReservationAt)
+  const exactHookAt = exact.indexOf('after_staging()')
+  const exactFinalReservationAt = exact.indexOf(reservationCheck, exactHookAt)
+  const exactGuardAt = exact.indexOf('Ok::<_, WakeError>((commit, staged))')
+  const exactMutationAt = exact.indexOf('std::fs::rename(&path, &backup)')
   assert.ok(
-    exactLockAt >= 0
-      && exactPreStageRevalidateAt > exactLockAt
-      && exactParentAt > exactPreStageRevalidateAt
-      && exactPreStageReservationAt > exactParentAt
+    exactLockNamesAt > beforeLock
+      && exactLockAt > exactLockNamesAt
+      && beforeParent > exactLockAt
+      && exactParentAt > beforeParent
+      && beforeStage > exactParentAt
+      && exactPreStageReservationAt > beforeStage
       && exactStageAt > exactPreStageReservationAt
       && exactHookAt > exactStageAt
-      && exactFinalRevalidateAt > exactHookAt
-      && exactFinalReservationAt > exactFinalRevalidateAt
-      && exactMutationAt > exactFinalReservationAt,
-    'exact outputs must lock before staging, then revalidate the complete set and reservation before mutation',
+      && beforeMutation > exactHookAt
+      && exactFinalReservationAt > beforeMutation
+      && exactGuardAt > exactFinalReservationAt
+      && exactMutationAt > exactGuardAt,
+    'exact outputs must validate before locking, parent creation, staging and mutation while retaining the lock through publication',
   )
+  assert.doesNotMatch(exact, /\bdrop\s*\(\s*_?commit\s*\)/)
   assert.match(output, /locks\.iter\(\)\.any\(\|lock\| identities_alias\(&output, lock\)\)/)
 
   const publishStart = app.indexOf('fn publish_staged_output<T>(')

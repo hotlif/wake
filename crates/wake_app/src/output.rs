@@ -518,7 +518,8 @@ impl InputWorker {
 
     fn push(&mut self, path: PathBuf) {
         self.pending.push(path);
-        if self.pending.len() == 256 {
+        // Forward a complete preopen run while compilation is still in progress.
+        if self.pending.len() == ntfs::PREOPEN_RUN {
             self.send
                 .as_ref()
                 .unwrap()
@@ -1095,50 +1096,54 @@ fn publish_exact_outputs_inner(
         .map(|path| ProtectedInput::new(path))
         .collect();
     pins.attach(&inputs);
-    validate_exact_output_set(candidates, &inputs)?;
-    validate_exact_output_lock_names(candidates)?;
-    let commit = acquire_output_commit_lock("exact-file")?;
-    // A protected input or destination can change while waiting. Detect that before creating even
-    // destination-parent metadata, then keep the same global guard through all remaining work.
-    validate_exact_output_set(candidates, &inputs)?;
-    for candidate in candidates {
-        let parent = candidate.path.parent().ok_or_else(|| {
-            WakeError::new("WAKE_CONFIG", "exact output requires a parent directory")
-                .at(candidate.path)
-        })?;
-        std::fs::create_dir_all(parent)
-            .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(parent))?;
-    }
-    // The complete output/input set and the reserved lock identity are checked while every other
-    // Wake publisher is excluded. The guard is deliberately acquired before a NamedTempFile is
-    // created: an ancestor directory publisher must not move or delete exact staging in between.
-    validate_exact_output_set(candidates, &inputs)?;
-    validate_exact_output_commit_scope(candidates, commit.lock_paths())?;
+    let (_commit, mut staged) = thread::scope(|scope| {
+        let checks = InputChecks::new(scope, &inputs);
+        checks.validate(candidates)?;
+        validate_exact_output_lock_names(candidates)?;
+        let commit = acquire_output_commit_lock("exact-file")?;
+        // A protected input or destination can change while waiting. Detect that before creating even
+        // destination-parent metadata, then keep the same global guard through all remaining work.
+        checks.validate(candidates)?;
+        for candidate in candidates {
+            let parent = candidate.path.parent().ok_or_else(|| {
+                WakeError::new("WAKE_CONFIG", "exact output requires a parent directory")
+                    .at(candidate.path)
+            })?;
+            std::fs::create_dir_all(parent)
+                .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(parent))?;
+        }
+        // The complete output/input set and the reserved lock identity are checked while every other
+        // Wake publisher is excluded. The guard is deliberately acquired before a NamedTempFile is
+        // created: an ancestor directory publisher must not move or delete exact staging in between.
+        checks.validate(candidates)?;
+        validate_exact_output_commit_scope(candidates, commit.lock_paths())?;
 
-    let mut staged = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let parent = candidate.path.parent().expect("validated parent");
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".wake-exact-stage-")
-            .tempfile_in(parent)
-            .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(parent))?;
-        temporary
-            .write_all(candidate.bytes)
-            .and_then(|()| temporary.flush())
-            .and_then(|()| temporary.as_file().sync_all())
-            .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(candidate.path))?;
-        staged.push(StagedOutput {
-            path: candidate.path.to_path_buf(),
-            staged: Some(temporary),
-            backup: None,
-            installed: false,
-        });
-    }
-    after_staging();
-    // Staging can take time and external non-Wake actors are outside the commit lock protocol, so
-    // repeat both identity checks immediately before the first destination mutation.
-    validate_exact_output_set(candidates, &inputs)?;
-    validate_exact_output_commit_scope(candidates, commit.lock_paths())?;
+        let mut staged = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let parent = candidate.path.parent().expect("validated parent");
+            let mut temporary = tempfile::Builder::new()
+                .prefix(".wake-exact-stage-")
+                .tempfile_in(parent)
+                .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(parent))?;
+            temporary
+                .write_all(candidate.bytes)
+                .and_then(|()| temporary.flush())
+                .and_then(|()| temporary.as_file().sync_all())
+                .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(candidate.path))?;
+            staged.push(StagedOutput {
+                path: candidate.path.to_path_buf(),
+                staged: Some(temporary),
+                backup: None,
+                installed: false,
+            });
+        }
+        after_staging();
+        // Staging can take time and external non-Wake actors are outside the commit lock protocol, so
+        // repeat both identity checks immediately before the first destination mutation.
+        checks.validate(candidates)?;
+        validate_exact_output_commit_scope(candidates, commit.lock_paths())?;
+        Ok::<_, WakeError>((commit, staged))
+    })?;
 
     // Release any Windows input pins before replacing destinations.
     #[cfg(windows)]
@@ -1291,6 +1296,12 @@ fn rollback_exact_outputs(
     Err(original)
 }
 
+#[cfg(test)]
+thread_local! {
+    static INPUT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INPUT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn input_workers(len: usize) -> usize {
     // Keep small sets on the caller. Limit concurrent filesystem requests even on large hosts.
     const MIN_BATCH: usize = 128;
@@ -1302,47 +1313,132 @@ fn input_workers(len: usize) -> usize {
     workers.min(thread::available_parallelism().map_or(1, usize::from))
 }
 
-fn identify_inputs(paths: &[ProtectedInput<'_>]) -> Result<Vec<Vec<PathIdentity>>, WakeError> {
-    fn batch(paths: &[ProtectedInput<'_>]) -> Result<Vec<PathIdentity>, WakeError> {
-        let mut lookup = (paths.len() > 1).then(InputBatch::default);
-        #[cfg(windows)]
-        if paths.len() >= ntfs::MIN_GROUP {
-            return ntfs::identify_grouped(paths, lookup.as_mut());
+fn identify_batch(paths: &[ProtectedInput<'_>]) -> Result<Vec<PathIdentity>, WakeError> {
+    let mut lookup = (paths.len() > 1).then(InputBatch::default);
+    #[cfg(windows)]
+    if paths.len() >= ntfs::MIN_GROUP {
+        return ntfs::identify_grouped(paths, lookup.as_mut());
+    }
+    paths
+        .iter()
+        .map(|input| input.identify(lookup.as_mut()))
+        .collect()
+}
+
+enum InputTask {
+    Check,
+    Release(Vec<PathIdentity>),
+}
+
+// One scoped worker per non-local partition for the entire transaction. A worker
+// never touches the commit lock or runs application callbacks. A single reply
+// fits even when an earlier partition fails and the caller starts unwinding.
+struct InputPartition {
+    request: std::sync::mpsc::SyncSender<InputTask>,
+    result: std::sync::mpsc::Receiver<Result<Vec<PathIdentity>, WakeError>>,
+}
+
+impl InputPartition {
+    fn start<'scope>(
+        scope: &'scope thread::Scope<'scope, '_>,
+        paths: &'scope [ProtectedInput<'scope>],
+    ) -> Option<Self> {
+        use std::sync::mpsc::sync_channel;
+
+        let (request, work) = sync_channel(1);
+        let (reply, result) = sync_channel(1);
+        #[cfg(test)]
+        INPUT_SPAWNS.set(INPUT_SPAWNS.get() + 1);
+        thread::Builder::new()
+            .name("wake-output-check".into())
+            .spawn_scoped(scope, move || {
+                for task in work {
+                    let batch = match task {
+                        InputTask::Check => identify_batch(paths),
+                        InputTask::Release(handles) => {
+                            drop(handles);
+                            Ok(Vec::new())
+                        }
+                    };
+                    if reply.send(batch).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { request, result })
+    }
+}
+
+struct InputChecks<'a> {
+    local: &'a [ProtectedInput<'a>],
+    workers: Vec<InputPartition>,
+}
+
+impl<'a> InputChecks<'a> {
+    fn new(scope: &'a thread::Scope<'a, '_>, paths: &'a [ProtectedInput<'a>]) -> Self {
+        let count = input_workers(paths.len());
+        let mut workers = Vec::with_capacity(count - 1);
+        let mut local = paths;
+        // Assign from the end so a failed spawn leaves a contiguous prefix
+        // on the caller. Restore input order before looking at results.
+        if count > 1 {
+            for chunk in paths.chunks(paths.len().div_ceil(count)).skip(1).rev() {
+                let Some(worker) = InputPartition::start(scope, chunk) else {
+                    break;
+                };
+                workers.push(worker);
+                local = &local[..local.len() - chunk.len()];
+            }
+            workers.reverse();
         }
-        paths
-            .iter()
-            .map(|input| input.identify(lookup.as_mut()))
-            .collect()
+        Self { local, workers }
     }
 
-    let workers = input_workers(paths.len());
-    if workers == 1 {
-        return Ok(vec![batch(paths)?]);
-    }
-    thread::scope(|scope| {
-        let mut chunks = paths.chunks(paths.len().div_ceil(workers));
-        let first = chunks.next().expect("nonempty input batch");
-        let jobs = chunks
-            .map(|chunk| {
-                let job = thread::Builder::new().spawn_scoped(scope, move || batch(chunk));
-                (chunk, job)
-            })
-            .collect::<Vec<_>>();
-        // Join in input order, retaining all live handles until alias comparisons finish.
-        // Thread creation is optional: a resource-constrained host can run the batch inline.
-        let mut identities = Vec::with_capacity(workers);
-        identities.push(batch(first)?);
-        for (chunk, job) in jobs {
-            let result = match job {
-                Ok(job) => job
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                Err(_) => batch(chunk),
-            };
-            identities.push(result?);
+    fn identify(&self) -> Result<Vec<Vec<PathIdentity>>, WakeError> {
+        #[cfg(test)]
+        INPUT_PASSES.set(INPUT_PASSES.get() + 1);
+        for worker in &self.workers {
+            worker
+                .request
+                .send(InputTask::Check)
+                .expect("running input worker");
         }
-        Ok(identities)
-    })
+        let mut inputs = Vec::with_capacity(1 + self.workers.len());
+        inputs.push(identify_batch(self.local)?);
+        for worker in &self.workers {
+            inputs.push(worker.result.recv().expect("input check result")?);
+        }
+        Ok(inputs)
+    }
+
+    fn validate(&self, candidates: &[ExactOutput<'_>]) -> Result<(), WakeError> {
+        let inputs = self.identify()?;
+        compare_exact_outputs(candidates, &inputs)?;
+        // Retain every handle through comparison, then close each partition
+        // on its original thread before staging or rechecking any paths.
+        let mut batches = inputs.into_iter();
+        let local = batches.next();
+        for (worker, batch) in self.workers.iter().zip(batches) {
+            worker
+                .request
+                .send(InputTask::Release(batch))
+                .expect("running input worker");
+        }
+        drop(local);
+        for worker in &self.workers {
+            worker
+                .result
+                .recv()
+                .expect("input release acknowledgement")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn identify_inputs(paths: &[ProtectedInput<'_>]) -> Result<Vec<Vec<PathIdentity>>, WakeError> {
+    thread::scope(|scope| InputChecks::new(scope, paths).identify())
 }
 
 // The directory fast path keeps a strong reference beyond the validation
@@ -1370,29 +1466,10 @@ fn release_input_pins(mut inputs: Vec<ProtectedInput<'_>>) {
     }
 }
 
-// Closing large sets of Windows file handles serially can take longer than the
-// comparisons themselves. Reuse the lookup partition and wait for every close
-// before leaving this checkpoint. Small sets stay on the caller.
-#[cfg(windows)]
-fn release_input_batches<T: Send>(mut batches: Vec<Vec<T>>) {
-    if batches.len() < 2 {
-        return;
-    }
-    thread::scope(|scope| {
-        let local = batches.pop();
-        for batch in batches {
-            // If thread creation fails, dropping the closure releases the batch here.
-            let _ = thread::Builder::new().spawn_scoped(scope, move || drop(batch));
-        }
-        drop(local);
-    });
-}
-
-fn validate_exact_output_set(
+fn compare_exact_outputs(
     candidates: &[ExactOutput<'_>],
-    protected_inputs: &[ProtectedInput<'_>],
+    inputs: &[Vec<PathIdentity>],
 ) -> Result<(), WakeError> {
-    let inputs = identify_inputs(protected_inputs)?;
     let mut outputs = BTreeMap::<String, (&Path, PathIdentity)>::new();
     for candidate in candidates {
         if !candidate.path.is_absolute() || candidate.path.file_name().is_none() {
@@ -1437,8 +1514,6 @@ fn validate_exact_output_set(
         }
         outputs.insert(identity.physical().to_owned(), (candidate.path, identity));
     }
-    #[cfg(windows)]
-    release_input_batches(inputs);
     Ok(())
 }
 
@@ -2169,10 +2244,16 @@ mod tests {
             &checked[0][1],
         ));
         let candidate = [ExactOutput::write(&output, b"new")];
-        let error = super::validate_exact_output_set(&candidate, &inputs).unwrap_err();
+        let error = std::thread::scope(|scope| {
+            super::InputChecks::new(scope, &inputs).validate(&candidate)
+        })
+        .unwrap_err();
         assert_eq!(error.code, "WAKE_OUTPUT_COLLISION");
         std::fs::rename(&paths[0], root.join("gone")).unwrap();
-        let error = super::validate_exact_output_set(&candidate, &inputs).unwrap_err();
+        let error = std::thread::scope(|scope| {
+            super::InputChecks::new(scope, &inputs).validate(&candidate)
+        })
+        .unwrap_err();
         assert_eq!(error.path.as_deref(), paths[0].to_str());
         assert_eq!(std::fs::read(output).unwrap(), b"old");
     }
@@ -2364,6 +2445,23 @@ mod tests {
         assert_eq!(error.path.as_deref(), first.to_str());
         assert_eq!(std::fs::read(&output).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn exact_output_reuses_workers_but_revalidates_all_four_times() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source.js");
+        let output = fixture.path().join("out.js");
+        std::fs::write(&source, "input").unwrap();
+        for count in [1, 513] {
+            super::INPUT_PASSES.set(0);
+            super::INPUT_SPAWNS.set(0);
+            let inputs = vec![source.clone(); count];
+            publish_exact_outputs(&[ExactOutput::write(&output, b"result")], &inputs).unwrap();
+            assert_eq!(super::INPUT_PASSES.get(), 4);
+            assert_eq!(super::INPUT_SPAWNS.get(), super::input_workers(count) - 1);
+            assert_eq!(std::fs::read(&output).unwrap(), b"result");
+        }
     }
 
     #[test]
