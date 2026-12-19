@@ -1,6 +1,6 @@
 {
   "name": "@crab-dev/wake-core-darwin-x64",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Wake build-only Node addon for darwin-x64",
   "license": "MIT",
   "repository": {

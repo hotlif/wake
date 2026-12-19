@@ -1,6 +1,6 @@
 {
   "name": "@crab-dev/wake-core",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Wake build tools without the bundled test host or browser compiler",
   "license": "MIT",
   "repository": {
@@ -41,10 +41,10 @@
     "string-width": "9.0.0"
   },
   "optionalDependencies": {
-    "@crab-dev/wake-core-darwin-arm64": "0.4.3",
-    "@crab-dev/wake-core-darwin-x64": "0.4.3",
-    "@crab-dev/wake-core-linux-arm64-gnu": "0.4.3",
-    "@crab-dev/wake-core-linux-x64-gnu": "0.4.3",
-    "@crab-dev/wake-core-win32-x64-msvc": "0.4.3"
+    "@crab-dev/wake-core-darwin-arm64": "0.5.0",
+    "@crab-dev/wake-core-darwin-x64": "0.5.0",
+    "@crab-dev/wake-core-linux-arm64-gnu": "0.5.0",
+    "@crab-dev/wake-core-linux-x64-gnu": "0.5.0",
+    "@crab-dev/wake-core-win32-x64-msvc": "0.5.0"
   }
 }
