@@ -64,7 +64,7 @@ const fullBenchmarks = [
 const fixtureRoot = join(root, 'fixtures', '2k-modules')
 
 // Use the head generator for both revisions. The temporary base worktree owns cleanup.
-function prepareNorthstar(parent, files) {
+export function prepareNorthstar(parent, files = northstarSpec.fixture) {
   const dir = mkdtempSync(join(parent, 'northstar-'))
   mkdirSync(join(dir, 'expected'))
   for (const file of files) copyFileSync(join(fixtureRoot, file), join(dir, file))

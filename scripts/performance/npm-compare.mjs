@@ -11,6 +11,8 @@ import { hostPlatform } from '../shared/native-platforms.mjs'
 import { validateRevision } from './npm-artifacts.mjs'
 import { npmComparison } from './npm-report.mjs'
 import { packageFootprint } from './package-footprint.mjs'
+import { measureConsumers } from './northstar-consumer.mjs'
+import { prepareNorthstar } from './run-performance.mjs'
 
 const suffix = hostPlatform()?.suffix
 const windows = process.platform === 'win32'
@@ -154,6 +156,10 @@ export async function compare({ baseSha, headSha, revision, base, head, baseRun,
         inputs.push(await install({ artifacts, name, version, cwd: join(root, side + '-' + kind) }, legacy))
       }
       const timings = measurePair(inputs)
+      if (kind === 'core') {
+        const builds = await measureConsumers(root, prepareNorthstar(root), inputs)
+        for (const [i, samples] of builds.entries()) timings[i].northstar = samples
+      }
       report[kind] = Object.fromEntries(inputs.map(({ cwd, ...details }, i) =>
         [sides[i], { ...details, ...timings[i] }]))
     }

@@ -59,6 +59,30 @@ test('no base produces explicit head-only measurements, no invented zero or perc
   assert.equal(npmComparison(r).failures, 1)
 })
 
+test('PR shows both Northstar rounds, including first consumption, without gating timing noise', () => {
+  const r = report()
+  const keys = ['buildMs', 'fillMs', 'restoreMs', 'restoreEditMs', 'editMs', 'sameMs', 'rescanMs', 'readMs', 'readyMs']
+  for (const side of ['base', 'head']) {
+    r.core[side].northstar = Object.fromEntries(keys.map(k => [k, samples(100)]))
+  }
+  r.core.head.northstar.editMs = samples(60, 62)
+  r.core.head.northstar.readyMs = samples(180, 170)
+  const { markdown, failures } = npmComparison(r)
+  assert.equal(failures, 0)
+  assert.match(markdown, /单文件编辑.*60\.00 ms.*提升/)
+  assert.match(markdown, /读完新脚本.*180\.00 ms.*退化/)
+  assert.match(markdown, /首次填充/)
+  assert.match(markdown, /同内容/)
+  assert.match(markdown, /空列表/)
+  assert.match(buildComment({ head_sha: headSha }, [r]), /Northstar.*60\.00 ms/)
+  delete r.core.base
+  delete r.full.base
+  assert.match(npmComparison(r).markdown, /首次读取.*—.*100\.00 ms/)
+  r.core.head.northstar.readMs[1][2] = '@evil'
+  assert.throws(() => npmComparison(r))
+  assert.doesNotMatch(buildComment({ head_sha: headSha }, [r]), /@evil/)
+})
+
 test('time budgets require both relative and absolute regressions on both rounds', () => {
   const r = report()
   r.core.head.cliMs = samples(50)
