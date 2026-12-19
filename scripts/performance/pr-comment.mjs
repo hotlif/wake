@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { changePercent, formatMeasurement, PERFORMANCE_SCHEMA } from './performance-report.mjs'
 import { keyBenchmarks } from './run-performance.mjs'
 import { applicationLabels } from './northstar-app.mjs'
+import { npmComparison, npmPlatforms } from './npm-report.mjs'
 
 export const marker = '<!-- wake-performance-v1 -->'
 const labels = new Map([
@@ -42,7 +43,8 @@ export function buildComment(run, reports) {
   const usable = reports.filter(r => r?.schemaVersion === PERFORMANCE_SCHEMA && r.headSha === run.head_sha
     && /^[a-f0-9]{40}$/.test(r.baseSha) && (!base || r.baseSha === base) && Array.isArray(r.benchmarks))
   const rows = new Map()
-  const revision = base ?? usable[0]?.baseSha
+  const revision = base ?? usable[0]?.baseSha ?? reports.find(r => r?.schemaVersion === 'wake.npm.v1'
+    && r.headSha === run.head_sha && typeof r.baseSha === 'string' && /^[a-f0-9]{40}$/.test(r.baseSha))?.baseSha
   for (const report of usable) {
     if (report.baseSha !== revision) continue
     const equivalent = report.outputEquivalence?.status === 'equivalent'
@@ -91,6 +93,17 @@ export function buildComment(run, reports) {
   if (distributions.length) lines.push('', '<details><summary>样本分布与波动（之前 → 当前）</summary>', '',
     '| 指标 | 样本数 | P50 | P95 | P99 | 变异系数 |', '| --- | ---: | ---: | ---: | ---: | ---: |',
     ...distributions, '', 'P95 至少需要 20 个样本，P99 至少需要 100 个。Criterion 样本为每批的单次平均值。', '', '</details>')
+  for (const platform of npmPlatforms) {
+    const report = reports.find(r => r?.schemaVersion === 'wake.npm.v1' && r.platform === platform
+      && r.headSha === run.head_sha && r.baseSha === revision)
+    try {
+      const { markdown, summary: npmSummary, failures } = npmComparison(report)
+      if (failures) lines.push('', markdown)
+      else lines.push('', npmSummary, '', '<details><summary>安装明细和启动耗时</summary>', '', markdown, '', '</details>')
+    } catch {
+      lines.push('', 'npm · ' + platform + ' 缺少有效报告。')
+    }
+  }
   lines.push('', '耗时和体积越低越好。±5% 内标为基本不变，超出后区间重叠或复测方向不一致标为不确定。',
     'Criterion 取均值和置信区间，CLI 与刷新取中位数和实测范围。开发服务 RSS 在启动和编辑后分别读取。',
     '性能工作流' + (run.conclusion === 'success' ? '通过' : '未通过，请检查缺失数据、等价性和复测结果') + '。')
@@ -130,7 +143,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (run.event === 'pull_request' && run.path === '.github/workflows/performance.yml'
       && ['success', 'failure', 'timed_out'].includes(run.conclusion)) {
     const reports = []
-    for (const shard of ['core', 'bundler']) {
+    for (const shard of ['core', 'bundler', ...npmPlatforms]) {
       const file = join(process.argv[2], 'wake-pr-' + run.id + '-' + shard, 'report.json')
       try {
         if (statSync(file).size <= 1024 * 1024) reports.push(JSON.parse(readFileSync(file, 'utf8')))

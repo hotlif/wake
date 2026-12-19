@@ -134,10 +134,87 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  npm:
+    name: npm comparison / ${{ matrix.platform }}
+    # Give CI time to produce its tarballs before claiming another Windows runner.
+    needs: benchmark
+    if: always() && !cancelled() && github.event_name == 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, platform: win32-x64-msvc }
+          - { os: ubuntu-latest, platform: linux-x64-gnu }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+      - name: Find matching CI tarballs without rebuilding native code
+        id: runs
+        timeout-minutes: 50
+        run: node scripts/performance/npm-artifacts.mjs ${{ matrix.platform }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ steps.runs.outputs.head }}
+          github-token: ${{ github.token }}
+          name: npm-consumer-${{ matrix.platform }}
+          path: .wake-npm/head
+      - uses: actions/download-artifact@v8
+        if: steps.runs.outputs.base != ''
+        with:
+          run-id: ${{ steps.runs.outputs.base }}
+          github-token: ${{ github.token }}
+          name: npm-consumer-${{ matrix.platform }}
+          path: .wake-npm/base
+      - uses: actions/checkout@v7
+        if: steps.runs.outputs.base != ''
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          path: .wake-npm/source
+          sparse-checkout: |
+            npm
+            scripts/build
+            scripts/shared
+      - name: Compare clean npm installations and process startup
+        shell: bash
+        run: >-
+          node scripts/performance/npm-compare.mjs .wake-npm
+          "${{ github.event.pull_request.base.sha }}"
+          "${{ github.event.pull_request.head.sha }}"
+          "${{ steps.runs.outputs.base }}" "${{ steps.runs.outputs.head }}"
+      - name: Summarize npm comparison
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f .wake-npm/summary.md ]]; then
+            cat .wake-npm/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Missing npm comparison. Inspect the artifact and installation steps." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: wake-pr-${{ github.run_id }}-${{ matrix.platform }}
+          path: .wake-npm/report.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
   gate:
     name: key performance gate
-    needs: benchmark
+    needs: [benchmark, npm]
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - run: test "${{ needs.benchmark.result }}" = success
+      - run: test "${{ needs.benchmark.result }}" = success && test "${{ needs.npm.result }}" = success
