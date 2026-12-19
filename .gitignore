@@ -37,6 +37,7 @@ fixtures/*/docs-dist/
 npm/*/dist
 /npm/*/*.node
 /npm/*/test-host/
+/npm/wake-*/bin/
 /npm/wake-*/native-manifest.json
 /npm/wake-*/sbom.spdx.json
 /npm/wake-*/THIRD_PARTY_LICENSES.txt

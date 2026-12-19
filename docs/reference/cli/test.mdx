@@ -42,9 +42,22 @@ tree 时返回 `WAKE_TEST_DISCOVERY`。`--related` 使用 Wake 执行时编译�
 `--output` 写文件。`pretty` 只写终端，不能与 `--output` 组合。
 
 退出码为：成功 `0`、测试或 snapshot 失败 `1`、参数/配置/host/内部错误 `2`、取消 `130`。
-`--watch` 由 test host 持有原生 watcher 与长期协议 session；每轮使用全新 realm/BrowserContext，
-只复用发现和编译依赖图。交互键为 `a` 全量、`f` 上轮失败、`p` 路径、`t` 名称、`u` 更新
-snapshot、`r` 重跑当前选择、`q` 正常退出。非 TTY 模式持续运行到 signal 或 context 关闭。
+
+## 监听测试
+
+`--watch` 由 test host 持有原生 watcher 和长期协议 session。每轮使用全新 realm/BrowserContext，
+只复用发现和编译依赖图。
+
+在支持交互的终端中，按 `a` 运行全部测试，按 `f` 重跑上轮失败的测试，按 `r` 重跑当前选择，
+按 `u` 更新 snapshot。按 `p` 输入路径或按 `t` 输入测试名，按 Enter 应用筛选，按 Esc 取消。
+按 `q` 正常退出，按 Ctrl+C 中断。每次按键只处理一次，提示和输入回显写入标准错误。
+
+`--ui plain`、`--progress`、`TERM=dumb` 或标准输入、输出、错误任一被重定向时，监听继续运行，
+不接管键盘。此时可用 Ctrl+C 或中断信号停止。将 JSON 或 JUnit 报告通过管道传给其他程序时，
+标准输出只包含报告。按 Ctrl+C 取消时，即使测试主机同时退出，命令仍返回 `130`。
+
+## 覆盖率与兼容性
+
 coverage 的 V8 range 到 TSX Source Map 规范化尚未
 完成稳定门禁，因此 coverage 接口仍是 experimental；收集、报告或映射发生内部错误时会明确返回
 `WAKE_TEST_COVERAGE`，不会把空报告静默当作成功。

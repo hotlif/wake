@@ -13,29 +13,29 @@ import { ResultPanel } from "../site/components.tsx"
 准备 Node.js `>=22.14 <27` 和 npm 或 Yarn 4。在项目根目录安装 Wake 即可，无需 Rust。
 </ResultPanel>
 
-<details className="wake-details">
-<summary>从空目录开始</summary>
+## 从空目录开始
 
-用 `node --version` 确认版本。以下示例使用 npm 创建项目，已有项目请保留原来的 `package.json`。
+已有 `package.json` 的项目直接进入下一节，保留原来的锁文件。新项目先检查 Node 版本，再创建目录。
 
 ```bash
+node --version
 mkdir wake-app
 cd wake-app
 npm init -y
 ```
 
-</details>
-
 ## 使用 npm 安装
 
 ```bash
-npm install @crab-dev/aot-dom
+npm install --save-exact @crab-dev/aot-dom
 npm install --save-dev --save-exact @crab-dev/wake
 npm install --save-dev typescript
 npx wake --version
 ```
 
 `@crab-dev/aot-dom` 提供 UI API 和 TSX 类型。把 Wake 和 TypeScript 放在开发依赖中。提交 `package.json` 和 `package-lock.json`，在 CI 中运行 `npm ci`。
+
+看到版本号后即可继续[创建应用](/start/create-aot-dom-app)。以下两种安装方式按需选择，无需重复安装。
 
 ## 只安装 Node 构建工具
 
@@ -77,4 +77,4 @@ corepack yarn wake --version
 
 ## 下一步
 
-继续[创建 AOT DOM 应用](/start/create-aot-dom-app)。已有源码时进入[接入现有项目](/start/existing-project)。
+继续[创建 AOT DOM 应用](/start/create-aot-dom-app)。

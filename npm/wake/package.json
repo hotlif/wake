@@ -79,8 +79,8 @@
   "scripts": {
     "build": "node ../../scripts/build/build-libraries.mjs wake",
     "test": "yarn test:cli && yarn test:addon && yarn test:federation",
-    "test:cli": "node test/run.mjs --root test cli.test.mjs components-state.test.mjs console.test.mjs terminal.test.mjs",
-    "test:addon": "node --import ./test/select-built-native.mjs --test test/api.test.mjs",
+    "test:cli": "node test/run.mjs --root test cli.test.mjs components-state.test.mjs",
+    "test:addon": "node --import ./test/select-built-native.mjs --test test/api.test.mjs test/shared-engine.test.mjs",
     "test:federation": "node --test test/federation.test.mjs test/federation-dom.test.mjs test/federation-components.test.mjs",
     "test:federation:browser": "node --test test/federation-components.browser.mjs test/federation-auto.browser.mjs",
     "test:federation:dynamic": "node --import ./test/select-built-native.mjs --test test/federation-dynamic.browser.mjs",
@@ -90,7 +90,7 @@
     "binaryName": "wake"
   },
   "files": [
-    "dist/bin",
+    "dist/bin/wake.mjs",
     "dist/internal",
     "dist/browser/*.wasm",
     "dist/*.cjs",
@@ -105,10 +105,7 @@
   },
   "dependencies": {
     "@crab-dev/aot-dom": "0.4.3",
-    "@crab-dev/css": "0.4.3",
-    "clipboardy": "5.3.2",
-    "open": "11.0.4",
-    "string-width": "9.0.0"
+    "@crab-dev/css": "0.4.3"
   },
   "devDependencies": {
     "@types/node": "^26.6.12"

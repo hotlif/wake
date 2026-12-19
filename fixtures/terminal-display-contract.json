@@ -1,0 +1,6 @@
+{
+  "url": "http://127.0.0.1:5318/",
+  "sizes": [[80, 24], [70, 18], [60, 14], [50, 10], [40, 8]],
+  "assets": [["tiny.js", 1], ["a.js", 1024], ["b.css", 512], ["main.js", 2048], ["z.js", 7], ["d.js", 512], ["c.js", 9]],
+  "summary": ["     main.js  2.0 KB", "     a.js  1.0 KB", "     b.css  512 B", "     d.js  512 B", "     c.js  9 B", "     +2 more files"]
+}

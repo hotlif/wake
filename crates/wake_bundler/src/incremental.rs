@@ -4,6 +4,8 @@
 //! - **第二遍构建全管线缓存命中**（内容/依赖未变 → 各阶段浅绿命中，零重执行）；
 //! - **Scan 全并行**（DESIGN §10.6）：**分层 BFS**，每层用工作窃取执行器 `par_request` 并行 parse；
 //!   optimize/body 阶段同样并行。
+//! - 单次构建仅在关闭 Source Map 且没有持久缓存时省略映射采集。保留会话和持久缓存始终
+//!   保有完整映射事实。两种发射路径的代码、请求字节范围与运行时绑定必须一致。
 //!
 //! ## cycle-safe 说明
 //!
@@ -7260,6 +7262,7 @@ mod emitted_body_hash_tests {
             &backend,
             &new_codegen_exec_counts(),
             0,
+            super::CompilerMapMode::SourceMap,
         );
 
         assert!(!emitted.cacheable);
@@ -7288,6 +7291,7 @@ mod emitted_body_hash_tests {
             &backend,
             &new_codegen_exec_counts(),
             0,
+            super::CompilerMapMode::SourceMap,
         );
 
         assert!(emitted.cacheable);
@@ -7531,6 +7535,7 @@ fn emit_body_request(
             &compiler,
             &codegen_exec_counts,
             codegen_counter_shard,
+            CompilerMapMode::SourceMap,
         )
     });
     let value = vc.read();
@@ -7543,6 +7548,7 @@ fn emit_body(
     compiler: &CompilerBackend,
     codegen_exec_counts: &[CachePadded<AtomicU64>],
     codegen_counter_shard: usize,
+    map_mode: CompilerMapMode,
 ) -> EmittedBody {
     codegen_exec_counts[codegen_counter_shard].fetch_add(1, Ordering::Relaxed);
     // Terminal jobs own their artifact. Tracked queries keep a shared copy for
@@ -7567,39 +7573,41 @@ fn emit_body(
     let sealed_trivial = optimized.can_emit_sealed_without_finalization(data.no_esmodule);
     let finalize_facts = compiler_finalize_facts(data, optimized.retained_requests());
     let codegen_started = crate::timer::BuildTimer::now();
-    // Mapping facts remain unconditional so source-map enablement stays a downstream-only task.
-    let emission =
-        match compiler.emit_module_once(optimized, &finalize_facts, CompilerMapMode::SourceMap) {
-            Ok(emission) => emission,
-            Err(error) => {
-                let codegen_nanos = codegen_started
-                    .elapsed()
-                    .as_nanos()
-                    .min(u128::from(u64::MAX)) as u64;
-                return EmittedBody {
-                    code: Arc::new(String::new()),
-                    mapping_facts: Arc::new(ModuleMappings::default()),
-                    generated_module_requests: Arc::new(Vec::new()),
-                    runtime_names: GeneratedModuleRuntimeNames::canonical(),
-                    css: None,
-                    diagnostics: vec![Diagnostic::error(format!(
-                        "compiler finalization failed: {}",
-                        error.message()
-                    ))],
-                    cacheable: false,
-                    sealed_trivial: false,
-                    codegen_nanos,
-                };
-            }
-        };
+    // Tracked and persistent bodies always retain facts for later source-map requests.
+    let emission = match compiler.emit_module_once(optimized, &finalize_facts, map_mode) {
+        Ok(emission) => emission,
+        Err(error) => {
+            let codegen_nanos = codegen_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64;
+            return EmittedBody {
+                code: Arc::new(String::new()),
+                mapping_facts: Arc::new(ModuleMappings::default()),
+                generated_module_requests: Arc::new(Vec::new()),
+                runtime_names: GeneratedModuleRuntimeNames::canonical(),
+                css: None,
+                diagnostics: vec![Diagnostic::error(format!(
+                    "compiler finalization failed: {}",
+                    error.message()
+                ))],
+                cacheable: false,
+                sealed_trivial: false,
+                codegen_nanos,
+            };
+        }
+    };
     let codegen_nanos = codegen_started
         .elapsed()
         .as_nanos()
         .min(u128::from(u64::MAX)) as u64;
     let (mut code, mappings, generated_module_requests, runtime_names) = emission.into_parts();
-    let mappings = compiler_mappings_to_codegen(
-        mappings.expect("bundled source-map emission must retain mapping facts"),
-    );
+    let mappings = match map_mode {
+        CompilerMapMode::SourceMap => compiler_mappings_to_codegen(
+            mappings.expect("bundled source-map emission must retain mapping facts"),
+        ),
+        CompilerMapMode::None => ModuleMappings::default(),
+    };
     let generated_module_requests = generated_module_requests
         .into_iter()
         .map(compiler_generated_request_to_codegen)

@@ -155,6 +155,7 @@
 
 - [ADR 0016: 交互式终端控制台契约](0016-interactive-terminal-console.md) — `accepted`
 - [ADR 0017: 带源码位置的终端诊断](0017-source-located-terminal-diagnostics.md) — `accepted`
+- [ADR 0115: Rust 统一实现 Wake 命令行](0115-single-native-cli.md) — `accepted`
 <!-- ADR-INDEX:END -->
 
 索引必须覆盖除 `0000-template.md` 外的每份 ADR，且每份恰好出现一次。条目的编号、标题、文件名和状态

@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::dashboard::{BuildMetrics, human_duration, human_runtime};
+use crate::dashboard::{BuildMetrics, Dashboard, human_duration, human_runtime};
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -42,13 +42,17 @@ impl OutputFormat {
 pub struct Ui {
     pub color: bool,
     true_color: bool,
+    pub light: bool,
 }
 
 impl Ui {
-    pub fn detect(no_color: bool) -> Self {
+    pub fn detect(no_color: bool, mode: UiMode) -> Self {
         let color =
             !no_color && std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
-        Self::new(color)
+        Self {
+            light: mode == UiMode::Auto && Dashboard::supported(),
+            ..Self::new(color)
+        }
     }
 
     pub fn new(color: bool) -> Self {
@@ -56,7 +60,11 @@ impl Ui {
             && std::env::var("COLORTERM").ok().is_some_and(|value| {
                 value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
             });
-        Self { color, true_color }
+        Self {
+            color,
+            true_color,
+            light: false,
+        }
     }
 
     fn wrap(&self, indexed: u8, rgb: (u8, u8, u8), s: &str) -> String {
@@ -113,6 +121,15 @@ impl Ui {
     }
 
     pub fn header(&self, command: &str) {
+        if self.light {
+            eprintln!(
+                "  {} {}  {}",
+                self.bold(&self.accent("Wake")),
+                self.dim(&format!("v{}", wake_app::VERSION)),
+                self.bold(command)
+            );
+            return;
+        }
         eprintln!();
         eprintln!(
             "  {} {} {} {}  {}",
@@ -134,7 +151,7 @@ impl Ui {
             self.accent(&format!("in {}", human_duration(result.duration_ms))),
         );
         eprintln!(
-            "     {} {} {} {} {} {} {}",
+            "     {} {} {} {} {} {}{}",
             self.accent(&format!("{} modules", result.module_count)),
             self.dim("·"),
             result.files.len(),
@@ -146,11 +163,46 @@ impl Ui {
         if let Some(output_dir) = &result.output_dir {
             eprintln!("     {}  {}", self.dim("Output"), self.accent(output_dir));
         }
+        if self.light && label == "Built" {
+            for line in self.largest_assets(&result.files) {
+                eprintln!("{line}");
+            }
+        }
         for diagnostic in &result.diagnostics {
             self.write_diagnostic(diagnostic, "     ");
         }
         eprintln!();
         let _ = io::stderr().flush();
+    }
+
+    fn largest_assets(&self, files: &[wake_app::OutputFile]) -> Vec<String> {
+        let mut largest: Vec<&wake_app::OutputFile> = Vec::with_capacity(6);
+        for file in files {
+            let index = largest.partition_point(|other| other.bytes >= file.bytes);
+            if index < 5 {
+                largest.insert(index, file);
+                largest.truncate(5);
+            }
+        }
+        let remaining = files.len() - largest.len();
+        let mut lines: Vec<_> = largest
+            .into_iter()
+            .map(|file| {
+                format!(
+                    "     {}  {}",
+                    display_path(&file.path),
+                    self.dim(&human_bytes(file.bytes))
+                )
+            })
+            .collect();
+        if remaining > 0 {
+            let noun = if remaining == 1 { "file" } else { "files" };
+            lines.push(format!(
+                "     {}",
+                self.dim(&format!("+{remaining} more {noun}"))
+            ));
+        }
+        lines
     }
 
     pub fn bundle_result(&self, label: &str, result: &wake_app::BundleResult, extra: Option<&str>) {
@@ -198,7 +250,24 @@ impl Ui {
         eprintln!();
     }
 
-    pub fn server_ready(&self, endpoint: &str, metrics: Option<BuildMetrics>) {
+    pub fn server_ready(&self, endpoint: &str, metrics: Option<BuildMetrics>, elapsed: Duration) {
+        if self.light {
+            eprintln!(
+                "  {}  {} {}  {}",
+                self.ok("✓"),
+                self.bold("Ready"),
+                self.dim(&format!(
+                    "in {}",
+                    human_duration(elapsed.as_secs_f64() * 1000.0)
+                )),
+                self.accent(endpoint)
+            );
+            eprintln!(
+                "     {}",
+                self.dim("Ctrl-C stop · --ui tui for full screen")
+            );
+            return;
+        }
         eprintln!(
             "  {}  {}",
             self.ok("✓"),
@@ -222,6 +291,9 @@ impl Ui {
     }
 
     pub fn rebuild_start(&self, changed: usize) {
+        if self.light {
+            return;
+        }
         let detail = if changed == 1 {
             "Rebuilding after 1 file change…".to_string()
         } else if changed > 1 {
@@ -232,7 +304,7 @@ impl Ui {
         eprintln!("  {}  {}", self.warn("↻"), self.dim(&detail));
     }
 
-    pub fn rebuilt(&self, metrics: BuildMetrics, initial: bool) {
+    pub fn rebuilt(&self, metrics: BuildMetrics, initial: bool, paths: &[String]) {
         if initial {
             return;
         }
@@ -246,6 +318,22 @@ impl Ui {
         } else {
             format!("{} cache hits", metrics.cached_modules)
         };
+        if self.light {
+            let mut file = paths.first().map_or_else(
+                || "Updated".to_string(),
+                |path| display_path(path.rsplit(['/', '\\']).next().unwrap_or(path)),
+            );
+            if paths.len() > 1 {
+                file.push_str(&format!(" +{}", paths.len() - 1));
+            }
+            eprintln!(
+                "  {}  {} · {updated} · {cached} · {}",
+                self.ok("✓"),
+                self.bold(&file),
+                self.accent(&human_duration(metrics.duration_ms))
+            );
+            return;
+        }
         eprintln!(
             "  {}  {}  {}  {}  {}  {}  {}",
             self.ok("✓"),
@@ -354,6 +442,15 @@ impl Ui {
         runtime: Duration,
         reason: &str,
     ) {
+        if self.light {
+            let noun = if rebuilds == 1 { "rebuild" } else { "rebuilds" };
+            eprintln!(
+                "  {}  {state} · {rebuilds} {noun} · {}",
+                self.dim("■"),
+                human_runtime(runtime)
+            );
+            return;
+        }
         eprintln!();
         eprintln!(
             "  {}  {} {}",
@@ -403,6 +500,10 @@ fn expand_tabs(line: &str) -> String {
     output
 }
 
+fn display_path(value: &str) -> String {
+    value.replace(char::is_control, "?").replace('\\', "/")
+}
+
 pub fn human_bytes(bytes: usize) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -419,6 +520,34 @@ pub fn human_bytes(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn largest_assets_are_bounded_and_stable() {
+        let display: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/terminal-display-contract.json"
+        ))
+        .unwrap();
+        let files: Vec<_> = display["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| wake_app::OutputFile {
+                path: item[0].as_str().unwrap().to_owned(),
+                kind: wake_app::OutputFileKind::Chunk,
+                bytes: item[1].as_u64().unwrap() as usize,
+            })
+            .collect();
+        let ui = Ui::new(false);
+        assert_eq!(
+            serde_json::json!(ui.largest_assets(&files)),
+            display["summary"]
+        );
+        assert!(ui.largest_assets(&[]).is_empty());
+        assert_eq!(
+            ui.largest_assets(&files[..6]).last().unwrap(),
+            "     +1 more file"
+        );
+    }
 
     #[test]
     fn bytes_are_human() {

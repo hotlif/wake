@@ -10,7 +10,7 @@ ui = "docs/site/ui.tsx"
 required_ui_slots = ["Header", "Navigation"]
 theme_css = "docs/site/theme.css"
 default_theme = "system"
-accent_color = "#195be0"
+accent_color = "#176f60"
 
 [dev_server]
 host = "127.0.0.1"

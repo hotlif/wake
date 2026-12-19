@@ -1,13 +1,13 @@
 +++
-title = "挂载隔离的远程组件"
-description = "让组件管理自己的 挂载作用域，用数据和 DOM 事件与应用交互。"
+title = "隔离挂载远程组件"
+description = "让组件管理自己的挂载作用域，用数据和 DOM 事件与应用交互。"
 kind = "tutorial"
 status = "stable"
 +++
 
 import { ResultPanel, Callout, NextActions, NextLink } from "../site/components.tsx"
 
-# 挂载隔离的远程组件
+# 隔离挂载远程组件
 
 <ResultPanel>
 让 host 传入标题，由 remote 在自己的挂载作用域中展示卡片。点击卡片会发出 `selected` 事件，host 也可以更新标题或卸载组件。
@@ -20,7 +20,7 @@ import { ResultPanel, Callout, NextActions, NextLink } from "../site/components.
 在 remote 安装包含类型声明的 AOT DOM 包：
 
 ```bash title="remote 项目根"
-npm install @crab-dev/aot-dom@0.2.0
+npm install --save-exact @crab-dev/aot-dom@0.4.3
 ```
 
 在 remote 的 `tsconfig.json` 中设置 `compilerOptions.jsx = "preserve"` 和 `compilerOptions.jsxImportSource = "@crab-dev/aot-dom"`。host 只操作 DOM，不需要 AOT DOM。
@@ -43,9 +43,9 @@ shadow = "open"
 
 | 方法 | 什么时候调用 | 本例做什么 |
 | --- | --- | --- |
-| mount | host 首次挂载时 | 创建 挂载作用域，返回实例 |
+| mount | host 首次挂载时 | 创建挂载作用域，返回实例 |
 | update | host 传入新 props 时 | 用新标题再次渲染 |
-| unmount | host 移除组件时 | 清理 挂载作用域 |
+| unmount | host 移除组件时 | 清理挂载作用域 |
 
 ```tsx title="remote/src/Card.tsx"
 import { mount, type Child } from "@crab-dev/aot-dom";
@@ -118,7 +118,7 @@ void start().catch(console.error);
 
 ## 4. 启动并验证
 
-remote 运行 `npx wake dev . --port 4174`。host 先运行 `npx wake federation init .`，再运行 `npx wake dev . --port 4173`，并把生成的声明入口加入 TypeScript include。
+remote 运行 `npx wake dev . --port 4174`。host 沿用最小示例中的 `wake-federation.d.ts` 和 TypeScript include，直接运行 `npx wake dev . --port 4173`。
 
 打开 `http://127.0.0.1:4173/`，依次完成：
 
@@ -126,6 +126,8 @@ remote 运行 `npx wake dev . --port 4174`。host 先运行 `npx wake federation
 2. 点击“更新标题”，确认卡片文字改变。
 3. 点击“卸载组件”，确认卡片消失，旧实例已清理。
 4. 在两个项目分别运行 `npx tsc --noEmit`。
+
+卸载后“更新标题”按钮应被禁用。刷新页面重新挂载后点击一次，宿主应只收到一次事件。需要把回调或 Context 对象直接交给组件时，改用[宿主渲染](/integration/remote-aot-dom)。
 
 ## 可以传哪些内容
 
@@ -146,5 +148,4 @@ AOT DOM element、ref、函数、循环对象和 getter 不能作为结构化数
 
 <NextActions>
   <NextLink href="/integration/remote-delivery" title="开发更新与发布" description="理解重挂载和生产版本锁定。" />
-  <NextLink href="/integration/remote-aot-dom" title="使用宿主 AOT DOM 树" description="需要共享 Context 和回调时选择这条路径。" />
 </NextActions>

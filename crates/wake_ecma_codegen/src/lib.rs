@@ -353,14 +353,21 @@ pub fn codegen_optimized_with_map_and_requests(
     Vec<GeneratedModuleRequest>,
     GeneratedModuleRuntimeNames,
 ) {
-    emit_bundled_with_requests(optimized, linker, no_esmodule, None, |module, facts| {
-        finalize_owned_typed_modules(
-            module.typed_program().clone(),
-            module.typed_module_plan().clone(),
-            facts,
-        )
-        .map(|(program, _)| program)
-    })
+    emit_bundled_with_requests(
+        optimized,
+        linker,
+        no_esmodule,
+        None,
+        true,
+        |module, facts| {
+            finalize_owned_typed_modules(
+                module.typed_program().clone(),
+                module.typed_module_plan().clone(),
+                facts,
+            )
+            .map(|(program, _)| program)
+        },
+    )
 }
 
 /// Terminal counterpart of [`codegen_optimized_with_map_and_requests`]. The caller
@@ -376,11 +383,30 @@ pub fn codegen_owned_optimized_with_map_and_requests(
     Vec<GeneratedModuleRequest>,
     GeneratedModuleRuntimeNames,
 ) {
+    codegen_owned_optimized_with_requests(optimized, linker, no_esmodule, None, true)
+}
+
+/// The caller may omit mapping collection when no downstream consumer needs it.
+/// Request offsets and runtime bindings are always recorded.
+#[doc(hidden)]
+pub fn codegen_owned_optimized_with_requests(
+    optimized: OptimizedProgram,
+    linker: &dyn ModuleLinker,
+    no_esmodule: bool,
+    batch: Option<&OneShotEmitter>,
+    want_map: bool,
+) -> (
+    String,
+    ModuleMappings,
+    Vec<GeneratedModuleRequest>,
+    GeneratedModuleRuntimeNames,
+) {
     emit_bundled_with_requests(
         optimized,
         linker,
         no_esmodule,
-        None,
+        batch,
+        want_map,
         OptimizedProgram::into_finalized,
     )
 }
@@ -398,13 +424,7 @@ impl OneShotEmitter {
         Vec<GeneratedModuleRequest>,
         GeneratedModuleRuntimeNames,
     ) {
-        emit_bundled_with_requests(
-            optimized,
-            linker,
-            no_esmodule,
-            Some(self),
-            OptimizedProgram::into_finalized,
-        )
+        codegen_owned_optimized_with_requests(optimized, linker, no_esmodule, Some(self), true)
     }
 }
 
@@ -413,6 +433,7 @@ fn emit_bundled_with_requests<T: std::borrow::Borrow<OptimizedProgram>>(
     linker: &dyn ModuleLinker,
     no_esmodule: bool,
     batch: Option<&OneShotEmitter>,
+    want_map: bool,
     finalize: impl FnOnce(T, &TypedFinalModuleFacts) -> Result<FinalizedTypedProgram, TypedModuleError>,
 ) -> (
     String,
@@ -424,8 +445,14 @@ fn emit_bundled_with_requests<T: std::borrow::Borrow<OptimizedProgram>>(
     assert_bundled_module_mode(optimized);
     let facts = bundled_module_facts(optimized, linker, no_esmodule);
     if optimized.can_emit_sealed_without_finalization(facts.no_esmodule) {
-        let (code, mappings) =
-            codegen_sealed_trivial_typed_with_map(optimized.typed_program(), optimized.minify());
+        let (code, mappings) = if want_map {
+            codegen_sealed_trivial_typed_with_map(optimized.typed_program(), optimized.minify())
+        } else {
+            (
+                codegen_sealed_trivial_typed(optimized.typed_program(), optimized.minify()),
+                ModuleMappings::default(),
+            )
+        };
         let runtime_names = typed::generated_module_runtime_names(
             optimized.typed_program(),
             optimized.typed_module_plan(),
@@ -435,15 +462,15 @@ fn emit_bundled_with_requests<T: std::borrow::Borrow<OptimizedProgram>>(
     let minify = optimized.minify();
     if let Some(batch) = batch
         && let Some(ids) = optimized.emission_parameters(&facts)
-        && let Some(output) = batch.try_emit(optimized.typed_program(), minify, &ids)
+        && let Some(output) = batch.try_emit(optimized.typed_program(), minify, &ids, want_map)
     {
         return output;
     }
     let program = finalize(input, &facts)
         .expect("optimizer-owned module requests must finalize before code generation");
     match batch {
-        Some(batch) => batch.emit_finalized(&program, minify),
-        None => codegen_finalized_typed_with_requests(&program, minify),
+        Some(batch) => batch.emit_finalized(&program, minify, want_map),
+        None => codegen_finalized_typed_with_requests(&program, minify, want_map),
     }
 }
 

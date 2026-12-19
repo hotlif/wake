@@ -1,4 +1,4 @@
-import { accessSync, existsSync } from 'node:fs'
+import { accessSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const suffixes = Object.freeze({
@@ -22,8 +22,3 @@ accessSync(nativePath)
 // The workspace optional platform package can contain a previously staged release artifact.
 // Addon conformance must exercise the binding produced by the immediately preceding native:build.
 process.env.WAKE_NATIVE_PATH = nativePath
-
-// The test host otherwise looks under the workspace's cwd when spawning the Rust CLI.
-const cli = process.platform === 'win32' ? 'wake.exe' : 'wake'
-const release = fileURLToPath(new URL('../../../target/release/' + cli, import.meta.url))
-if (existsSync(release)) process.env.WAKE_CLI_PATH ??= release

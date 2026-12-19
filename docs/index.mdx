@@ -1,29 +1,87 @@
 +++
 title = "Wake"
-description = "Wake 是面向 JavaScript 和 TypeScript 的一体化前端开发工具链。从一个计数器了解 AOT DOM 如何编译 TSX、建立绑定和更新文本，体验开发、测试与构建流程。"
+description = "Wake 是面向 JavaScript 和 TypeScript 的一体化前端开发工具链。切换开发、测试和构建示例，查看对应的代码和命令，再用计数器体验 AOT DOM 如何更新页面。"
 kind = "overview"
 status = "beta"
 +++
 
-import { HomeLead, LearnLink, HandbookFooter } from "./site/home.tsx"
+import { HomeLead, Topic, LearnLink, HandbookFooter } from "./site/home.tsx"
 import { CompileDemo } from "./site/CompileDemo.tsx"
-import { Benchmark, DomBenchmark } from "./site/Benchmark.tsx"
 
 # Wake
 
-<HomeLead />
+<HomeLead>
 
-<section className="wake-showcase wake-intro">
+```tsx title="src/Counter.tsx"
+import { useState } from "@crab-dev/aot-dom";
 
-## Wake 能做什么
+export function Counter() {
+  const [count, setCount] = useState(0);
+  return (
+    <button onClick={() => setCount(count + 1)}>
+      点击次数：{count}
+    </button>
+  );
+}
+```
 
-用 Wake 启动开发服务器，保存代码就能看到页面更新。发布前，运行组件测试，再把应用打包成浏览器能直接加载的 HTML、JavaScript 和 CSS。
+```tsx title="src/Counter.test.tsx"
+// 在测试中渲染同目录的 Counter
+await render(<Counter />);
+const button = screen.getByRole("button");
+await userEvent.setup().click(button);
+expect(button.textContent)
+  .toContain("点击次数：1");
+```
 
-<div className="wake-intro-links">
-<a href="/start/how-it-works">认识 Wake</a>
-<a href="/app/dev-server">启动开发服务</a>
-<a href="/start/existing-project">接入已有项目</a>
-<a href="/wake-docs/overview">搭建文档站</a>
+```toml title="wake.config.toml"
+[html]
+entry = "src/entry.tsx"
+
+[aot_dom]
+enabled = true
+jsx_import_source = "@crab-dev/aot-dom"
+```
+
+</HomeLead>
+
+<section className="wake-topics">
+
+## 按任务查找文档
+
+<a className="wake-all-topics" href="/start/next-steps">查看文档导览 →</a>
+
+<div className="wake-topic-grid">
+<Topic icon="app" title="开发应用">
+<a href="/start/create-aot-dom-app">创建应用</a>
+<a href="/app/dev-server">开发服务器</a>
+<a href="/app/live-reload">自动刷新</a>
+</Topic>
+<Topic icon="api" title="编写界面">
+<a href="/app/aot-dom-intro">AOT DOM</a>
+<a href="/styles/overview">组件样式</a>
+<a href="/styles/animation">动画</a>
+</Topic>
+<Topic icon="boundary" title="测试与验证">
+<a href="/testing/first-test">第一个测试</a>
+<a href="/testing/dom">组件测试</a>
+<a href="/testing/ci">持续集成</a>
+</Topic>
+<Topic icon="deploy" title="构建与发布">
+<a href="/app/production-build">生产构建</a>
+<a href="/app/performance">性能与缓存</a>
+<a href="/app/deployment">部署</a>
+</Topic>
+<Topic icon="docs" title="搭建文档站">
+<a href="/wake-docs/overview">Wake Docs</a>
+<a href="/wake-docs/mdx">MDX</a>
+<a href="/wake-docs/demos">交互示例</a>
+</Topic>
+<Topic icon="compose" title="集成与扩展">
+<a href="/integration/node-api">Node.js API</a>
+<a href="/integration/remote-components">远程组件</a>
+<a href="/reference/overview">API 参考</a>
+</Topic>
 </div>
 
 </section>
@@ -74,7 +132,7 @@ function Counter() {
 
 Wake Test 目前处于实验阶段。普通交互可以在 DOM 环境中验证，布局、焦点和截图可以交给真实浏览器。
 
-<LearnLink href="/testing/overview">学习 Wake Test</LearnLink>
+<LearnLink href="/testing/dom">给计数器写交互测试</LearnLink>
 
 </div>
 
@@ -85,55 +143,32 @@ import { Counter } from "./Counter";
 
 test("点击一次，更新原按钮上的计数", async () => {
   await render(<Counter />);
-  const button = screen.getByRole("button", { name: "点击次数：0" });
+  const button = screen.getByRole("button", {
+    name: "点击次数：0",
+  });
   await userEvent.setup().click(button);
-  const updated = screen.getByRole("button", { name: "点击次数：1" });
+  const updated = screen.getByRole("button", {
+    name: "点击次数：1",
+  });
   expect(updated).toBe(button);
 });
 ```
 
 </section>
 
-<section className="wake-chapter wake-comparison wake-dom-comparison">
-<div className="wake-benchmark-heading">
-<div>
-<span className="wake-benchmark-label">Benchmark</span>
-
-## AOT DOM 性能对比
-
-六种实现在同一台电脑上用 Chrome 操作 1,000 行表格。每项测 14 次，取从点击到画面提交的耗时中位数。
-
-</div>
-
-<a className="wake-learn" href="/start/dom-benchmark">查看交互耗时与测试方法</a>
-
-</div>
-
-<DomBenchmark />
-
-<div className="wake-benchmark-note">局部更新每 10 行修改一行，共 100 行。后三项使用 Chrome 的 4 倍 CPU 降速设置。粗体标出每列最低中位数。<a href="/start/dom-benchmark#数据量扩大十倍">查看千行与万行对比</a></div>
-
-</section>
-
 <section className="wake-chapter wake-comparison">
 <div className="wake-benchmark-heading">
 <div>
-<span className="wake-benchmark-label">Benchmark</span>
+<span className="wake-benchmark-label">2026-12-14 · Wake 0.2.0 · AOT DOM 0.2.0</span>
 
-## 构建性能对比
+## 性能实测
 
-十款独立构建器和两种 Next.js 构建方式共用同一份 Northstar 项目。2,000 个 JavaScript 模块全部从应用入口可达，打包入口另计。各预热一轮，取六轮耗时的中位数。
-
-</div>
-
-<a className="wake-learn" href="/start/benchmark">查看逐轮数据与测试方法</a>
+比较 Northstar 项目中 2,000 个模块的构建成本，或查看浏览器更新表格的耗时。两组历史样本都附有逐轮数据和复现命令。
 
 </div>
-
-<Benchmark />
-
-<div className="wake-benchmark-note">前十行打包单个浏览器脚本。最后两行包含 Next.js 服务端编译和预渲染，体积统计全部静态 JS。各列最低值分组加粗。首次构建清空构建缓存，修改一个模块后保留缓存并启动新进程。峰值内存另测三轮，取首次构建中位数。</div>
-
+<LearnLink href="/start/benchmark">构建时间与产物体积</LearnLink>
+<LearnLink href="/start/dom-benchmark">千行与万行表格交互</LearnLink>
+</div>
 </section>
 
 <section className="wake-chapter wake-release">
@@ -141,7 +176,7 @@ test("点击一次，更新原按钮上的计数", async () => {
 
 ## 从本地开发到生产发布
 
-在[入门项目](/start/create-aot-dom-app)里，把上面的两个文件放进 `src`，从[应用入口](/app/project-structure)导入计数器。启动开发服务后，修改组件并保存，[Live Reload](/app/live-reload) 会自动刷新页面。
+在[入门项目](/start/create-aot-dom-app)里，把 `Counter.tsx` 和 `Counter.test.tsx` 放进 `src`，从[应用入口](/app/project-structure)导入计数器。启动开发服务后，修改组件并保存，[Live Reload](/app/live-reload) 会自动刷新页面。
 
 在另一个终端检查类型、运行测试，再构建出可部署的 `dist` 目录。
 

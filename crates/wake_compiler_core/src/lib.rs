@@ -24,7 +24,7 @@ use wake_ecma_codegen::{
     GeneratedModuleRuntimeNames as CodegenRuntimeNames, Mapping as CodegenMapping, ModuleLinker,
     ModuleMappings as CodegenMappings, ModuleSpecifierKind, ModuleSpecifierRewriter,
     PreserveModuleFormat, SourceMap as CodegenSourceMap, codegen_optimized_with_map_and_requests,
-    codegen_owned_optimized_with_map_and_requests, try_codegen_preserved_optimized,
+    codegen_owned_optimized_with_requests, try_codegen_preserved_optimized,
     try_codegen_preserved_optimized_with_map,
 };
 use wake_ecma_minify::codegen_bridge::TypedModuleError;
@@ -1663,6 +1663,8 @@ impl CompilerBackend {
     }
 
     /// Terminal emission may consume the optimized module when its last owner lets go.
+    /// An exclusive bundled emission without a map must still record request byte ranges
+    /// and runtime names in the same token walk, without allocating mapping segments.
     pub fn emit_module_once(
         &self,
         optimized: Arc<OptimizedModule>,
@@ -1678,14 +1680,21 @@ impl CompilerBackend {
         };
         facts.validate()?;
         let linker = FinalLinker { facts };
-        let parts = match optimized.emitter.and_then(|batch| batch.upgrade()) {
-            Some(batch) => batch.emit(optimized.optimized, &linker, facts.no_esmodule),
-            None => codegen_owned_optimized_with_map_and_requests(
-                optimized.optimized,
-                &linker,
-                facts.no_esmodule,
-            ),
-        };
+        let batch = optimized.emitter.and_then(|batch| batch.upgrade());
+        let parts = codegen_owned_optimized_with_requests(
+            optimized.optimized,
+            &linker,
+            facts.no_esmodule,
+            batch.as_deref(),
+            map_mode == MapMode::SourceMap,
+        );
+        #[cfg(test)]
+        if map_mode == MapMode::None {
+            assert!(
+                parts.1.mappings.is_empty() && parts.1.names.is_empty(),
+                "unmapped terminal emission collected mapping data"
+            );
+        }
         Ok(CompilerEmission::bundled(parts, map_mode))
     }
 

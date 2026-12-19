@@ -2,19 +2,21 @@ import { useEffect, useId, useRef } from "@crab-dev/aot-dom";
 import type { NavigationProps, PageLink } from "@crab-dev/wake/docs";
 
 export const chapters = [
-  { label: "学习", slug: "/start/next-steps" },
+  { label: "指南", slug: "/start/next-steps" },
   { label: "AOT DOM", slug: "/app/aot-dom-intro" },
   { label: "测试", slug: "/testing/overview" },
-  { label: "API 参考", slug: "/reference/overview" },
-  { label: "Benchmark", slug: "/start/benchmark" },
+  { label: "集成", slug: "/integration/overview" },
+  { label: "Wake Docs", slug: "/wake-docs/overview" },
+  { label: "参考", slug: "/reference/overview" },
 ];
 
 export function chapterFor(slug: string) {
-  if (slug === "/start/benchmark" || slug === "/start/dom-benchmark") return "Benchmark";
+  if (slug.startsWith("/integration/")) return "集成";
+  if (slug.startsWith("/wake-docs/")) return "Wake Docs";
   if (slug.startsWith("/app/aot-dom") || slug.startsWith("/styles/")) return "AOT DOM";
   if (slug.startsWith("/testing/")) return "测试";
-  if (slug.startsWith("/reference/")) return "API 参考";
-  return "学习";
+  if (slug.startsWith("/reference/")) return "参考";
+  return "指南";
 }
 
 // Wake replaces the navigation slot on expansion. Each sidebar or drawer retains its own focus target.
@@ -55,15 +57,16 @@ export function Navigation({ groups, current, onNavigate, toggleSection, route }
     </div>
     {groups.map(group => {
       const pages = group.pages.filter(page => page.slug !== "/" && chapterFor(page.slug) === active);
-      if (!pages.length) return null;
-      const compact = group.id === "reference" || group.id === "integration" || group.id === "wake-docs";
+      const sections = group.sections.map(section => ({
+        ...section, pages: section.pages.filter(page => chapterFor(page.slug) === active),
+      })).filter(section => section.pages.length);
+      if (!pages.length && !sections.length) return null;
       return <section key={group.id}>
         <h2>{group.title}</h2>
         {pages.map(page => link(page))}
-        {group.sections.map(section => {
-          const children = section.pages.filter(page => chapterFor(page.slug) === active);
-          if (!children.length) return null;
-          if (!compact || section.active) return <div key={section.id}>
+        {sections.map(section => {
+          const children = section.pages;
+          if (section.active) return <div key={section.id}>
             <h2>{section.title}</h2>{children.map(page => link(page))}
           </div>;
           return <div key={section.id}>

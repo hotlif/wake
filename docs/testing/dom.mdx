@@ -1,5 +1,5 @@
 +++
-title = "测试 AOT DOM 组件"
+title = "给计数器写交互测试"
 description = "渲染组件、点击按钮，检查用户能看到的变化。"
 kind = "tutorial"
 status = "experimental"
@@ -7,10 +7,10 @@ status = "experimental"
 
 import { ResultPanel } from "../site/components.tsx"
 
-# 测试 AOT DOM 组件
+# 给计数器写交互测试
 
 <ResultPanel>
-测试会渲染 Counter、点击按钮并验证计数变化。先在测试项目安装 `@crab-dev/aot-dom`，再使用[项目结构](/app/project-structure)中的独立 Counter 组件。
+沿用[独立的 Counter 组件](/app/project-structure)，在同一目录创建测试。点击后计数从 0 变为 1，而且仍是原来的按钮。
 </ResultPanel>
 
 ## 编写测试
@@ -20,19 +20,24 @@ import { expect, test } from "@crab-dev/wake/test";
 import { render, screen, userEvent } from "@crab-dev/wake/test/dom";
 import { Counter } from "./Counter";
 
-test("点击后显示新计数", async () => {
-  const user = userEvent.setup();
+test("点击一次，更新原按钮上的计数", async () => {
   await render(<Counter />);
-  const button = screen.getByRole("button", { name: "点击次数：0" });
-  await user.click(button);
-  const updated = screen.getByRole("button", { name: "点击次数：1" });
-  expect(updated).toBeInTheDocument();
+  const button = screen.getByRole("button", {
+    name: "点击次数：0",
+  });
+  await userEvent.setup().click(button);
+  const updated = screen.getByRole("button", {
+    name: "点击次数：1",
+  });
+  expect(updated).toBe(button);
 });
 ```
 
 ```bash
-npx wake test src/Counter.test.tsx --environment dom --serial
+npx wake test src/Counter.test.tsx --environment dom
 ```
+
+应看到 1 个测试通过。`toBe(button)` 比较节点身份，如果用新按钮替换原节点，即使文字正确也会失败。
 
 ## 查询与等待
 
@@ -95,4 +100,4 @@ await hook.unmount();
 
 ## 下一步
 
-阅读[DOM 与浏览器环境](/testing/environments)，必要时加入[截图](/testing/snapshots)。
+[构建应用并通过 HTTP 预览 dist](/app/production-build)。

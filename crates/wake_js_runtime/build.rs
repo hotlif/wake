@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -87,20 +88,32 @@ fn generate() -> Result<(), String> {
     println!("cargo:rerun-if-changed={}", wake_runtime.display());
     collect_javascript(&wake_runtime, &wake_runtime, Path::new(""), &mut files)?;
 
-    let mut generated = String::from(
-        "pub(crate) fn source(path: &str) -> Option<&'static str> {\n    match path {\n",
-    );
+    let dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo OUT_DIR")?);
+    let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    let mut generated = format!("static FILES: [EmbeddedFile; {}] = [\n", files.len());
+    let mut originals = String::from("#[cfg(test)] static ORIGINALS: &[(&str, &str)] = &[\n");
+    let mut offset = 0;
     for (key, source) in files {
-        let key = key.to_string_lossy().replace('\\', "/");
-        let source = source.to_string_lossy().replace('\\', "/");
-        generated.push_str(&format!(
-            "        {key:?} => Some(include_str!({source:?})),\n"
-        ));
+        let text = fs::read_to_string(&source)
+            .map_err(|error| format!("could not read {}: {error}", source.display()))?;
+        packed
+            .write_all(text.as_bytes())
+            .map_err(|error| error.to_string())?;
+        let end = offset + text.len();
+        generated.push_str(&format!("EmbeddedFile::new({key:?}, {offset}, {end}),\n"));
+        originals.push_str(&format!("({key:?}, include_str!({source:?})),\n"));
+        offset = end;
     }
-    generated.push_str("        _ => None,\n    }\n}\n");
-    let output =
-        PathBuf::from(env::var_os("OUT_DIR").ok_or_else(|| "missing Cargo OUT_DIR".to_string())?)
-            .join("wake_happy_dom_sources.rs");
+    generated.push_str(&format!(
+        "];\nconst RAW_LEN: usize = {offset};\n{originals}];\n"
+    ));
+    let archive = dir.join("wake_happy_dom.zlib");
+    fs::write(
+        &archive,
+        packed.finish().map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("could not write {}: {error}", archive.display()))?;
+    let output = dir.join("wake_happy_dom_sources.rs");
     fs::write(&output, generated)
         .map_err(|error| format!("could not write {}: {error}", output.display()))?;
     Ok(())
@@ -223,7 +236,7 @@ fn collect_javascript(
     root: &Path,
     directory: &Path,
     key_prefix: &Path,
-    files: &mut BTreeMap<PathBuf, PathBuf>,
+    files: &mut BTreeMap<String, PathBuf>,
 ) -> Result<(), String> {
     let entries = fs::read_dir(directory).map_err(|error| {
         format!(
@@ -248,11 +261,14 @@ fn collect_javascript(
             let relative = path.strip_prefix(root).map_err(|error| {
                 format!("{} escaped {}: {error}", path.display(), root.display())
             })?;
-            let key = key_prefix.join(relative);
+            let key = key_prefix
+                .join(relative)
+                .to_string_lossy()
+                .replace('\\', "/");
             if let Some(previous) = files.insert(key.clone(), path.clone()) {
                 return Err(format!(
                     "embedded JavaScript key {} is provided by both {} and {}",
-                    key.display(),
+                    key,
                     previous.display(),
                     path.display()
                 ));

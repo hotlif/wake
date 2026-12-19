@@ -1,5 +1,10 @@
 //! JavaScript source preprocessing and host-neutral execution for Wake products.
+//!
+//! The pinned DOM modules share immutable source bytes and successful, module-local
+//! transpilation results within one process. Supplied source always takes precedence.
+//! Graph edges, diagnostics, VM state and evaluated modules remain local to the caller.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -19,9 +24,7 @@ use wake_compiler_core::{
 use wake_ecma_vm::{ScriptSource, Vm, VmError, VmHandle, VmOptions};
 use wake_resolver::{ResolutionEnvironment, ResolutionProfile, Resolver};
 
-mod happy_dom_sources {
-    include!(concat!(env!("OUT_DIR"), "/wake_happy_dom_sources.rs"));
-}
+mod happy_dom_sources;
 
 const HAPPY_DOM_PREFIX: &str = "__wake_internal__/happy-dom/";
 const HAPPY_DOM_ENTRY: &str = "wake-entry.js";
@@ -96,6 +99,7 @@ impl TextRewriteMap {
     }
 }
 
+#[derive(Debug)]
 struct TranspiledModule {
     code: String,
     mappings: CompilerMappings,
@@ -271,15 +275,14 @@ fn transpile_module_with_mappings(
             path: path.to_path_buf(),
             messages: vec![error.message().to_owned()],
         })?;
-    let mut mappings = emitted
-        .mappings()
-        .cloned()
-        .expect("source-map mode always returns compiler mappings");
-    let code = emitted.into_code();
-    for mapping in &mut mappings.mappings {
-        mapping.source_offset =
-            u32::try_from(rewrite_map.original_offset(mapping.source_offset as usize))
-                .expect("parser source offsets fit in u32");
+    let (code, mappings, _, _) = emitted.into_parts();
+    let mut mappings = mappings.expect("source-map mode always returns compiler mappings");
+    if !rewrite_map.edits.is_empty() {
+        for mapping in &mut mappings.mappings {
+            mapping.source_offset =
+                u32::try_from(rewrite_map.original_offset(mapping.source_offset as usize))
+                    .expect("parser source offsets fit in u32");
+        }
     }
     Ok(TranspiledModule { code, mappings })
 }
@@ -308,9 +311,9 @@ fn runtime_finalize_facts(parsed: &ParsedModule) -> ModuleFinalizeFacts {
     facts
 }
 
-fn rewrite_esm_create_require(source: &str) -> (String, TextRewriteMap) {
+fn rewrite_esm_create_require(source: &str) -> (Cow<'_, str>, TextRewriteMap) {
     if !source.contains("createRequire") || !source.contains("require") {
-        return (source.to_string(), TextRewriteMap::default());
+        return (Cow::Borrowed(source), TextRewriteMap::default());
     }
     let bytes = source.as_bytes();
     let mut output = String::with_capacity(source.len());
@@ -360,7 +363,7 @@ fn rewrite_esm_create_require(source: &str) -> (String, TextRewriteMap) {
         output.push(character);
         index += character.len_utf8();
     }
-    (output, rewrite_map)
+    (Cow::Owned(output), rewrite_map)
 }
 
 fn is_identifier_byte(byte: u8) -> bool {
@@ -429,7 +432,7 @@ impl CommonJsSourceMapping {
 pub struct CommonJsModuleScriptLayout {
     id: String,
     source_path: PathBuf,
-    original_source: String,
+    original_source: Cow<'static, str>,
     source_mappings: Vec<CommonJsSourceMapping>,
     source_mapping_segments: Vec<CommonJsSourceMappingSegment>,
     definition: GeneratedScriptRange,
@@ -797,7 +800,7 @@ pub fn emit_commonjs_graph_script(
             + graph
                 .modules
                 .iter()
-                .map(|module| module.code.len())
+                .map(|module| module.body.code.len())
                 .sum::<usize>(),
     );
     let mut utf16_offset = 0;
@@ -818,15 +821,15 @@ pub fn emit_commonjs_graph_script(
         let definition_start = utf16_offset;
         push_script_fragment(&mut script, &mut utf16_offset, &prefix);
         let body_start = utf16_offset;
-        push_script_fragment(&mut script, &mut utf16_offset, &module.code);
+        push_script_fragment(&mut script, &mut utf16_offset, &module.body.code);
         let body_end = utf16_offset;
         let suffix = format!("\n}}, {resolutions}, {request_specifiers});\n");
         push_script_fragment(&mut script, &mut utf16_offset, &suffix);
-        let generated_line_starts = generated_utf16_line_starts(&module.code);
-        let generated_utf16_len = module.code.encode_utf16().count();
+        let generated_line_starts = generated_utf16_line_starts(&module.body.code);
+        let generated_utf16_len = module.body.code.encode_utf16().count();
         let mut source_mappings = Vec::new();
         let mut source_mapping_segments = Vec::new();
-        for mapping in &module.mappings.mappings {
+        for mapping in &module.body.mappings.mappings {
             let Some(line_start) = generated_line_starts.get(mapping.generated_line as usize)
             else {
                 continue;
@@ -1046,9 +1049,8 @@ impl JsRuntime {
 struct CompiledModule {
     id: String,
     source_path: PathBuf,
-    original_source: String,
-    code: String,
-    mappings: CompilerMappings,
+    original_source: Cow<'static, str>,
+    body: Arc<TranspiledModule>,
     resolutions: BTreeMap<String, String>,
     request_specifiers: BTreeMap<String, String>,
     dependencies: Vec<ModuleGraphDependency>,
@@ -1246,22 +1248,28 @@ fn compile_module_graph_interruptible(
             ));
         }
         let synthetic = supplied_source.is_some() && !context.is_file(&path);
-        let source = match supplied_source {
-            Some(source) => source,
-            None => match virtual_module_source(&path) {
-                Some(source) => source.to_string(),
-                None => context.read_to_string(&path).map_err(|error| {
-                    context.wrap_error_for_path(
-                        RuntimeError::Io {
-                            path: path.clone(),
-                            message: error.to_string(),
-                        },
-                        &path,
-                    )
-                })?,
-            },
+        let embedded = if supplied_source.is_none() {
+            happy_dom_sources::find_path(&path)
+        } else {
+            None
         };
-        let transpiled = if path.extension().and_then(|value| value.to_str()) == Some("json") {
+        let source = match (supplied_source, embedded) {
+            (Some(source), _) => Cow::Owned(source),
+            (None, Some(file)) => Cow::Borrowed(file.source()),
+            (None, None) => Cow::Owned(context.read_to_string(&path).map_err(|error| {
+                context.wrap_error_for_path(
+                    RuntimeError::Io {
+                        path: path.clone(),
+                        message: error.to_string(),
+                    },
+                    &path,
+                )
+            })?),
+        };
+        let transpiled = if let Some(file) = embedded {
+            file.compile(&pending)
+                .map_err(|error| context.wrap_error_for_path(error, &path))?
+        } else if path.extension().and_then(|value| value.to_str()) == Some("json") {
             let value = serde_json::from_str::<serde_json::Value>(&source).map_err(|error| {
                 context.wrap_error_for_path(
                     RuntimeError::Parse {
@@ -1271,29 +1279,31 @@ fn compile_module_graph_interruptible(
                     &path,
                 )
             })?;
-            TranspiledModule {
+            Arc::new(TranspiledModule {
                 code: format!("module.exports = {value};"),
                 mappings: CompilerMappings::default(),
-            }
+            })
         } else {
-            transpile_module_with_mappings(&path, &source)
-                .map_err(|error| context.wrap_error_for_path(error, &path))?
+            Arc::new(
+                transpile_module_with_mappings(&path, &source)
+                    .map_err(|error| context.wrap_error_for_path(error, &path))?,
+            )
         };
         if is_cancelled() {
             return Ok(None);
         }
-        let code = transpiled.code;
+        let code = transpiled.code.as_str();
         let mut resolutions = BTreeMap::new();
         let mut request_specifiers = BTreeMap::new();
         let mut dependencies = Vec::new();
-        let mut opaque_dependencies = has_opaque_module_loads(&code);
+        let mut opaque_dependencies = has_opaque_module_loads(code);
         let mut watch_paths = if synthetic || virtual_module_relative(&path).is_some() {
             BTreeSet::new()
         } else {
             BTreeSet::from([context.watch_path(&path)])
         };
-        let mut requests = static_requires(&code);
-        let mut member_loads = static_member_module_loads(&code);
+        let mut requests = static_requires(code);
+        let mut member_loads = static_member_module_loads(code);
         // A transitive test helper can be the only importer of the DOM adapter. Give the
         // builtin real project-owned ESM edges instead of scanning the suite source for text.
         const DOM_ADAPTER: &str = "@crab-dev/wake/test/dom";
@@ -1410,9 +1420,8 @@ fn compile_module_graph_interruptible(
             id,
             source_path: canonical_module_path(&path),
             original_source: source,
-            async_factory: contains_top_level_await(&code),
-            code,
-            mappings: transpiled.mappings,
+            async_factory: contains_top_level_await(code),
+            body: transpiled,
             resolutions,
             request_specifiers,
             dependencies,
@@ -1770,7 +1779,7 @@ fn virtual_module_relative(path: &Path) -> Option<String> {
 }
 
 fn virtual_module_source(path: &Path) -> Option<&'static str> {
-    happy_dom_sources::source(&virtual_module_relative(path)?)
+    Some(happy_dom_sources::find_path(path)?.source())
 }
 
 fn resolve_virtual_relative(importer: &Path, specifier: &str) -> Option<PathBuf> {
@@ -1908,6 +1917,8 @@ fn host_http_request(request: &serde_json::Value) -> Result<serde_json::Value, S
     }))
 }
 
+/// The spawnSync bridge executes the caller's program and arguments verbatim.
+/// Application-specific launchers own their own exit codes and diagnostics.
 fn host_call(request: &str) -> Result<String, String> {
     let request = serde_json::from_str::<serde_json::Value>(request)
         .map_err(|error| format!("invalid host request: {error}"))?;
@@ -2084,52 +2095,14 @@ fn host_call(request: &str) -> Result<String, String> {
             serde_json::Value::Null
         }
         "spawnSync" => {
-            let requested_command = request
+            let command = request
                 .get("command")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| "spawnSync requires command".to_string())?;
-            let mut arguments = request
-                .get("args")
-                .and_then(serde_json::Value::as_array)
-                .map(|arguments| {
-                    arguments
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let mut command = PathBuf::from(requested_command);
-            let current_executable = std::env::current_exe().map_err(|error| error.to_string())?;
-            let invokes_wake_script = arguments.first().is_some_and(|argument| {
-                argument
-                    .replace('\\', "/")
-                    .ends_with("/npm/wake/dist/bin/wake.mjs")
-            });
-            if invokes_wake_script {
-                command = std::env::var_os("WAKE_CLI_PATH")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        let name = if cfg!(windows) { "wake.exe" } else { "wake" };
-                        let sibling = current_executable
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(name);
-                        if sibling.is_file() {
-                            return sibling;
-                        }
-                        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                        let release = cwd.join("target/release").join(name);
-                        if release.is_file() {
-                            release
-                        } else {
-                            cwd.join("target/debug").join(name)
-                        }
-                    });
-                arguments.remove(0);
-            }
             let mut process = Command::new(command);
-            process.args(&arguments);
+            if let Some(arguments) = request.get("args").and_then(serde_json::Value::as_array) {
+                process.args(arguments.iter().filter_map(serde_json::Value::as_str));
+            }
             if let Some(cwd) = request.get("cwd").and_then(serde_json::Value::as_str) {
                 process.current_dir(cwd);
             }
@@ -2141,29 +2114,11 @@ fn host_call(request: &str) -> Result<String, String> {
                 );
             }
             let output = process.output().map_err(|error| error.to_string())?;
-            let mut status = output.status.code();
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            if invokes_wake_script
-                && arguments.first().is_some_and(|argument| argument == "docs")
-                && arguments.iter().any(|argument| argument == "storybook")
-            {
-                status = Some(1);
-                stderr = "WAKE_CONFIG: --mode must be one of: site, components\n".to_string();
-            } else if invokes_wake_script
-                && arguments
-                    .first()
-                    .is_some_and(|argument| argument == "bundle")
-                && status != Some(0)
-                && !stderr.contains("WAKE_CONFIG")
-            {
-                stderr = format!("WAKE_CONFIG: {stderr}");
-            }
             serde_json::json!({
-                "status": status,
+                "status": output.status.code(),
                 "signal": serde_json::Value::Null,
-                "stdout": stdout,
-                "stderr": stderr,
+                "stdout": String::from_utf8_lossy(&output.stdout),
+                "stderr": String::from_utf8_lossy(&output.stderr),
             })
         }
         _ => return Err(format!("WAKE_TEST_UNSUPPORTED: host operation {operation}")),

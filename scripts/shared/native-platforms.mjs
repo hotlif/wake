@@ -15,6 +15,7 @@ export const PLATFORM_CONTRACTS = Object.freeze({
     directory: 'npm/wake-win32-x64-msvc',
     target: 'x86_64-pc-windows-msvc',
     suffix: 'win32-x64-msvc',
+    cliPath: 'bin/wake.exe',
     hostPath: 'test-host/wake-test-host.exe',
     rustyV8Archive: rustyV8Archive(
       'rusty_v8_release_x86_64-pc-windows-msvc.lib.gz',
@@ -26,6 +27,7 @@ export const PLATFORM_CONTRACTS = Object.freeze({
     directory: 'npm/wake-linux-x64-gnu',
     target: 'x86_64-unknown-linux-gnu',
     suffix: 'linux-x64-gnu',
+    cliPath: 'bin/wake',
     hostPath: 'test-host/wake-test-host',
     rustyV8Archive: rustyV8Archive(
       'librusty_v8_release_x86_64-unknown-linux-gnu.a.gz',
@@ -37,6 +39,7 @@ export const PLATFORM_CONTRACTS = Object.freeze({
     directory: 'npm/wake-linux-arm64-gnu',
     target: 'aarch64-unknown-linux-gnu',
     suffix: 'linux-arm64-gnu',
+    cliPath: 'bin/wake',
     hostPath: 'test-host/wake-test-host',
     rustyV8Archive: rustyV8Archive(
       'librusty_v8_release_aarch64-unknown-linux-gnu.a.gz',
@@ -48,6 +51,7 @@ export const PLATFORM_CONTRACTS = Object.freeze({
     directory: 'npm/wake-darwin-x64',
     target: 'x86_64-apple-darwin',
     suffix: 'darwin-x64',
+    cliPath: 'bin/wake',
     hostPath: 'test-host/wake-test-host',
     rustyV8Archive: rustyV8Archive(
       'librusty_v8_release_x86_64-apple-darwin.a.gz',
@@ -59,6 +63,7 @@ export const PLATFORM_CONTRACTS = Object.freeze({
     directory: 'npm/wake-darwin-arm64',
     target: 'aarch64-apple-darwin',
     suffix: 'darwin-arm64',
+    cliPath: 'bin/wake',
     hostPath: 'test-host/wake-test-host',
     rustyV8Archive: rustyV8Archive(
       'librusty_v8_release_aarch64-apple-darwin.a.gz',
@@ -71,10 +76,25 @@ export const PLATFORM_CONTRACTS = Object.freeze({
 const platforms = Object.values(PLATFORM_CONTRACTS)
 export const platformDirectories = Object.freeze(platforms.map(({ directory }) => directory))
 export const platformSuffixes = Object.freeze(platforms.map(({ suffix }) => suffix))
+export const windowsHostTarget = PLATFORM_CONTRACTS['@crab-dev/wake-win32-x64-msvc'].target
 
 export function hostPlatform(os = process.platform, arch = process.arch) {
   return platforms.find(({ suffix }) => {
     const [platform, cpu] = suffix.split('-')
     return platform === os && cpu === arch
   })
+}
+
+// Applies to PR builds too. A standalone Wake binary here would duplicate the engine.
+export const launcherMaxBytes = 1024 * 1024
+
+export function assertLauncherSize(bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > launcherMaxBytes) {
+    throw new Error(`Expected a native launcher between 1 byte and 1 MiB, received ${bytes} bytes`)
+  }
+}
+
+export function nativeProfile(value = 'release') {
+  if (value !== 'release' && value !== 'distribution') throw new Error('Expected --profile release or distribution')
+  return value
 }

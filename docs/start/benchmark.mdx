@@ -5,17 +5,24 @@ kind = "guide"
 status = "beta"
 +++
 
+import { Benchmark } from "../site/Benchmark.tsx"
 import { BenchmarkTimes, BenchmarkMemory, BenchmarkSizes, FrameworkBenchmark } from "../site/BuildRecords.tsx"
 
 # 构建器 Benchmark
 
-[首页对比表](/)的前十行比较 Wake、esbuild、Bun、Rolldown、Vite、Rspack、Rsbuild、Parcel、Rollup 和 webpack 打包浏览器脚本的成本。最后两行是 Next.js + webpack 和 Next.js + Turbopack。两组的工作范围不同，表中分别标出组内最低值。
+汇总表的前十行比较 Wake、esbuild、Bun、Rolldown、Vite、Rspack、Rsbuild、Parcel、Rollup 和 webpack 打包浏览器脚本的成本。最后两行是 Next.js + webpack 和 Next.js + Turbopack。两组的工作范围不同，表中分别标出组内最低值。
 
 在独立打包组中，Bun 的首次构建和修改后重建耗时中位数最低，分别为 202.7 ms 和 185.0 ms。Wake 两项均排第二，分别为 294.1 ms 和 242.2 ms。Rspack 生成的 JS 文件最小，经过 gzip 或 Brotli 压缩后，Wake 的文件最小。
 
 使用 Next.js 的项目可以直接查看下方的框架构建结果。它包含服务端编译和静态预渲染，单独比较 Turbopack 和 webpack。
 
 想比较 AOT DOM、React、Vue 3、Vue Vapor Mode、Angular、Svelte 和 Solid 在浏览器中更新表格的速度，请看[框架交互 Benchmark](/start/dom-benchmark)。
+
+## 构建性能汇总
+
+2026 年 12 月 14 日测量，Wake 版本为 0.2.0。修改后重建会启动新进程，不能代表常驻开发服务的增量耗时。
+
+<Benchmark />
 
 ## 怎样测量构建时间
 
@@ -38,7 +45,7 @@ Rollup 和独立 webpack 均由 esbuild 0.28.2 压缩最终脚本，压缩耗时
 
 ## 逐轮耗时
 
-构建器串行执行，每轮轮换起始顺序。预热一轮后记录六轮，每轮先首次构建再修改重建。首页以秒显示耗时，下表以毫秒（ms）显示。中位数用原始计时计算，再保留一位小数。
+构建器串行执行，每轮轮换起始顺序。预热一轮后记录六轮，每轮先首次构建再修改重建。汇总表以秒显示耗时，下表以毫秒（ms）显示。中位数用原始计时计算，再保留一位小数。
 
 Wake 第三轮首次构建耗时 19.91 秒，其余五轮为 209.7–355.6 ms。六轮首次构建的产物哈希一致。表中保留这次异常耗时，中位数也按全部六轮计算。桌面后台负载有波动，单次测量无法确定异常原因。
 
@@ -48,7 +55,7 @@ Wake 第三轮首次构建耗时 19.91 秒，其余五轮为 209.7–355.6 ms。
 
 ## 峰值内存
 
-六轮计时结束后，独立打包组另跑三轮构建，单独采集内存。下表列出两种场景的逐轮峰值，首页采用首次构建的峰值中位数。单位为 MiB，1 MiB 等于 1,048,576 字节。
+六轮计时结束后，独立打包组另跑三轮构建，单独采集内存。下表列出两种场景的逐轮峰值，汇总表采用首次构建的峰值中位数。单位为 MiB，1 MiB 等于 1,048,576 字节。
 
 采样器约每 20 ms 统计一次构建进程及其子进程的常驻内存（Windows 工作集），把同一时刻的读数相加，取整轮的最大值。短暂的峰值可能漏采，进程间共享的内存页可能重复计入。
 
@@ -56,7 +63,7 @@ Wake 第三轮首次构建耗时 19.91 秒，其余五轮为 209.7–355.6 ms。
 
 ## 产物体积
 
-下表统计首次构建的单个 JS 文件。JS 列为文件本身的大小，后两列分别用 gzip 级别 9 和 Brotli 级别 11 压缩同一文件。各列取六轮中位数。首页使用 MiB，下表使用 KiB，1 KiB 等于 1,024 字节。模块结构会影响压缩效果，选型时请用自己的项目复测。
+下表统计首次构建的单个 JS 文件。JS 列为文件本身的大小，后两列分别用 gzip 级别 9 和 Brotli 级别 11 压缩同一文件。各列取六轮中位数。汇总表使用 MiB，下表使用 KiB，1 KiB 等于 1,024 字节。模块结构会影响压缩效果，选型时请用自己的项目复测。
 
 <BenchmarkSizes />
 

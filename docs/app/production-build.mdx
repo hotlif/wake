@@ -1,5 +1,5 @@
 +++
-title = "生产构建"
+title = "构建并预览 dist"
 description = "把应用构建成 dist，并用本地 HTTP 服务检查发布效果。"
 kind = "tutorial"
 status = "stable"
@@ -7,13 +7,22 @@ status = "stable"
 
 import { ResultPanel } from "../site/components.tsx"
 
-# 生产构建
+# 构建并预览 dist
 
 <ResultPanel>
 你会得到一份可交给静态服务器的 `dist`。以下步骤以[应用入门](/start/create-aot-dom-app)的项目和脚本为基础。
 </ResultPanel>
 
 ## 执行构建
+
+在项目根执行。没有配置 npm 脚本时，直接运行下面两条命令。
+
+```bash
+npx tsc --noEmit
+npx wake build --outdir dist
+```
+
+已按教程添加 `scripts` 的项目也可以用下面这组等价命令。两组选一即可。
 
 ```bash
 npm run typecheck
@@ -33,10 +42,10 @@ npm run build
 在项目根运行一个本地静态服务器，例如已经安装 Python 时：
 
 ```bash
-python -m http.server 8080 --directory dist
+python -m http.server 8080 --bind 127.0.0.1 --directory dist
 ```
 
-打开 `http://127.0.0.1:8080/`，验证按钮、样式和图片。该简单服务器用于首页和真实文件检查，不提供 SPA 回退；应用子路由的直接访问需要[部署配置](/app/deployment)。不要用 `file://` 打开 HTML 来替代 HTTP 验证。
+打开 `http://127.0.0.1:8080/`，点击计数器确认 0 变为 1，刷新后恢复为 0，再核对样式和图片。该简单服务器用于首页和真实文件检查，不提供 SPA 回退；应用子路由的直接访问需要[部署配置](/app/deployment)。不要用 `file://` 打开 HTML 来替代 HTTP 验证。
 
 检查 Network 面板中的资源返回成功，Console 没有异常，页面没有尝试连接开发 WebSocket。再比较[输出清单](/app/output)中的实际文件。
 
@@ -48,4 +57,4 @@ python -m http.server 8080 --directory dist
 
 ## 下一步
 
-阅读[产物说明](/app/output)、[性能与缓存](/app/performance)，最后完成[部署](/app/deployment)。
+[部署这份构建产物](/app/deployment)。

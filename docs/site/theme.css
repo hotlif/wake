@@ -5,6 +5,12 @@
 @import "./home.css";
 @import "./compile.css";
 
+.wake-header nav a[aria-current], .wake-nav-chapters a[aria-current] {
+  background: var(--wake-nav-active);
+  color: var(--wake-nav-on-active);
+  font-weight: 700;
+}
+
 .wake-preview { min-height: 96px; display: grid; place-items: center; }
 
 @scope ([data-wake-default]) to ([data-wake-custom], [data-wake-demo]) {
@@ -28,15 +34,16 @@
     padding: 7px 20px;
     color: var(--wake-docs-text) !important;
     border: 1px solid var(--wake-docs-border-strong);
-    border-radius: 30px;
+    background: var(--wake-docs-surface);
+    border-radius: 8px;
     font-size: 15px;
     font-weight: 600;
     text-decoration: none;
     transition: background-color 150ms ease;
   }
   .wake-button:hover { background: var(--wake-docs-surface-muted); }
-  .wake-button-primary { color: white !important; border-color: #2061ee; background: #2061ee; }
-  .wake-button-primary:hover { background: #144fd5; }
+  .wake-button-primary { color: var(--wake-site-on-action) !important; border-color: var(--wake-site-action); background: var(--wake-site-action); }
+  .wake-button-primary:hover { background: var(--wake-site-hover); border-color: var(--wake-site-hover); }
 
   .wake-feature-grid, .wake-task-grid, .wake-compare-cards, .wake-next-actions {
     display: grid;
@@ -59,8 +66,8 @@
     transition: border-color 150ms ease;
   }
   .wake-feature-card { grid-template-columns: auto minmax(0, 1fr) auto; }
-  .wake-feature-icon-wrap { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; background: var(--wake-docs-surface-muted); }
-  .wake-feature-icon { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+  .wake-feature-icon-wrap { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; background: var(--wake-site-selected); color: var(--wake-accent); }
+  .wake-feature-icon { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
   :is(.wake-feature-card, .wake-task-card, .wake-next-link):hover {
     border-color: var(--wake-accent);
   }
@@ -95,13 +102,14 @@
   .wake-step-flow > li > span { color: var(--wake-accent); font: 600 14px/2 var(--wake-site-mono); }
   .wake-step-flow li div div, .wake-step-flow li div div p { margin: 5px 0 0; color: var(--wake-docs-text-soft); font-size: 15px; line-height: 1.75; }
 
-  .wake-result-panel { margin: 0 0 26px; color: var(--wake-docs-text-soft); }
+  .wake-result-panel { margin: 0 0 22px; color: var(--wake-docs-text-soft); }
   .wake-callout {
     display: grid;
     gap: 6px;
     margin: 20px 0 28px;
     padding: 12px 18px;
     color: var(--wake-docs-text-soft);
+    border-radius: 0 8px 8px 0;
     border-left: 3px solid var(--wake-accent);
     background: var(--wake-docs-surface-muted);
   }

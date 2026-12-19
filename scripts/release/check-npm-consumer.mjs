@@ -14,13 +14,11 @@ import { dirname, join, relative, resolve } from 'node:path'
 
 import { hostPlatform, platformSuffixes } from '../shared/native-platforms.mjs'
 import { recordInstallation } from '../performance/package-footprint.mjs'
-import { checkInstalledTestHost, runInstalledLintSmoke } from './npm-consumer-lint-smoke.mjs'
+import { checkInstalledCli, checkInstalledTestHost, consumerEnvironment, runInstalledLintSmoke } from './npm-consumer-lint-smoke.mjs'
 
 const repositoryRoot = resolve(import.meta.dirname, '../..')
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-const childEnvironment = { ...process.env }
-delete childEnvironment.NODE_OPTIONS
-delete childEnvironment.npm_execpath
+const childEnvironment = consumerEnvironment()
 
 function parseArguments(values) {
   const supported = new Set(['artifacts', 'platform', 'project', 'version'])
@@ -360,6 +358,7 @@ if (normalizeCase(workspaceLink) !== normalizeCase(workspaceSource)) {
 const wakeCli = join(project, 'node_modules', '@crab-dev', 'wake', 'dist', 'bin', 'wake.mjs')
 if (!existsSync(wakeCli)) throw new Error(`Missing installed Wake CLI ${wakeCli}`)
 run(process.execPath, [wakeCli, '--version'], project)
+checkInstalledCli(project, platformPackage, wakeCli)
 runInstalledLintSmoke(project, wakeCli)
 run(process.execPath, ['-e', [
   "const wake=require('@crab-dev/wake')",

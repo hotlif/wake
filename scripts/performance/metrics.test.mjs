@@ -5,7 +5,7 @@ import { evaluateReport } from './performance-report.mjs'
 import { keyBenchmarks, criterionStats } from './run-performance.mjs'
 import { buildComment } from './pr-comment.mjs'
 import { scalePlan } from './scale.mjs'
-import { packageFootprint } from './package-footprint.mjs'
+import { assertReleaseBudget, packageFootprint } from './package-footprint.mjs'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -17,17 +17,38 @@ test('daily scale stops at 10k and weekly includes 50k and tail distributions', 
   assert.ok(weekly[0].edits * weekly[0].rounds >= 100)
 })
 
-test('npm footprint counts the selected installed files and separates native, CSS and WASM', t => {
+test('npm footprint counts installed native CLI, binding, CSS and WASM separately', t => {
   const dir = mkdtempSync(join(tmpdir(), 'wake-size-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const pkg = join(dir, 'pkg')
   mkdirSync(pkg)
+  mkdirSync(join(pkg, 'bin'))
+  mkdirSync(join(pkg, 'test-host'))
+  writeFileSync(join(pkg, 'test-host', 'wake-test-host.exe'), 'host')
+  for (const name of ['wake', 'wake.exe']) writeFileSync(join(pkg, 'bin', name), 'cli')
   for (const name of ['test.node', 'main.css', 'index.js', 'app.wasm']) writeFileSync(join(pkg, name), 'abc')
   const archive = join(dir, 'pkg.tgz')
   writeFileSync(archive, 'test')
-  assert.deepEqual(packageFootprint([pkg], [archive]), {
-    packed: 4, installed: 12, napi: 3, wasm: 3, css: 3, js: 3,
+  const nested = join(pkg, 'node_modules', 'extra')
+  mkdirSync(nested, { recursive: true })
+  writeFileSync(join(nested, 'index.js'), 'js')
+  assert.deepEqual(packageFootprint([pkg, nested], [archive, archive]), {
+    packed: 4, installed: 24, napi: 3, cli: 6, host: 4, wasm: 3, css: 3, js: 5,
   })
+})
+
+test('release budgets cover the whole Windows closure and keep Unix targets independent', () => {
+  const MiB = 1024 * 1024
+  for (const [name, packed, installed] of [['@crab-dev/wake-core', 15, 40], ['@crab-dev/wake', 41, 111]]) {
+    const exact = { cli: MiB, installed: installed * MiB, packed: packed * MiB,
+      host: name === '@crab-dev/wake' ? 60 * MiB : 0 }
+    const check = (bytes, suffix = 'win32-x64-msvc') => assertReleaseBudget(suffix, name, bytes)
+    check(exact)
+    if (exact.host) assert.throws(() => check({ ...exact, host: 0 }), /host/)
+    for (const key of Object.keys(exact)) assert.throws(() => check({ ...exact, [key]: exact[key] + 1 }), /budget|launcher/)
+    check({ ...exact, host: exact.host * 2, packed: exact.packed * 2 }, 'linux-x64-gnu')
+    assert.throws(() => check({ ...exact, cli: 0 }, 'linux-x64-gnu'))
+  }
 })
 
 test('PR labels cover 30–40 unique, measured indicators and keep details collapsible', () => {

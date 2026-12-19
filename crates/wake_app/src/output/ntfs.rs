@@ -24,6 +24,7 @@ use super::{
 };
 
 pub(super) const MIN_GROUP: usize = 8;
+pub(super) const PREOPEN_RUN: usize = 128;
 const SPECIAL: u32 = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
 
 #[cfg(test)]
@@ -34,6 +35,58 @@ thread_local! {
 
 type Opened = Vec<(std::ffi::OsString, Handle)>;
 
+struct PinWorker {
+    send: std::sync::mpsc::Sender<Vec<PathBuf>>,
+    job: std::thread::JoinHandle<Opened>,
+}
+
+impl PinWorker {
+    fn start(root: PathBuf) -> std::io::Result<Self> {
+        let (send, paths) = std::sync::mpsc::channel::<Vec<PathBuf>>();
+        let job = std::thread::Builder::new()
+            .name("wake-input-pins".into())
+            .spawn(move || {
+                paths
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|path| open_pin(&root, path))
+                    .collect()
+            })?;
+        Ok(Self { send, job })
+    }
+
+    fn finish(self) -> std::thread::Result<Opened> {
+        drop(self.send);
+        self.job.join()
+    }
+}
+
+fn open_pin(root: &Path, path: PathBuf) -> Option<(std::ffi::OsString, Handle)> {
+    let relative = path.strip_prefix(root).ok()?;
+    // Do not open the physical shadow of an exclusively owned
+    // logical tree. Also leave virtual ZIP entries and parent
+    // traversal to the ordinary publication path.
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return None;
+        };
+        let name = segment.to_str()?;
+        if name.eq_ignore_ascii_case(".wake")
+            || name
+                .as_bytes()
+                .last_chunk::<4>()
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".zip"))
+        {
+            return None;
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .open(&path)
+        .ok()?;
+    Some((path.into_os_string(), Handle::from_file(file).ok()?))
+}
+
 /// A bounded set of metadata-only opens can overlap the compiler. No path
 /// identity, directory listing or error is accepted from these workers.
 pub(super) struct Preopen {
@@ -42,7 +95,7 @@ pub(super) struct Preopen {
     scheduled: usize,
     limit: usize,
     pending: Vec<PathBuf>,
-    workers: Vec<std::thread::JoinHandle<Opened>>,
+    workers: Vec<PinWorker>,
 }
 
 impl Preopen {
@@ -73,59 +126,58 @@ impl Preopen {
     }
 
     pub(super) fn record(&mut self, path: PathBuf) {
-        if self.workers.len() == self.limit {
+        // Preserve the original maximum of one small initial batch, one
+        // medium batch on larger hosts and full-sized batches thereafter.
+        let first = self.batch_size.min(512);
+        let second = if self.limit >= 4 {
+            self.batch_size.min(1024)
+        } else {
+            self.batch_size
+        };
+        let capacity = match self.limit {
+            0 => 0,
+            1 => first,
+            n => first + second + (n - 2) * self.batch_size,
+        };
+        if self.scheduled >= capacity {
             return;
         }
-        // Let medium graphs overlap opens with scan/codegen. Keep the same
-        // worker and handle bounds, and reserve the remaining slots for large batches.
-        let batch = match self.workers.len() {
-            0 => self.batch_size.min(512),
-            1 if self.limit >= 4 => self.batch_size.min(1024),
-            _ => self.batch_size,
+        // Start at the same threshold, then distribute short runs. A single
+        // late 1024-file job can otherwise outlive all the compiler work.
+        let threshold = if self.scheduled == 0 {
+            first
+        } else {
+            PREOPEN_RUN.min(self.batch_size)
         };
         self.pending.push(path);
-        if self.pending.len() != batch {
+        if self.pending.len() < threshold.min(capacity - self.scheduled) {
             return;
         }
-        let paths = std::mem::take(&mut self.pending);
-        let root = self.root.clone();
-        let job = std::thread::Builder::new()
-            .name("wake-input-pins".into())
-            .spawn(move || {
-                paths
-                    .into_iter()
-                    .filter_map(|path| {
-                        let relative = path.strip_prefix(&root).ok()?;
-                        // Do not open the physical shadow of an exclusively owned
-                        // logical tree. Also leave virtual ZIP entries and parent
-                        // traversal to the ordinary publication path.
-                        for component in relative.components() {
-                            let Component::Normal(segment) = component else {
-                                return None;
-                            };
-                            let name = segment.to_str()?;
-                            if name.eq_ignore_ascii_case(".wake")
-                                || name
-                                    .as_bytes()
-                                    .last_chunk::<4>()
-                                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".zip"))
-                            {
-                                return None;
-                            }
-                        }
-                        let file = std::fs::OpenOptions::new()
-                            .access_mode(0)
-                            .open(&path)
-                            .ok()?;
-                        Some((path.into_os_string(), Handle::from_file(file).ok()?))
-                    })
-                    .collect()
-            });
-        if let Ok(job) = job {
-            self.scheduled += batch;
-            self.workers.push(job);
-        } else {
-            self.limit = self.workers.len();
+        let mut paths = std::mem::take(&mut self.pending);
+        while !paths.is_empty() {
+            let tail = if paths.len() > PREOPEN_RUN {
+                paths.split_off(PREOPEN_RUN)
+            } else {
+                Vec::new()
+            };
+            let index = if self.workers.len() < self.limit {
+                let Ok(worker) = PinWorker::start(self.root.clone()) else {
+                    self.limit = 0;
+                    return;
+                };
+                self.workers.push(worker);
+                self.workers.len() - 1
+            } else {
+                (self.scheduled / PREOPEN_RUN) % self.workers.len()
+            };
+            // The overall handle budget above bounds queued paths as well.
+            let count = paths.len();
+            if self.workers[index].send.send(paths).is_err() {
+                self.limit = 0;
+                return;
+            }
+            self.scheduled += count;
+            paths = tail;
         }
     }
 
@@ -136,7 +188,7 @@ impl Preopen {
         let mut pins = PreparedPins::default();
         pins.files.reserve(self.scheduled);
         for job in self.workers.drain(..) {
-            if let Ok(files) = job.join() {
+            if let Ok(files) = job.finish() {
                 pins.files.extend(files);
             }
         }
@@ -155,9 +207,37 @@ impl Drop for Preopen {
     fn drop(&mut self) {
         // Cancellation and unwinding must not leave a detached filesystem task.
         for worker in self.workers.drain(..) {
-            let _ = worker.join();
+            let _ = worker.finish();
         }
     }
+}
+
+#[test]
+fn preopen_distributes_medium_graphs_without_raising_the_handle_limit() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let Some(mut opens) = Preopen::new(&root, 8192) else {
+        return;
+    };
+    // Exercise the scheduler without opening real handles or depending on
+    // the number of CPUs on this runner. Logical inputs are always skipped.
+    opens.limit = 8;
+    let logical = root.join(".wake");
+    for i in 0..511 {
+        opens.record(logical.join(i.to_string()));
+    }
+    assert!(opens.workers.is_empty());
+    for i in 511..2001 {
+        opens.record(logical.join(i.to_string()));
+    }
+    assert_eq!(opens.scheduled, 1920);
+    assert_eq!(opens.workers.len(), 8);
+    for i in 2001..65536 {
+        opens.record(logical.join(i.to_string()));
+    }
+    assert_eq!(opens.scheduled, 512 + 1024 + 6 * 8192);
+    assert_eq!(opens.workers.len(), 8);
+    assert!(opens.finish().files.is_empty());
 }
 
 pub(super) fn identify_grouped(

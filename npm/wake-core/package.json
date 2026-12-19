@@ -22,7 +22,10 @@
     "provenance": true
   },
   "files": [
-    "dist",
+    "dist/bin/wake.mjs",
+    "dist/*.cjs",
+    "dist/*.mjs",
+    "dist/*.d.ts",
     "LICENSE",
     "README.md",
     "CHANGELOG.md"
@@ -34,11 +37,6 @@
       "require": "./dist/index.cjs"
     },
     "./package.json": "./package.json"
-  },
-  "dependencies": {
-    "clipboardy": "5.3.2",
-    "open": "11.0.4",
-    "string-width": "9.0.0"
   },
   "optionalDependencies": {
     "@crab-dev/wake-core-darwin-arm64": "0.4.3",

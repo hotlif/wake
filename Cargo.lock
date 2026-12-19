@@ -4108,6 +4108,7 @@ dependencies = [
  "wake_ecma_lexer",
  "wake_ecma_parser",
  "wake_ecma_semantic",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4369,6 +4370,7 @@ dependencies = [
 name = "wake_js_runtime"
 version = "0.4.3"
 dependencies = [
+ "flate2",
  "ring",
  "rustls",
  "serde",
@@ -4379,6 +4381,13 @@ dependencies = [
  "wake_compiler_core",
  "wake_ecma_vm",
  "wake_resolver",
+]
+
+[[package]]
+name = "wake_launcher"
+version = "0.4.3"
+dependencies = [
+ "libloading 0.9.1",
 ]
 
 [[package]]
@@ -4417,6 +4426,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wake_app",
+ "wake_cli",
  "wake_common",
  "wake_ecma_ast",
  "wake_ecma_codegen",
@@ -4463,7 +4473,6 @@ dependencies = [
  "wake_js_runtime",
  "wake_test_browser",
  "wake_test_contract",
- "wake_turbo",
 ]
 
 [[package]]

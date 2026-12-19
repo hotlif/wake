@@ -1,18 +1,24 @@
 +++
-title = "build 命令"
+title = "wake build"
 description = "查询应用构建的入口、输出目录、缓存和调试参数。"
 kind = "reference"
 status = "stable"
 +++
 
-# build 命令
+# wake build
 
-首次使用请先阅读[生产构建教程](/app/production-build)。
+项目中安装 `@crab-dev/wake` 后，用 npm CLI 执行一次构建。输出目录与 HTTP 验收见[生产构建教程](/app/production-build)。
+
+```bash
+npx wake build --outdir dist
+```
+
+交互式终端中，`wake build` 默认显示构建耗时、模块数、文件总数、总大小和输出目录，并按大小列出最多 5 个产物。`--ui plain` 可省略产物列表。
 
 ## 用法
 
 ```text
-wake build [ENTRY] [--outdir DIR] [--cache] [--watch] [--sourcemap] [--progress]
+npx wake build [ENTRY] [--config FILE] [--outdir DIR] [--cache] [--sourcemap] [--watch] [--progress]
 ```
 
 | 参数 | 默认 | 说明 |
@@ -20,9 +26,16 @@ wake build [ENTRY] [--outdir DIR] [--cache] [--watch] [--sourcemap] [--progress]
 | `ENTRY` | 配置入口 | 临时覆盖 `[html].entry` |
 | `--outdir` | `dist` | 输出目录 |
 | `--cache` | 关闭 | 启用持久构建缓存 |
-| `--watch` | 关闭 | 构建后持续监听 |
+| `--config` | 自动查找 | 指定 `wake.config.toml`，相对路径从当前工作目录解析 |
 | `--sourcemap` | 关闭 | 输出与生产压缩、代码分割兼容的 source map |
+| `--watch` | 关闭 | 持续监听项目输入并重建输出文件 |
 | `--progress` | 关闭 | 在 stderr 报告活动阶段、模块和耗时，自动使用 plain 界面 |
+
+## 持续构建
+
+运行 `npx wake build --watch` 或直接执行原生程序 `wake build --watch`，每次重建都会写回输出目录并逐行报告结果。按 Ctrl+C 停止，或用 `--ui tui` 开启全屏控制台。需要在浏览器中预览时，用 [npx wake dev .](/reference/cli/dev)。
+
+## 缓存与输出保护
 
 `--cache` 只缓存可重建的派生结果。Wake 每个新进程仍读取并哈希真实源码；缓存缺失或 schema
 不兼容会静默重建，损坏、I/O 或并发提交问题会在一次构建中合并为最多一条非致命
@@ -83,7 +96,7 @@ Remove-Item Env:WAKE_PROGRESS
 
 ## 交互式控制台
 
-`tui` 模式在底部提供单行命令栏。命令可以直接输入，也可以使用 `/help` 形式：
+`wake build --watch` 在 `tui` 模式下于底部提供单行命令栏。命令可以直接输入，也可以使用 `/help` 形式：
 
 | 命令 | 行为 |
 | --- | --- |

@@ -1,6 +1,16 @@
 import { spawnSync } from 'node:child_process'
-import { statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { assertLauncherSize, hostPlatform } from '../shared/native-platforms.mjs'
+
+export function consumerEnvironment() {
+  const env = { ...process.env }
+  for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'npm_execpath', 'WAKE_NATIVE_PATH', 'WAKE_CLI_PATH', 'WAKE_TEST_HOST_PATH', 'WAKE_LAUNCHER_PID']) {
+    delete env[key]
+  }
+  return env
+}
 
 export function assertUnixTestHostMode(mode) {
   if ((mode & 0o111) !== 0o111) {
@@ -19,18 +29,49 @@ export function checkInstalledTestHost(project, platformPackage, hostPlatform = 
 }
 
 function run(command, args, project, label) {
-  const env = { ...process.env }
-  delete env.NODE_OPTIONS
-  delete env.npm_execpath
   const result = spawnSync(command, args, {
     cwd: project,
-    env,
+    env: consumerEnvironment(),
     encoding: 'utf8',
     windowsHide: true,
   })
   if (result.error) throw new Error(`${label} failed to start: ${result.error.message}`)
   if (result.signal) throw new Error(`${label} ended with signal ${result.signal}`)
   return result
+}
+
+export function assertMissingEngine({ status, stdout, stderr }, engine) {
+  if (status !== 2 || stdout !== '' || !stderr.includes('WAKE_CLI_ENGINE') || !stderr.includes(engine)) {
+    throw new Error(`Expected WAKE_CLI_ENGINE for missing ${engine}, received exit ${status}: ${stdout} ${stderr}`)
+  }
+}
+
+export function checkInstalledCli(project, platformPackage, launcher) {
+  const { cliPath, suffix } = hostPlatform()
+  const path = join(project, 'node_modules', platformPackage, cliPath)
+  const cli = statSync(path)
+  assertLauncherSize(cli.size)
+  if (!cli.isFile() || (process.platform !== 'win32' && (cli.mode & 0o111) !== 0o111)) {
+    throw new Error(`Installed CLI must be executable: ${path}`)
+  }
+  writeFileSync(join(project, 'cli-smoke.ts'), 'export const answer: number = 42\n')
+  const args = ['parse', 'cli-smoke.ts', '--format', 'json']
+  const native = run(path, args, project, 'Native CLI')
+  const launched = run(process.execPath, [launcher, ...args], project, 'npm launcher')
+  if (native.status !== 0 || launched.status !== 0 || native.stdout !== launched.stdout ||
+      JSON.parse(native.stdout).diagnostics.length !== 0) {
+    throw new Error(`Installed CLI and npm launcher must parse the same TypeScript input: ${native.stderr} ${launched.stderr}`)
+  }
+  // Keep the installed engine intact for Node API, watch and browser checks.
+  const isolated = mkdtempSync(join(project, 'isolated launcher-'))
+  try {
+    mkdirSync(join(isolated, 'bin'))
+    const copy = join(isolated, cliPath)
+    copyFileSync(path, copy)
+    assertMissingEngine(run(copy, ['--version'], project, 'Isolated launcher'), `wake.${suffix}.node`)
+  } finally {
+    rmSync(isolated, { recursive: true, force: true })
+  }
 }
 
 function parseLintResult(runResult, expectedStatus, label) {
@@ -67,7 +108,7 @@ export function runInstalledLintSmoke(project, wakeCli) {
     `const result=await lint(${options})`,
     'process.stdout.write(JSON.stringify(result))',
   ].join(';')], project, 'ESM'), 0, 'ESM')
-  if (JSON.stringify(commonjs) !== JSON.stringify(cli) || JSON.stringify(esm) !== JSON.stringify(cli)) {
+  if (!isDeepStrictEqual(commonjs, cli) || !isDeepStrictEqual(esm, cli)) {
     throw new Error('CLI, CommonJS and ESM lint smoke diagnostics differ')
   }
 }

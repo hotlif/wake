@@ -1,0 +1,13 @@
+# Only the command-line layer added to the npm engine. Keep compiler and
+# application code at the caller's optimization level.
+[profile.release.package.wake_cli]
+opt-level = "s"
+codegen-units = 1
+
+[profile.release.package.clap_builder]
+opt-level = "s"
+codegen-units = 1
+
+[profile.release.package.ratatui-widgets]
+opt-level = "s"
+codegen-units = 1

@@ -7,11 +7,21 @@ For Node builds without the bundled test host or browser compiler, install
 `@crab-dev/wake-core` and import `bundle` from that package. Both packages
 provide the `wake` command. Choose one per project.
 
-Interactive `dev` and `docs dev` sessions use the full-screen TUI when stdin
-and stderr are terminals. The command line accepts `help`, `clear`, `open`,
-and `quit` (with optional `/` prefixes), keeps in-memory history, supports
-paste, and copies mouse-selected screen text to the clipboard. Use
-`--ui plain` for stable non-interactive logs; Ctrl-C always interrupts.
+The npm launcher forwards arguments and terminal streams to a small Rust executable.
+It loads the Rust command entry from the matching platform package's native library.
+The Node API uses a separate Node-API entry in that same file. Keep optional dependencies
+enabled and the executable and library together. A missing or incompatible library
+produces `WAKE_CLI_ENGINE` and exit code 2. The standalone Cargo CLI remains a single file.
+On Windows, the launcher also supports long installation paths such as Yarn PnP's unplugged packages.
+
+Run `wake --help` for command groups and `wake <command> --help` for the selected
+command. `wake --version` prints the version number. Interactive `dev`, `docs dev`
+and `build --watch` use lightweight output by default. Use `--ui tui` for the
+full-screen dashboard or `--ui plain` for logs without keyboard capture.
+`parse` infers JS, JSX, TS or TSX from the file extension. Both `parse` and
+`tokenize` send human diagnostics to stderr and keep JSON on stdout.
+Invalid arguments and configuration errors exit with 2. Source diagnostics and
+failed tests exit with 1. A successful command exits with 0.
 Compiler failures include `path:line:column`, a numbered source line, and a caret when the diagnostic
 has a valid source span. The same structured location is available from Node build errors and server
 `diagnostic` events.

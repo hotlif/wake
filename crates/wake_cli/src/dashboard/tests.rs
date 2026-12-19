@@ -215,25 +215,27 @@ fn shared_dashboard_contract_preserves_problems_changes_and_workspaces() {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string),
             ),
-            "rebuilt" => state.built(
-                BuildMetrics {
-                    modules: event["modules"].as_u64().unwrap() as usize,
-                    updated_modules: event["updatedModules"].as_u64().unwrap() as usize,
-                    cached_modules: event["cachedModules"].as_u64().unwrap() as usize,
-                    chunks: event["chunks"].as_u64().unwrap() as usize,
-                    assets: event["assets"].as_u64().unwrap() as usize,
-                    duration_ms: event["durationMs"].as_f64().unwrap(),
-                },
-                event["initial"].as_bool().unwrap(),
-                event
-                    .get("workspace")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
-                event
-                    .get("basePath")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
-            ),
+            "rebuilt" => {
+                state.built(
+                    BuildMetrics {
+                        modules: event["modules"].as_u64().unwrap() as usize,
+                        updated_modules: event["updatedModules"].as_u64().unwrap() as usize,
+                        cached_modules: event["cachedModules"].as_u64().unwrap() as usize,
+                        chunks: event["chunks"].as_u64().unwrap() as usize,
+                        assets: event["assets"].as_u64().unwrap() as usize,
+                        duration_ms: event["durationMs"].as_f64().unwrap(),
+                    },
+                    event["initial"].as_bool().unwrap(),
+                    event
+                        .get("workspace")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    event
+                        .get("basePath")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                );
+            }
             "diagnostic" => {
                 let diagnostic = contract_diagnostic(&event["diagnostic"]);
                 let rendered = contract_diagnostic_text(&diagnostic);
@@ -362,4 +364,44 @@ fn view_scroll_and_clear_history_are_independent_and_bounded() {
     assert!(state.changes.is_empty());
     assert_eq!(state.endpoint, "http://127.0.0.1:5173/");
     assert_eq!(state.metrics.unwrap().modules, 4);
+}
+
+#[test]
+fn tui_follows_latest_update_and_recovers_at_every_size() {
+    let display: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/terminal-display-contract.json"
+    ))
+    .unwrap();
+    let url = display["url"].as_str().unwrap();
+    let mut state = DashboardState::new("dev", Path::new("demo"), "LOCAL", "watching");
+    state.set_endpoint(url);
+    state.error("bad-source");
+    assert!(render_text(50, 10, &state).contains("bad-source"));
+    for n in 1..=24 {
+        state.built(
+            BuildMetrics {
+                modules: 24,
+                updated_modules: n,
+                cached_modules: 24 - n,
+                duration_ms: 10.0,
+                ..Default::default()
+            },
+            false,
+            None,
+            None,
+        );
+    }
+    for size in display["sizes"].as_array().unwrap() {
+        let text = render_text(
+            size[0].as_u64().unwrap() as u16,
+            size[1].as_u64().unwrap() as u16,
+            &state,
+        );
+        for expected in [url, "READY", "Updated 24 modules", "Ctrl-C quit"] {
+            assert!(text.contains(expected), "missing {expected}\n{text}");
+        }
+        assert!(!text.contains("bad-source"));
+    }
+    state.view = DashboardView::Problems;
+    assert!(render_text(80, 24, &state).contains("bad-source"));
 }

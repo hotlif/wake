@@ -1,5 +1,5 @@
 +++
-title = "接入现有项目"
+title = "接入已有项目"
 description = "保留现有流程，逐步验证 Wake 能否接管项目的开发和构建。"
 kind = "tutorial"
 status = "stable"
@@ -7,7 +7,7 @@ status = "stable"
 
 import { ResultPanel } from "../site/components.tsx"
 
-# 接入现有项目
+# 接入已有项目
 
 <ResultPanel>
 给已有项目加一套 Wake 开发和构建命令。先保留原有流程，逐项核对页面行为和生产产物，再决定是否切换。
@@ -17,7 +17,7 @@ import { ResultPanel } from "../site/components.tsx"
 
 记录浏览器入口、HTML 模板、路径别名、公开资源、API 代理、环境常量以及构建插件承担的任务。Wake 不直接读取其他构建器的配置或插件。需要特殊代码生成时，把它作为显式前置步骤运行。
 
-按[安装](/start/install)添加 Wake。TSX 项目要同时迁移组件入口、状态读写、测试和类型配置。请先验证一个独立入口，再替换其他页面。
+按[安装](/start/install)添加 Wake。采用 AOT DOM 的 TSX 项目要同时迁移组件入口、状态读写、测试和类型配置。请先验证一个独立入口，再替换其他页面。
 
 ## 添加最小配置
 
@@ -31,7 +31,7 @@ jsx_import_source = "@crab-dev/aot-dom"
 
 [dev_server]
 host = "127.0.0.1"
-port = 5173
+port = 5174
 open = false
 ```
 
@@ -39,20 +39,30 @@ open = false
 
 ## 分阶段切换
 
-先新增脚本 `dev:wake`（`wake dev .`）和 `build:wake`（`wake build --outdir dist-wake`），使用独立输出目录。完成以下对应关系后再替换原脚本：
+保留原服务和构建脚本。确保 5174 端口可用，`dist-wake` 是新的输出目录。在两个终端分别执行以下命令。
 
-| 旧项目配置 | Wake 接入位置 |
-| --- | --- |
-| 别名 | `[alias]`，同时保留 TypeScript paths |
-| 后端代理 | `[[dev_server.proxy]]` |
-| 构建常量 | `[define]`；只放可公开到浏览器的值 |
-| 图片、字体和 CSS | 保留源码导入，核对公开文件 URL |
-| 类型检查 | 保留独立 `tsc --noEmit` |
-| 模块热替换 | 按[整页刷新](/app/live-reload)验证状态重新初始化 |
+```bash title="终端一 · 开发服务"
+npx wake dev .
+```
+
+```bash title="终端二 · 独立构建"
+npx wake build --outdir dist-wake
+```
+
+| 原流程 | Wake 对照项 | 暂不切换的条件 |
+| --- | --- | --- |
+| 导入路径、TypeScript paths | `[alias]` 与编辑器保持一致 | 同一导入解析到不同文件 |
+| 后端代理 | `[[dev_server.proxy]]` | 登录、重写或跨域失败 |
+| 环境常量 | `[define]` 只写公开值 | 产物泄露私密值 |
+| 图片、字体和 CSS | 对照公开 URL 和导入结果 | 出现 404 或样式缺失 |
+| 类型检查和插件 | 保留 `tsc --noEmit` 与生成步骤 | 原有检查或测试失败 |
+| 热替换 | [整页刷新](/app/live-reload) | 必须保留的页面状态丢失 |
 
 ## 验证方式
 
 执行类型检查、Wake 开发、Wake 生产构建和项目测试。逐项检查首页、一个直接访问的子路由、一个动态导入页面、图片和字体、代理请求及刷新后的行为。记录需要外部插件才能实现的功能，确认有可执行替代步骤后再迁移。
+
+任何一项不满足时，停止 Wake 服务，继续使用原来的脚本和发布目录。全部通过再把两条命令加入 `dev:wake` 和 `build:wake`，在 CI 中并行比对。
 
 ## 常见错误
 

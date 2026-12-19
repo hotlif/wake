@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import assert from 'node:assert/strict'
 import { addonMetadata, coreModules } from '../build/stage-core.mjs'
-import { platformDirectories } from '../shared/native-platforms.mjs'
+import { assertLauncherSize, platformDirectories } from '../shared/native-platforms.mjs'
 
 import {
+  MEBIBYTE,
   PLATFORM_PACKED_LIMIT,
   PLATFORM_PACKED_WARNING,
   PLATFORM_UNPACKED_LIMIT,
@@ -113,8 +115,12 @@ for (const { directory, value: packageManifest } of manifests) {
   const [pack] = JSON.parse(output)
   const files = pack.files.map((file) => file.path)
   const nativeFiles = files.filter((file) => file.endsWith('.node'))
-  if (isJavaScript && nativeFiles.length !== 0) {
+  if (isJavaScript && (nativeFiles.length !== 0 || files.some(file => /(?:^|\/)wake(?:\.exe)?$/.test(file)))) {
     throw new Error(`${directory} must not contain native binaries`)
+  }
+  if (isWake || core) {
+    assert.deepEqual(files.filter(file => file.startsWith('dist/bin/')), ['dist/bin/wake.mjs'])
+    assert.ok(!files.some(file => file.startsWith('dist/test-host/') || file.startsWith('dist/native-cli/')))
   }
   if (isWake) {
     verifyBrowserArtifact(resolve(root, directory, 'dist/browser/wake_browser.wasm'))
@@ -180,7 +186,15 @@ for (const { directory, value: packageManifest } of manifests) {
     }
   }
   if (!isJavaScript && nativeFiles.length !== 1) {
-    throw new Error(`${directory} must contain exactly one native binary`)
+    throw new Error(`${directory} must contain exactly one Node binding`)
+  }
+  if (!isJavaScript) {
+    const { cliPath } = platformContract(packageManifest.name.replace('/wake-core-', '/wake-'))
+    const cli = pack.files.find(file => file.path === cliPath)
+    assertLauncherSize(cli?.size)
+    if (!cliPath.endsWith('.exe') && (cli.mode & 0o111) !== 0o111) {
+      throw new Error(`${directory} must include an executable ${cliPath}`)
+    }
   }
   if (core) {
     const required = [...publicPackageFiles(packageManifest), ...coreModules.map(f => 'dist/' + f), 'dist/federation.d.ts']
@@ -191,14 +205,17 @@ for (const { directory, value: packageManifest } of manifests) {
   if (addon) {
     const contract = platformContract(packageManifest.name.replace('/wake-core-', '/wake-'))
     const file = 'wake.' + contract.suffix + '.node'
-    assert.deepEqual(files.slice().sort(), ['LICENSE', 'README.md', 'native-manifest.json', 'package.json', 'sbom.spdx.json', file].sort())
+    assert.deepEqual(files.slice().sort(), ['LICENSE', 'README.md', 'native-manifest.json', 'package.json', 'sbom.spdx.json', file, contract.cliPath].sort())
     const bytes = readFileSync(resolve(root, directory, file))
+    const cli = readFileSync(resolve(root, directory, contract.cliPath))
     assert.ok(bytes.equals(readFileSync(resolve(root, contract.directory, file))), 'Core must reuse the audited addon')
-    const { manifest, sbom } = addonMetadata(contract, packageManifest, bytes)
+    assert.ok(cli.equals(readFileSync(resolve(root, contract.directory, contract.cliPath))), 'Core must reuse the audited CLI')
+    const { manifest, sbom } = addonMetadata(contract, packageManifest, bytes, cli)
     for (const [name, expected] of [['native-manifest.json', manifest], ['sbom.spdx.json', sbom]]) {
       assert.deepEqual(JSON.parse(readFileSync(resolve(root, directory, name), 'utf8')), expected)
     }
-    assert.ok(pack.size <= 20 * 1024 * 1024, 'Core addon exceeded 20 MiB')
+    assert.ok(gzipSync(bytes, { level: 9 }).length <= 20 * MEBIBYTE, 'Core addon exceeded 20 MiB gzip')
+    assert.ok(pack.size <= 32 * MEBIBYTE, 'Core platform package exceeded 32 MiB')
   }
   if (!isJavaScript && !addon) {
     const contract = platformContract(packageManifest.name)
@@ -222,24 +239,6 @@ for (const { directory, value: packageManifest } of manifests) {
       : PLATFORM_PACKED_LIMIT
   if (pack.size > limit) {
     throw new Error(`${directory} packed size ${pack.size} exceeds ${limit}`)
-  }
-  if (core) {
-    const required = [...publicPackageFiles(packageManifest), ...coreModules.map(f => 'dist/' + f), 'dist/federation.d.ts']
-    for (const file of required) assert.ok(files.includes(file), 'Missing ' + file)
-    assert.ok(!files.some(file => file.endsWith('.wasm') || file.includes('test-host/')))
-    assert.ok(pack.size <= 256 * 1024, 'Core JavaScript exceeded 256 KiB')
-  }
-  if (addon) {
-    const contract = platformContract(packageManifest.name.replace('/wake-core-', '/wake-'))
-    const file = 'wake.' + contract.suffix + '.node'
-    assert.deepEqual(files.slice().sort(), ['LICENSE', 'README.md', 'native-manifest.json', 'package.json', 'sbom.spdx.json', file].sort())
-    const bytes = readFileSync(resolve(root, directory, file))
-    assert.ok(bytes.equals(readFileSync(resolve(root, contract.directory, file))), 'Core must reuse the audited addon')
-    const { manifest, sbom } = addonMetadata(contract, packageManifest, bytes)
-    for (const [name, expected] of [['native-manifest.json', manifest], ['sbom.spdx.json', sbom]]) {
-      assert.deepEqual(JSON.parse(readFileSync(resolve(root, directory, name), 'utf8')), expected)
-    }
-    assert.ok(pack.size <= 20 * 1024 * 1024, 'Core addon exceeded 20 MiB')
   }
   if (!isJavaScript && !addon) {
     if (!Number.isSafeInteger(pack.unpackedSize) || pack.unpackedSize < 0) {
