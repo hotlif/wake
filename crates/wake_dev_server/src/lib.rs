@@ -1,7 +1,7 @@
 //! wake_dev_server — Dev Server + Live Reload（DESIGN §7 / PLAN Phase 5）。
 //!
 //! `wake dev <root>`：以 actix-web 起 HTTP 服务，从**内存**服务增量打包产物；notify 监听源码变更
-//! （75ms 静默窗口防抖）→ retained `BuildSession` 增量重建 → 经 WebSocket 广播事件 → 浏览器 client runtime
+//! （25–75ms 自适应静默窗口）→ retained `BuildSession` 增量重建 → 经 WebSocket 广播事件 → 浏览器 client runtime
 //! 触发整页刷新 / 显示错误 overlay / 断连自动重连。SPA fallback：未知路径回退到 HTML。
 //!
 //! 普通应用默认使用整页 Live Reload。可选入口 CSS 热替换不提供 `import.meta.hot` 或 JS 模块替换。
@@ -59,6 +59,23 @@ pub use wake_federation_contract::{
 // —— 终端着色（tty + 非 NO_COLOR 时启用）——
 const RESET: &str = "\x1b[0m";
 const WATCH_SETTLE_QUIET: Duration = Duration::from_millis(75);
+// A write may generate both data and metadata notifications. Once a batch
+// becomes ambiguous keep the full quiet window, including for atomic saves.
+fn watch_quiet(events: &[(PathBuf, bool)], rescan: bool) -> Duration {
+    let millis = match events {
+        [(path, false)] if !rescan && is_quick_source(path) => 25,
+        [(a, false), (b, false)] if !rescan && a == b && is_quick_source(a) => 35,
+        _ => return WATCH_SETTLE_QUIET,
+    };
+    Duration::from_millis(millis)
+}
+
+fn is_quick_source(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|v| v.to_str()),
+        Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "css")
+    )
+}
 const LIVE_RELOAD_ENDPOINT: &str = "/__wake_live_reload";
 const FEDERATION_CONTROL_HEADER: &str = "Wake-Federation-Control";
 const FEDERATION_ACTION_HEADER: &str = "Wake-Federation-Action";
@@ -2420,34 +2437,35 @@ fn watch_and_rebuild(
             }
         };
         {
-            let mut accept_notification = |notification| match notification {
-                WatchBackendNotification::Paths { generation, events }
-                    if is_current_watch_generation(&backend.lease, generation) =>
-                {
-                    changed_events.extend(events);
+            let mut accept_notification = |notification| {
+                match notification {
+                    WatchBackendNotification::Paths { generation, events }
+                        if is_current_watch_generation(&backend.lease, generation) =>
+                    {
+                        changed_events.extend(events);
+                    }
+                    WatchBackendNotification::Rescan { generation }
+                        if is_current_watch_generation(&backend.lease, generation) =>
+                    {
+                        batch_rescan = true;
+                    }
+                    WatchBackendNotification::Error {
+                        generation,
+                        message,
+                    } if is_current_watch_generation(&backend.lease, generation) => {
+                        backend_error = Some(message);
+                    }
+                    // A retired backend can still have messages buffered in the channel. Its entire
+                    // event stream is stale and must not cross the successor generation's recovery
+                    // fence.
+                    _ => {}
                 }
-                WatchBackendNotification::Rescan { generation }
-                    if is_current_watch_generation(&backend.lease, generation) =>
-                {
-                    batch_rescan = true;
-                }
-                WatchBackendNotification::Error {
-                    generation,
-                    message,
-                } if is_current_watch_generation(&backend.lease, generation) => {
-                    backend_error = Some(message);
-                }
-                // A retired backend can still have messages buffered in the channel. Its entire
-                // event stream is stale and must not cross the successor generation's recovery
-                // fence.
-                _ => {}
+                watch_quiet(&changed_events, batch_rescan || backend_error.is_some())
             };
-            if let Some(notification) = first_notification {
-                accept_notification(notification);
-            }
+            let mut quiet = first_notification.map_or(WATCH_SETTLE_QUIET, &mut accept_notification);
             loop {
-                match evt_rx.recv_timeout(WATCH_SETTLE_QUIET) {
-                    Ok(notification) => accept_notification(notification),
+                match evt_rx.recv_timeout(quiet) {
+                    Ok(notification) => quiet = accept_notification(notification),
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
