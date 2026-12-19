@@ -289,6 +289,21 @@ fn shutdown_rejects_publication_and_aborts_candidate() {
 }
 
 #[test]
+fn atomic_save_keeps_the_full_watch_window_after_notification_routing() {
+    use notify::event::{ModifyKind, RenameMode};
+    let lease = WatchBackendLease::new(3, Arc::new(AtomicU64::new(0)), Arc::new(StopSignal::new()));
+    let (tx, rx) = mpsc::channel();
+    let rename = notify::EventKind::Modify(ModifyKind::Name(RenameMode::To));
+    let event = notify::Event::new(rename).add_path("app.tsx".into());
+    forward_dev_watch_notification(&tx, &lease, Ok(event));
+    let WatchBackendNotification::Paths { events, .. } = rx.try_recv().unwrap() else {
+        panic!("expected a path notification")
+    };
+    assert_eq!(events, vec![(PathBuf::from("app.tsx"), true)]);
+    assert_eq!(watch_quiet(&events, false), WATCH_SETTLE_QUIET);
+}
+
+#[test]
 fn rescan_notification_revokes_lease_before_it_is_enqueued() {
     let lease = WatchBackendLease::new(7, Arc::new(AtomicU64::new(0)), Arc::new(StopSignal::new()));
     let (tx, rx) = mpsc::channel();
@@ -3270,4 +3285,25 @@ fn proxy_multi_context() {
     assert!(!p.matches("/assets/x"));
     // 无 rewrite → 原样。
     assert_eq!(p.rewrite("/api/x"), "/api/x");
+}
+#[test]
+fn adaptive_watch_quiet_only_shortens_simple_source_writes() {
+    let path = (PathBuf::from("src/app.tsx"), false);
+    let mut events = vec![path.clone()];
+    assert_eq!(watch_quiet(&events, false), Duration::from_millis(25));
+    events.push(path.clone());
+    assert_eq!(watch_quiet(&events, false), Duration::from_millis(35));
+    assert_eq!(watch_quiet(&events, true), WATCH_SETTLE_QUIET);
+    events.push(path.clone());
+    assert_eq!(watch_quiet(&events, false), WATCH_SETTLE_QUIET);
+    for other in [(PathBuf::from("src/b.ts"), false), (path.0.clone(), true)] {
+        assert_eq!(
+            watch_quiet(&[path.clone(), other], false),
+            WATCH_SETTLE_QUIET
+        );
+    }
+    for event in [(PathBuf::from("package.json"), false), (path.0, true)] {
+        assert_eq!(watch_quiet(&[event], false), WATCH_SETTLE_QUIET);
+    }
+    assert_eq!(watch_quiet(&[], true), WATCH_SETTLE_QUIET);
 }

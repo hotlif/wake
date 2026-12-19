@@ -12,6 +12,14 @@ function finiteNumber(value, description) {
 }
 
 export function normalizeEstimate(raw, description = 'estimate') {
+  // Criterion also includes a median estimate object next to its mean.
+  if (typeof raw?.median === 'number') {
+    const point = finiteNumber(raw.median, description + ' median')
+    const lower = finiteNumber(raw.min, description + ' minimum')
+    const upper = finiteNumber(raw.max, description + ' maximum')
+    if (lower > point || point > upper) throw new Error(description + ' range must contain its median')
+    return { point, lower, upper, ...(raw.stats && { stats: raw.stats }) }
+  }
   const mean = raw?.mean
   const interval = mean?.confidence_interval
   const point = finiteNumber(mean?.point_estimate, `${description}.mean.point_estimate`)
@@ -20,14 +28,19 @@ export function normalizeEstimate(raw, description = 'estimate') {
   if (lower > point || point > upper) {
     throw new Error(`${description} confidence interval must contain its point estimate`)
   }
-  return { point, lower, upper, confidenceLevel: interval.confidence_level ?? 0.95 }
+  return { point, lower, upper, confidenceLevel: interval.confidence_level ?? 0.95, ...(raw.stats && { stats: raw.stats }) }
+}
+
+export function changePercent(before, after) {
+  // Subtract before dividing so 100 -> 115 triggers the inclusive 15% retest.
+  return (after - before) * 100 / before
 }
 
 function comparison(base, head) {
   return {
-    changePercent: (head.point / base.point - 1) * 100,
-    lowerPercent: (head.lower / base.upper - 1) * 100,
-    upperPercent: (head.upper / base.lower - 1) * 100,
+    changePercent: changePercent(base.point, head.point),
+    lowerPercent: changePercent(base.upper, head.lower),
+    upperPercent: changePercent(base.lower, head.upper),
   }
 }
 
@@ -41,18 +54,20 @@ export function evaluateBenchmark(benchmark, thresholds = {}) {
   let base
   let head
   let retest
+  let retestBase
   try {
     base = normalizeEstimate(benchmark.base, `${benchmark.id} base`)
     head = normalizeEstimate(benchmark.head, `${benchmark.id} head`)
     retest = benchmark.retest
       ? normalizeEstimate(benchmark.retest, `${benchmark.id} retest`)
       : undefined
+    retestBase = benchmark.retestBase ? normalizeEstimate(benchmark.retestBase) : base
   } catch (error) {
     return { ...benchmark, status: 'invalid', reason: error.message }
   }
 
   const first = comparison(base, head)
-  const second = retest ? comparison(base, retest) : undefined
+  const second = retest ? comparison(retestBase, retest) : undefined
   const confirmedRegression = benchmark.gate !== false
     && first.changePercent >= failurePercent
     && first.lowerPercent > warningPercent
@@ -64,7 +79,7 @@ export function evaluateBenchmark(benchmark, thresholds = {}) {
   else if (first.changePercent > warningPercent) status = 'warning'
   else if (first.changePercent < -warningPercent) status = 'improvement'
 
-  return { ...benchmark, base, head, retest, first, second, status }
+  return { ...benchmark, base, head, retest, retestBase: retest && retestBase, first, second, status }
 }
 
 export function evaluateReport(report) {
@@ -92,7 +107,10 @@ export function evaluateReport(report) {
   }
 }
 
-function formatDuration(nanoseconds) {
+export function formatMeasurement(nanoseconds, unit) {
+  if (unit === 'bytes') return nanoseconds >= 1048576
+    ? (nanoseconds / 1048576).toFixed(2) + ' MiB'
+    : (nanoseconds / 1024).toFixed(2) + ' KiB'
   if (nanoseconds < 1_000) return `${nanoseconds.toFixed(1)} ns`
   if (nanoseconds < 1_000_000) return `${(nanoseconds / 1_000).toFixed(2)} us`
   if (nanoseconds < 1_000_000_000) return `${(nanoseconds / 1_000_000).toFixed(2)} ms`
@@ -142,7 +160,9 @@ export function renderMarkdown(report) {
     }
   }
   lines.push(
-    '| Benchmark | Base | Head | Change (95% conservative range) | Result |',
+    'Criterion uses means and conservative 95% bounds. Application measurements use medians and observed min–max bounds.',
+    '',
+    '| Benchmark | Base | Head | Change (range) | Result |',
     '| --- | ---: | ---: | ---: | --- |',
   )
   for (const benchmark of report.benchmarks) {
@@ -154,7 +174,23 @@ export function renderMarkdown(report) {
     const retest = benchmark.second
       ? `<br>Retest ${formatPercent(benchmark.second.changePercent)} (${formatPercent(benchmark.second.lowerPercent)} to ${formatPercent(benchmark.second.upperPercent)})`
       : ''
-    lines.push(`| \`${benchmark.id}\` | ${formatDuration(benchmark.base.point)} | ${formatDuration(benchmark.head.point)} | ${range}${retest} | ${STATUS[benchmark.status]} |`)
+    const format = value => formatMeasurement(value.point, benchmark.unit)
+    lines.push(`| \`${benchmark.id}\` | ${format(benchmark.base)} | ${format(benchmark.head)} | ${range}${retest} | ${STATUS[benchmark.status]} |`)
+  }
+  const distributions = report.benchmarks.filter(row => row.unit !== 'bytes' && row.base?.stats && row.head?.stats)
+  if (distributions.length) {
+    lines.push('', '<details><summary>Samples, percentiles and variability (base → head)</summary>', '',
+      '| Benchmark | Samples | P50 | P95 | P99 | CV |', '| --- | ---: | ---: | ---: | ---: | ---: |')
+    for (const { id, base, head } of distributions) {
+      const pair = key => [base, head].map(({ stats }) => {
+        const value = stats[key]
+        if (!Number.isFinite(value)) return '—'
+        if (key === 'n') return String(value)
+        return key === 'cv' ? value.toFixed(1) + '%' : formatMeasurement(value)
+      }).join(' → ')
+      lines.push('| ' + [id, ...['n', 'p50', 'p95', 'p99', 'cv'].map(pair)].join(' | ') + ' |')
+    }
+    lines.push('', 'Criterion samples are batch averages. P95 requires 20 samples and P99 requires 100.', '', '</details>')
   }
   lines.push('', report.blockingEquivalenceError
     ? 'Output and diagnostic equivalence is missing or different: this pull request is blocked.'

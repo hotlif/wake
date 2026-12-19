@@ -1,8 +1,10 @@
 import { spawnSync } from 'node:child_process'
 import {
+  appendFileSync,
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -13,6 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { availableParallelism, cpus, totalmem } from 'node:os'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { applicationEntries, measureApplications, sampleEstimate } from './northstar-app.mjs'
 
 import {
   PERFORMANCE_SCHEMA,
@@ -24,6 +27,11 @@ const root = resolve(import.meta.dirname, '../..')
 const CRITERION_BASELINE = 'wake-base'
 const PROBE_SCHEMA = 'wake.performance-equivalence.v1'
 const PROBE_CASES = ['bundle_2k', 'missing_dependency']
+const northstarSpec = {
+  package: 'wake_bundler', bench: 'northstar', filter: 'northstar/',
+  gateIds: ['northstar/edit_config', 'northstar/edit_16_operations', 'northstar/dev_config', 'northstar/dev_config_map'],
+  fixture: ['generate.mjs', 'profile.mjs', 'verify-project.mjs', 'expected/project.json', 'expected/checksum.txt'],
+}
 export const keyBenchmarks = [
   { package: 'wake_ecma_lexer', bench: 'lexer', filter: 'lexer/tokenize' },
   { package: 'wake_ecma_parser', bench: 'parser', filter: 'parser/parse_module' },
@@ -35,8 +43,11 @@ export const keyBenchmarks = [
   },
   { package: 'wake_compiler', bench: 'transpile', filter: 'compiler/transpile_tsx_module' },
   { package: 'wake_turbo', bench: 'engine', filter: 'shallow_green/request_1000_memoized' },
+  { package: 'wake_resolver', bench: 'resolve', filter: 'resolve_os/', gateIds: ['resolve_os/cold', 'resolve_os/warm_cached'] },
   { package: 'wake_bundler', bench: 'bundle', filter: 'bundle_2k/cold' },
+  { package: 'wake_bundler', bench: 'bundle', filter: 'bundle_2k/incremental_cached' },
   { package: 'wake_bundler', bench: 'bundle', filter: 'bundle_2k/edit_one' },
+  northstarSpec,
 ]
 const fullBenchmarks = [
   { package: 'wake_common', bench: 'interner' },
@@ -47,7 +58,29 @@ const fullBenchmarks = [
   { package: 'wake_turbo', bench: 'engine' },
   { package: 'wake_resolver', bench: 'resolve' },
   { package: 'wake_bundler', bench: 'bundle' },
+  northstarSpec,
 ]
+
+const fixtureRoot = join(root, 'fixtures', '2k-modules')
+
+// Use the head generator for both revisions. The temporary base worktree owns cleanup.
+function prepareNorthstar(parent, files) {
+  const dir = mkdtempSync(join(parent, 'northstar-'))
+  mkdirSync(join(dir, 'expected'))
+  for (const file of files) copyFileSync(join(fixtureRoot, file), join(dir, file))
+  command(process.execPath, [join(dir, 'verify-project.mjs')])
+  return join(dir, 'input')
+}
+
+// The first PR also needs a real before measurement. Install only the new
+// harness into the disposable checkout, never any implementation from head.
+export function bootstrapNorthstar(worktree) {
+  const crate = join(worktree, 'crates/wake_bundler')
+  const bench = join(crate, 'benches/northstar.rs')
+  if (existsSync(bench)) return
+  copyFileSync(join(root, 'crates/wake_bundler/benches/northstar.rs'), bench)
+  appendFileSync(join(crate, 'Cargo.toml'), '\n[[bench]]\nname = "northstar"\nharness = false\n')
+}
 
 export function benchmarkPlan(mode, shard = 'all') {
   if (mode === 'full' && shard === 'all') return { specs: fullBenchmarks, probe: true }
@@ -105,9 +138,10 @@ function command(program, args, options = {}) {
 
 // A fresh checkout of the base can have newer mtimes than the head. Never let
 // Cargo satisfy the second build or equivalence probe with the first one's files.
-export function measurementPlan(baseWorktree, targetDir, outputDir) {
+export function measurementPlan(baseWorktree, targetDir, outputDir, northstarInput) {
   const run = (name, target) => ({
     targetDir: target,
+    northstarInput,
     criterionDir: join(outputDir, 'criterion', name),
     args: ['--save-baseline', CRITERION_BASELINE],
   })
@@ -133,9 +167,15 @@ function cargoBench(worktree, spec, run) {
     env: {
       CARGO_TARGET_DIR: run.targetDir,
       CRITERION_HOME: run.criterionDir,
+      ...(spec.fixture && { WAKE_NORTHSTAR_INPUT: run.northstarInput }),
       CARGO_NET_OFFLINE: 'true',
     },
   })
+}
+
+export function criterionStats({ times, iters }) {
+  if (times.length !== iters.length) throw new Error('incomplete Criterion samples')
+  return sampleEstimate(times.map((time, i) => time / iters[i])).stats
 }
 
 function readCriterionSnapshot(directory, snapshot) {
@@ -150,7 +190,9 @@ function readCriterionSnapshot(directory, snapshot) {
         const estimatePath = join(path, 'estimates.json')
         if (!existsSync(benchmarkPath) || !existsSync(estimatePath)) continue
         const metadata = JSON.parse(readFileSync(benchmarkPath, 'utf8'))
-        benchmarks.set(metadata.full_id, JSON.parse(readFileSync(estimatePath, 'utf8')))
+        const estimate = JSON.parse(readFileSync(estimatePath, 'utf8'))
+        estimate.stats = criterionStats(JSON.parse(readFileSync(join(path, 'sample.json'), 'utf8')))
+        benchmarks.set(metadata.full_id, estimate)
       } else {
         visit(path)
       }
@@ -254,7 +296,7 @@ function benchProfile(manifest) {
   return lines.slice(start, end).join('\n').trim()
 }
 
-function benchmarkDefinitionSha256(spec) {
+export function benchmarkDefinitionSha256(spec) {
   const hash = createHash('sha256')
   hash.update('wake-benchmark-definition-v1\0')
   hash.update(benchProfile(join(root, 'Cargo.toml')))
@@ -262,6 +304,10 @@ function benchmarkDefinitionSha256(spec) {
   hash.update(readFileSync(join(root, 'Cargo.lock')))
   hash.update('\0')
   hash.update(readFileSync(join(root, 'crates', spec.package, 'benches', `${spec.bench}.rs`)))
+  for (const file of spec.fixture ?? []) {
+    hash.update('\0' + file + '\0')
+    hash.update(readFileSync(join(fixtureRoot, file)))
+  }
   return hash.digest('hex')
 }
 
@@ -288,7 +334,41 @@ function writeFailure(outputDir, error) {
   writeFileSync(join(outputDir, 'error.txt'), `${error.stack ?? error.message}\n`)
 }
 
-export function runPerformance(args = process.argv.slice(2)) {
+async function compareApplications(worktree, plan, outputDir, raw) {
+  const binaries = [worktree, root].map((dir, index) => {
+    const target = index ? plan.head.targetDir : plan.base.targetDir
+    command('cargo', ['build', '--locked', '--offline', '--release', '-p', 'wake_cli'], {
+      cwd: dir, env: { CARGO_TARGET_DIR: target, CARGO_NET_OFFLINE: 'true' },
+    })
+    return join(target, 'release', process.platform === 'win32' ? 'wake.exe' : 'wake')
+  })
+  const count = process.env.WAKE_PERF_LONG === '1' ? 100 : 20
+  const definition = createHash('sha256').update(benchmarkDefinitionSha256(northstarSpec)).update(String(count))
+  for (const path of ['scripts/performance/northstar-app.mjs', 'benchmarks/bundlers/resources.py', 'fixtures/2k-modules/wake.config.toml']) {
+    definition.update(readFileSync(join(root, path)))
+  }
+  const definitionSha256 = definition.digest('hex')
+  const sample = async reverse => {
+    const rows = await measureApplications(worktree, plan.head.northstarInput, binaries, reverse, count)
+    writeFileSync(join(outputDir, reverse ? 'application-retest.json' : 'application.json'), JSON.stringify(rows))
+    return applicationEntries(rows).map(entry => ({ ...entry, definitionSha256 }))
+  }
+  const entries = await sample(false)
+  const candidates = evaluateReport({ ...raw, benchmarks: entries }).benchmarks
+    .filter(item => item.gate && item.first?.changePercent >= raw.failureThresholdPercent)
+  if (raw.mode === 'pull-request' && candidates.length) {
+    const retest = await sample(true)
+    for (const { id } of candidates) {
+      const item = entries.find(row => row.id === id)
+      const repeat = retest.find(row => row.id === id)
+      item.retest = repeat.head
+      item.retestBase = repeat.base
+    }
+  }
+  raw.benchmarks.push(...entries)
+}
+
+export async function runPerformance(args = process.argv.slice(2)) {
   const options = parseArgs(args)
   const mode = options.mode ?? 'key'
   const { specs, probe } = benchmarkPlan(mode, options.shard)
@@ -301,7 +381,6 @@ export function runPerformance(args = process.argv.slice(2)) {
   const targetDir = resolve(process.env.CARGO_TARGET_DIR ?? join(root, 'target'))
   const tempRoot = resolve(process.env.RUNNER_TEMP ?? join(root, '.tmp'))
   const baseWorktree = join(tempRoot, `wake-performance-base-${process.pid}`)
-  const plan = measurementPlan(baseWorktree, targetDir, outputDir)
   const gatedIds = new Set(mode === 'key' ? specs.flatMap(gateIdsFor) : [])
 
   rmSync(outputDir, { recursive: true, force: true })
@@ -312,6 +391,10 @@ export function runPerformance(args = process.argv.slice(2)) {
   try {
     command('git', ['worktree', 'add', '--detach', baseWorktree, baseSha])
     worktreeAdded = true
+    const northstar = specs.find(spec => spec.bench === 'northstar')
+    if (northstar) bootstrapNorthstar(baseWorktree)
+    const input = northstar && prepareNorthstar(baseWorktree, northstar.fixture)
+    const plan = measurementPlan(baseWorktree, targetDir, outputDir, input)
     command('cargo', ['fetch', '--locked', '--manifest-path', join(baseWorktree, 'Cargo.toml')])
     command('cargo', ['fetch', '--locked', '--manifest-path', join(root, 'Cargo.toml')])
 
@@ -378,9 +461,21 @@ export function runPerformance(args = process.argv.slice(2)) {
       raw.outputEquivalence = runEquivalenceProbe(baseWorktree, plan, outputDir)
     }
 
+    if (northstar) {
+      try {
+        await compareApplications(baseWorktree, plan, outputDir, raw)
+      } catch (error) {
+        // Preserve completed Criterion measurements even if the CLI or dev server failed.
+        writeFileSync(join(outputDir, 'application-error.txt'), String(error.stack ?? error))
+        raw.benchmarks.push({
+          id: 'northstar_app', gate: true, error: 'Application measurement failed, see application-error.txt',
+        })
+      }
+    }
     const report = evaluateReport(raw)
     writeFileSync(join(outputDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
     writeFileSync(join(outputDir, 'summary.md'), renderMarkdown(report))
+    if (existsSync(join(outputDir, 'application-error.txt'))) return 1
     return report.failed ? 2 : 0
   } catch (error) {
     writeFailure(outputDir, error)
@@ -392,7 +487,7 @@ export function runPerformance(args = process.argv.slice(2)) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    process.exitCode = runPerformance()
+    process.exitCode = await runPerformance()
   } catch (error) {
     console.error(error.stack ?? error.message)
     process.exitCode = 1

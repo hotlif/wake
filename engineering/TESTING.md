@@ -50,7 +50,7 @@ Wake 运行时和 Node 跨 realm 用例。CI 在已有 Rust CLI 时可直接用�
 | 浏览器清单 / 校验器测试 | `node scripts/conformance/check-system-browser-conformance.mjs --manifest-only true` / `node scripts/conformance/check-system-browser-conformance.test.mjs` |
 | 2k 模块样例 | `node fixtures/2k-modules/verify-project.mjs` |
 | Rusty V8 归档准备测试 | `node --test scripts/build/rusty-v8-archive-path.test.mjs` |
-| 性能报告测试 | `node --test scripts/performance/performance-report.test.mjs scripts/performance/performance-history.test.mjs` |
+| 性能报告、历史与 PR 评论测试 | `node --test scripts/performance/*.test.mjs` |
 | 关键性能对比 | `node scripts/performance/run-performance.mjs --mode key` |
 | Lint 迁移报告 | `node scripts/lint/lint-migration-report.mjs <配置文件>` |
 
@@ -772,20 +772,39 @@ Loom 使用 `RUSTFLAGS="--cfg loom"` 穷举 single-flight 与可建模的 test-h
 CI 当前执行：
 
 ```bash
+node fixtures/2k-modules/verify-project.mjs
 cargo test -p wake_bundler --test performance_invariants --release
 cargo bench --workspace --bench '*' --locked --offline --no-run
+cargo bench --locked --offline -p wake_bundler --bench northstar -- --test
 ```
 
 Lint 的专用基线为 `cargo bench -p wake_lint_core --bench lint`，覆盖 16 KiB 与 128 KiB
 源码的冷解析/规则执行吞吐；`scripts/performance/run-performance.mjs --mode key` 会把该基线纳入
 跨 revision 的 Criterion 报告，并与 parser/compiler 等关键路径共同执行回归判定。
-  独立 Performance 工作流的完整 `canary` 运行另外从既有 artifact 汇总最多 12 份相同记录环境与
+  独立 Performance 工作流的完整 `canary` 运行另外从既有 artifact 汇总最多 30 份相同记录环境与
   benchmark 定义的历史样本，报告中位数/MAD。该历史汇总只报告；它尚无可验证的固定物理
   runner 和逐 benchmark 噪声阈值，因此不作为阻断门禁。原始 Criterion artifact 与轻量
   `report.json` 快照保留 90 天，查询失败会在 Performance job summary 标出。
 
-第一条用稳定 work-count 检查 edit-one 的 loader、resolver、link/optimize/chunk 与 codegen 工作局部性；
-第二条保证 benchmark 可编译。`typed_pipeline_owned_payload_never_grows_and_shrinks_in_aggregate` 使用四个
+先生成并验证 Northstar 输入，再检查合成图 edit-one 的加载、解析、链接与代码生成工作量。
+编译全部基准后，以测试模式运行 [Northstar](NORTHSTAR-BASELINE.md)，校验每轮重建范围、冷构建等价性、
+开发脚本和 Source Map。共享 runner 上的绝对毫秒数仅用于观察趋势。
+
+PR 的 Performance 工作流另在同一 runner 上对比目标提交和当前提交。打包分片包含 Northstar 四个
+常驻会话场景、CLI 构建、采样峰值 RSS、体积和真实开发服务的刷新。需要 Node 22.15+、Python 3
+和本机回环网络。运行下列命令时，当前工作树应对应待测提交，替换目标分支名即可切换基线。
+
+```sh
+node --test scripts/performance/*.test.mjs
+node scripts/performance/run-performance.mjs --mode key --shard bundler --base origin/canary --head HEAD
+```
+
+在 `.wake-performance/` 查看 `summary.md`、`report.json`、`criterion/` 和 `application.json`。
+每次 PR 更新完成后由[独立工作流](../.github/workflows/performance-comment.yml)合并两份报告并更新同一条评论。
+相对阈值、复测和启用条件见[性能对比](PERFORMANCE.md#7-性能对比与历史基线)。
+样本下限、跨平台规模测试、真实消费体积和可选的 Avatar 浏览器验证见[分层报告](PERFORMANCE.md#18-分层性能报告)。
+
+`typed_pipeline_owned_payload_never_grows_and_shrinks_in_aggregate` 使用四个
 完全自有的源码 body、冻结旧实现 body/字节数和 typed ceiling；它直接比较 optimized-program emitter 的
 JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer，并断言逐例 `new <= legacy`、
 聚合 `new < legacy`。`minify_owned_corpus_never_grows_and_improves_in_aggregate` 另以最终 bundle 字节执行一层

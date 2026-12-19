@@ -3,7 +3,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { normalizeEstimate, PERFORMANCE_SCHEMA } from './performance-report.mjs'
+import { formatMeasurement, normalizeEstimate, PERFORMANCE_SCHEMA } from './performance-report.mjs'
 
 const HISTORY_SCHEMA = 'wake.performance-history.v1'
 const ENVIRONMENT_FIELDS = [
@@ -60,7 +60,7 @@ function median(values) {
     : ordered[middle]
 }
 
-export function buildHistory(current, snapshots, { maxSamples = 12 } = {}) {
+export function buildHistory(current, snapshots, { maxSamples = 30 } = {}) {
   validateReport(current, 'current report')
   if (!Number.isInteger(maxSamples) || maxSamples < 1 || maxSamples > 100) {
     throw new Error('maxSamples must be an integer from 1 to 100')
@@ -84,21 +84,33 @@ export function buildHistory(current, snapshots, { maxSamples = 12 } = {}) {
       ? reportPoint(benchmark.head, `current ${benchmark.id} head`)
       : null
     const definitionSha256 = benchmark.definitionSha256
-    const samples = currentNs !== null && /^[0-9a-f]{64}$/.test(definitionSha256 ?? '')
+    const comparable = currentNs !== null && /^[0-9a-f]{64}$/.test(definitionSha256 ?? '')
       ? eligible.flatMap((snapshot) => {
         const previous = snapshot.report.benchmarks.find(({ id }) => id === benchmark.id)
-        return previous?.definitionSha256 === definitionSha256 && previous.head
+        return previous?.definitionSha256 === definitionSha256 && previous.head && previous.unit === benchmark.unit
           ? [{ runId: snapshot.runId, headSha: snapshot.report.headSha,
             point: reportPoint(previous.head, `run ${snapshot.runId} ${benchmark.id} head`) }]
           : []
-      }).slice(0, maxSamples)
+      })
       : []
+    const samples = comparable.slice(0, maxSamples)
+    const unique = new Map()
+    for (const { headSha, point } of comparable) {
+      if (headSha !== current.headSha && !unique.has(headSha)) unique.set(headSha, point)
+    }
+    const windows = {}
+    for (const length of [10, 30]) {
+      const values = [...unique.values()].slice(0, length)
+      windows[length] = { count: values.length, median: values.length ? median(values) : null }
+    }
     const historicalMedianNs = samples.length ? median(samples.map(({ point }) => point)) : null
     const medianAbsoluteDeviationNs = historicalMedianNs === null
       ? null
       : median(samples.map(({ point }) => Math.abs(point - historicalMedianNs)))
     return {
       id: benchmark.id,
+      unit: benchmark.unit ?? 'ns',
+      windows,
       definitionSha256: definitionSha256 ?? null,
       currentNs,
       historicalMedianNs,
@@ -123,14 +135,6 @@ export function buildHistory(current, snapshots, { maxSamples = 12 } = {}) {
   }
 }
 
-function formatDuration(nanoseconds) {
-  if (nanoseconds === null) return '-'
-  if (nanoseconds < 1_000) return `${nanoseconds.toFixed(1)} ns`
-  if (nanoseconds < 1_000_000) return `${(nanoseconds / 1_000).toFixed(2)} us`
-  if (nanoseconds < 1_000_000_000) return `${(nanoseconds / 1_000_000).toFixed(2)} ms`
-  return `${(nanoseconds / 1_000_000_000).toFixed(2)} s`
-}
-
 function markdownCell(value) {
   return String(value).replaceAll('|', '\\|').replaceAll(/[\r\n]/g, ' ')
 }
@@ -143,14 +147,21 @@ export function renderHistoryMarkdown(history) {
     '',
     'Historical comparison is **report-only**. The recorded environment does not verify a fixed physical runner, and per-benchmark noise thresholds have not been calibrated.',
     '',
-    '| Benchmark | Current | Historical median | Change | Median absolute deviation | Samples |',
-    '| --- | ---: | ---: | ---: | ---: | ---: |',
+    '| Benchmark | Current | Prior 10 commits (n) | Prior 30 commits (n) | Run median | Change | Median absolute deviation | Runs |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ]
   for (const benchmark of history.benchmarks) {
     const change = benchmark.changePercent === null
       ? 'no comparable history'
       : `${benchmark.changePercent >= 0 ? '+' : ''}${benchmark.changePercent.toFixed(1)}%`
-    lines.push(`| \`${markdownCell(benchmark.id)}\` | ${formatDuration(benchmark.currentNs)} | ${formatDuration(benchmark.historicalMedianNs)} | ${change} | ${formatDuration(benchmark.medianAbsoluteDeviationNs)} | ${benchmark.sampleCount} |`)
+    const format = n => n === null ? '-' : formatMeasurement(n, benchmark.unit)
+    const windows = [10, 30].map(size => {
+      const { median, count } = benchmark.windows[size]
+      return format(median) + ' (' + count + ')'
+    })
+    lines.push('| ' + [markdownCell(benchmark.id), format(benchmark.currentNs), ...windows,
+      format(benchmark.historicalMedianNs), change, format(benchmark.medianAbsoluteDeviationNs),
+      benchmark.sampleCount].join(' | ') + ' |')
   }
   return `${lines.join('\n')}\n`
 }
@@ -218,7 +229,7 @@ async function githubGet(url, token, binary = false) {
   return Buffer.concat(chunks)
 }
 
-export async function fetchCanaryHistory(repository, token, { maxRuns = 24 } = {}) {
+export async function fetchCanaryHistory(repository, token, { maxRuns = 40 } = {}) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !token) {
     throw new Error('GitHub history requires owner/repository and GITHUB_TOKEN')
   }

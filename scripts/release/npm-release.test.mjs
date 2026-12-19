@@ -79,14 +79,21 @@ test('CI and release jobs use real workspace scripts', () => {
 
 const workflow = name => parseSyml(read('.github/workflows/' + name + '.yml'))
 
-test('only superseded PR runs are cancelled and full measurements stay scheduled or manual', () => {
+test('only superseded PR runs are cancelled and performance pushes target canary only', () => {
   for (const name of ['ci', 'vscode-css', 'performance']) {
     const { concurrency } = workflow(name)
     assert.equal(concurrency.group, name + '-${{ github.event.pull_request.number || github.run_id }}')
     assert.equal(concurrency['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}")
   }
   const performance = workflow('performance')
-  assert.deepEqual(Object.keys(performance.on).sort(), ['pull_request', 'schedule', 'workflow_dispatch'])
+  assert.deepEqual(Object.keys(performance.on).sort(), ['pull_request', 'push', 'schedule', 'workflow_dispatch'])
+  assert.deepEqual(performance.on.push, { branches: ['canary'] })
+  assert.deepEqual(Object.keys(workflow('performance-scale').on).sort(), ['schedule', 'workflow_dispatch'])
+  const comment = workflow('performance-comment')
+  assert.deepEqual(comment.on.workflow_run, { workflows: ['Performance'], types: ['completed'] })
+  assert.equal(comment.permissions['pull-requests'], 'write')
+  assert.equal(performance.permissions.contents, 'read')
+  assert.equal(performance.permissions['pull-requests'], undefined)
   const editor = workflow('vscode-css')
   for (const trigger of [editor.on.pull_request, editor.on.push]) {
     assert.ok(trigger.paths.includes('crates/wake_css/**'))
@@ -99,7 +106,7 @@ test('only superseded PR runs are cancelled and full measurements stay scheduled
 })
 
 test('Actions run one stable Node line and retain browser evidence on every release platform', () => {
-  for (const file of ['ci', 'performance', 'vscode-css', 'release-npm', 'release-browser-diagnostics']) {
+  for (const file of ['ci', 'performance', 'performance-scale', 'performance-comment', 'vscode-css', 'release-npm', 'release-browser-diagnostics']) {
     for (const job of Object.values(workflow(file).jobs)) {
       assert.equal(job.strategy?.matrix?.node, undefined)
       for (const step of job.steps ?? []) {

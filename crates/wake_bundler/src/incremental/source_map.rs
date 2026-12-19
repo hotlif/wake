@@ -7,61 +7,97 @@ mod dev;
 use wake_common::FxHashMap;
 use wake_ecma_codegen::{Mapping, ModuleMappings, SourceMap};
 
-/// Both single and split chunks use the final emitted positions. A cache hit may
-/// skip parsing, in which case the content cell still owns the original source.
-pub(super) fn attach_source_map(
-    chunk: &mut OutputChunk,
-    placements: &[BodyPlacement],
-    modules: &FxHashMap<u32, ModuleRec>,
-    bodies: &[(u32, Arc<String>)],
-    module_maps: &FxHashMap<u32, Arc<ModuleMappings>>,
-    bundler: &super::IncrementalBundler,
-    base: Option<&Path>,
-) {
-    let mut sources = FxHashMap::default();
-    for placement in placements {
-        let id = placement.module_id;
-        let Some(module) = modules.get(&id) else {
-            continue;
-        };
-        sources.entry(id).or_insert_with(|| {
-            let name = if bundler.jsx.dev
-                && let Some(root) = bundler.project_root.as_deref()
-            {
-                let relative = map_source_name(&module.path, Some(root));
-                if module.path.is_absolute() && relative == path_to_slash(&module.path) {
-                    let external = map_source_name(&module.path, base);
-                    format!("wake-workspace:///{}", external.trim_start_matches('/'))
-                } else {
-                    relative
-                }
-            } else {
-                map_source_name(&module.path, base)
-            };
-            let content = match &module.parsed {
-                Some(parsed) => parsed.source.to_string(),
-                None => bundler
-                    .engine
-                    .enter(|| module.tracked_content().read().to_string()),
-            };
-            (name, Some(content))
-        });
+/// Only module-local positions survive a generation. The exact original and
+/// rewritten bytes, map facts and ignore mode all participate in reuse.
+pub(super) type Fragments = FxHashMap<u32, Arc<Fragment>>;
+
+pub(super) struct Fragment {
+    facts: Arc<ModuleMappings>,
+    original: Arc<String>,
+    emitted: String,
+    ignored: bool,
+    local: Vec<Mapping>,
+}
+
+pub(super) struct MapPass<'a> {
+    previous: Option<Arc<Fragments>>,
+    next: Option<Fragments>,
+    facts: &'a FxHashMap<u32, Arc<ModuleMappings>>,
+    bodies: &'a [(u32, Arc<String>)],
+}
+
+impl<'a> MapPass<'a> {
+    pub(super) fn new(
+        previous: Option<Arc<Fragments>>,
+        facts: &'a FxHashMap<u32, Arc<ModuleMappings>>,
+        bodies: &'a [(u32, Arc<String>)],
+        retain: bool,
+    ) -> Self {
+        Self {
+            previous,
+            next: retain.then(Fragments::default),
+            facts,
+            bodies,
+        }
     }
-    let mut map = merge_bundle_map(
-        &chunk.code,
-        placements,
-        bodies,
-        module_maps,
-        &sources,
-        Some(chunk.file_name.clone()),
-        bundler.jsx.dev,
-    );
-    let debug = if bundler.jsx.dev {
-        dev::annotate(&mut map, modules, &sources, bundler)
-    } else {
-        Default::default()
-    };
-    chunk.source_map = Some(serialize_map(&map, &sources, &debug));
+
+    pub(super) fn finish(self) -> Option<Arc<Fragments>> {
+        self.next.map(Arc::new)
+    }
+
+    /// Both single and split chunks use the final emitted positions. A cache hit may
+    /// skip parsing, in which case the content cell still owns the original source.
+    pub(super) fn attach_source_map(
+        &mut self,
+        chunk: &mut OutputChunk,
+        placements: &[BodyPlacement],
+        modules: &FxHashMap<u32, ModuleRec>,
+        bundler: &super::IncrementalBundler,
+        base: Option<&Path>,
+    ) {
+        let mut sources = FxHashMap::default();
+        for placement in placements {
+            let id = placement.module_id;
+            let Some(module) = modules.get(&id) else {
+                continue;
+            };
+            sources.entry(id).or_insert_with(|| {
+                let name = if bundler.jsx.dev
+                    && let Some(root) = bundler.project_root.as_deref()
+                {
+                    let relative = map_source_name(&module.path, Some(root));
+                    if module.path.is_absolute() && relative == path_to_slash(&module.path) {
+                        let external = map_source_name(&module.path, base);
+                        format!("wake-workspace:///{}", external.trim_start_matches('/'))
+                    } else {
+                        relative
+                    }
+                } else {
+                    map_source_name(&module.path, base)
+                };
+                let content = match &module.parsed {
+                    Some(parsed) => parsed.source.to_string(),
+                    None => bundler
+                        .engine
+                        .enter(|| module.tracked_content().read().to_string()),
+                };
+                (name, Some(content))
+            });
+        }
+        let mut map = self.merge_bundle_map(
+            &chunk.code,
+            placements,
+            &sources,
+            Some(chunk.file_name.clone()),
+            bundler.jsx.dev,
+        );
+        let debug = if bundler.jsx.dev {
+            dev::annotate(&mut map, modules, &sources, bundler)
+        } else {
+            Default::default()
+        };
+        chunk.source_map = Some(serialize_map(&map, &sources, &debug));
+    }
 }
 
 /// 模块路径 → SourceMap `sources` 条目名。
@@ -570,142 +606,184 @@ mod mapping_token_index_tests {
     }
 }
 
-/// Merge module-local mappings into a final bundle map. Each placement carries the exact emitted
-/// fragment and final byte position. Local mappings survive only when token alignment proves that
-/// the corresponding generated token remains present and in order after bundler rewrites.
-fn merge_bundle_map(
-    bundle: &str,
-    body_placements: &[BodyPlacement],
-    bodies: &[(u32, Arc<String>)],
-    module_maps: &FxHashMap<u32, Arc<ModuleMappings>>,
-    sources: &FxHashMap<u32, (String, Option<String>)>,
-    file: Option<String>,
-    development: bool,
-) -> SourceMap {
-    let _progress =
-        wake_common::progress::step("sourcemap-merge", || file.clone().unwrap_or_default());
-    let mut sm = SourceMap {
-        file,
-        ..SourceMap::new()
-    };
-    let mut name_indices: FxHashMap<String, u32> = FxHashMap::default();
-    // 源文件按模块 id 升序登记，保证产物稳定（同输入 → 同 map）。
-    let mut ids: Vec<u32> = body_placements
+fn align_fragment(
+    original: &str,
+    emitted: &str,
+    mm: &ModuleMappings,
+    ignored: bool,
+) -> Vec<Mapping> {
+    #[cfg(test)]
+    super::MAP_ALIGNMENTS.set(super::MAP_ALIGNMENTS.get() + 1);
+    let original_tokens = generated_tokens(original);
+    let emitted_tokens = generated_tokens(emitted);
+    let aligned = align_generated_tokens(&original_tokens, &emitted_tokens);
+    let index = MappingTokenIndex::new(&original_tokens);
+    mm.mappings
         .iter()
-        .map(|placement| placement.module_id)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let mut src_index: FxHashMap<u32, u32> = FxHashMap::default();
-    for id in &ids {
-        if let Some((name, content)) = sources.get(id) {
-            let idx = sm.add_source(name.clone(), content.clone());
-            src_index.insert(*id, idx);
+        .filter_map(|m| {
+            if ignored && m.is_unmapped {
+                return None;
+            }
+            let token = emitted_tokens[aligned[index.find(m)?]?];
+            Some(Mapping {
+                gen_line: token.line,
+                gen_col: token.col,
+                ..*m
+            })
+        })
+        .collect()
+}
+
+impl MapPass<'_> {
+    /// Merge module-local mappings into a final bundle map. Each placement carries the exact emitted
+    /// fragment and final byte position. Local mappings survive only when token alignment proves that
+    /// the corresponding generated token remains present and in order after bundler rewrites.
+    fn merge_bundle_map(
+        &mut self,
+        bundle: &str,
+        body_placements: &[BodyPlacement],
+        sources: &FxHashMap<u32, (String, Option<String>)>,
+        file: Option<String>,
+        development: bool,
+    ) -> SourceMap {
+        let _progress =
+            wake_common::progress::step("sourcemap-merge", || file.clone().unwrap_or_default());
+        let mut sm = SourceMap {
+            file,
+            ..SourceMap::new()
+        };
+        let mut name_indices: FxHashMap<String, u32> = FxHashMap::default();
+        // 源文件按模块 id 升序登记，保证产物稳定（同输入 → 同 map）。
+        let mut ids: Vec<u32> = body_placements
+            .iter()
+            .map(|placement| placement.module_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut src_index: FxHashMap<u32, u32> = FxHashMap::default();
+        for id in &ids {
+            if let Some((name, content)) = sources.get(id) {
+                let idx = sm.add_source(name.clone(), content.clone());
+                src_index.insert(*id, idx);
+            }
         }
-    }
-    let body_of: FxHashMap<u32, &str> = bodies
-        .iter()
-        .map(|(id, body)| (*id, body.as_str()))
-        .collect();
-    let base_positions = generated_positions(bundle, body_placements);
-    // Everything before the first module body is bundler-owned wrapper code. A one-field segment
-    // at the file origin prevents that prologue from inheriting a source association.
-    sm.mappings.push(Mapping::unmapped(0, 0));
-    for (placement_index, placement) in body_placements.iter().enumerate() {
-        let id = placement.module_id;
-        let (base_line, base_col) = base_positions[placement_index];
-        // Each placement is an island of module-owned code inside wrapper/concat glue. Fence both
-        // edges even when token alignment later drops every local source anchor.
-        sm.mappings.push(Mapping::unmapped(base_line, base_col));
-        let (Some(mm), Some(&si), Some(original)) =
-            (module_maps.get(&id), src_index.get(&id), body_of.get(&id))
-        else {
+        let body_of: FxHashMap<u32, _> = self.bodies.iter().map(|(id, body)| (*id, body)).collect();
+        let base_positions = generated_positions(bundle, body_placements);
+        // Everything before the first module body is bundler-owned wrapper code. A one-field segment
+        // at the file origin prevents that prologue from inheriting a source association.
+        sm.mappings.push(Mapping::unmapped(0, 0));
+        for (placement_index, placement) in body_placements.iter().enumerate() {
+            let id = placement.module_id;
+            let (base_line, base_col) = base_positions[placement_index];
+            // Each placement is an island of module-owned code inside wrapper/concat glue. Fence both
+            // edges even when token alignment later drops every local source anchor.
+            sm.mappings.push(Mapping::unmapped(base_line, base_col));
+            let (Some(mm), Some(&si), Some(&original)) =
+                (self.facts.get(&id), src_index.get(&id), body_of.get(&id))
+            else {
+                let (end_line, end_col) =
+                    advance_generated_position((base_line, base_col), &placement.emitted);
+                sm.mappings.push(Mapping::unmapped(end_line, end_col));
+                continue;
+            };
+            debug_assert_eq!(
+                bundle.get(
+                    placement.generated_offset
+                        ..placement.generated_offset + placement.emitted.len()
+                ),
+                Some(placement.emitted.as_str())
+            );
+            // Chrome skips a function only when its entire generated range is ignored.
+            // Keep the placement fences but don't punch holes at every synthetic comma.
+            let ignored = development && dev::internal(&sm.sources[si as usize]);
+            let scratch;
+            let local = if let Some(next) = &mut self.next {
+                let prior = self
+                    .previous
+                    .as_ref()
+                    .and_then(|old| old.get(&id))
+                    .filter(|item| {
+                        item.ignored == ignored
+                            && item.emitted == placement.emitted
+                            && (Arc::ptr_eq(&item.original, original) || item.original == *original)
+                            && (Arc::ptr_eq(&item.facts, mm)
+                                || (item.facts.mappings == mm.mappings
+                                    && item.facts.names == mm.names))
+                    });
+                let fragment = prior.cloned().unwrap_or_else(|| {
+                    Arc::new(Fragment {
+                        facts: Arc::clone(mm),
+                        original: Arc::clone(original),
+                        emitted: placement.emitted.clone(),
+                        ignored,
+                        local: align_fragment(original, &placement.emitted, mm, ignored),
+                    })
+                });
+                next.insert(id, fragment);
+                &next[&id].local
+            } else {
+                scratch = align_fragment(original, &placement.emitted, mm, ignored);
+                &scratch
+            };
+            for m in local {
+                let gen_line = base_line + m.gen_line;
+                let gen_col = if m.gen_line == 0 {
+                    base_col + m.gen_col
+                } else {
+                    m.gen_col
+                };
+                if m.is_unmapped {
+                    sm.mappings.push(Mapping::unmapped(gen_line, gen_col));
+                } else {
+                    let name_index = m
+                        .name_index
+                        .and_then(|index| mm.names.get(index as usize))
+                        .map(|name| {
+                            if let Some(index) = name_indices.get(name) {
+                                *index
+                            } else {
+                                let index = sm.names.len() as u32;
+                                sm.names.push(name.clone());
+                                name_indices.insert(name.clone(), index);
+                                index
+                            }
+                        });
+                    sm.mappings.push(Mapping {
+                        gen_line,
+                        gen_col,
+                        src_index: si,
+                        src_offset: m.src_offset,
+                        name_index,
+                        is_unmapped: false,
+                    });
+                }
+            }
             let (end_line, end_col) =
                 advance_generated_position((base_line, base_col), &placement.emitted);
             sm.mappings.push(Mapping::unmapped(end_line, end_col));
-            continue;
-        };
-        debug_assert_eq!(
-            bundle.get(
-                placement.generated_offset..placement.generated_offset + placement.emitted.len()
-            ),
-            Some(placement.emitted.as_str())
-        );
-        let original_tokens = generated_tokens(original);
-        let emitted_tokens = generated_tokens(&placement.emitted);
-        let aligned = align_generated_tokens(&original_tokens, &emitted_tokens);
-        let original_token_index = MappingTokenIndex::new(&original_tokens);
-        // Chrome skips a function only when its entire generated range is ignored.
-        // Keep the placement fences but don't punch holes at every synthetic comma.
-        let ignored = development && dev::internal(&sm.sources[si as usize]);
-        for m in &mm.mappings {
-            if ignored && m.is_unmapped {
-                continue;
-            }
-            let Some(old_token) = original_token_index.find(m) else {
-                continue;
-            };
-            let Some(new_token) = aligned[old_token] else {
-                continue;
-            };
-            let token = emitted_tokens[new_token];
-            let gen_line = base_line + token.line;
-            let gen_col = if token.line == 0 {
-                base_col + token.col
-            } else {
-                token.col
-            };
-            if m.is_unmapped {
-                sm.mappings.push(Mapping::unmapped(gen_line, gen_col));
-            } else {
-                let name_index = m
-                    .name_index
-                    .and_then(|index| mm.names.get(index as usize))
-                    .map(|name| {
-                        if let Some(index) = name_indices.get(name) {
-                            *index
-                        } else {
-                            let index = sm.names.len() as u32;
-                            sm.names.push(name.clone());
-                            name_indices.insert(name.clone(), index);
-                            index
-                        }
-                    });
-                sm.mappings.push(Mapping {
-                    gen_line,
-                    gen_col,
-                    src_index: si,
-                    src_offset: m.src_offset,
-                    name_index,
-                    is_unmapped: false,
-                });
-            }
         }
-        let (end_line, end_col) =
-            advance_generated_position((base_line, base_col), &placement.emitted);
-        sm.mappings.push(Mapping::unmapped(end_line, end_col));
-    }
-    sm.mappings.sort_by_key(|m| (m.gen_line, m.gen_col));
-    let mut deduplicated: Vec<Mapping> = Vec::with_capacity(sm.mappings.len());
-    for mapping in sm.mappings.drain(..) {
-        if let Some(previous) = deduplicated.last_mut()
-            && previous.gen_line == mapping.gen_line
-            && previous.gen_col == mapping.gen_col
-        {
-            // Stable insertion order models ownership boundaries: a module mapping replaces its
-            // leading wrapper fence, while the trailing fence replaces a mapping at body end.
-            // For two source anchors, retain the richer named segment as before.
-            if previous.is_unmapped != mapping.is_unmapped
-                || (!mapping.is_unmapped
-                    && previous.name_index.is_none()
-                    && mapping.name_index.is_some())
+        sm.mappings.sort_by_key(|m| (m.gen_line, m.gen_col));
+        let mut deduplicated: Vec<Mapping> = Vec::with_capacity(sm.mappings.len());
+        for mapping in sm.mappings.drain(..) {
+            if let Some(previous) = deduplicated.last_mut()
+                && previous.gen_line == mapping.gen_line
+                && previous.gen_col == mapping.gen_col
             {
-                *previous = mapping;
+                // Stable insertion order models ownership boundaries: a module mapping replaces its
+                // leading wrapper fence, while the trailing fence replaces a mapping at body end.
+                // For two source anchors, retain the richer named segment as before.
+                if previous.is_unmapped != mapping.is_unmapped
+                    || (!mapping.is_unmapped
+                        && previous.name_index.is_none()
+                        && mapping.name_index.is_some())
+                {
+                    *previous = mapping;
+                }
+            } else {
+                deduplicated.push(mapping);
             }
-        } else {
-            deduplicated.push(mapping);
         }
+        sm.mappings = deduplicated;
+        sm
     }
-    sm.mappings = deduplicated;
-    sm
 }

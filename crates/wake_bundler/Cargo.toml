@@ -37,3 +37,7 @@ tempfile.workspace = true
 [[bench]]
 name = "bundle"
 harness = false
+
+[[bench]]
+name = "northstar"
+harness = false

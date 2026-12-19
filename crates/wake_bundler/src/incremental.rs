@@ -44,7 +44,7 @@ use federation_runtime::{
 };
 pub(crate) use jobs::PublicationStore;
 use jobs::update_input;
-use source_map::attach_source_map;
+use source_map::MapPass;
 pub(crate) use source_map::map_source_name;
 use styles::{build_style_artifacts, sort_styles};
 
@@ -1451,6 +1451,7 @@ pub(super) enum Recheck {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static MAP_ALIGNMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FULL_LINK_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static NEW_LINK_INPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1863,6 +1864,7 @@ pub struct IncrementalBundler {
     /// Export liveness is a pure function of semantic scan summaries and link options. Chunk
     /// planning is intentionally not cached here: it is recomputed from optimizer-retained edges.
     link_plan: Option<LinkPlan>,
+    map_fragments: Option<Arc<source_map::Fragments>>,
     link_plan_reuse_count: AtomicU64,
     topology_invalidated: AtomicBool,
     topology_reuse_count: AtomicU64,
@@ -2250,6 +2252,7 @@ impl IncrementalBundler {
         self.memory_parse_vcs = accepted.memory_parse_vcs.clone();
         self.stable_graph = accepted.stable_graph.clone();
         self.link_plan = accepted.link_plan.clone();
+        self.map_fragments = accepted.map_fragments.clone();
         self.worker_artifacts = accepted.worker_artifacts.clone();
         self.topology_invalidated.store(
             accepted.topology_invalidated.load(Ordering::Acquire),
@@ -2353,6 +2356,7 @@ impl IncrementalBundler {
             memory_parse_vcs: FxHashMap::default(),
             stable_graph: None,
             link_plan: None,
+            map_fragments: None,
             link_plan_reuse_count: AtomicU64::new(0),
             topology_invalidated: AtomicBool::new(true),
             topology_reuse_count: AtomicU64::new(0),
@@ -2547,6 +2551,7 @@ impl IncrementalBundler {
         self.memory_parse_vcs.clear();
         self.stable_graph = None;
         self.link_plan = None;
+        self.map_fragments = None;
         self.topology_invalidated.store(true, Ordering::Release);
     }
 
@@ -5511,6 +5516,12 @@ impl IncrementalBundler {
         // aligns module-local mappings through minify's string rewrites and scope concatenation.
         // Mapping collection must never participate in output decisions.
         let want_map = self.sourcemap;
+        let mut maps = MapPass::new(
+            self.map_fragments.take(),
+            &map_of,
+            &bodies,
+            want_map && !self.one_shot,
+        );
         let cwd = if want_map && !self.isolated_chunks {
             std::env::current_dir().ok()
         } else {
@@ -5582,12 +5593,10 @@ impl IncrementalBundler {
                     record_linked(linked, output.entry(), &body_placements);
                 }
                 if want_map {
-                    attach_source_map(
+                    maps.attach_source_map(
                         &mut output.chunks[output.entry_chunk],
                         &body_placements,
                         &modules,
-                        &bodies,
-                        &map_of,
                         self,
                         map_root,
                     );
@@ -5641,9 +5650,7 @@ impl IncrementalBundler {
                         let Some(placements) = chunk_placements.get(&chunk.chunk_id) else {
                             continue;
                         };
-                        attach_source_map(
-                            chunk, placements, &modules, &bodies, &map_of, self, map_root,
-                        );
+                        maps.attach_source_map(chunk, placements, &modules, self, map_root);
                     }
                 }
                 if let Some(delivery) = &mut delivery {
@@ -5676,6 +5683,7 @@ impl IncrementalBundler {
                 }
             }
         };
+        self.map_fragments = maps.finish();
         for chunk in &mut output.chunks {
             chunk.styles = style_files
                 .get(&chunk.chunk_id)

@@ -788,8 +788,12 @@ jobs:
       - run: cargo test --locked --offline -p wake_bundler --test performance_invariants --release
         env:
           CARGO_NET_OFFLINE: "true"
-      - run: node --test scripts/performance/performance-report.test.mjs scripts/performance/performance-history.test.mjs
+      - run: node --test scripts/performance/*.test.mjs
       - run: cargo bench --workspace --bench '*' --locked --offline --no-run
+        env:
+          CARGO_NET_OFFLINE: "true"
+      - name: Verify Northstar incremental work and cold output parity
+        run: cargo bench --locked --offline -p wake_bundler --bench northstar -- --test
         env:
           CARGO_NET_OFFLINE: "true"
 

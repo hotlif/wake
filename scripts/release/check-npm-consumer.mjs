@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
 import { hostPlatform, platformSuffixes } from '../shared/native-platforms.mjs'
+import { recordInstallation } from '../performance/package-footprint.mjs'
 import { checkInstalledTestHost, runInstalledLintSmoke } from './npm-consumer-lint-smoke.mjs'
 
 const repositoryRoot = resolve(import.meta.dirname, '../..')
@@ -294,7 +295,9 @@ if (!existsSync(join(project, 'package-lock.json'))) {
 if (existsSync(join(project, 'node_modules'))) {
   throw new Error('package-lock-only unexpectedly created node_modules before npm ci')
 }
+const installStart = performance.now()
 run(npmCommand, ['ci', ...ciArguments], project)
+const installElapsed = performance.now() - installStart
 
 if (existsSync(join(project, '.pnp.cjs'))) {
   throw new Error('npm consumer unexpectedly generated .pnp.cjs')
@@ -345,6 +348,7 @@ for (const [name, { archiveName }] of optionalPlatformArchives) {
 }
 
 checkInstalledTestHost(project, platformPackage)
+recordInstallation(project, [...expectedPackages.keys()], Object.values(archives), installElapsed, 'Wake consumer')
 
 const workspaceLink = realpathSync(join(project, 'node_modules/wake-npm-consumer-shared'))
 const workspaceSource = realpathSync(join(project, 'packages/shared'))

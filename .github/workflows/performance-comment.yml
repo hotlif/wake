@@ -1,0 +1,40 @@
+name: PR performance comparison
+
+on:
+  workflow_run:
+    workflows: [Performance]
+    types: [completed]
+
+# The measurement workflow remains read-only. Never check out PR code here.
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: wake-comment-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wake-pr-${{ github.event.workflow_run.id }}-*
+          path: ${{ runner.temp }}/performance-json
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Update the comparison for the current PR head
+        if: always() && !cancelled()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/performance/pr-comment.mjs "$RUNNER_TEMP/performance-json"

@@ -1,12 +1,94 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import test from 'node:test'
 
 import { evaluateReport, normalizeEstimate, renderMarkdown } from './performance-report.mjs'
 import * as performanceRunner from './run-performance.mjs'
+import { applicationEntries, sampleEstimate } from './northstar-app.mjs'
 
 const { compareProbeResults, keyBenchmarks, reportEntries } = performanceRunner
+
+test('a new Northstar harness is installed once and never replaces an existing benchmark', t => {
+  const root = mkdtempSync(resolve(tmpdir(), 'wake-harness-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const crate = resolve(root, 'crates/wake_bundler')
+  const manifest = resolve(crate, 'Cargo.toml')
+  const bench = resolve(crate, 'benches/northstar.rs')
+  mkdirSync(resolve(crate, 'benches'), { recursive: true })
+  writeFileSync(manifest, '[[bench]]\nname = "bundle"\n')
+  performanceRunner.bootstrapNorthstar(root)
+  assert.equal(readFileSync(bench, 'utf8'), readFileSync('crates/wake_bundler/benches/northstar.rs', 'utf8'))
+  writeFileSync(bench, '// base')
+  performanceRunner.bootstrapNorthstar(root)
+  assert.equal(readFileSync(bench, 'utf8'), '// base')
+  assert.equal(readFileSync(manifest, 'utf8').match(/name = "northstar"/g).length, 1)
+})
+
+test('Criterion has a nested median as well as a mean, unlike application samples', () => {
+  const data = { ...estimate(100), median: estimate(92).mean }
+  assert.equal(normalizeEstimate(data).point, 100)
+  assert.equal(normalizeEstimate(data).confidenceLevel, 0.95)
+})
+
+test('application ranges have no confidence level and retests use their own baseline', () => {
+  const [entry] = applicationEntries([{ reload: [100, 102, 98] }, { reload: [124, 122, 123] }])
+  const measured = evaluateReport({
+    schemaVersion: 'wake.performance.v1', enforce: true,
+    benchmarks: [{ ...entry, retest: sampleEstimate([125]), retestBase: sampleEstimate([124]) }],
+  })
+  const [row] = measured.benchmarks
+  assert.equal(row.base.point, 100)
+  assert.equal(row.base.lower, 98)
+  assert.equal(row.base.upper, 102)
+  assert.equal(row.base.confidenceLevel, undefined)
+  assert.ok(row.second.changePercent < 1)
+  assert.equal(measured.failed, false)
+  assert.throws(() => sampleEstimate([]))
+  assert.throws(() => sampleEstimate([NaN]))
+})
+
+test('Northstar uses a shared verified fixture and one retest for its four PR gates', () => {
+  const { benchmarkPlan } = performanceRunner
+  const specs = benchmarkPlan('full').specs.filter(spec => spec.bench === 'northstar')
+  assert.equal(specs.length, 1)
+  assert.equal(specs[0].package, 'wake_bundler')
+  assert.ok(benchmarkPlan('key','bundler').specs.includes(specs[0]))
+  assert.deepEqual(specs[0].gateIds, ['northstar/edit_config','northstar/edit_16_operations',
+    'northstar/dev_config', 'northstar/dev_config_map'])
+  assert.deepEqual(performanceRunner.keyRetestSpecsForIds(specs[0].gateIds), specs)
+  assert.ok(specs[0].fixture.includes('generate.mjs'))
+  assert.ok(specs[0].fixture.includes('profile.mjs'))
+  assert.ok(specs[0].fixture.includes('expected/project.json'))
+  const input = resolve('generated', 'input')
+  const plan = performanceRunner.measurementPlan('/base', '/head/target', '/results', input)
+  for (const run of Object.values(plan)) assert.equal(run.northstarInput, input)
+  assert.notEqual(
+    performanceRunner.benchmarkDefinitionSha256(specs[0]),
+    performanceRunner.benchmarkDefinitionSha256({ ...specs[0], fixture: [] }),
+  )
+})
+
+test('the warning boundary is exclusive and the retest boundary is inclusive', () => {
+  const report = evaluateReport({
+    schemaVersion: 'wake.performance.v1', enforce: true,
+    benchmarks: [
+      { id: 'at-warning', gate: true, base: estimate(100), head: estimate(105) },
+      { id: 'at-failure', gate: true, base: estimate(100), head: estimate(115), retest: estimate(115) },
+    ],
+  })
+  assert.deepEqual(report.benchmarks.map(item => item.status), ['stable', 'failure'])
+})
+
+test('application metrics keep units separate and require a confirmed regression', () => {
+  const report = evaluateReport({
+    schemaVersion: 'wake.performance.v1', baseSha:'1'.repeat(40),headSha:'2'.repeat(40), enforce:true,
+    benchmarks:[{id:'cli/bytes',unit:'bytes',gate:true,base:estimate(1024),head:estimate(2048),retest:estimate(2048)}],
+  })
+  assert.equal(report.failed,true)
+  assert.match(renderMarkdown(report), /1.00 KiB.*2.00 KiB/)
+})
 
 test('PR shards partition every key benchmark and keep the equivalence gate with the bundler', () => {
   const { benchmarkPlan } = performanceRunner
