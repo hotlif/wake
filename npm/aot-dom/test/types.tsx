@@ -1,7 +1,18 @@
 import { createContext, createPortal, createTextCell, ErrorBoundary, type Child, type Component, type JSX, type TextCell,
   keyed, mount, useCell, useContext, useEffect, useList, useRef, useState } from '@crab-dev/aot-dom'
 import { jsxStatic, jsxStaticAttrs, jsxText, mountStatic, mountText, textState } from '@crab-dev/aot-dom/static'
-import { jsxBasicAttrs } from '@crab-dev/aot-dom/jsx-runtime'
+import { jsxBasicAttrs, jsxRecord, jsxTemplate } from '@crab-dev/aot-dom/jsx-runtime'
+
+const shape = ['p', ['className', 0], 1] as const
+for (const template of [jsxTemplate, jsxRecord]) {
+  template(shape, { get s0() { return 'live' }, s1: () => 'value' })
+  template(shape, { s0: '', s1: 'data' }, true)
+  // @ts-expect-error the compiler proof is boolean
+  template(shape, { s1: 'data' }, 'true')
+}
+jsxStatic('svg', { children: jsxStaticAttrs('circle', { id: 'dot' }) })
+// @ts-expect-error closed trees require known tags
+jsxStatic('unknown-tag', null)
 
 jsxStaticAttrs('div', { id: 'app', 'data-value': 'ok', children: 'Ready' })
 jsxBasicAttrs('button', { className: 'primary', 'aria-label': 'add', onClick: () => {} })

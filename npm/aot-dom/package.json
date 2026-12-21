@@ -28,6 +28,10 @@
       "types": "./types/static.d.ts",
       "default": "./dist/static.mjs"
     },
+    "./scheduler": {
+      "types": "./types/scheduler.d.ts",
+      "default": "./dist/scheduler.mjs"
+    },
     "./package.json": "./package.json"
   },
   "files": [

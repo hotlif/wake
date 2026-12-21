@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+mod esm_bindings;
+
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
@@ -37,6 +39,7 @@ use wake_ecma_minify::{
 };
 use wake_ecma_parser::{ParseOptions, parse, parse_for_output};
 
+pub use esm_bindings::EsmBindings;
 pub use wake_common::Span;
 pub use wake_ecma_ast::SourceType;
 pub use wake_ecma_transform::{BrowserTarget, TargetEnv};
@@ -614,11 +617,17 @@ enum ExportStarFacts {
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct OptimizeLinkFacts {
     export_liveness: Option<ExportLivenessFacts>,
+    aot_imports: wake_ecma_minify::LinkerAotImports,
     export_stars: Vec<ExportStarFacts>,
     internal_esm_requests: Vec<ModuleRequest>,
 }
 
 impl OptimizeLinkFacts {
+    /// Local binding, optional namespace member and public AOT DOM export.
+    pub fn set_aot_imports(&mut self, imports: &[(String, Option<String>, String)]) {
+        self.aot_imports = wake_ecma_minify::LinkerAotImports::new(imports);
+    }
+
     pub fn set_export_liveness(
         &mut self,
         module_id: u32,
@@ -1498,6 +1507,7 @@ impl CompilerBackend {
         } else if options.mode == ModuleMode::PreserveCommonJs {
             input.set_preserve_commonjs(true);
         }
+        input.aot_imports = link_facts.aot_imports.clone();
         input.set_bundled_internal_esm_dependencies(
             link_facts
                 .internal_esm_requests

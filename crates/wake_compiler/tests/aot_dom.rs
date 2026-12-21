@@ -646,6 +646,51 @@ fn immutable_host_rows_select_a_fixed_writer_only_for_closed_template_views() {
 }
 
 #[test]
+fn editable_records_keep_native_field_semantics_and_reject_unsafe_shapes() {
+    let source = r#"export function Row({item, active}) {
+        return <div className={active ? 'selected' : 'order'} role="listitem" data-id={item.id}>
+          <button type="button" aria-pressed={active}>{'#'+item.id}</button>
+          <span>{item.name}</span><span>{item.status}</span><strong>{item.amount}</strong>
+          <input aria-label={'Note '+item.id} defaultValue={item.note} />
+        </div>
+    }"#;
+    let code = compile(source);
+    assert!(code.contains("jsxRecord as "), "{code}");
+    let shadowed = compile(&format!("const _jsxRecord = 1; {source}"));
+    assert!(
+        shadowed.contains("jsxRecord as __wake_jsx_record"),
+        "{shadowed}"
+    );
+    assert!(
+        code.contains("defaultValue") && code.contains("aria-pressed"),
+        "{code}"
+    );
+    for change in [
+        "value={item.note}",
+        "ref={item.ref}",
+        "type='file'",
+        "{...item}",
+        "checked={active}",
+        "onInput={item.write}",
+        "type='file' defaultValue={item.note}",
+        "defaultValue={item.note} value={item.note}",
+        "defaultValue={item.note} ref={item.ref}",
+        "defaultValue={item.note} {...item}",
+    ] {
+        let output = compile(&source.replace("defaultValue={item.note}", change));
+        assert!(!output.contains("jsxRecord"), "{output}");
+    }
+    let listener = compile(&source.replace("<button ", "<button onClick={() => save(item)} "));
+    assert!(!listener.contains("jsxRecord"), "{listener}");
+    let dev = transpile_module(
+        SourceText::new("record.tsx", source),
+        &TranspileOptions::new(Language::TypeScript).with_jsx(AutomaticJsxOptions::development()),
+    )
+    .unwrap();
+    assert!(!dev.code().contains("jsxRecord"));
+}
+
+#[test]
 fn production_jsx_carries_a_clone_plan_for_fixed_html_hosts_with_live_content() {
     let source = r#"
     import { useState } from "@crab-dev/aot-dom";
@@ -787,17 +832,78 @@ fn closed_text_state_uses_direct_bindings_only_for_proven_local_writes() {
         ("onClick", "onClickCapture"),
         ("onClick", "onDoubleClick"),
         ("{n}</span>", "{other}</span>"),
-        ("{n}</span>", "{n+1}</span>"),
+        ("{n}</span>", "{n+other}</span>"),
         ("<Counter/>", "<Counter key='first'/>"),
         ("function Counter()", "export function Counter()"),
         ("function Counter()", "function Counter(props)"),
-        ("<div>", "<div title={n}>"),
+        ("<div>", "<div title={other}>"),
         ("<div>", "<div {...props}>"),
     ] {
         let changed = source.replace(old, new);
         let code = compile(&changed);
         assert!(
             !code.contains("jsxText") && !code.contains("mountText"),
+            "{changed}: {code}"
+        );
+    }
+}
+
+#[test]
+fn closed_scalar_mounts_require_proven_local_expressions_and_simple_hosts() {
+    let source = r#"import {mount as show, useState as init} from '@crab-dev/aot-dom';
+        function Counter(){const [n,set]=init(0);
+          return <button onClick={()=>set(n+1)}>{n}</button>}
+        show(root,<Counter/>)"#;
+    for input in [
+        source.replace("{n}", "{n+1}"),
+        source.replace("<button", "<button data-count={n}"),
+        source.replace("<button", "<button disabled={n>=10}"),
+        source.replace("<button", "<button title={n?'odd':'even'}"),
+    ] {
+        let code = compile(&input);
+        assert!(
+            code.contains("jsxText as ")
+                && code.contains("mountScalar as show")
+                && code.contains("scalarState as init")
+                && code.contains("set(n() + 1)")
+                && !code.contains("jsx-runtime"),
+            "{input}: {code}"
+        );
+    }
+    let source = source
+        .replace("<button", "<button data-count={n} disabled={n>=10}")
+        .replace("{n}</button>", "{n+1}</button>");
+    let code = compile(&source);
+    assert!(code.contains("children: () => n() + 1"), "{code}");
+    assert!(
+        code.contains("get disabled()") && code.contains("n() >= 10"),
+        "{code}"
+    );
+    assert!(code.contains("get \"data-count\"()"), "{code}");
+    assert!(!compile(&code).contains("n()()"));
+    for (old, new) in [
+        ("n+1}", "n+read()}"),
+        ("n+1}", "n+external}"),
+        ("n>=10", "config.flag"),
+        ("n>=10", "getDisabled(n)"),
+        ("data-count={n}", "data-count={()=>set(1)}"),
+        ("data-count", "value"),
+        ("data-count", "style"),
+        ("data-count", "ref"),
+        ("set(n+1)", "set(compute(n))"),
+        ("onClick", "onClickCapture"),
+        ("<button", "<button {...more}"),
+        ("<button", "<button key={n}"),
+        ("function Counter()", "function Counter(props)"),
+        ("function Counter()", "export function Counter()"),
+        ("init(0)", "init({})"),
+    ] {
+        let changed = source.replace(old, new);
+        let code = compile(&changed);
+        assert!(
+            !code.contains("mountScalar")
+                && !code.contains("mountText")
+                && !code.contains("jsxBasic"),
             "{changed}: {code}"
         );
     }
@@ -844,6 +950,39 @@ fn fixed_string_attributes_keep_closed_mounts_small() {
                 "{output}"
             );
         }
+    }
+}
+
+#[test]
+fn closed_controlled_fields_keep_live_values_without_the_row_factory() {
+    let app = r#"import { mount, useState } from '@crab-dev/aot-dom'
+        function Form() {
+            const [text, set] = useState('')
+            return <div><input value={text} onInput={e => set(e.currentTarget.value)} />
+              <label>{text}</label></div>
+        }
+        mount(root, <Form />)"#;
+    for field in [
+        "input value",
+        "textarea value",
+        "input type='checkbox' checked",
+    ] {
+        let code = compile(&app.replace("input value", field));
+        assert!(
+            code.contains("jsxFields as ") && code.contains("text()"),
+            "{code}"
+        );
+    }
+    for field in [
+        "select value",
+        "input ref={ref} value",
+        "input key='x' value",
+        "input {...extra} value",
+        "input style={style} value",
+        "input type={kind} value",
+    ] {
+        let code = compile(&app.replace("input value", field));
+        assert!(!code.contains("jsxFields as "), "{code}");
     }
 }
 

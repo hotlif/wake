@@ -55,15 +55,21 @@ const STATIC_DOM: &str = "@crab-dev/aot-dom/static";
 // These literal attributes have the same string semantics on HTML and SVG
 // parents. Exclude setters, event names, CSS, refs and arbitrary computed keys.
 fn fixed_attribute(interner: &wake_common::Interner, property: &ObjectProperty<'_>) -> bool {
-    if property.computed
-        || property.method
-        || property.kind != PropertyKind::Init
-        || !matches!(property.value, Expression::StringLiteral(_))
-    {
+    matches!(property.value, Expression::StringLiteral(_))
+        && scalar_attribute(interner, property, false)
+}
+
+fn scalar_attribute(
+    interner: &wake_common::Interner,
+    property: &ObjectProperty<'_>,
+    allow_disabled: bool,
+) -> bool {
+    if property.computed || property.method || property.kind != PropertyKind::Init {
         return false;
     }
-    fn allowed(name: &str) -> bool {
-        matches!(name, "className" | "htmlFor" | "id" | "title" | "role")
+    let allowed = |name: &str| {
+        (allow_disabled && name == "disabled")
+            || matches!(name, "className" | "htmlFor" | "id" | "title" | "role")
             || name
                 .strip_prefix("aria-")
                 .or_else(|| name.strip_prefix("data-"))
@@ -73,7 +79,7 @@ fn fixed_attribute(interner: &wake_common::Interner, property: &ObjectProperty<'
                             .bytes()
                             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                 })
-    }
+    };
     match property.key {
         PropertyKey::Ident(id) => interner.with_resolved(id.name, allowed),
         PropertyKey::String(key) => interner.resolve_js(key.value).as_str().is_some_and(allowed),
@@ -100,6 +106,9 @@ struct HostTemplateWork {
     hosts: usize,
     static_attributes: usize,
     bytes: usize,
+    record: bool,
+    text_input: bool,
+    event: bool,
 }
 
 // Development JSX always passes six arguments. Only the synthetic key
@@ -111,6 +120,16 @@ fn unkeyed_args<'a, 'b>(args: &'b [Expression<'a>]) -> &'b [Expression<'a>] {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BasicMode {
+    Plain,
+    Fixed,
+    Fields,
+    // The ordinary basic factory cannot write scalar attributes or
+    // expressions. Only select this mode if the local-state proof succeeds.
+    Scalar,
+}
+
 struct BasicMount<'s> {
     cell_readers: wake_common::FxHashSet<Atom>,
     interner: &'s wake_common::Interner,
@@ -118,7 +137,8 @@ struct BasicMount<'s> {
     components: wake_common::FxHashSet<Atom>,
     valid: bool,
     has_element: bool,
-    has_attributes: bool,
+    has_fields: bool,
+    mode: BasicMode,
 }
 
 impl BasicMount<'_> {
@@ -127,11 +147,15 @@ impl BasicMount<'_> {
             (id.name == self.atoms.jsx || id.name == self.atoms.jsxs || id.name == self.atoms.jsx_dev))
     }
 
-    fn child(&self, child: Expression<'_>) -> bool {
+    fn child(&mut self, child: Expression<'_>) -> bool {
         match child {
             Expression::Identifier(_)
             | Expression::StringLiteral(_)
             | Expression::NumberLiteral(_) => true,
+            Expression::Binary(_) | Expression::Conditional(_) => {
+                self.mode = BasicMode::Scalar;
+                true
+            }
             // A reader in child position goes through the same element/render
             // path in both factories. Never infer a scalar type from a call.
             Expression::Call(call) => {
@@ -159,10 +183,14 @@ impl BasicMount<'_> {
         let Expression::StringLiteral(tag) = tag else {
             return false;
         };
+        let field = self.interner.resolve_js(tag.value);
+        let field = field.as_str();
         if !matches!(
-            self.interner.resolve_js(tag.value).as_str(),
+            field,
             Some(
                 "button"
+                    | "input"
+                    | "textarea"
                     | "div"
                     | "span"
                     | "p"
@@ -193,13 +221,36 @@ impl BasicMount<'_> {
         ) {
             return false;
         }
+        let control = matches!(field, Some("input" | "textarea"));
+        self.has_fields |= control;
         self.has_element = true;
         props.properties.iter().all(|member| {
             let ObjectMember::Property(p) = member else {
                 return false;
             };
             if fixed_attribute(self.interner, p) {
-                self.has_attributes = true;
+                if self.mode == BasicMode::Plain {
+                    self.mode = BasicMode::Fixed;
+                }
+                return true;
+            }
+            if control
+                && let PropertyKey::Ident(id) = p.key
+                && !p.computed
+                && !p.method
+                && p.kind == PropertyKind::Init
+                && self.interner.with_resolved(id.name, |name| {
+                    name == "value"
+                        || (field == Some("input")
+                            && (name == "checked"
+                                || (name == "type"
+                                    && matches!(p.value, Expression::StringLiteral(_)))))
+                })
+            {
+                return true;
+            }
+            if scalar_attribute(self.interner, p, true) {
+                self.mode = BasicMode::Scalar;
                 return true;
             }
             let PropertyKey::Ident(key) = p.key else {
@@ -290,6 +341,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             AutomaticJsxBinding::Jsx => "__wake_jsx",
             AutomaticJsxBinding::Jsxs => "__wake_jsxs",
             AutomaticJsxBinding::JsxTemplate => "__wake_jsx_template",
+            AutomaticJsxBinding::JsxRecord => "__wake_jsx_record",
             AutomaticJsxBinding::Fragment => "__wake_fragment",
             AutomaticJsxBinding::JsxDev => "__wake_jsx_dev",
             AutomaticJsxBinding::MergeProps => "__wake_merge_props",
@@ -846,12 +898,18 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         } else if key.is_none()
             && !self.ctx.top_level
             && self.options.jsx_import_source == "@crab-dev/aot-dom"
-            && let Some((spec, slots)) = self.host_template(span, type_expr, props)
+            && let Some((spec, slots, record)) = self.host_template(span, type_expr, props)
         {
             call.element = spec;
             call.props = slots;
-            AutomaticJsxCallKind::Template {
-                helper: self.automatic_jsx_alias(AutomaticJsxBinding::JsxTemplate),
+            if record {
+                AutomaticJsxCallKind::Record {
+                    helper: self.automatic_jsx_alias(AutomaticJsxBinding::JsxRecord),
+                }
+            } else {
+                AutomaticJsxCallKind::Template {
+                    helper: self.automatic_jsx_alias(AutomaticJsxBinding::JsxTemplate),
+                }
             }
         } else {
             AutomaticJsxCallKind::Production {
@@ -869,8 +927,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         span: Span,
         tag: Expression<'a>,
         props: Expression<'a>,
-    ) -> Option<(Expression<'a>, Expression<'a>)> {
-        // Six host tuples and four static attributes cannot fit in shorter inputs.
+    ) -> Option<(Expression<'a>, Expression<'a>, bool)> {
+        // Small hosts stay on the ordinary writer.
         let budget = (span.hi - span.lo) as usize;
         if budget < 6 * 10 + 4 * 10 {
             return None;
@@ -878,7 +936,16 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let mut work = HostTemplateWork::default();
         let mut slots = self.new_vec();
         let tree = self.host_template_node(&mut work, &mut slots, tag, props)?;
-        if work.hosts < 6 || work.static_attributes < 4 || work.bytes + 12 > budget {
+        if work.hosts < 6 || work.bytes + 12 > budget {
+            return None;
+        }
+        if work.record {
+            // Opt into the richer protocol only for editable, event-free
+            // records. Ordinary templates keep their original wire format.
+            if !work.text_input || work.event {
+                return None;
+            }
+        } else if work.static_attributes < 4 {
             return None;
         }
         // One lazy module var per site. A cyclic importer can call the component
@@ -905,7 +972,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             span,
             properties: slots,
         }));
-        Some((spec, slots))
+        Some((spec, slots, work.record))
     }
 
     fn host_template_slot(
@@ -951,10 +1018,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 tag_name,
                 "a" | "article"
                     | "aside"
+                    | "button"
                     | "div"
                     | "em"
                     | "footer"
                     | "header"
+                    | "input"
                     | "li"
                     | "main"
                     | "nav"
@@ -976,6 +1045,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             return None;
         }
         work.hosts += 1;
+        work.record |= matches!(tag_name, "input" | "button");
         work.bytes += tag_name.len() + 8;
         let mut attrs = self.new_vec();
         let text = |value: &str| {
@@ -1000,7 +1070,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 _ => return None,
             };
             if name == "children" {
-                if children.replace(p.value).is_some() {
+                if tag_name == "input" || children.replace(p.value).is_some() {
                     return None;
                 }
                 continue;
@@ -1013,19 +1083,28 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             if seen.contains(&name) {
                 return None;
             }
-            let is_static = name == "className"
-                || name.strip_prefix("aria-").is_some_and(|s| {
+            let named = name
+                .strip_prefix("aria-")
+                .or_else(|| name.strip_prefix("data-"))
+                .is_some_and(|s| {
                     !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
                 });
+            let default_value = tag_name == "input" && name == "defaultValue";
+            let extra = name == "role"
+                || name.starts_with("data-") && named
+                || tag_name == "button" && name == "type";
+            work.text_input |= default_value;
+            work.record |= extra;
+            let is_static = name == "className" || named || extra;
             let static_value = match p.value {
-                Expression::StringLiteral(value) if is_static => {
+                Expression::StringLiteral(value) if is_static && !live_attribute => {
                     Some(self.interner.resolve_js(value.value))
                 }
                 _ => None,
             };
             if let Some(value) = &static_value {
                 let value = value.as_str()?;
-                if live_attribute || !value.bytes().all(|byte| (32..=126).contains(&byte)) {
+                if !value.bytes().all(|byte| (32..=126).contains(&byte)) {
                     return None;
                 }
                 let attribute = if name == "className" { "class" } else { &name };
@@ -1040,11 +1119,16 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 attrs.push(Some(p.value));
                 work.static_attributes += 1;
             } else if name == "className"
+                || named
+                || default_value
+                || name == "role"
                 || (name.strip_prefix("on").is_some_and(|s| {
                     s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
                         && s.bytes().all(|b| b.is_ascii_alphabetic())
                 }) && matches!(p.value, Expression::Arrow(_) | Expression::Function(_)))
             {
+                work.event |= name.starts_with("on");
+                work.record |= named || default_value;
                 let index = self.host_template_slot(slots, p.value, false);
                 work.bytes += name.len() + 5 + index.checked_ilog10().unwrap_or(0) as usize;
                 attrs.push(Some(text(&name)));
@@ -1483,7 +1567,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// A single closed mount needs one family of imported bindings either way.
     /// Reject imports, exports or JSX requiring the general DOM path before
     /// selecting the smaller implementation. No new requests or per-site code.
-    fn is_basic_mount(&self, body: &[Statement<'a>], has_attributes: &mut bool) -> bool {
+    fn is_basic_mount(&self, body: &[Statement<'a>], mode: &mut BasicMode) -> bool {
         if (self.options.jsx_dev && !self.bundled_dev)
             || self.options.jsx_import_source != "@crab-dev/aot-dom"
             || self.dependencies.len() != 1
@@ -1542,7 +1626,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             atoms: self.jsx_atoms(),
             components: Default::default(),
             has_element: false,
-            has_attributes: false,
+            has_fields: false,
+            mode: BasicMode::Plain,
             valid: true,
         };
         if !check.automatic(tree) {
@@ -1604,7 +1689,16 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 return false;
             }
         }
-        *has_attributes = check.has_attributes;
+        *mode = if check.has_fields {
+            // Controlled properties need the ordinary reactive scope. Never
+            // redirect a tree containing them to a local scalar mount.
+            if self.options.jsx_dev || check.mode == BasicMode::Scalar {
+                return false;
+            }
+            BasicMode::Fields
+        } else {
+            check.mode
+        };
         check.has_element
     }
 
@@ -1621,16 +1715,19 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         {
             return None;
         }
-        let mut has_attributes = false;
-        if self.is_basic_mount(body, &mut has_attributes) {
-            if self.specialize_text_mount(body) {
+        let mut mode = BasicMode::Plain;
+        if self.is_basic_mount(body, &mut mode) {
+            if mode == BasicMode::Fields {
+                return Some("jsxFields");
+            }
+            if self.specialize_text_mount(body, mode == BasicMode::Scalar) {
                 return Some("jsxText");
             }
-            return Some(if has_attributes {
-                "jsxBasicAttrs"
-            } else {
-                "jsxBasic"
-            });
+            match mode {
+                BasicMode::Plain => return Some("jsxBasic"),
+                BasicMode::Fixed => return Some("jsxBasicAttrs"),
+                BasicMode::Scalar | BasicMode::Fields => {}
+            }
         }
         if self.options.jsx_dev {
             return None;
@@ -1766,6 +1863,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 AutomaticJsxBinding::JsxDev => atoms.jsx_dev,
                 AutomaticJsxBinding::MergeProps => self.merge_props_alias(),
                 AutomaticJsxBinding::JsxTemplate
+                | AutomaticJsxBinding::JsxRecord
                 | AutomaticJsxBinding::Derive
                 | AutomaticJsxBinding::HookArgs => self.automatic_jsx_alias(binding),
             };

@@ -64,10 +64,14 @@ impl TypedProgram {
         plan: &TypedLoweringPlan,
     ) -> Result<Self, TypedIrError> {
         let aot = semantic.map_or_else(Default::default, |m| {
-            let mut aot = wake_aot_dom::analyze(program, interner, m);
-            if plan.bundled_commonjs {
-                // The bundle has already linked imports. Reader names only mark reusable ESM.
+            let imports = plan.aot_imports.bindings();
+            let mut aot = wake_aot_dom::analyze_with_imports(program, interner, m, imports);
+            if plan.bundled_commonjs || !imports.is_empty() {
+                // A linked barrel need not export useCell under that name.
+                // Reader names mark reusable standalone component libraries.
                 aot.reader_exports.clear();
+            } else {
+                aot.validate_reader_exports(program, m);
             }
             aot
         });
@@ -81,7 +85,11 @@ impl TypedProgram {
         for (span, name) in lowerer.aot.bindings.drain(..) {
             let kind = if lowerer.aot.rest_helpers.contains(&span) {
                 DeclKind::Function
-            } else if lowerer.aot.branch_values.contains(&span) {
+            } else if lowerer.aot.key_parameters.contains(&span) {
+                DeclKind::Param
+            } else if lowerer.aot.branch_values.contains(&span)
+                || lowerer.aot.keyed_factories.contains_key(&span)
+            {
                 DeclKind::Let
             } else {
                 DeclKind::Const
@@ -1408,6 +1416,111 @@ impl<'i> Lowerer<'i> {
         )
     }
 
+    // Match the runtime's Map semantics even for NaN and signed zero.
+    // last && (key === key ? key === last.key : last.key !== last.key)
+    fn same_branch_key(&mut self, span: Span, key: Span) -> NodeId {
+        use wake_ecma_ast::{BinaryOperator, LogicalOperator};
+        let current = |b: &mut Self| b.field_owner(key, key, NameRole::Reference);
+        let previous = |b: &mut Self| {
+            let object = b.field_owner(span, span, NameRole::Reference);
+            let property = b.name_text(
+                "key".into(),
+                span,
+                NameRole::Property,
+                NameSyntax::Identifier,
+            );
+            b.finish(
+                span,
+                IrNodeData::MemberExpression {
+                    object,
+                    property,
+                    property_kind: PropertyKeyKind::Identifier,
+                    optional: false,
+                },
+            )
+        };
+        let compare = |b: &mut Self, left, right, operator| {
+            b.finish(
+                span,
+                IrNodeData::BinaryExpression {
+                    operator,
+                    left,
+                    right,
+                },
+            )
+        };
+        let left = current(self);
+        let right = current(self);
+        let test = compare(self, left, right, BinaryOperator::StrictEq);
+        let left = current(self);
+        let right = previous(self);
+        let consequent = compare(self, left, right, BinaryOperator::StrictEq);
+        let left = previous(self);
+        let right = previous(self);
+        let alternate = compare(self, left, right, BinaryOperator::StrictNotEq);
+        let right = self.finish(
+            span,
+            IrNodeData::ConditionalExpression {
+                test,
+                consequent,
+                alternate,
+            },
+        );
+        let left = self.field_owner(span, span, NameRole::Reference);
+        self.finish(
+            span,
+            IrNodeData::LogicalExpression {
+                operator: LogicalOperator::And,
+                left,
+                right,
+            },
+        )
+    }
+
+    // Evaluate the key once and publish a replacement only after building
+    // the entire descriptor. This also keeps event factories on the miss path.
+    // (key => last && sameKey(last.key, key) ? last : last = jsx(..., key))(read())
+    fn keyed_factory(&mut self, call: &wake_ecma_ast::CallExpression<'_>, key: Span) -> NodeId {
+        let span = call.span;
+        let test = self.same_branch_key(span, key);
+        let consequent = self.field_owner(span, span, NameRole::Reference);
+        let left = self.field_owner(span, span, NameRole::AssignmentTarget);
+        let callee = self.expression(&call.callee, NameRole::Reference);
+        let arguments = call
+            .arguments
+            .iter()
+            .enumerate()
+            .map(|(index, argument)| {
+                if index == 2 {
+                    self.field_owner(key, key, NameRole::Reference)
+                } else {
+                    self.expression(argument, NameRole::Reference)
+                }
+            })
+            .collect();
+        let right = self.aot_call(span, callee, arguments);
+        let alternate = self.finish(
+            span,
+            IrNodeData::AssignmentExpression {
+                operator: AssignmentOperator::Assign,
+                left,
+                right,
+            },
+        );
+        let value = self.finish(
+            span,
+            IrNodeData::ConditionalExpression {
+                test,
+                consequent,
+                alternate,
+            },
+        );
+        let parameter = self.field_owner(key, key, NameRole::Binding);
+        let select = self.aot_arrow(span, vec![parameter], value);
+        let input = self.expression(&call.arguments[2], NameRole::Reference);
+        self.aot_call(span, select, vec![input])
+    }
+
     fn expression(&mut self, expression: &Expression<'_>, name_role: NameRole) -> NodeId {
         let span = expression.span();
         if name_role == NameRole::Reference
@@ -1418,7 +1531,19 @@ impl<'i> Lowerer<'i> {
             let name = self.ident(**id, name_role);
             return self.finish(span, IrNodeData::Identifier { name });
         }
-        let value = if name_role == NameRole::Reference
+        let mut child = matches!(
+            expression,
+            Expression::Conditional(_) | Expression::Logical(_)
+        );
+        let value = if let Expression::Call(call) = expression
+            && let Expression::Identifier(id) = call.callee
+            && id.span == span
+            && let Some(&(helper, key)) = self.aot.keyed_factories.get(&span)
+            && id.name == helper
+        {
+            child = true;
+            self.keyed_factory(call, key)
+        } else if name_role == NameRole::Reference
             && matches!(expression, Expression::Identifier(_))
             && let Some(replacement) = self.aot.inline.get(&span).copied()
         {
@@ -1437,6 +1562,17 @@ impl<'i> Lowerer<'i> {
                 },
             );
         }
+        if child && let Some(holders) = self.aot.keyed_children.get(&span).cloned() {
+            // Each evaluation of this child creates an independent reader.
+            // Capturing uninitialized parameters keeps caches local to it.
+            let params = holders
+                .into_iter()
+                .map(|site| self.field_owner(site, site, NameRole::Binding))
+                .collect();
+            let read = self.aot_arrow(span, Vec::new(), value);
+            let capture = self.aot_arrow(span, params, read);
+            return self.aot_call(span, capture, Vec::new());
+        }
         if name_role == NameRole::Reference
             && self.aot.thunks.contains(&span)
             && !matches!(expression,Expression::Call(c) if c.span==c.callee.span())
@@ -1452,6 +1588,28 @@ impl<'i> Lowerer<'i> {
             return read;
         }
         value
+    }
+
+    fn call_target(&mut self, source: &Expression<'_>) -> NodeId {
+        let callee = self.expression(source, NameRole::Reference);
+        // A live projection can turn a local binding into a member access.
+        // Read its value exactly once without introducing a method receiver.
+        if matches!(source, Expression::Identifier(_))
+            && matches!(
+                self.ir.nodes[callee.index()].data,
+                IrNodeData::MemberExpression { .. }
+            )
+        {
+            let span = source.span();
+            let zero = self.finish(span, IrNodeData::NumberLiteral { value: 0.0 });
+            let expressions = self.list_for(
+                self.next_node(),
+                ChildRole::SequenceItems,
+                vec![zero, callee],
+            );
+            return self.finish(span, IrNodeData::SequenceExpression { expressions });
+        }
+        callee
     }
 
     fn raw_expression(&mut self, expression: &Expression<'_>, name_role: NameRole) -> NodeId {
@@ -1860,7 +2018,7 @@ impl<'i> Lowerer<'i> {
                 )
             }
             Expression::Call(call) => {
-                let callee = self.expression(&call.callee, NameRole::Reference);
+                let callee = self.call_target(&call.callee);
                 if self.aot.hook_calls.contains(&call.span) {
                     let receiver = match call.callee {
                         Expression::Member(m) => self.expression(&m.object, NameRole::Reference),
@@ -1966,7 +2124,7 @@ impl<'i> Lowerer<'i> {
                 )
             }
             Expression::TaggedTemplate(tagged) => {
-                let tag = self.expression(&tagged.tag, NameRole::Reference);
+                let tag = self.call_target(&tagged.tag);
                 let quasi = self.template_literal(tagged.quasi);
                 self.finish(
                     tagged.span,

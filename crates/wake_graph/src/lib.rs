@@ -828,6 +828,18 @@ fn general_live_keep(
     entry_id: u32,
     force_all: &FxHashSet<u32>,
 ) -> FxHashMap<u32, LiveResult> {
+    compute_live_keep_with_exports(mods, resolve, entry_id, force_all, &[])
+}
+
+/// Include named dependencies discovered during linking, after the per-file
+/// summaries were frozen. Follow their re-exports just like ordinary imports.
+pub fn compute_live_keep_with_exports(
+    mods: &FxHashMap<u32, &ModuleLiveness>,
+    resolve: &dyn Fn(u32, &str) -> Option<u32>,
+    entry_id: u32,
+    force_all: &FxHashSet<u32>,
+    additional_exports: &[(u32, Atom)],
+) -> FxHashMap<u32, LiveResult> {
     let idx = liveness_index(mods, resolve);
 
     let mut all_used: FxHashSet<u32> = FxHashSet::default();
@@ -836,6 +848,11 @@ fn general_live_keep(
     let mut consumed: FxHashMap<u32, FxHashSet<Atom>> = FxHashMap::default();
     let mut wl: Vec<Ev> = Vec::new();
     wl.push(Ev::All(entry_id));
+    wl.extend(
+        additional_exports
+            .iter()
+            .map(|&(m, name)| Ev::Export(m, name)),
+    );
     for &m in force_all {
         wl.push(Ev::All(m));
     }

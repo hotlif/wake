@@ -50,6 +50,9 @@ Wake 运行时和 Node 跨 realm 用例。CI 在已有 Rust CLI 时可直接用�
 | 浏览器清单 / 校验器测试 | `node scripts/conformance/check-system-browser-conformance.mjs --manifest-only true` / `node scripts/conformance/check-system-browser-conformance.test.mjs` |
 | 2k 模块样例 | `node fixtures/2k-modules/verify-project.mjs` |
 | Rusty V8 归档准备测试 | `node --test scripts/build/rusty-v8-archive-path.test.mjs` |
+| AOT DOM 体积和依赖预算 | `node npm/aot-dom/bench/production.mjs ./target/debug/wake` |
+| AOT DOM 预算与共享实例诊断测试 | `node --test npm/aot-dom/bench/production-budget.test.mjs scripts/conformance/check-aot-dom-peers.test.mjs` |
+| AOT DOM 预编译库发布消费 | `node -r ./.pnp.cjs scripts/conformance/check-aot-dom-consumer.mjs` |
 | 性能报告、历史与 PR 评论测试 | `node --test scripts/performance/*.test.mjs` |
 | 关键性能对比 | `node scripts/performance/run-performance.mjs --mode key` |
 | Lint 迁移报告 | `node scripts/lint/lint-migration-report.mjs <配置文件>` |
@@ -89,6 +92,13 @@ AOT DOM 和 Wake 的手写声明放在各自的 `types/`，其中还包括编译
 `wake library build <包目录> --modules`，并同步内嵌的 Federation 运行时。
 已有与源码匹配的 CLI 时可用环境变量 `WAKE_CLI` 指向该可执行文件。
 只改一个包时可运行 `corepack yarn workspace @crab-dev/css build` 等单包命令。
+
+预编译消费检查将 AOT DOM 与外置 peer 的组件库分别打成 tarball，在临时项目中离线安装。
+它核对 NodeNext 声明和实际值导出，加载 ESM 和 CommonJS，最后以生产模式二次打包并通过
+本机 Chrome 验证 Context、状态、外部订阅和卸载。可指定 `CHROME_PATH` 或 `WAKE_SYSTEM_BROWSER_PATH`。
+检查已有 Node ESM 项目时，运行 `node scripts/conformance/check-aot-dom-peers.mjs <应用目录> <已安装组件库目录>`。
+只列出预期共用一棵组件树的入口目录。该命令比较包根、两个 JSX 入口和清单的实际解析地址，
+也会指出版本相同但各自安装一份运行库的情况。联邦远程的身份由宿主共享组另行验证。
 
 使用 VS Code 时，用仓库根目录打开工作区。安装依赖后运行一次 `corepack yarn dlx @yarnpkg/sdks@3.3.2 vscode`，
 打开 `npm/wake/src/index.ts`，在命令面板执行 `TypeScript: Select TypeScript Version`，
@@ -873,7 +883,7 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
 ## 6. 发布门禁
 
 在变更分支运行 `corepack yarn changeset`，选择受影响的公共包，提交生成的 Markdown。
-九个公共包按本批最高升幅一起发布。成功的 `canary` push CI 会创建或刷新 Changesets Release PR，
+[Changesets 固定版本组](../.changeset/config.json)中的公共包按本批最高升幅一起发布。成功的 `canary` push CI 会创建或刷新 Changesets Release PR，
 其中包含 Cargo 和 npm 版本、精确内部依赖、锁文件与变更日志。合并后的提交须再次通过 CI。
 仓库 Actions 需允许创建 PR，`npm-release` 环境需允许默认分支 `canary` 部署并提供原有 npm 发布凭据。
 手动运行 `Release npm packages` 可以演练至发布前消费矩阵。VSIX 沿用 `vscode-css-v<version>` 标签。

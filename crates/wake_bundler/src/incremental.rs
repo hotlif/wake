@@ -20,6 +20,7 @@
 //! linker cell 稳定 → 缓存命中不受并行影响。
 
 mod analysis;
+mod aot_imports;
 mod assets;
 mod cache_conversion;
 mod components;
@@ -1586,6 +1587,9 @@ struct OptimizeLinkerData {
     /// these stable link facts into parser-generation SymbolId replacements; SymbolIds themselves
     /// never enter this persisted/hashable boundary.
     internal_esm_deps: Vec<ModuleRequestKey>,
+    // Import-local names, never parser-generation symbols. Changing only a
+    // barrel's target must invalidate the consumer's optimized body.
+    aot_imports: Vec<aot_imports::Import>,
     export_keep: Option<ExportKeep>,
     export_stars: Vec<LinkerExportStar>,
 }
@@ -4568,6 +4572,7 @@ impl IncrementalBundler {
         let parallel_plans =
             cold_single_file && modules.len() >= 1024 && self.exec.num_threads() > 1;
         let mut live_exports = FxHashMap::default();
+        let mut linked_aot = FxHashMap::default();
         let reused = self
             .link_plan
             .as_ref()
@@ -4581,7 +4586,9 @@ impl IncrementalBundler {
             // —— Link：Tree Shaking. Top-level-await propagation and chunk ownership are computed
             // only after optimizer-retained dependency edges have converged. ——
             let resolve = static_import_resolver(&modules);
-            let live = self.compute_live_exports(&modules, entry_id, &resolve);
+            let export_stars = self.compute_export_star_lowering(&modules, &resolve);
+            linked_aot = aot_imports::resolve(&modules, &resolve, &self.interner, &export_stars);
+            let live = self.compute_live_exports(&modules, entry_id, &resolve, &linked_aot);
             let keep = if parallel_plans {
                 // The workers will resolve names exactly once, in the same job
                 // that sorts requests and hashes the optimizer's link facts.
@@ -4594,7 +4601,6 @@ impl IncrementalBundler {
                     })
                     .collect()
             };
-            let export_stars = self.compute_export_star_lowering(&modules, &resolve);
             (keep, export_stars)
         };
         let link_time = t_link_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
@@ -4636,6 +4642,7 @@ impl IncrementalBundler {
                                 id,
                                 live_exports.remove(&id),
                                 export_stars.remove(&id).unwrap_or_default(),
+                                linked_aot.remove(&id).unwrap_or_default(),
                             )
                         })
                         .collect::<Vec<_>>();
@@ -4644,10 +4651,10 @@ impl IncrementalBundler {
                     submit(move || {
                         inputs
                             .into_iter()
-                            .map(|(id, names, stars)| {
+                            .map(|(id, names, stars, aot)| {
                                 let keep =
                                     names.and_then(|live| ExportKeep::resolve(live, &interner));
-                                OptimizerInput::new(id, &graph, keep, stars)
+                                OptimizerInput::new(id, &graph, keep, stars, aot)
                             })
                             .collect::<Vec<_>>()
                     });
@@ -4695,6 +4702,7 @@ impl IncrementalBundler {
                         &modules,
                         keep.remove(&id).filter(|_| !duplicates.contains(&id)),
                         export_stars.remove(&id).unwrap_or_default(),
+                        linked_aot.remove(&id).unwrap_or_default(),
                     ),
                 };
                 debug_assert_eq!(id, data.module_id);
@@ -6254,6 +6262,7 @@ impl IncrementalBundler {
         modules: &FxHashMap<u32, ModuleRec>,
         entry_id: u32,
         resolve: &dyn Fn(u32, &str) -> Option<u32>,
+        linked_aot: &FxHashMap<u32, Vec<aot_imports::Import>>,
     ) -> FxHashMap<u32, LiveResult> {
         if !self.tree_shaking {
             return FxHashMap::default();
@@ -6293,7 +6302,30 @@ impl IncrementalBundler {
             }
         }
 
-        compute_live_keep(&live_mods, resolve, entry_id, &force_all)
+        // The scan can remove reserved helpers before it knows that a
+        // re-export denotes a live state binding. Only linked consumers
+        // with a JSX runtime edge can require those helpers after lowering.
+        let mut helpers = Vec::new();
+        for &id in linked_aot.keys() {
+            for runtime in [
+                "@crab-dev/aot-dom/jsx-runtime",
+                "@crab-dev/aot-dom/jsx-dev-runtime",
+            ] {
+                if let Some(target) = resolve(id, runtime) {
+                    use wake_ecma_transform::AutomaticJsxBinding::{Derive, HookArgs};
+                    for binding in [Derive, HookArgs] {
+                        helpers.push((target, self.interner.intern(binding.imported())));
+                    }
+                }
+            }
+        }
+        if helpers.is_empty() {
+            compute_live_keep(&live_mods, resolve, entry_id, &force_all)
+        } else {
+            wake_graph::compute_live_keep_with_exports(
+                &live_mods, resolve, entry_id, &force_all, &helpers,
+            )
+        }
     }
 
     fn link_options_hash(&self, entry_id: u32, next_id: u32) -> u64 {
@@ -6510,6 +6542,7 @@ impl OptimizerInput {
         modules: &FxHashMap<u32, ModuleRec>,
         export_keep: Option<ExportKeep>,
         export_stars: Vec<LinkerExportStar>,
+        aot_imports: Vec<aot_imports::Import>,
     ) -> Self {
         let rec = &modules[&id];
         #[cfg(test)]
@@ -6531,6 +6564,7 @@ impl OptimizerInput {
             module_id: id,
             deps: rec.dep_ids.clone(),
             internal_esm_deps,
+            aot_imports,
             export_keep,
             export_stars,
         });
@@ -6656,7 +6690,7 @@ fn content_key_with_parse_version(
         css_in_js,
         path,
         parse_pipeline_version,
-        "scope-aware-require-v1+jsx-live-helpers",
+        "scope-aware-require-v1+jsx-live-helpers-v2",
     )
 }
 
@@ -7442,6 +7476,7 @@ fn optimize_module(
         vec!["module".into(), "exports".into(), "__wake_require__".into()];
 
     let mut link_facts = OptimizeLinkFacts::default();
+    link_facts.set_aot_imports(&data.aot_imports);
     for request in &data.internal_esm_deps {
         link_facts.add_internal_esm_request(
             request.specifier.clone(),

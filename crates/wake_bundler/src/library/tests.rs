@@ -12,6 +12,85 @@ fn write(path: &Path, source: &str) {
     fs::write(path, source).unwrap();
 }
 
+#[test]
+fn aot_library_rejects_unrepresentable_local_value_hook_before_emission() {
+    let project = tempdir().unwrap();
+    let root = project.path();
+    write(&root.join("package.json"), r#"{"name":"example"}"#);
+    write(
+        &root.join("src/hooks.ts"),
+        "export {useState as init, useCell} from '@crab-dev/aot-dom'",
+    );
+    write(&root.join("src/barrel.ts"), "export * from './hooks'");
+    for (import, call) in [
+        ("import {init as start} from './barrel'", "start"),
+        ("import * as hooks from './barrel'", "hooks.init"),
+    ] {
+        write(
+            &root.join("src/index.tsx"),
+            &format!(
+                "{import}; export function Counter() {{ const [n,set]={call}(0); return <b>{{n+1}}</b> }}"
+            ),
+        );
+        let result = LibraryGraph::scan(LibraryGraphOptions::new(root, "src/index.tsx"))
+            .and_then(|graph| graph.emit(PreserveModuleFormat::EsModule));
+        let error = result.expect_err("publishing a silent snapshot breaks the library ABI");
+        assert!(
+            error.contains("index.tsx")
+                && error.contains("useState")
+                && error.contains("@crab-dev/aot-dom"),
+            "{error}"
+        );
+    }
+    write(
+        &root.join("src/index.tsx"),
+        "import {init,useCell} from './barrel'; export {init}; export function Counter() { const [n,set]=useCell(0); return <b>{n()+1}</b> } export function other(init){return init(0)}",
+    );
+    let graph = LibraryGraph::scan(LibraryGraphOptions::new(root, "src/index.tsx")).unwrap();
+    for format in [
+        PreserveModuleFormat::EsModule,
+        PreserveModuleFormat::CommonJs,
+    ] {
+        graph.emit(format).unwrap();
+    }
+}
+
+#[test]
+fn aot_exact_modules_check_the_complete_layout_in_either_source_order() {
+    let hooks = (
+        "hooks.ts",
+        "export {useState as start} from '@crab-dev/aot-dom'",
+    );
+    let consumer = (
+        "nested/index.ts",
+        "import {start} from '../hooks.js'; export function useCount(){const [n,set]=start(0);return {value:n+1,set}}",
+    );
+    let outputs = [
+        PathBuf::from("hooks.mjs"),
+        PathBuf::from("nested/index.mjs"),
+    ]
+    .into();
+    for order in [[consumer, hooks], [hooks, consumer]] {
+        let mut library = LibraryModules::default();
+        for (path, source) in order {
+            library
+                .compile(
+                    Path::new(path),
+                    source,
+                    &[PreserveModuleFormat::EsModule],
+                    &outputs,
+                    None,
+                )
+                .unwrap();
+        }
+        let error = library.validate().unwrap_err();
+        assert!(
+            error.contains("index.ts") && error.contains("useState"),
+            "{error}"
+        );
+    }
+}
+
 fn node_available() -> bool {
     Command::new("node")
         .arg("--version")
@@ -346,17 +425,21 @@ export async function lazy() { return (await import('./lazy.js')).answer; }"#,
     let graph =
         LibraryGraph::scan(LibraryGraphOptions::new(project.path(), "src/index.ts")).unwrap();
     let esm = graph.emit(PreserveModuleFormat::EsModule).unwrap();
-    let output = project.path().join("out/esm");
+    let output = project.path().join("out/esm #1");
     write_output(&output, &esm);
-    let entry_url = format!(
-        "file:///{}",
-        path_to_slash(&output.join("index.mjs")).replace(' ', "%20")
-    );
-    let script = format!(
-        "const m=await import({entry_url:?});if(m.value!==0)throw Error('initial');m.increment();if(m.value!==1)throw Error('live');if(m.pair()!=='ab')throw Error('cycle');if(await m.lazy()!==42)throw Error('tla');process.stdout.write('OK')"
-    );
+    let script = r#"
+        import { pathToFileURL } from 'node:url';
+        const m = await import(pathToFileURL(process.argv[1]));
+        if (m.value !== 0) throw Error('initial');
+        m.increment();
+        if (m.value !== 1) throw Error('live');
+        if (m.pair() !== 'ab') throw Error('cycle');
+        if (await m.lazy() !== 42) throw Error('tla');
+        process.stdout.write('OK');
+    "#;
     let result = Command::new("node")
-        .args(["--input-type=module", "-e", &script])
+        .args(["--input-type=module", "-e", script])
+        .arg(output.join("index.mjs"))
         .output()
         .unwrap();
     assert!(

@@ -13,6 +13,7 @@ export function mapElement<T extends object>(
 export type Child = Mountable | Node | string | number | bigint | boolean | null | undefined
   | readonly Child[] | (() => Child)
 export type DOMChild = Child
+/** List keys are unique under Map's SameValueZero comparison. */
 export type Key = string | number | bigint
 /** A string reader that can update its text nodes without changing the surrounding record. */
 export interface TextCell {
@@ -40,10 +41,36 @@ export interface Ref<T> { current: T }
 export type RefTarget<T> = Ref<T | null> | ((node: T | null) => void | Cleanup)
 export type PropsSource = object | false | null | undefined | (() => object | false | null | undefined)
 type SourceProps<S> = S extends () => infer T ? SourceProps<T> : S extends object ? S : {}
+type SourceKeys<S> = S extends unknown ? keyof S : never
+// Distinguish omission from an explicitly allowed undefined in either
+// exactOptionalPropertyTypes mode.
+type PresentValue<S, K extends keyof S> =
+  Record<K, undefined> extends Pick<S, K> ? S[K] : Required<Pick<S, K>>[K]
+type SourceValue<S, K> = S extends unknown ? K extends keyof S ? PresentValue<S, K> : never : never
+type RequiredKeys<S> = { [K in keyof S]-?: {} extends Pick<S, K> ? never : K }[keyof S]
+// Keep explicit keys next to index signatures. Map the accumulated view as
+// a whole so independent conditional sources don't multiply union branches.
+type FallbackProps<L, R, Replaced extends PropertyKey = never> = {
+  [K in keyof (L & {}) as K extends Replaced ? never : K]: (L & {})[K] | SourceValue<R, K>
+}
+// A skipped source or a variable-length list may supply no keys at all.
+type OptionalOverlay<L, R> = FallbackProps<L, R> & {
+  [K in Exclude<SourceKeys<R>, keyof L>]?: SourceValue<R, K>
+}
+// Only a required key (even one set to undefined) always hides its fallback.
+type Overlay<L, R, Keys extends PropertyKey = SourceKeys<R>> =
+  [Keys] extends [never] ? L : {} extends R ? OptionalOverlay<L, R> :
+  R extends unknown
+    ? FallbackProps<L, R, RequiredKeys<R>>
+      & Pick<R, RequiredKeys<R> | Exclude<keyof R, keyof L>>
+      & Partial<Record<Exclude<Keys, keyof L | keyof R>, never>>
+    : never
 type MergedProps<S extends readonly unknown[], Result = {}> =
   S extends readonly [infer First, ...infer Rest]
-    ? MergedProps<Rest, Omit<Result, keyof SourceProps<First>> & SourceProps<First>>
-    : number extends S['length'] ? Result & SourceProps<S[number]> : Result
+    ? MergedProps<Rest, Overlay<Result, SourceProps<First>>>
+    : S extends readonly [...infer Before, infer Last]
+      ? Overlay<MergedProps<Before, Result>, SourceProps<Last>>
+      : number extends S['length'] ? OptionalOverlay<Result, SourceProps<S[number]>> : Result
 export function mergeProps<const S extends readonly PropsSource[]>(...sources: S): MergedProps<S>
 export function mergeRefs<T>(...refs: readonly (RefTarget<T> | null | undefined | false)[]): (node: T | null) => Cleanup
 export interface Context<T> {
@@ -80,6 +107,10 @@ export function useImperativeHandle<T>(
 export function useSyncExternalStore<T>(
   subscribe: (notify: () => void) => Cleanup, getSnapshot: () => T,
 ): T
+/** @internal Explicit snapshot reader emitted for precompiled libraries. */
+export function useExternalStoreReader<T>(
+  subscribe: (notify: () => void) => Cleanup, getSnapshot: () => T,
+): () => T
 export function useId(): string
 export function bind<T>(read: () => T, deps?: Dependencies, stateOnly?: boolean): Binding<T>
 export function createContext<T>(defaultValue: T): Context<T>

@@ -9,10 +9,19 @@ export function jsx<P>(type: Component<P>, props: P, key?: Key): JSX.Element
 export { jsx as jsxs }
 /** Compiler-only factories for production entry modules. */
 export const jsxHtml: typeof jsx
+/** @internal Closed mounts with fixed input and textarea properties. */
+export function jsxFields(
+  type: string | Component,
+  props: import('./static.js').FixedAttributes & Parameters<typeof jsxBasic>[1] &
+    Pick<JSX.IntrinsicElements['input'], 'type' | 'value' | 'checked'>,
+): JSX.Element
 /** @internal Keyed local components with fixed property names. */
 export const jsxRows: typeof jsx
 type HostBranch = readonly [string, readonly (string | number)[], (HostBranch | readonly HostBranch[] | number)?]
-export function jsxTemplate(spec: HostBranch, slots: object): JSX.Element
+/** @internal Pass true only for compiler-proven data properties without getters. */
+export function jsxTemplate(spec: HostBranch, slots: object, dataOnly?: boolean): JSX.Element
+/** @internal Fixed editable rows with named attribute slots. */
+export const jsxRecord: typeof jsxTemplate
 /** Compiler-only helper for closed, unkeyed mounts. */
 export function jsxBasic(
   type: string | Component,

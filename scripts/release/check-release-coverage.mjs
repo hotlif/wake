@@ -189,7 +189,10 @@ requireJobMarkers('verify', verifyJob.source, [
   '--example system_browser_identity', '--target linux-x64-gnu', '-p wake_browser --test browser -- --ignored',
 ])
 requireOrderedJobMarkers('verify', verifyJob.source, [
-  'wasm32-unknown-unknown', 'corepack yarn browser:build', 'corepack yarn npm:pack:check', 'name: browser-compiler',
+  'wasm32-unknown-unknown', 'corepack yarn browser:build', 'corepack yarn npm:pack:check',
+  '--example system_browser_identity',
+  'node -r ./.pnp.cjs scripts/conformance/check-aot-dom-consumer.mjs',
+  'name: browser-compiler',
 ])
 requireOrderedJobMarkers('pack-root', packRootJob.source, [
   'name: browser-compiler', 'path: npm/wake/dist/browser', 'corepack yarn npm:pack:check', 'npm pack ./npm/wake ',
@@ -211,6 +214,8 @@ requireOrderedJobMarkers('ci browser-conformance', ciBrowserJob, [
   'path: npm/wake/dist/browser',
   '-p wake_browser --test browser -- --ignored',
   'WAKE_BROWSER_WASM_PATH: ${{ github.workspace }}/npm/wake/dist/browser/wake_browser.wasm',
+  'cargo build --locked --offline -p wake_test_host -p wake_cli',
+  'node -r ./.pnp.cjs scripts/conformance/check-aot-dom-consumer.mjs',
 ])
 if (!(ciNpmPackageArtifactsJob.index < ciNpmConsumerJob.index
   && ciNpmConsumerJob.index < ciJob('architecture').index)) {
@@ -233,6 +238,8 @@ for (const marker of [
   'corepack yarn lock:check',
   'corepack yarn versions:check',
   'corepack yarn npm:build\n',
+  'node --test npm/aot-dom/bench/production-budget.test.mjs scripts/conformance/check-aot-dom-peers.test.mjs',
+  'node npm/aot-dom/bench/production.mjs ./target/debug/wake',
   'name: wake-js-libraries',
   'corepack yarn pnp:conformance:check',
 ]) {
@@ -385,6 +392,8 @@ requireOrderedJobMarkers('verify', verifyJob.source, [
   'corepack yarn install --immutable --check-cache',
   'corepack yarn lock:check',
   'corepack yarn npm:build\n',
+  'node --test npm/aot-dom/bench/production-budget.test.mjs scripts/conformance/check-aot-dom-peers.test.mjs',
+  'node npm/aot-dom/bench/production.mjs ./target/debug/wake',
   'name: wake-js-libraries',
   'corepack yarn pnp:conformance:check',
   'corepack yarn release:check',

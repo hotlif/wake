@@ -111,6 +111,12 @@ pub struct Plan<'a> {
     pub reader_exports: FxHashMap<Span, &'static str>,
     pub branch_tails: FxHashMap<Span, Vec<Span>>,
     pub branch_values: FxHashSet<Span>,
+    /// The outer JSX factory shares its span with its callee, props and
+    /// possibly a mergeProps call. Only the factory owns the key reader.
+    pub keyed_factories: FxHashMap<Span, (Atom, Span)>,
+    /// A nested child owns its own cache, including inside repeated callbacks.
+    pub keyed_children: FxHashMap<Span, Vec<Span>>,
+    pub key_parameters: FxHashSet<Span>,
     /// Small expressions substituted at use sites. Only scalar expressions
     /// without calls, captures of unknown values or shadowed names qualify.
     pub inline: FxHashMap<Span, Expression<'a>>,
@@ -119,6 +125,36 @@ pub struct Plan<'a> {
 }
 
 impl Plan<'_> {
+    /// Standalone output renames value Hook imports so another compilation
+    /// sees explicit readers. A shared local export would leak that rename.
+    pub fn validate_reader_exports(&mut self, program: &Program<'_>, model: &SemanticModel) {
+        if self.reader_exports.is_empty() || self.diagnostic.is_some() {
+            return;
+        }
+        for statement in &program.body {
+            let Statement::ExportNamed(export) = statement else {
+                continue;
+            };
+            if export.source.is_some() {
+                continue;
+            }
+            for spec in &export.specifiers {
+                if let ModuleExportName::Ident(id) = spec.local
+                    && let Some(symbol) = model.resolve_in(0, id.name)
+                    && self
+                        .reader_exports
+                        .contains_key(&model.symbols[symbol as usize].span)
+                {
+                    self.diagnostic = Some((
+                        id.span,
+                        "A locally used value Hook cannot share its reader binding with an export. Re-export it separately with export { ... } from '@crab-dev/aot-dom'",
+                    ));
+                    return;
+                }
+            }
+        }
+    }
+
     /// Parser reservations that neither the module graph nor lowering should keep.
     /// Compare local atoms, since the parser chooses aliases to avoid user bindings.
     pub fn unused_helpers(&self) -> [Option<Atom>; 2] {
@@ -147,12 +183,15 @@ struct Facts {
     helpers: FxHashSet<SymbolId>,
     initializers: FxHashSet<SymbolId>,
     capturing: FxHashSet<SymbolId>,
-    callers: FxHashMap<SymbolId, Vec<SymbolId>>,
+    // Helpers are inspected before the component's reader declarations.
+    // Keep direct zero-argument calls distinct from forwarding a binding.
+    callers: FxHashMap<SymbolId, Vec<(SymbolId, bool)>>,
     hook_members: FxHashSet<Atom>,
     writes: FxHashSet<SymbolId>,
     mutable_rest: FxHashSet<SymbolId>,
     redeclared: FxHashSet<SymbolId>,
     namespace_members: FxHashMap<Atom, Api>,
+    linked_members: FxHashMap<(SymbolId, Atom), Api>,
     bound: FxHashSet<String>,
     duplicate_names: FxHashSet<Atom>,
 }
@@ -181,6 +220,11 @@ impl Facts {
     fn jsx_call(&self, call: &CallExpression<'_>) -> bool {
         matches!(self.api(call.callee), Some(Api::Jsx | Api::Template))
     }
+    fn jsx_key<'a>(&self, call: &CallExpression<'a>) -> Option<Expression<'a>> {
+        let key = *call.arguments.get(2)?;
+        // jsxDEV reserves the key position with a synthetic undefined.
+        (!key.span().is_dummy() && self.api(call.callee) == Some(Api::Jsx)).then_some(key)
+    }
     fn reader_call(&self, c: &CallExpression<'_>) -> bool {
         matches!(c.callee,Expression::Identifier(id) if self.symbol(id).is_some_and(|s|self.readers.contains(&s)))
             && c.arguments.is_empty()
@@ -198,7 +242,11 @@ impl Facts {
             && let MemberProperty::Ident(prop) = member.property
             && let Expression::Identifier(owner) = member.object
         {
-            return match self.api.get(&self.symbol(owner)?) {
+            let symbol = self.symbol(owner)?;
+            if let Some(api) = self.linked_members.get(&(symbol, prop.name)) {
+                return Some(*api);
+            }
+            return match self.api.get(&symbol) {
                 Some(Api::Namespace) => self.namespace_members.get(&prop.name).copied(),
                 Some(Api::HookNamespace) if self.hook_members.contains(&prop.name) => {
                     Some(Api::Hook)
@@ -334,8 +382,8 @@ impl Facts {
         }
         false
     }
-    fn live_expr(&self, expr: Expression<'_>) -> bool {
-        struct Find<'f>(&'f Facts, bool);
+    fn live_expr(&self, expr: Expression<'_>, interner: &Interner) -> bool {
+        struct Find<'f>(&'f Facts, bool, &'f Interner);
         impl<'a> Visit<'a> for Find<'_> {
             fn visit_expression(&mut self, e: &Expression<'a>) {
                 if self.1 {
@@ -352,19 +400,51 @@ impl Facts {
                     {
                         self.1 = true
                     }
-                    Expression::Call(c) if self.0.jsx_call(c) => {}
+                    Expression::Call(c) if self.0.jsx_call(c) => {
+                        // Props and children have their own subscriptions. Only
+                        // the key can change this factory's identity.
+                        if let Some(key) = self.0.jsx_key(c) {
+                            self.visit_expression(&key);
+                        }
+                    }
+                    Expression::Call(c) if self.0.live_collection_callback(c, self.2) => {
+                        self.1 = true
+                    }
                     _ => walk_expression(self, e),
                 }
             }
         }
-        let mut find = Find(self, false);
+        let mut find = Find(self, false, interner);
         find.visit_expression(&expr);
         find.1
     }
 }
 
 pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticModel) -> Plan<'a> {
+    analyze_with_imports(program, interner, model, &[])
+}
+
+/// Linker facts use stable names. Resolve them only at import declarations
+/// in this parser generation, so inner bindings can safely shadow the alias.
+pub fn analyze_with_imports<'a>(
+    program: &Program<'a>,
+    interner: &Interner,
+    model: &SemanticModel,
+    linked: &[(String, Option<String>, String)],
+) -> Plan<'a> {
     let mut imports = Vec::new();
+    let mut linked_members = Vec::new();
+    let mut linked_names = FxHashMap::default();
+    for (local, member, export) in linked {
+        if let Some(api) = core_api(export) {
+            let local = interner.intern(local);
+            if let Some(member) = member {
+                linked_members.push((local, interner.intern(member), api));
+            } else {
+                linked_names.insert(local, api);
+            }
+        }
+    }
     let mut derive = None;
     let mut hook_import = None;
     let mut text_mount = false;
@@ -386,6 +466,26 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
             && import.specifiers.iter().all(|spec| matches!(spec, ImportSpecifier::Named { imported: ModuleExportName::Ident(id), .. } if interner.with_resolved(id.name, |name| matches!(name, "derive" | "hookArgs"))));
         targeted |= (runtime && !hook_helper) || core;
         for spec in &import.specifiers {
+            if !linked_names.is_empty() || !linked_members.is_empty() {
+                let local = match spec {
+                    ImportSpecifier::Named { local, .. }
+                    | ImportSpecifier::Default { local, .. }
+                    | ImportSpecifier::Namespace { local, .. } => local,
+                };
+                if let Some(&api) = linked_names.get(&local.name) {
+                    targeted = true;
+                    imports.push((*local, api));
+                    continue;
+                }
+                if linked_members
+                    .iter()
+                    .any(|(name, _, _)| *name == local.name)
+                {
+                    targeted = true;
+                    imports.push((*local, Api::HookNamespace));
+                    continue;
+                }
+            }
             if !core
                 && !runtime
                 && !matches!(path, "react" | "preact/hooks")
@@ -415,7 +515,9 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
                 }
                 // The synthetic JSX import precedes the redirected state import.
                 // Rebundled ESM has ordinary identifiers and is already lowered.
-                "textState" if text_mount && path == "@crab-dev/aot-dom/static" => Api::State,
+                "textState" | "scalarState" if text_mount && path == "@crab-dev/aot-dom/static" => {
+                    Api::State
+                }
                 "hookArgs" if runtime && import.span.is_dummy() => {
                     hook_import = Some(*local);
                     continue;
@@ -426,10 +528,11 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
                     continue;
                 }
                 "jsx" | "jsxs" | "jsxDEV" if runtime && import.span.is_dummy() => Api::Jsx,
-                "jsxBasic" | "jsxBasicAttrs" | "jsxHtml" | "jsxRows" | "jsxTemplate"
+                "jsxBasic" | "jsxBasicAttrs" | "jsxFields" | "jsxHtml" | "jsxRows"
+                | "jsxTemplate" | "jsxRecord"
                     if path == "@crab-dev/aot-dom/jsx-runtime" && import.span.is_dummy() =>
                 {
-                    if name == "jsxTemplate" {
+                    if matches!(name.as_str(), "jsxTemplate" | "jsxRecord") {
                         Api::Template
                     } else {
                         Api::Jsx
@@ -464,6 +567,11 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
             facts.duplicate_names.insert(b.name);
         }
     }
+    // A body var can receive its initial value from a parameter without an
+    // explicit source reference. Replacing the parameter loses that copy.
+    facts
+        .redeclared
+        .extend(model.parameter_copies.iter().map(|copy| copy.parameter));
     for r in &model.references {
         if let Some(s) = r.resolved {
             facts.refs.insert((r.name, r.span), s);
@@ -503,6 +611,13 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
     for (local, kind) in imports {
         if let Some(s) = facts.binding(&local) {
             facts.api.insert(s, kind);
+            if kind == Api::HookNamespace {
+                for &(name, member, api) in &linked_members {
+                    if name == local.name {
+                        facts.linked_members.insert((s, member), api);
+                    }
+                }
+            }
         }
     }
     // A declaration can be called above its definition. Its resolved symbol
@@ -539,6 +654,9 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
     };
     for (&(_, span), symbol) in &builder.facts.decls {
         if !text_mount
+            // Local ESM exports are not evaluated references. A pure
+            // forwarder must retain the package's public value API.
+            && builder.facts.uses.contains_key(symbol)
             && let Some(name) = builder
                 .facts
                 .api
@@ -565,21 +683,53 @@ pub fn analyze<'a>(program: &Program<'a>, interner: &Interner, model: &SemanticM
 struct Branches {
     live: bool,
     values: Vec<Span>,
+    keyed: Vec<(Span, Atom, Span)>,
 }
 
 impl Branches {
     fn test(&mut self, b: &Builder<'_, '_>, test: Expression<'_>) -> bool {
-        self.live |= b.facts.live_expr(test);
+        self.live |= b.facts.live_expr(test, b.interner);
         b.facts.repeatable(test, b.interner)
+    }
+
+    fn key(&mut self, b: &Builder<'_, '_>, c: &CallExpression<'_>) -> bool {
+        if let Expression::Identifier(id) = c.callee
+            && let Some(key) = b.facts.jsx_key(c)
+            && b.facts.live_expr(key, b.interner)
+        {
+            self.keyed.push((c.span, id.name, key.span()));
+            self.live = true;
+            return true;
+        }
+        false
+    }
+
+    // A child expression already has a reader. Only cache factories at
+    // branch leaves, never ones in arbitrary calls, lists or explicit readers.
+    fn child_keys(&mut self, b: &Builder<'_, '_>, value: Expression<'_>) {
+        match value {
+            Expression::Call(c) => {
+                self.key(b, c);
+            }
+            Expression::Conditional(c) => {
+                self.child_keys(b, c.consequent);
+                self.child_keys(b, c.alternate);
+            }
+            Expression::Logical(l) => self.child_keys(b, l.right),
+            _ => {}
+        }
     }
 
     fn value(&mut self, b: &Builder<'_, '_>, value: Expression<'_>) -> bool {
         match value {
             Expression::Call(c) if b.facts.jsx_call(c) => {
-                self.values.push(c.span);
+                if !self.key(b, c) {
+                    self.values.push(c.span);
+                }
                 true
             }
             Expression::NullLiteral(_) | Expression::BooleanLiteral(_) => true,
+            Expression::Logical(l) => self.test(b, l.left) && self.value(b, l.right),
             Expression::Conditional(c) => {
                 self.test(b, c.test) && self.value(b, c.consequent) && self.value(b, c.alternate)
             }
@@ -696,9 +846,8 @@ impl<'a> Builder<'_, 'a> {
             let Some(symbol) = self.facts.binding(&id) else {
                 continue;
             };
-            if asynchronous || self.facts.helper_body(symbol, body, self.interner) {
-                self.facts.initializers.insert(symbol);
-                self.facts.propagate(symbol, true);
+            if asynchronous || self.facts.helper_body(symbol, params, body, self.interner) {
+                self.facts.initializer(symbol);
                 continue;
             }
             let Some(value) = arrow_value(body) else {
@@ -789,21 +938,32 @@ impl<'a> Builder<'_, 'a> {
     }
 
     // A fresh projection per read would lose writes such as
-    // `rest.expanded = bind(...)`. Inspect only bodies with local rest bindings.
-    fn find_mutable_rest(&mut self, body: &[Statement<'a>]) {
+    // `rest.expanded = bind(...)`. Inspect only bodies with rest bindings.
+    fn find_mutable_rest(
+        &mut self,
+        params: &[Pattern<'a>],
+        body: &[Statement<'a>],
+        expression: Option<Expression<'a>>,
+    ) {
         let mut candidates = FxHashSet::default();
+        let mut candidate = |pattern| {
+            if let Pattern::Object(obj) = pattern
+                && let Some(rest) = obj.rest
+                && let Pattern::Ident(id) = rest.argument
+                && let Some(symbol) = self.facts.binding(id)
+            {
+                candidates.insert(symbol);
+            }
+        };
+        for &param in params {
+            candidate(param);
+        }
         for stmt in body {
             if let Statement::VariableDeclaration(d) = stmt
                 && d.kind == VarKind::Const
             {
                 for decl in &d.declarations {
-                    if let Pattern::Object(obj) = decl.id
-                        && let Some(rest) = obj.rest
-                        && let Pattern::Ident(id) = rest.argument
-                        && let Some(symbol) = self.facts.binding(id)
-                    {
-                        candidates.insert(symbol);
-                    }
+                    candidate(decl.id);
                 }
             }
         }
@@ -814,25 +974,64 @@ impl<'a> Builder<'_, 'a> {
             facts: &'s mut Facts,
             candidates: FxHashSet<SymbolId>,
         }
+        impl Writes<'_> {
+            // Follow only assignment targets, never computed keys or defaults.
+            fn target(&mut self, target: Expression<'_>) {
+                match target {
+                    Expression::Member(m) => {
+                        if let Expression::Identifier(id) = m.object
+                            && let Some(symbol) = self.facts.symbol(id)
+                            && self.candidates.remove(&symbol)
+                        {
+                            self.facts.mutable_rest.insert(symbol);
+                        }
+                    }
+                    Expression::Array(a) => {
+                        for &item in a.elements.iter().flatten() {
+                            self.target(item);
+                        }
+                    }
+                    Expression::Object(o) => {
+                        for member in &o.properties {
+                            self.target(match member {
+                                ObjectMember::Property(p) => p.value,
+                                ObjectMember::Spread(s) => s.argument,
+                            });
+                        }
+                    }
+                    Expression::Assignment(a) => self.target(a.left),
+                    Expression::Spread(s) => self.target(s.argument),
+                    _ => {}
+                }
+            }
+        }
         impl<'a> Visit<'a> for Writes<'_> {
+            fn visit_statement(&mut self, statement: &Statement<'a>) {
+                if self.candidates.is_empty() {
+                    return;
+                }
+                let left = match statement {
+                    Statement::ForIn(s) => Some(s.left),
+                    Statement::ForOf(s) => Some(s.left),
+                    _ => None,
+                };
+                if let Some(wake_ecma_ast::ForLeft::Target(target)) = left {
+                    self.target(target);
+                }
+                walk_statement(self, statement);
+            }
+
             fn visit_expression(&mut self, e: &Expression<'a>) {
                 if self.candidates.is_empty() {
                     return;
                 }
-                let target = match e {
-                    Expression::Assignment(a) => Some(a.left),
-                    Expression::Update(u) => Some(u.argument),
+                match e {
+                    Expression::Assignment(a) => self.target(a.left),
+                    Expression::Update(u) => self.target(u.argument),
                     Expression::Unary(u) if u.operator == wake_ecma_ast::UnaryOperator::Delete => {
-                        Some(u.argument)
+                        self.target(u.argument)
                     }
-                    _ => None,
-                };
-                if let Some(Expression::Member(m)) = target
-                    && let Expression::Identifier(id) = m.object
-                    && let Some(symbol) = self.facts.symbol(id)
-                    && self.candidates.remove(&symbol)
-                {
-                    self.facts.mutable_rest.insert(symbol);
+                    _ => {}
                 }
                 walk_expression(self, e);
             }
@@ -841,18 +1040,30 @@ impl<'a> Builder<'_, 'a> {
             facts: &mut self.facts,
             candidates,
         };
+        if let Some(value) = expression {
+            writes.visit_expression(&value);
+        }
         for stmt in body {
             writes.visit_statement(stmt);
         }
     }
 
     fn fields(&mut self, pattern: Pattern<'a>) {
+        // Replacing a pattern removes its lexical bindings. A write or an
+        // implicit parameter copy needs the entire native pattern to survive.
+        let projectable = |id: &Ident| {
+            self.facts.binding(id).is_some_and(|symbol| {
+                !self.facts.writes.contains(&symbol)
+                    && !self.facts.redeclared.contains(&symbol)
+                    && !self.facts.mutable_rest.contains(&symbol)
+            })
+        };
         if let Pattern::Array(array) = pattern {
             if !array
                 .elements
                 .iter()
                 .flatten()
-                .all(|p| matches!(p, Pattern::Ident(_)))
+                .all(|p| matches!(p, Pattern::Ident(id) if projectable(id)))
             {
                 return;
             }
@@ -867,18 +1078,13 @@ impl<'a> Builder<'_, 'a> {
         let Pattern::Object(object) = pattern else {
             return;
         };
-        if matches!(object.rest.map(|r|r.argument),Some(Pattern::Ident(id))
-            if self.facts.binding(id).is_some_and(|s|self.facts.mutable_rest.contains(&s)))
-        {
-            return;
-        }
-        if object.rest.is_some_and(|r| !matches!(r.argument, Pattern::Ident(_)))
+        if object.rest.is_some_and(|r| !matches!(r.argument, Pattern::Ident(id) if projectable(id)))
             || !object.properties.iter().all(|p| {
                 !p.computed && (matches!(p.key, PropertyKey::Ident(_)) ||
                     matches!(p.key, PropertyKey::String(s) if self.interner.resolve_js(s.value).as_str().is_some()))
                     && match p.value {
-                    Pattern::Ident(_) => true,
-                    Pattern::Assignment(a) => matches!(a.left, Pattern::Ident(_))
+                    Pattern::Ident(id) => projectable(id),
+                    Pattern::Assignment(a) => matches!(a.left, Pattern::Ident(id) if projectable(id))
                         && self.facts.repeatable(a.right, self.interner),
                     _ => false,
                 }
@@ -1100,7 +1306,7 @@ impl<'a> Builder<'_, 'a> {
         params: &[Pattern<'a>],
         stmts: &[Statement<'a>],
         name: Option<Ident>,
-        expression_jsx: bool,
+        expression: Option<Expression<'a>>,
     ) {
         self.hook = name.is_some_and(|id| hook_name(&self.interner.resolve(id.name)));
         let component = match name {
@@ -1109,12 +1315,11 @@ impl<'a> Builder<'_, 'a> {
             }),
             None if self.in_function => false,
             None => {
-                expression_jsx
+                let jsx =
+                    |value| matches!(value, Some(Expression::Call(c)) if self.facts.jsx_call(c));
+                jsx(expression)
                     || stmts.iter().any(|statement| {
-                        let Statement::Return(ret) = statement else {
-                            return false;
-                        };
-                        matches!(ret.argument, Some(Expression::Call(c)) if self.facts.jsx_call(c))
+                        matches!(statement, Statement::Return(ret) if jsx(ret.argument))
                     })
             }
         };
@@ -1123,6 +1328,7 @@ impl<'a> Builder<'_, 'a> {
         if !self.declaration {
             return;
         }
+        self.find_mutable_rest(params, stmts, expression);
         if self.hook
             && self.plan.hook_import.is_some()
             && let Some(id) = name
@@ -1141,7 +1347,6 @@ impl<'a> Builder<'_, 'a> {
                 _ => {}
             }
         }
-        self.find_mutable_rest(stmts);
         for stmt in stmts {
             // Alias only when the entire container is private to this return.
             // Other uses can observe the local value's own identity and timing.
@@ -1182,12 +1387,26 @@ impl<'a> Builder<'_, 'a> {
             }
             branches.live |= prefix.live;
             branches.values.extend(prefix.values);
+            branches.keyed.extend(prefix.keyed);
             start = branch.span;
         }
         self.branches(start, branches);
     }
 
-    fn branches(&mut self, start: Span, branches: Branches) {
+    fn keyed_holders(&mut self, branches: &mut Branches, child: bool) {
+        for (site, helper, key) in branches.keyed.drain(..) {
+            self.plan.keyed_factories.insert(site, (helper, key));
+            self.plan.key_parameters.insert(key);
+            if child {
+                self.plan.key_parameters.insert(site);
+            }
+            self.owner(site);
+            self.owner(key);
+            branches.values.push(site);
+        }
+    }
+
+    fn branches(&mut self, start: Span, mut branches: Branches) {
         if !branches.live {
             return;
         }
@@ -1195,6 +1414,7 @@ impl<'a> Builder<'_, 'a> {
             self.plan.branch_values.insert(span);
             self.owner(span);
         }
+        self.keyed_holders(&mut branches, false);
         self.plan.branch_tails.insert(start, branches.values);
     }
 
@@ -1284,6 +1504,22 @@ impl<'a> Builder<'_, 'a> {
         }
     }
 
+    fn child(&mut self, value: Expression<'a>) {
+        if !self.facts.live_expr(value, self.interner) {
+            return;
+        }
+        let mut branches = Branches::default();
+        branches.child_keys(self, value);
+        if branches.keyed.is_empty() {
+            self.plan.thunks.insert(value.span());
+        } else {
+            self.keyed_holders(&mut branches, true);
+            self.plan
+                .keyed_children
+                .insert(value.span(), branches.values);
+        }
+    }
+
     fn props(&mut self, object: &ObjectExpression<'a>, jsx: bool) {
         for member in &object.properties {
             let ObjectMember::Property(p) = member else {
@@ -1297,23 +1533,35 @@ impl<'a> Builder<'_, 'a> {
                 PropertyKey::String(_) => String::new(),
                 _ => continue,
             };
+            // Evaluate callback factories where the JSX value is built.
+            // An explicit reader call retrieves a replaceable handler instead.
+            if jsx
+                && let Expression::Call(call) = p.value
+                && !self.facts.reader_call(call)
+                && (name == "ref"
+                    || name
+                        .strip_prefix("on")
+                        .and_then(|suffix| suffix.as_bytes().first())
+                        .is_some_and(u8::is_ascii_uppercase))
+            {
+                continue;
+            }
             if jsx && name == "children" {
                 if let Expression::Array(a) = p.value {
                     for child in a.elements.iter().flatten() {
-                        if self.facts.live_expr(*child) {
-                            self.plan.thunks.insert(child.span());
-                        }
+                        self.child(*child);
                     }
-                } else if self.facts.live_expr(p.value) {
-                    self.plan.thunks.insert(p.value.span());
-                }
-            } else if !(jsx && name == "ref" && matches!(p.value, Expression::Call(_)))
-                && (if jsx {
-                    self.facts.live_expr(p.value)
                 } else {
-                    self.facts.derivation(p.value, self.interner)
-                })
-            {
+                    self.child(p.value);
+                }
+                continue;
+            }
+            let live = if jsx {
+                self.facts.live_expr(p.value, self.interner)
+            } else {
+                self.facts.derivation(p.value, self.interner)
+            };
+            if live {
                 self.plan.getters.insert(p.value.span());
                 if !jsx {
                     self.cache_hook_field(p.value);
@@ -1366,7 +1614,7 @@ impl<'a> Builder<'_, 'a> {
                 for arg in &call.arguments {
                     if let Expression::Object(o) = arg {
                         self.props(o, true);
-                    } else if self.facts.live_expr(*arg) {
+                    } else if self.facts.live_expr(*arg, self.interner) {
                         self.plan.thunks.insert(arg.span());
                     }
                 }
@@ -1457,7 +1705,7 @@ impl<'a> Builder<'_, 'a> {
             else {
                 continue;
             };
-            if self.facts.live_expr(property.value) {
+            if self.facts.live_expr(property.value, self.interner) {
                 let plan = if index % 2 == 0 {
                     &mut self.plan.getters
                 } else {
@@ -1478,7 +1726,7 @@ impl<'a> Visit<'a> for Builder<'_, 'a> {
             &f.params,
             f.body.map_or(&[], |b| b.statements.as_slice()),
             f.id,
-            false,
+            None,
         );
         let nested = std::mem::replace(&mut self.in_function, true);
         walk_function(self, f);
@@ -1516,11 +1764,14 @@ impl<'a> Visit<'a> for Builder<'_, 'a> {
                     }
                     self.register_hook_member(expr);
                     if let Pattern::Ident(id) = v.id
-                        && let Some(original) = self.facts.api(expr)
-                        && d.kind == VarKind::Const
                         && let Some(sym) = self.facts.binding(id)
                     {
-                        self.facts.api.insert(sym, original);
+                        if d.kind == VarKind::Const
+                            && let Some(original) = self.facts.api(expr)
+                        {
+                            self.facts.api.insert(sym, original);
+                        }
+                        self.facts.alias(sym, expr, self.interner);
                     }
                     if !self.declaration || !self.top.contains(&d.span) {
                         continue;
@@ -1533,11 +1784,16 @@ impl<'a> Visit<'a> for Builder<'_, 'a> {
                     };
                     if matches!(api, Some(Api::State | Api::Cell))
                         && let Pattern::Array(a) = v.id
-                        && let Some(Some(Pattern::Ident(set))) = a.elements.get(1)
-                        && let Some(symbol) = self.facts.binding(set)
                     {
-                        self.facts.initializers.insert(symbol);
-                        self.facts.propagate(symbol, true);
+                        // useState/useCell expose a setter. useList also
+                        // exposes an exchange operation in the third slot.
+                        for slot in a.elements.iter().skip(1).flatten() {
+                            if let Pattern::Ident(id) = slot
+                                && let Some(symbol) = self.facts.binding(id)
+                            {
+                                self.facts.initializer(symbol);
+                            }
+                        }
                     }
                     match (api, v.id) {
                         (Some(Api::Store), Pattern::Ident(id)) if d.kind == VarKind::Const => {
@@ -1546,14 +1802,14 @@ impl<'a> Visit<'a> for Builder<'_, 'a> {
                         }
                         (Some(Api::Reader), Pattern::Ident(id)) if d.kind == VarKind::Const => {
                             if let Some(s) = self.facts.binding(id) {
-                                self.facts.readers.insert(s);
+                                self.facts.reader(s);
                             }
                         }
                         (Some(Api::Cell), Pattern::Array(a)) if d.kind == VarKind::Const => {
                             if let Some(Some(Pattern::Ident(id))) = a.elements.first()
                                 && let Some(s) = self.facts.binding(id)
                             {
-                                self.facts.readers.insert(s);
+                                self.facts.reader(s);
                             }
                         }
                         (Some(Api::State), Pattern::Array(a))
@@ -1680,19 +1936,13 @@ impl<'a> Visit<'a> for Builder<'_, 'a> {
             self.in_loop = false;
             match a.body {
                 ArrowBody::Block(body) => {
-                    self.body(a.span, &a.params, &body.statements, name, false)
+                    self.body(a.span, &a.params, &body.statements, name, None)
                 }
                 ArrowBody::Expression(e) => {
-                    self.body(
-                        a.span,
-                        &a.params,
-                        &[],
-                        name,
-                        matches!(e,Expression::Call(c) if self.facts.jsx_call(c)),
-                    );
+                    self.body(a.span, &a.params, &[], name, Some(e));
                     if self.hook {
                         self.hook_result(e);
-                    } else if self.declaration && matches!(e, Expression::Conditional(_)) {
+                    } else if self.declaration {
                         let mut branches = Branches::default();
                         if branches.value(self, e) {
                             self.branches(e.span(), branches)

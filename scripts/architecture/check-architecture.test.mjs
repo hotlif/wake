@@ -271,9 +271,14 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
     'runtime names and generated request facts must share the body metadata owner',
   )
   assert.match(
+    readWorkspace('crates/wake_ecma_parser/src/lib.rs'),
+    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-ecma-parser-v61"/,
+    'changed JSX factory imports must invalidate parsed modules',
+  )
+  assert.match(
     optimizer,
-    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v41"/,
-    'changing retained request identity must invalidate optimized artifacts',
+    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v44"/,
+    'changed retained requests or JSX helper bindings must invalidate optimized artifacts',
   )
   assert.doesNotMatch(
     typedModules,

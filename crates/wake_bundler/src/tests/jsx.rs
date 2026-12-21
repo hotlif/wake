@@ -1,6 +1,157 @@
 use super::*;
 
 #[test]
+fn aot_barrel_forwards_a_named_namespace() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            r#"import { api } from './barrel';
+            function Counter(){const [n, set] = api.useState(1); set(n+2); return n}
+            globalThis.total = Counter();"#,
+        ),
+        ("src/barrel.js", "export * as api from '@crab-dev/aot-dom'"),
+        (
+            "node_modules/@crab-dev/aot-dom/index.js",
+            "export function useState(v) {return [() => v, n => {v = n}]}",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs);
+    bundler.enable_tree_shaking().enable_minify();
+    let output = bundler.build(Path::new("src/index.js"));
+    assert!(!output.has_errors(), "{:?}", output.diagnostics);
+    if node_available() {
+        let run = std::process::Command::new("node")
+            .args([
+                "-e",
+                &format!("{};console.log(globalThis.total)", output.bundle),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "3");
+    }
+}
+
+#[test]
+fn aot_barrel_follows_export_identity_across_edits_without_rewriting_unrelated_bindings() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            r#"import { start } from './barrel';
+            import * as hooks from './barrel';
+            import { useState } from './other';
+            function Counter() {
+              const [n, set] = start(1);
+              const [m, update] = hooks.start(2);
+              const [plain] = useState(3);
+              set(n + 1); update(m + 2);
+              return [n, m, plain, ((start) => start(5))(v => v)];
+            }
+            globalThis.values = Counter();"#,
+        ),
+        ("src/barrel.js", "export { make as start } from './hooks';"),
+        (
+            "src/other.js",
+            "export function useState(v){return [v, () => {}]}",
+        ),
+        (
+            "node_modules/@crab-dev/aot-dom/index.js",
+            "export function useState(v) { return [() => v, n => {v = n}]; }",
+        ),
+    ]));
+    for production in [false, true] {
+        let mut bundler = IncrementalBundler::new(fs.clone());
+        if production {
+            bundler.enable_tree_shaking().enable_minify();
+        }
+        for (target, expected) in [
+            ("@crab-dev/aot-dom", "[2,4,3,5]"),
+            ("./other", "[1,2,3,5]"),
+            ("@crab-dev/aot-dom", "[2,4,3,5]"),
+        ] {
+            fs.insert(
+                "src/hooks.js",
+                format!("export {{ useState as make }} from '{target}'"),
+            );
+            bundler.invalidate_paths(&["src/hooks.js".into()], false);
+            let output = bundler.build(Path::new("src/index.js"));
+            assert!(!output.has_errors(), "{:?}", output.diagnostics);
+            if node_available() {
+                let run = std::process::Command::new("node")
+                    .arg("-e")
+                    .arg(format!(
+                        "{};console.log(JSON.stringify(globalThis.values))",
+                        output.bundle
+                    ))
+                    .output()
+                    .unwrap();
+                assert!(
+                    run.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&run.stdout).trim(),
+                    expected,
+                    "{}",
+                    output.bundle
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn aot_barrel_keeps_helpers_for_an_aliased_state_derivation() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "src/index.jsx",
+            r#"import {start} from './barrel';
+            function List() {
+                const [items, set] = start([1,2]);
+                const labels = items.map(n => n * 2);
+                const read = <p>{labels.join(',')}</p>;
+                set([3,4]); return read();
+            }
+            globalThis.result = List();"#,
+        ),
+        (
+            "src/barrel.js",
+            "import {useState as make} from '@crab-dev/aot-dom'; export {make as start};",
+        ),
+        (
+            "node_modules/@crab-dev/aot-dom/index.js",
+            "export function useState(v) {return [() => v, n => {v = n}]}",
+        ),
+        (
+            "node_modules/@crab-dev/aot-dom/jsx-runtime.js",
+            "export function jsx(t,p){return p.children} export function derive(fn){return fn}",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs);
+    bundler.enable_tree_shaking().enable_minify();
+    let output = bundler.build(Path::new("src/index.jsx"));
+    assert!(!output.has_errors(), "{:?}", output.diagnostics);
+    if node_available() {
+        let run = std::process::Command::new("node")
+            .arg("-e")
+            .arg(format!("{};console.log(globalThis.result)", output.bundle))
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "6,8");
+    }
+}
+
+#[test]
 fn aot_dom_links_only_helpers_used_by_the_binding_plan() {
     for (body, needs_memo) in [
         ("const label = 'fixed'; return <p>{label}</p>", false),
@@ -295,6 +446,10 @@ fn aot_dom_jsx_spread_preserves_live_getters_and_honors_overrides() {
         (
             "node_modules/@crab-dev/aot-dom/reactivity.mjs",
             include_str!("../../../../npm/aot-dom/dist/reactivity.mjs"),
+        ),
+        (
+            "node_modules/@crab-dev/aot-dom/refs.mjs",
+            include_str!("../../../../npm/aot-dom/dist/refs.mjs"),
         ),
     ]));
     for development in [false, true] {

@@ -344,6 +344,23 @@ fn explicit_null_guards_catch_invalidated_narrowing_and_keep_snapshots() {
 }
 
 #[test]
+fn shared_dom_semantics_examples_pass_the_aot_preset() {
+    let source = include_str!("../../wake_test/tests/aot_dom_conformance/semantics.test.tsx");
+    let opts = LintOptions {
+        recommended: false,
+        presets: vec!["aot-dom@1".into()],
+        ..Default::default()
+    };
+    let result = lint_text(source, SourceType::Tsx, &opts).unwrap();
+    assert!(
+        result.parse_diagnostics.is_empty(),
+        "{:?}",
+        result.parse_diagnostics
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+}
+
+#[test]
 fn implicit_snapshot_warnings_distinguish_global_calls_from_imported_calculations() {
     let source = r#"import {useState} from '@crab-dev/aot-dom'
     import {format} from './utils'

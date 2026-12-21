@@ -355,6 +355,7 @@ fn automatic_jsx_runtime_policy_owns_requests_and_import_bindings() {
                 "jsxTemplate",
                 "_jsxTemplate"
             ),
+            (AutomaticJsxBinding::JsxRecord, "jsxRecord", "_jsxRecord"),
             (AutomaticJsxBinding::Fragment, "Fragment", "_Fragment"),
             (AutomaticJsxBinding::MergeProps, "mergeProps", "_mergeProps"),
             (AutomaticJsxBinding::Derive, "derive", "_derive"),

@@ -1000,7 +1000,13 @@ fn repair_parser_lowered_import_bindings(
                 matches!(imported.as_str(), "jsx" | "jsxs" | "jsxDEV" | "Fragment")
                     || (matches!(
                         imported.as_str(),
-                        "jsxBasic" | "jsxBasicAttrs" | "jsxHtml" | "jsxRows" | "jsxTemplate"
+                        "jsxBasic"
+                            | "jsxBasicAttrs"
+                            | "jsxFields"
+                            | "jsxHtml"
+                            | "jsxRows"
+                            | "jsxTemplate"
+                            | "jsxRecord"
                     ) && source == "@crab-dev/aot-dom/jsx-runtime")
                     || (matches!(imported.as_str(), "mergeProps" | "derive" | "hookArgs")
                         && matches!(

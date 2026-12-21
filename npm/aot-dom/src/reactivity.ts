@@ -1,20 +1,26 @@
 import type { Cleanup } from '../types/index.js'
+import type { Measurements } from './scope.js'
 
 export interface Root {
   parent?: Root
+  queued: number
   order: number
   active: boolean
   children: Set<Root>
   observers?: Observer
   fallback: Set<Job>
   fallbackChildren: Set<Root>
-  cleanups: Cleanup[]
+  cleanups?: Cleanup | Cleanup[]
   catchError?: (error: unknown) => void
   domNodes?: ChildNode[]
-  before?: Set<Cleanup>
+  before?: Cleanup[]
+  measurements?: Measurements
+  skipInheritedRefresh?: boolean
+  controls?: Set<Job>
 }
 export interface Job {
   order: number
+  prepare?: boolean
   afterChildren?: boolean
   fixedSource?: boolean
   run(force?: boolean): void
@@ -23,6 +29,7 @@ interface Inputs {
   source?: Source
   sourceVersion?: number
   dependencies?: Map<Source, number>
+  poll?: boolean
 }
 export interface Source extends Inputs {
   version: number
@@ -44,11 +51,20 @@ type Signal<T> = Source & { value: T }
 type Writer<T> = (next: T, immediate?: boolean) => boolean | void
 
 export const cell = Symbol('cell')
-export const emptySet = new Set<never>()
 const directReads = new WeakMap()
 let observer
 // A publication invalidates validation stamps even when no subscriber is attached.
 let epoch = 0
+// A version probe and the resulting binding read share a validation.
+// Outside that read, imperative inputs can change without a signal write.
+let validation = 0
+let nextValidation = 0
+// Zero marks a fresh memo. Deduplicate notifications within one queue only.
+// While a commit runs, immediate writes target it and deferred writes target
+// the next queue. Either can be discarded without reading the stale memo.
+let propagation = 1
+
+export function advancePropagation() { propagation++ }
 
 export function isTracking() { return !!observer?.active }
 
@@ -72,6 +88,7 @@ function inputVersion(node, version: number) { return node.negative ? -1 - versi
 
 export function track(source) {
   if (!observer?.active) return
+  if (source.poll) observer.poll = true
   if (observer.passive && source.refresh) {
     const seen = observer.seen ??= new Set()
     if (seen.has(source)) return
@@ -150,6 +167,7 @@ function clear(node) {
 
 function evaluate(node, read) {
   const previous = observer
+  if (node.poll) node.poll = false
   const dependencies = node.dependencies
   const source = node.source
   const replacing = !!dependencies?.size
@@ -191,13 +209,18 @@ function changed(node) {
   if (node.source) {
     const { source, sourceVersion } = node
     source.refresh?.()
+    // A derivation can switch branches without changing its output.
+    if (node.poll || source.poll) node.poll = !!source.poll
     return sourceVersion !== source.version
   }
   if (!node.dependencies?.size) return false
+  let poll = false
   for (const [source, version] of node.dependencies) {
     source.refresh?.()
     if (version !== inputVersion(node, source.version)) return true
+    if (source.poll) poll = true
   }
+  if (node.poll || poll) node.poll = poll
   return false
 }
 
@@ -224,15 +247,14 @@ export function publish(source, immediate) {
   const single = source.subscriber
   if (single && !single.refresh) { single.notify(immediate); return }
   if (!hasSubscribers(source)) return
+  const stamp = immediate ? -propagation : propagation
   const pending = [source]
   while (pending.length) {
     const current = pending.pop()
     for (const subscriber of current.subscribers ?? [current.subscriber]) {
       if (subscriber.refresh) {
-        // A publication during the write phase can promote already queued work.
-        if (subscriber.stale && (!immediate || subscriber.immediate)) continue
-        subscriber.stale = true
-        subscriber.immediate = immediate
+        if (subscriber.stale === stamp) continue
+        subscriber.stale = stamp
         if (hasSubscribers(subscriber)) pending.push(subscriber)
       } else subscriber.notify(immediate)
     }
@@ -270,24 +292,27 @@ export function createSignal<T>(
   return [read, write]
 }
 
-export function createMemo<T>(read: () => T, pollUntracked = false): () => T {
+export function createMemo<T>(read: () => T, pollDependencies = false): () => T {
   let value, initialized = false, running = false, verified = -1
+  let checked = 0
   let failure: { error: unknown } | undefined
   const node: Source & {
-    active: boolean; detached: boolean; stale: boolean; immediate?: boolean
+    active: boolean; detached: boolean; stale: number
     priorInputs?: Map<Source, number>; negative: boolean
   } = {
     active: true, detached: true, version: 0, source: undefined, sourceVersion: 0,
-    dependencies: undefined, priorInputs: undefined, negative: false, stale: false, refresh,
+    dependencies: undefined, priorInputs: undefined, negative: false, stale: 0, refresh,
   }
   function refresh() {
     if (running) throw new Error('Circular AOT DOM derivation')
-    const poll = pollUntracked && !hasInputs(node)
-    if (initialized && !poll && !node.stale && (!node.detached || verified === epoch)) return
+    // A bind dependency callback may mix signals with ordinary values.
+    // Validate through nested derivations, retaining output equality checks.
+    if (initialized && !node.poll && !node.stale && (!node.detached || verified === epoch)) return
+    if (initialized && validation && checked === validation && verified === epoch) return
     const start = epoch
     running = true
     try {
-      if (!initialized || poll || changed(node)) {
+      if (!initialized || pollDependencies || changed(node)) {
         // A version probe can precede the subscriber's read. Deliver errors
         // at the read site so a local catch can observe and recover from them.
         try {
@@ -299,16 +324,17 @@ export function createMemo<T>(read: () => T, pollUntracked = false): () => T {
           failure = { error }
           node.version++
         }
+        if (pollDependencies) node.poll = true
         initialized = true
       }
       verified = start
-      node.stale = false
-      node.immediate = false
+      checked = validation
+      node.stale = 0
     } finally { running = false }
   }
   return () => {
     refresh()
-    if (hasInputs(node)) track(node)
+    if (node.poll || hasInputs(node)) track(node)
     if (failure) {
       const { error } = failure
       failure = undefined
@@ -322,10 +348,18 @@ export function createMemo<T>(read: () => T, pollUntracked = false): () => T {
 const effect = {
   notify(immediate) { if (this.active) this.schedule(this, immediate) },
   run(force = false) {
-    if (!this.active || (!force && !changed(this))) return
+    if (!this.active) return
     const { read, apply, direct } = this
     let value
-    if (direct) {
+    if (this.poll) {
+      const previous = validation
+      validation = ++nextValidation
+      try {
+        if (!force && !changed(this)) return
+        value = evaluate(this, read)
+      } finally { validation = previous }
+    } else if (!force && !changed(this)) return
+    else if (direct) {
       if (!this.source) {
         this.source = direct
         subscribe(direct, this)
@@ -376,17 +410,12 @@ export function createEffect<T>(
   root: Root, read: () => T, apply: (value: T) => void,
   notify: (observer: Observer, immediate: boolean) => void, order = 0, always = false,
 ): Observer {
+  // A single-source observer only needs the inline input. Acquire the
+  // dependency table and phase job fields on first use.
   const node = {
     __proto__: effect, root, read, apply, schedule: notify, active: true, direct: directReads.get(read),
-    source: undefined, sourceVersion: 0, dependencies: undefined,
-    order, always, job: undefined, previousObserver: undefined, nextObserver: root.observers,
+    source: undefined, sourceVersion: 0,
+    order, always, previousObserver: undefined, nextObserver: root.observers,
   } as unknown as Observer
   return attachEffect(node)
-}
-
-export function createRoot(parent: Root | undefined, order: number): Root {
-  return {
-    parent, order, active: true, children: emptySet, observers: undefined,
-    fallback: emptySet, fallbackChildren: emptySet, cleanups: [], domNodes: undefined,
-  }
 }

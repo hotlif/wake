@@ -1,6 +1,6 @@
 import {
-  createContext, keyed, useCell, useContext, useEffect, useList, useRef, useState,
-  useSyncExternalStore, type Child,
+  createContext, ErrorBoundary, flushSync, keyed, useBeforeUpdate, useCell, useContext, useEffect, useList,
+  useRef, useState, useSyncExternalStore, type Child,
 } from '@crab-dev/aot-dom'
 import {
   cleanup, expect, fireEvent, render, renderComponent, renderHook, screen, test, userEvent,
@@ -36,6 +36,112 @@ test('compiled keyed selection follows the moved rows after an exchange', async 
   expect(renders).toEqual([3, 1])
   expect(view.container.querySelector('.active')).toBe(before[2])
   expect(before[0].className).toBe('')
+  await view.unmount()
+})
+
+test('rewriting the original array after a row fails restores the list and keeps surviving nodes', async () => {
+  const original = [<span key={1}>first</span>, <span key={2}>second</span>]
+  let replace: (rows: Child[]) => void
+  function Broken() { throw new Error('row failed') }
+  function List() {
+    const [rows, setRows] = useState<Child[]>(original)
+    replace = setRows
+    return <section>{rows}</section>
+  }
+  const view = await render(<List />)
+  const second = view.container.querySelectorAll('span')[1]
+  expect(() => flushSync(() => replace([<span key={2}>edited</span>, <Broken key={3} />]))).toThrow(/row failed/)
+  replace(original)
+  await Promise.resolve()
+  expect(view.container.textContent).toBe('firstsecond')
+  expect(view.container.querySelectorAll('span')[1]).toBe(second)
+  await view.unmount()
+})
+
+test('a failed measurement preserves old DOM through other measurements and drains the microtask', async () => {
+  const trace: string[] = []
+  function Broken() {
+    const [count, set] = useState(0)
+    useBeforeUpdate(() => { throw new Error('measurement failed') })
+    useEffect(() => () => { trace.push('released') }, [])
+    return <button onClick={() => set(count + 1)}>{count}</button>
+  }
+  const view = await render(
+    <ErrorBoundary fallback={error => <strong>{String(error)}</strong>}><Broken /></ErrorBoundary>
+  )
+  function Counter() {
+    const [count, set] = useState(0)
+    useBeforeUpdate(() => { trace.push(view.container.textContent ?? '') })
+    return <button onClick={() => set(count + 1)}>{count}</button>
+  }
+  const peer = await render(<Counter />)
+  const count = peer.getByRole('button')
+  view.getByRole('button').click()
+  count.click()
+  await Promise.resolve()
+  expect(view.container.textContent).toBe('Error: measurement failed')
+  expect(count.textContent).toBe('1')
+  expect(trace).toEqual(['0', 'released'])
+  await fireEvent.click(count)
+  expect(count.textContent).toBe('2')
+  await view.unmount()
+  await peer.unmount()
+  expect(trace).toEqual(['0', 'released', 'Error: measurement failed'])
+})
+
+test('a failed effect fallback reaches the outer boundary while another root keeps updating', async () => {
+  let releases = 0
+  function Broken() {
+    const [failed, fail] = useState(false)
+    useEffect(() => () => { releases++ }, [])
+    useEffect(() => { if (failed) throw new Error('effect failed') })
+    return <button onClick={() => fail(true)}>Fail</button>
+  }
+  function Counter() {
+    const [count, set] = useState(0)
+    return <button onClick={() => set(count + 1)}>{count}</button>
+  }
+  const view = await render(
+    <ErrorBoundary fallback={error => <strong>{String(error)}</strong>}>
+      <ErrorBoundary fallback={error => { throw new Error('fallback failed after ' + String(error)) }}>
+        <Broken />
+      </ErrorBoundary>
+    </ErrorBoundary>
+  )
+  const peer = await render(<Counter />)
+  const fail = view.getByRole('button')
+  const count = peer.getByRole('button')
+  flushSync(() => { fail.click(); count.click() })
+  expect(view.container.textContent).toBe('Error: fallback failed after Error: effect failed')
+  expect(fail.isConnected).toBe(false)
+  expect(releases).toBe(1)
+  expect(count.textContent).toBe('1')
+  await fireEvent.click(count)
+  expect(peer.getByRole('button')).toBe(count)
+  expect(count.textContent).toBe('2')
+  await view.unmount()
+  await peer.unmount()
+  expect(releases).toBe(1)
+})
+
+test('a skipped effect resumes when the source of its compiled derivation changes again', async () => {
+  const seen: number[] = []
+  let replace: (items: number[]) => void
+  function Totals() {
+    const [items, setItems] = useState([0])
+    replace = setItems
+    const doubled = items.map(n => n * 2)
+    useEffect(() => { if (items[0] === 1) throw new Error('effect failed') })
+    useEffect(() => { seen.push(doubled[0]) })
+    return <output>{items[0]}</output>
+  }
+  const view = await render(<Totals />)
+  expect(() => flushSync(() => replace([1]))).toThrow(/effect failed/)
+  expect(seen).toEqual([0])
+  replace([2])
+  await Promise.resolve()
+  expect(view.container.textContent).toBe('2')
+  expect(seen).toEqual([0, 4])
   await view.unmount()
 })
 

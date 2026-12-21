@@ -514,6 +514,7 @@ pub(crate) fn optimize_with_templates(
             input,
         );
         lowering_plan.bundled_commonjs = input.bundled_commonjs();
+        lowering_plan.aot_imports.clone_from(&input.aot_imports);
         let owned =
             TypedProgram::lower_with_plan(program, interner, Some(&semantic), &lowering_plan)
                 .map_err(|error| {

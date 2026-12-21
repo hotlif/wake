@@ -849,13 +849,11 @@ test('a staged SVG range uses its real namespace and keeps updating after insert
 
 test('a retained keyed input skips reconciliation and survives transitions through text', () => {
   const root = document.createElement('main')
-  let write, scans = 0
+  let write, reads = 0
   const row = jsx('span', { children: 'a' }, 1)
-  const input = [row]
-  input.every = function (fn) {
-    scans++
-    return Array.prototype.every.call(this, fn)
-  }
+  // Count access to the row itself, independent of the traversal method.
+  const input = []
+  Object.defineProperty(input, 0, { get() { reads++; return row } })
   function List() {
     const [current, set] = useCell(0)
     write = set
@@ -864,15 +862,18 @@ test('a retained keyed input skips reconciliation and survives transitions throu
   const stop = mount(root, jsx(List, {}))
   try {
     const first = root.firstElementChild
+    const initialReads = reads
+    assert.ok(initialReads > 0)
     flushSync(() => write(1))
-    assert.equal(scans, 1)
+    assert.equal(reads, initialReads)
     flushSync(() => write(2))
     assert.equal(root.firstElementChild, first)
     flushSync(() => write(3))
     assert.equal(root.textContent, 'text')
+    const beforeReturn = reads
     flushSync(() => write(4))
     assert.equal(root.textContent, 'a')
-    assert.equal(scans, 2)
+    assert.ok(reads > beforeReturn)
     flushSync(() => write(5))
     assert.equal(root.textContent, '')
   } finally { stop() }

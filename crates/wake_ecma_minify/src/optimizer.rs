@@ -24,7 +24,7 @@ impl From<wake_ecma_ast::DependencyKind> for ModuleRequestKind {
 }
 
 /// Bump whenever pass semantics, ordering, or fingerprint inputs change.
-pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v41";
+pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v44";
 
 /// Use lowering's binding identities for debugger previews, including aliases and shadowing.
 pub fn aot_state_bindings(
@@ -418,6 +418,29 @@ impl TrustedExpressionEdit {
     }
 }
 
+type LinkedImport = (String, Option<String>, String);
+
+/// Stable source names cross the link boundary. Canonicalize once and share
+/// across lowering and fingerprinting, without an allocation for ordinary JS.
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+pub struct LinkerAotImports(Option<Arc<[LinkedImport]>>);
+
+impl LinkerAotImports {
+    pub fn new(imports: &[LinkedImport]) -> Self {
+        if imports.is_empty() {
+            return Self::default();
+        }
+        let mut names = imports.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        Self(Some(names.into()))
+    }
+
+    pub(crate) fn bindings(&self) -> &[LinkedImport] {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OptimizeInput<'source> {
     pub source: &'source str,
@@ -433,6 +456,7 @@ pub struct OptimizeInput<'source> {
     bundled_commonjs: bool,
     pub(crate) compact_bundled_loader: bool,
     bundled_internal_esm_dependencies: FxHashSet<(String, ModuleRequestKind)>,
+    pub aot_imports: LinkerAotImports,
     removed_statement_spans: FxHashSet<Span>,
     removed_binding_spans: FxHashSet<Span>,
     pub dependencies: Vec<OptimizeDependency>,
@@ -455,6 +479,7 @@ impl<'source> OptimizeInput<'source> {
             bundled_commonjs: false,
             compact_bundled_loader: false,
             bundled_internal_esm_dependencies: FxHashSet::default(),
+            aot_imports: LinkerAotImports::default(),
             removed_statement_spans: FxHashSet::default(),
             removed_binding_spans: FxHashSet::default(),
             dependencies: Vec::new(),
@@ -1036,6 +1061,15 @@ fn stable_fingerprint(
     hash.write_bool(input.preserve_commonjs);
     hash.write_bool(input.bundled_commonjs);
     hash.write_bool(input.compact_bundled_loader);
+    hash.write_u64(input.aot_imports.bindings().len() as u64);
+    for (local, member, export) in input.aot_imports.bindings() {
+        hash.write_str(local);
+        hash.write_bool(member.is_some());
+        if let Some(member) = member {
+            hash.write_str(member);
+        }
+        hash.write_str(export);
+    }
     let mut internal_dependencies: Vec<_> =
         input.bundled_internal_esm_dependencies.iter().collect();
     internal_dependencies.sort_unstable();

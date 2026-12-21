@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Orders · Wake</title>
+  <style>
+    *{box-sizing:border-box}body{margin:0;background:#f6f8fc;color:#182941;font:14px Arial,sans-serif}
+    main{max-width:1120px;min-width:740px;margin:24px auto;padding:0 24px}
+    h1{font-size:26px}output{font-size:15px;color:#49607a}nav{display:flex;gap:8px;margin-bottom:20px}
+    button,input{font:inherit;color:inherit;background:white;border:1px solid #bdcada;border-radius:5px;padding:6px 10px}
+    button{cursor:pointer}button:hover{background:#eaf1ff}#load{background:#154acc;color:white}
+    .columns,.order{display:flex;align-items:center;padding:0 16px}
+    .columns{height:36px;background:#e5ebf5;font-weight:bold;border-radius:8px 8px 0 0}
+    #orders{--order-height:40px;height:480px;overflow:auto;overflow-anchor:none;background:white}
+    .section{content-visibility:auto}
+    .order{height:var(--order-height);border-bottom:1px solid #dbe3ef}
+    .order button{text-align:left;color:#154acc;background:none;border:0;padding-left:0}
+    .columns>:nth-child(1),.order>button{width:14%}
+    .columns>:nth-child(2),.order>span{width:25%}
+    .columns>:nth-child(3),.order>span+span{width:18%}
+    .columns>:nth-child(4),.order>strong{width:15%}
+    .columns>:nth-child(5),.order>input{width:28%}
+    .selected{background:#e4edff}
+  </style>
+</head>
+<body><div id="root"></div></body>
+</html>

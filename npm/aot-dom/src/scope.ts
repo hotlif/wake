@@ -1,7 +1,29 @@
 import type { Root, Job, Observer } from './reactivity.js'
 import type { Cleanup, Ref, Setter } from '../types/index.js'
-type Commit = Partial<Record<'handles' | 'layout' | 'effects', [Root, Cleanup][]>> & { failed?: Map<Root, unknown> }
-import { cell, createDirectEffect, createEffect, createMemo, createRoot, createSignal, emptySet, untrack, writeSignal } from './reactivity.js'
+import { advancePropagation, cell, createDirectEffect, createEffect, createMemo, createSignal, untrack, writeSignal } from './reactivity.js'
+import { attachRef } from './refs.js'
+
+type Commit = Partial<Record<'controls' | 'handles' | 'layout' | 'effects', [Root, Cleanup][]>> & {
+  failed?: Map<Root, unknown>
+  done?: (drained: boolean) => void
+  reports?: ((drained: boolean) => void)[]
+}
+interface Work {
+  entries: Map<Root, { jobs?: Set<Job>; children?: Set<Root> }>
+  roots: Set<Root>
+  dirty: Set<Root>
+  previous?: Work
+  failedMeasurements?: Map<Root, unknown>
+  prepared?: Map<Job, Cleanup | undefined>
+}
+
+// Installed on measured paths only. The scheduler can call the phase
+// without retaining its implementation in programs with no measurements.
+export interface Measurements {
+  count: number
+  run: typeof beforeWrite
+  stage: (job: Observer, apply: Cleanup, rows, list, patches?) => Set<object> | undefined
+}
 
 export { cell }
 
@@ -12,10 +34,14 @@ let batchDepth = 0
 let nextOrder = 0
 let pending = work()
 let pendingText: Observer[] | undefined
-let writing
+let processing: Work | undefined
 
+const emptySet = new Set<never>()
 export function scope(parent?: Root) {
-  const child = createRoot(parent, nextOrder++)
+  const child: Root = {
+    parent, order: nextOrder++, active: true, queued: 0, children: emptySet, observers: undefined,
+    fallback: emptySet, fallbackChildren: emptySet, cleanups: undefined, domNodes: undefined,
+  }
   if (parent?.children === emptySet) parent.children = new Set([child])
   else parent?.children.add(child)
   return child
@@ -32,42 +58,73 @@ function owner() {
   return current
 }
 
+// Register immediately, including when the initial mount later fails.
+export function onDispose(cleanup: Cleanup) { addCleanup(owner(), cleanup) }
+
+// A single event listener or effect needs only the callback itself.
+export function addCleanup(instance: Root, fn: Cleanup | void) {
+  if (!fn) return
+  const current = instance.cleanups
+  if (!current) instance.cleanups = fn
+  else if (typeof current === 'function') instance.cleanups = [current, fn]
+  else current.push(fn)
+}
+
 export function release(instance, collect) {
   if (!instance.active) return
   instance.active = false
   if (pendingText?.[0].root === instance) pendingText = undefined
-  discard(pending, instance)
-  if (writing) discard(writing, instance)
+  // Most rows are settled when removed. Nested commits can still have the
+  // same scope in several queues, so a single dirty bit would lose work.
+  if (instance.queued) {
+    discard(pending, instance)
+    for (let work = processing; work; work = work.previous) discard(work, instance)
+  }
+  if (instance.measurements) {
+    for (let item = instance.parent; item?.active; item = item.parent) {
+      item.measurements.count -= instance.measurements.count
+      if (!item.measurements.count) item.measurements = undefined
+    }
+  }
   while (instance.observers) instance.observers.dispose()
   // An empty scope cannot be registered in its parent's fallback set.
-  if (hasFallback(instance)) {
-    if (instance.fallback.size) instance.fallback.clear()
-    updateFallback(instance)
-  }
-  instance.parent?.children.delete(instance)
+  if (hasFallback(instance)) updateFallback(instance)
+  if (instance.parent?.active) instance.parent.children.delete(instance)
   collect?.(instance)
   // Always run all cleanups, including when a user callback throws.
   let failure
   for (const child of instance.children) {
-    try { release(child, collect) } catch (e) { failure ??= e }
+    try { release(child, collect) } catch (error) { failure ??= { error } }
   }
-  for (let i = instance.cleanups.length - 1; i >= 0; i--) {
-    try { instance.cleanups[i]() } catch (e) { failure ??= e }
+  instance.children = instance.fallback = instance.fallbackChildren = emptySet
+  const cleanups = instance.cleanups
+  instance.cleanups = undefined
+  if (cleanups) {
+    const single = typeof cleanups === 'function'
+    for (let i = single ? 0 : cleanups.length - 1; i >= 0; i--) {
+      try { (single ? cleanups : cleanups[i])() } catch (error) { failure ??= { error } }
+    }
   }
-  instance.cleanups.length = 0
-  instance.before = undefined
-  instance.parent = undefined
-  if (failure) throw failure
+  instance.before = instance.measurements = instance.parent = undefined
+  if (failure) throw failure.error
+}
+
+function dispatchError(instance: Root, error: unknown) {
+  // A boundary releases its branch (including the parent link) before
+  // rendering the fallback. Its own errors belong to the next boundary.
+  for (let item = instance; item;) {
+    const parent = item.parent
+    if (item.active && item.catchError) {
+      try { return item.catchError(error) } catch (next) { error = next }
+    }
+    item = parent
+  }
+  throw error
 }
 
 function guarded(instance, fn) {
   if (!instance.active) return
-  try { inside(instance, fn) } catch (error) {
-    for (let item = instance; item; item = item.parent) {
-      if (item.catchError) return item.catchError(error)
-    }
-    throw error
-  }
+  try { inside(instance, fn) } catch (error) { dispatchError(instance, error) }
 }
 
 function rootOf(instance: Root) {
@@ -76,67 +133,169 @@ function rootOf(instance: Root) {
 }
 
 // Keep failures local to their root until the other roots have committed.
-function failCommit(instance: Root, error: unknown) {
+function failCommit(root: Root, error: unknown) {
   const failures = committed.failed ??= new Map()
-  const root = rootOf(instance)
   if (!failures.has(root)) failures.set(root, error)
 }
 
-export function commit<T>(fn: () => T): T {
+function runCommitted(instance: Root, fn: Cleanup) {
+  if (!instance.active) return
+  const root = rootOf(instance)
+  if (committed.failed?.has(root)) return
+  try { guarded(instance, fn) } catch (error) { failCommit(root, error) }
+}
+
+export function commit(fn: () => void) {
   if (committed) return fn()
   const pending: Commit = committed = {}
+  let drained = false
   try {
-    const value = fn()
+    fn()
     // A callback may mount another subtree. Drain its new queues as well.
     for (;;) {
-      const phase = pending.handles ? 'handles' : pending.layout ? 'layout' : 'effects'
+      const phase = pending.controls ? 'controls' : pending.handles ? 'handles' : pending.layout ? 'layout' : 'effects'
       const batch = pending[phase]
       if (!batch) break
       pending[phase] = undefined
-      for (const [instance, effect] of batch) {
-        if (pending.failed?.has(rootOf(instance))) continue
-        try { guarded(instance, effect) } catch (error) { failCommit(instance, error) }
-      }
+      for (const [instance, effect] of batch) runCommitted(instance, effect)
     }
+    drained = true
     if (pending.failed) throw pending.failed.values().next().value
-    return value
   } finally {
     committed = undefined
+    pending.done?.(drained)
+    pending.failed = undefined
   }
 }
 
-function measure(instance) {
-  if (!instance.before) return
-  guarded(instance, () => {
-    for (const read of instance.before) read()
-    for (const child of instance.children) measure(child)
-  })
+// Skipped phase jobs may retain the commit token. Detach the queue first.
+function reportCommit(this: Commit, drained: boolean) {
+  const reports = this.reports
+  this.reports = undefined
+  for (const report of reports) report(drained)
 }
 
-function work() { return { entries: new Map(), roots: new Set<Root>(), dirty: new Set<Root>() } }
+// Only explicit batch publishers need a receipt. A nested flush can finish
+// writing before the outer commit has run even its first layout callback.
+export function captureCommit() {
+  // A disposed child may outlive its parent through a retained list handle.
+  // Keep only its own scope between batches. release() severs the parent link.
+  const instance = owner()
+  return (write: Cleanup, report: (drained: boolean, failure?: { error: unknown }) => 'handled' | void) => {
+    const root = rootOf(instance)
+    let handled: Map<Root, unknown> | undefined
+    try {
+      commit(() => {
+        flushSync(write)
+        const transaction = committed
+        transaction.done = reportCommit
+        ;(transaction.reports ??= []).push(drained => {
+          const failures = transaction.failed
+          const failure = failures?.has(root) ? { error: failures.get(root) } : undefined
+          if (report(drained, failure) === 'handled') handled = failures
+        })
+      })
+    } catch (error) {
+      // Only a failure delivered to a live asynchronous request is handled.
+      // Preserve the first remaining exception in commit order.
+      if (!handled) throw error
+      for (const [other, reason] of handled) if (other !== root) throw reason
+    }
+  }
+}
 
-function entry(work, instance) {
+function deferFailure(instance: Root, work: Work, error: unknown) {
+  let boundary = instance
+  while (boundary && !boundary.catchError) boundary = boundary.parent
+  if (!boundary) throw error
+  // Publishing a fallback here would change the DOM seen by other roots.
+  ;(work.failedMeasurements ??= new Map()).set(boundary, error)
+  return boundary
+}
+
+// Publish data upstream of measurements without running renderers, refs or
+// effects. An outer provider can enqueue an inner provider in this same pass.
+function prepareInputs(instance: Root, work: Work, inherited: boolean, mountedBefore: number): Root | undefined {
+  if (!instance.active || !instance.measurements) return
+  const item = work.entries.get(instance)
+  const fallback = work.dirty.has(instance) || (inherited && !instance.skipInheritedRefresh)
+  for (const job of ordered(item?.jobs, fallback ? instance.fallback : undefined, mountedBefore)) {
+    if (!job.prepare || !instance.active) continue
+    item?.jobs?.delete(job)
+    ;(work.prepared ??= new Map()).set(job, undefined)
+    try { inside(instance, () => runJob(job, fallback && instance.fallback.has(job))) }
+    catch (error) { return deferFailure(instance, work, error) }
+  }
+  const children = ordered(work.entries.get(instance)?.children,
+    fallback ? instance.fallbackChildren : undefined, mountedBefore)
+  for (const child of children) {
+    const failed = prepareInputs(child, work, fallback, mountedBefore)
+    if (failed) return failed === instance ? undefined : failed
+  }
+}
+
+// A keyed binding can publish retained props while reading its input.
+// Run the structural part at that binding's original place in the write pass.
+export function deferMutation(job: Observer, apply: Cleanup) {
+  const work = processing
+  if (!work?.prepared?.has(job)) return false
+  work.prepared.set(job, apply)
+  jobsFor(work, job.root).add(job)
+  return true
+}
+
+function measure(instance: Root, work: Work): Root | undefined {
+  if (!instance.measurements || work.failedMeasurements?.has(instance)) return
+  if (instance.before) {
+    try {
+      inside(instance, () => {
+        for (const read of instance.before) {
+          if (!instance.active) break
+          read()
+        }
+      })
+    } catch (error) {
+      return deferFailure(instance, work, error)
+    }
+  }
+  for (const child of instance.children) {
+    const failed = measure(child, work)
+    if (failed) return failed === instance ? undefined : failed
+  }
+}
+
+function work(): Work { return { entries: new Map(), roots: new Set(), dirty: new Set() } }
+
+// Ancestors normally queue only children, leaves only jobs. Allocate each
+// set on its first write, including writes during the measurement phase.
+function jobsFor(work, instance) {
+  return entry(work, instance).jobs ??= new Set()
+}
+
+function entry(work: Work, instance: Root) {
   // Preserve first-scheduled root order when a text batch becomes mixed.
   if (pendingText && work === pending) {
     const batch = pendingText
     pendingText = undefined
-    const jobs = entry(work, batch[0].root).jobs
+    const jobs = jobsFor(work, batch[0].root)
     for (const job of batch) jobs.add(job)
   }
   let item = work.entries.get(instance)
   if (!item) {
-    if (instance.parent) entry(work, instance.parent).children.add(instance)
+    if (instance.parent) (entry(work, instance.parent).children ??= new Set()).add(instance)
     else work.roots.add(instance)
-    item = { jobs: new Set(), children: new Set() }
+    item = {}
     work.entries.set(instance, item)
+    instance.queued++
   }
   return item
 }
 
 function discard(work, instance) {
   if (!work.entries.delete(instance)) return
+  instance.queued--
   work.dirty.delete(instance)
-  if (instance.parent) work.entries.get(instance.parent)?.children.delete(instance)
+  if (instance.parent) work.entries.get(instance.parent)?.children?.delete(instance)
   else work.roots.delete(instance)
 }
 
@@ -144,23 +303,49 @@ function hasFallback(instance) {
   return instance.fallback.size || instance.fallbackChildren.size
 }
 
+function membership(owner, field, item, enabled) {
+  const items = owner[field]
+  if (!!enabled === items.has(item)) return false
+  if (!enabled) items.delete(item)
+  else if (items === emptySet) owner[field] = new Set([item])
+  else items.add(item)
+  return true
+}
+
 function updateFallback(instance) {
   for (let item = instance; item.parent; item = item.parent) {
-    const children = item.parent.fallbackChildren
-    const keep = item.active && hasFallback(item)
-    if (!!keep === children.has(item)) break
-    if (keep && children === emptySet) item.parent.fallbackChildren = new Set([item])
-    else if (keep) children.add(item)
-    else children.delete(item)
+    if (!membership(item.parent, 'fallbackChildren', item, item.active && hasFallback(item))) break
   }
 }
 
 function setFallback(instance, job, enabled) {
-  if (enabled === instance.fallback.has(job)) return
-  if (enabled && instance.fallback === emptySet) instance.fallback = new Set([job])
-  else if (enabled) instance.fallback.add(job)
-  else instance.fallback.delete(job)
-  updateFallback(instance)
+  if (membership(instance, 'fallback', job, enabled)) updateFallback(instance)
+}
+
+// Option descendants can change independently of their select's own
+// subscriptions. Queue once for the entire commit, including later passes.
+export function afterChildren(instance: Root, callback: () => void) {
+  let queued: Commit | undefined
+  const controls = instance.controls ??= new Set()
+  const job = {
+    order: nextOrder++, afterChildren: true,
+    run() {
+      if (queued === committed) return
+      queued = committed
+      ;(committed.controls ??= []).push([instance, () => {
+        queued = undefined
+        if (controls.has(job)) callback()
+      }])
+    },
+  }
+  controls.add(job)
+  setFallback(instance, job, true)
+  // A control can become controlled midway through a child update.
+  // Its new job is newer than the current refresh snapshot.
+  if (processing) job.run()
+  return () => {
+    if (controls.delete(job)) setFallback(instance, job, false)
+  }
 }
 
 const byOrder = (left, right) => left.order - right.order
@@ -180,8 +365,10 @@ function ordered<T extends { order: number }>(
   return items
 }
 
-function runJob(job, force) {
-  job.run(force)
+export function runJob(job, force) {
+  // Polling dependencies need a version check, not a forced render.
+  const observer = job.observer ?? job
+  job.run(force && (!observer.poll || observer.always))
   if (job.root && job.active) updateObserverFallback(job)
 }
 
@@ -190,12 +377,18 @@ function refresh(work, instance, inherited, mountedBefore) {
   const item = work.entries.get(instance)
   const refreshFallback = work.dirty.delete(instance) || (inherited && !instance.skipInheritedRefresh)
   const jobs = ordered<Job>(item?.jobs, refreshFallback ? instance.fallback : undefined, mountedBefore)
-  item?.jobs.clear()
+  item?.jobs?.clear()
   guarded(instance, () => {
     const afterChildren = []
     for (const job of jobs) {
       if (!instance.active) break
-      if (item?.jobs.size) item.jobs.delete(job)
+      if (job.prepare && work.prepared?.has(job)) {
+        const apply = work.prepared.get(job)
+        work.prepared.delete(job)
+        if (apply) untrack(apply)
+        continue
+      }
+      if (item?.jobs?.size) item.jobs.delete(job)
       // Direct bindings cannot lose their dependency during a read. Their
       // own run method still checks for disposal by an earlier job.
       if (job.fixedSource) job.run()
@@ -205,12 +398,38 @@ function refresh(work, instance, inherited, mountedBefore) {
     const children = ordered(work.entries.get(instance)?.children,
       refreshFallback ? instance.fallbackChildren : undefined, mountedBefore)
     for (const child of children) refresh(work, child, refreshFallback, mountedBefore)
+    if (!refreshFallback && instance.active && instance.controls) {
+      for (const job of instance.controls) if (job.order < mountedBefore) job.run()
+    }
     for (const job of afterChildren) {
-      if (instance.active) job.run(refreshFallback && instance.fallback.has(job))
+      if (instance.active) runJob(job, refreshFallback && instance.fallback.has(job))
     }
   })
   const remaining = work.entries.get(instance)
-  if (!remaining?.jobs.size && !remaining?.children.size && !work.dirty.has(instance)) discard(work, instance)
+  if (!remaining?.jobs?.size && !remaining?.children?.size && !work.dirty.has(instance)) discard(work, instance)
+}
+
+function beforeWrite(next: Work, mountedBefore: number) {
+  for (const root of next.roots) {
+    if (!root.measurements || committed.failed?.has(root)) continue
+    try { prepareInputs(root, next, false, mountedBefore) }
+    catch (error) { failCommit(root, error) }
+  }
+  for (const instance of next.dirty) {
+    if (!instance.measurements) continue
+    let parent = instance.parent
+    while (parent && !next.dirty.has(parent) && !next.failedMeasurements?.has(parent)) parent = parent.parent
+    if (parent) continue
+    const root = rootOf(instance)
+    if (!committed.failed?.has(root)) {
+      try { measure(instance, next) } catch (error) { failCommit(root, error) }
+    }
+  }
+  if (next.failedMeasurements) for (const [boundary, error] of next.failedMeasurements) {
+    if (!boundary.active) continue
+    const root = rootOf(boundary)
+    try { dispatchError(boundary, error) } catch (nextError) { failCommit(root, nextError) }
+  }
 }
 
 export function flushSync(fn?: () => unknown) {
@@ -219,39 +438,42 @@ export function flushSync(fn?: () => unknown) {
     const jobs = pendingText
     pendingText = undefined
     const instance = jobs[0].root
-    commit(() => {
-      if (committed.failed?.has(rootOf(instance))) return
-      try {
-        guarded(instance, () => {
-          for (const job of jobs) if (job.active) job.run()
-        })
-      } catch (error) { failCommit(instance, error) }
-    })
+    commit(() => runCommitted(instance, () => {
+      for (const job of jobs) if (job.active) job.run()
+      for (let item = instance; item?.active; item = item.parent) {
+        if (item.controls) for (const job of item.controls) job.run()
+      }
+    }))
   } else if (pending.roots.size) {
     const next = pending
     pending = work()
+    // A callback can enqueue another write before this commit fails.
+    advancePropagation()
     const mountedBefore = nextOrder
     commit(() => {
-      for (const instance of next.dirty) {
-        let parent = instance.parent
-        while (parent && !next.dirty.has(parent)) parent = parent.parent
-        if (!parent && !committed.failed?.has(rootOf(instance))) {
-          try { measure(instance) } catch (error) { failCommit(instance, error) }
-        }
-      }
-      const previous = writing
-      writing = next
+      next.previous = processing
+      processing = next
       try {
+        // Every root in this queue shares a scheduler. Run the cross-root
+        // phase once, including roots queued before the first measured one.
+        for (const root of next.roots) if (root.measurements) {
+          root.measurements.run(next, mountedBefore)
+          break
+        }
         while (next.roots.size) {
           for (const root of next.roots) {
-            if (!committed.failed?.has(root)) {
+            if (committed.failed?.has(root)) next.roots.delete(root)
+            else {
               try { refresh(next, root, false, mountedBefore) }
               catch (error) { failCommit(root, error) }
             }
-            if (committed.failed?.has(root)) next.roots.delete(root)
           }
         }
-      } finally { writing = previous }
+      } finally {
+        // A failed root may abandon jobs without visiting their scopes.
+        for (const instance of next.entries.keys()) instance.queued--
+        processing = next.previous
+      }
     })
   }
   return result
@@ -277,22 +499,26 @@ function batch(fn) {
 export function invalidate(instance, immediate = false) {
   // Signal subscribers queue their own jobs. Only measurements and untracked
   // work need an additional scope traversal.
-  if (!instance.active || (!instance.before && !hasFallback(instance))) return
-  const target = (immediate && writing) || pending
+  if (!instance.active || (!instance.measurements && !hasFallback(instance))) return
+  const target = (immediate && processing) || pending
   target.dirty.add(instance)
   entry(target, instance)
   requestFlush()
 }
 
 function scheduleObserver(observer, immediate) {
-  const target = (immediate && writing) || pending
-  entry(target, observer.root).jobs.add(observer.job ?? observer)
+  const target = (immediate && processing) || pending
+  if (observer.root.before) target.dirty.add(observer.root)
+  const job = observer.job ?? observer
+  if (job.prepare) target.prepared?.delete(job)
+  jobsFor(target, observer.root).add(job)
   requestFlush()
 }
 
 // A rising sequence of direct writes in one scope is already unique and
 // ordered. Repair small inversions at the tail with bounded work per write.
 function scheduleText(job: Observer, immediate: boolean) {
+  if (job.root.before) return scheduleObserver(job, immediate)
   // entry() promotes the text batch before adding any pending root, so
   // only the first write needs to check for an existing mixed queue.
   if (!immediate && pendingText) {
@@ -324,7 +550,7 @@ function scheduleText(job: Observer, immediate: boolean) {
 
 function updateObserverFallback(observer) {
   setFallback(observer.root, observer.job ?? observer,
-    observer.always || (!observer.source && !observer.dependencies?.size))
+    observer.always || observer.poll || (!observer.source && !observer.dependencies?.size))
 }
 
 function subscription(instance, read, apply, always) {
@@ -353,7 +579,7 @@ function enqueuePhase(force) {
     this.forced = false
     this.queued = undefined
     observer.run(force)
-    if (observer.active && phase !== 'effects') updateObserverFallback(observer)
+    if (observer.active && (phase !== 'effects' || observer.poll)) updateObserverFallback(observer)
   }])
 }
 
@@ -373,8 +599,8 @@ export function stopObserving(observer: Observer) {
   const instance = observer.root
   observer.dispose()
   setFallback(instance, job, false)
-  pending.entries.get(instance)?.jobs.delete(job)
-  writing?.entries.get(instance)?.jobs.delete(job)
+  pending.entries.get(instance)?.jobs?.delete(job)
+  for (let work = processing; work; work = work.previous) work.entries.get(instance)?.jobs?.delete(job)
 }
 
 function updateCell(instance, source, next) {
@@ -440,7 +666,7 @@ function lifecycleEffect(instance, fn, deps) {
     cleanup = undefined
     if (typeof release === 'function') untrack(release)
   }
-  instance.cleanups.push(clear)
+  addCleanup(instance, clear)
   function run() {
     clear()
     if (!instance.active) return
@@ -451,8 +677,7 @@ function lifecycleEffect(instance, fn, deps) {
   return deps ? memoize(run, deps) : run
 }
 
-function afterWrite(phase, fn, deps) {
-  const instance = owner()
+function afterWrite(phase, fn, deps, instance = owner()) {
   if (typeof deps === 'function') {
     let values
     const effect = lifecycleEffect(instance, fn, () => values)
@@ -476,15 +701,29 @@ function afterWrite(phase, fn, deps) {
 
 function ignoreResult() {}
 
-export function useBeforeUpdate(fn, deps) {
+export function registerMeasurement(fn, deps, stage: Measurements['stage']) {
   const instance = owner()
   let ready = false
-  const read = lifecycleEffect(instance, () => ready ? fn() : undefined, deps)
+  const run = () => ready ? fn() : undefined
+  let read
+  if (typeof deps === 'function') {
+    // Register dependencies even when this is the only use of an external
+    // signal. The job merely invalidates the measurement, never writes DOM.
+    let values
+    const effect = lifecycleEffect(instance, run, () => values)
+    const observer = createEffect(instance, deps, next => { values = next; effect() },
+      (_, immediate) => invalidate(instance, immediate))
+    read = () => observer.run(true)
+  } else read = lifecycleEffect(instance, run, deps)
   read()
   ready = true
-  // Only paths with measurements need the pre-write traversal.
-  for (let item = instance; item && !item.before; item = item.parent) item.before = []
-  instance.before.push(read)
+  // Count the callbacks in each live subtree so release can unlink a whole
+  // branch without leaving empty measurement paths scheduled on its ancestors.
+  for (let item = instance; item; item = item.parent) {
+    if (item.measurements) item.measurements.count++
+    else item.measurements = { count: 1, run: beforeWrite, stage }
+  }
+  ;(instance.before ??= []).push(read)
 }
 
 export function useLayoutEffect(fn, deps) { afterWrite('layout', fn, deps) }
@@ -496,16 +735,12 @@ export function useEffect(fn, deps?: readonly []) {
 }
 
 export function useImperativeHandle(ref, create, deps) {
+  const instance = owner()
   afterWrite('handles', () => {
     if (!ref) return
     const value = create()
-    if (typeof ref === 'function') {
-      const cleanup = ref(value)
-      return typeof cleanup === 'function' ? cleanup : () => ref(null)
-    }
-    ref.current = value
-    return () => { if (ref.current === value) ref.current = null }
-  }, deps)
+    if (instance.active) return attachRef(value, ref, instance)
+  }, deps, instance)
 }
 
 export function useSyncExternalStore(subscribe, getSnapshot) {
@@ -516,9 +751,11 @@ export function useSyncExternalStore(subscribe, getSnapshot) {
     if (!instance.active) return
     if (write(getSnapshot()) && ready) invalidate(instance)
   }
+  if (!instance.active) return read
   const unsubscribe = subscribe(check)
   if (typeof unsubscribe !== 'function') throw new TypeError('Expected an unsubscribe function')
-  instance.cleanups.push(unsubscribe)
+  if (!instance.active) { unsubscribe(); return read }
+  addCleanup(instance, unsubscribe)
   // Close the read/subscribe gap before the first DOM write. Until now the
   // value may have changed, but there is no mounted binding to invalidate.
   check()
@@ -533,13 +770,14 @@ export function createContext<T>(defaultValue: T) {
   function Provider(props) {
     const instance = owner()
     const [read, write] = createSignal<T>()
-    const consumers = new Set()
+    const consumers = new Set<Root>()
     instance.provided = { context, read, consumers }
     // The provider refreshes before its children. All consumers, including
     // portals, see the same snapshot until the next commit.
-    observe(instance, () => props.value, next => {
+    const update = observe(instance, () => props.value, next => {
       if (write(next, true)) for (const consumer of consumers) invalidate(consumer, true)
     }, true)
+    update.prepare = true
     return props.children
   }
   const context = { Provider, defaultValue }
@@ -553,7 +791,7 @@ export function useContextReader(context) {
     if (provider?.context === context) {
       if (!provider.consumers.has(instance)) {
         provider.consumers.add(instance)
-        instance.cleanups.push(() => provider.consumers.delete(instance))
+        addCleanup(instance, () => provider.consumers.delete(instance))
       }
       return provider.read
     }
@@ -570,7 +808,7 @@ export const binding = Symbol('binding')
 
 export function bind(read, deps, stateOnly = false) {
   const memo = deps ? memoize(stateOnly ? () => untrack(read) : read, deps) : read
-  const getter = typeof deps === 'function' ? createMemo(memo, true) : () => memo()
+  const getter = typeof deps === 'function' ? createMemo(memo, !stateOnly) : () => memo()
   getter[binding] = true
   return getter
 }
