@@ -5,6 +5,8 @@
 //! point at an analysis-only module; that target is available to static CSS evaluation but is never
 //! emitted or promoted into the runtime graph.
 
+mod aot;
+
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -22,11 +24,12 @@ use wake_resolver::{ModuleIdentity, ResolutionEnvironment, ResolveOptions};
 #[derive(Default)]
 pub struct LibraryModules {
     compiler: CompilerBackend,
+    sources: FxHashMap<PathBuf, aot::Module>,
 }
 
 impl LibraryModules {
     pub fn compile(
-        &self,
+        &mut self,
         path: &Path,
         source: &str,
         formats: &[PreserveModuleFormat],
@@ -106,7 +109,20 @@ impl LibraryModules {
                 .map_err(|e| e.message().to_owned())?;
             code.push(format!("{hashbang}{}\n", emission.into_code().trim_end()));
         }
+        self.sources.insert(
+            path.to_owned(),
+            aot::Module::collect(&self.compiler, &parsed),
+        );
         Ok(code)
+    }
+
+    /// The exact-file layout has no entry point. Validate cross-module
+    /// contracts after the last input and before committing any output.
+    pub fn validate(self) -> Result<(), String> {
+        aot::validate(self.sources, |path, specifier| {
+            let target = normalize(&path.parent()?.join(specifier));
+            Some(target.with_extension("ts"))
+        })
     }
 
     // Both entry points must share constructors, weak maps and the same native addon.
@@ -408,6 +424,29 @@ impl LibraryGraph {
             }
         }
 
+        let runtime = modules.values().filter(|module| module.runtime);
+        if runtime
+            .clone()
+            .any(|m| m.dependencies.iter().any(|d| d.specifier == aot::CORE))
+        {
+            let by_path: FxHashMap<_, _> = runtime.clone().map(|m| (m.path.as_path(), m)).collect();
+            aot::validate(
+                runtime
+                    .map(|m| (m.path.clone(), aot::Module::collect(&compiler, &m.parsed)))
+                    .collect(),
+                |path, specifier| {
+                    let edge = by_path
+                        .get(path)?
+                        .dependencies
+                        .iter()
+                        .find(|edge| edge.specifier == specifier)?;
+                    match edge.target {
+                        LibraryDependencyTarget::Internal(id) => Some(modules[&id].path.clone()),
+                        LibraryDependencyTarget::External { .. } => None,
+                    }
+                },
+            )?;
+        }
         Ok(Self {
             root,
             package_name: package_identity,

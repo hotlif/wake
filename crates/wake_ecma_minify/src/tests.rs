@@ -44,7 +44,7 @@ fn public_optimize_returns_only_valid_owned_typed_state() {
 
 #[test]
 fn pass_order_is_an_explicit_stable_contract() {
-    assert_eq!(PIPELINE_VERSION, "wake-closure-minifier-v41");
+    assert_eq!(PIPELINE_VERSION, "wake-closure-minifier-v44");
     assert_eq!(
         ONE_TIME_PASS_ORDER,
         &[
@@ -291,6 +291,31 @@ fn fingerprints_are_deterministic_and_cover_policy_inputs() {
         string_define.fingerprint(),
         null_define.fingerprint(),
         "define value type is part of the stable cache fingerprint"
+    );
+}
+
+#[test]
+fn fingerprints_distinguish_resolved_hook_origins_but_not_discovery_order() {
+    let source = "import {read} from './lib'; export const get = read;";
+    let interner = Interner::new();
+    let fingerprint = |bindings: &[(String, Option<String>, String)]| {
+        let mut input = OptimizeInput::new(source);
+        input.aot_imports = crate::LinkerAotImports::new(bindings);
+        optimize(parsed(source, &interner).module, &interner, &input)
+            .unwrap()
+            .fingerprint()
+    };
+    let state = ("read".into(), None, "useState".into());
+    let cell = ("read".into(), None, "useCell".into());
+    let member = ("ui".into(), Some("get".into()), "useState".into());
+    assert_ne!(fingerprint(&[]), fingerprint(std::slice::from_ref(&state)));
+    assert_ne!(
+        fingerprint(&[cell]),
+        fingerprint(std::slice::from_ref(&state))
+    );
+    assert_eq!(
+        fingerprint(&[state.clone(), member.clone()]),
+        fingerprint(&[member, state.clone(), state])
     );
 }
 

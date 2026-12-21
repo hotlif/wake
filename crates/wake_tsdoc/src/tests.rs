@@ -1166,6 +1166,7 @@ fn frozen_graph_preserves_valid_export_assignment_and_rejects_expressions() {
         .unwrap();
     assert!(standalone.code.contains("declare const api:"));
     assert!(standalone.code.contains("export = api;"));
+    assert!(!standalone.code.contains("export {};"));
 
     let ambient = graph.render_entry_ambient("commonjs").unwrap();
     let ambient = ambient
@@ -1186,6 +1187,42 @@ fn frozen_graph_preserves_valid_export_assignment_and_rejects_expressions() {
             .to_string()
             .contains("export assignment requires an identifier or dotted name")
     );
+}
+
+#[test]
+fn generated_library_declarations_keep_signature_helpers_private() {
+    let root = fixture(&[
+        (
+            "src/index.ts",
+            "function subscribe(notify: () => void): () => void { return notify; }
+             export function listen(notify: Parameters<typeof subscribe>[0]): ReturnType<typeof subscribe> {
+                 return subscribe(notify);
+             }",
+        ),
+        (
+            "src/authored.d.ts",
+            "declare function notify(): void; export const ready: boolean;",
+        ),
+    ]);
+    let graph = prepare_library_declarations(
+        &root,
+        [
+            DeclarationEntry::new("generated", "src/index.ts"),
+            DeclarationEntry::new("authored", "src/authored.d.ts"),
+        ],
+    )
+    .unwrap();
+    for bundle in [
+        graph.render_entry("generated").unwrap(),
+        graph.render_entry_ambient("generated").unwrap(),
+    ] {
+        let code = &bundle.files[0].code;
+        assert!(code.contains("function subscribe("), "{code}");
+        assert!(code.contains("ReturnType<typeof subscribe>"), "{code}");
+        assert!(code.contains("export {};"), "{code}");
+    }
+    let authored = graph.render_entry("authored").unwrap();
+    assert!(!authored.files[0].code.contains("export {};"));
 }
 
 #[test]

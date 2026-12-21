@@ -48,6 +48,9 @@ jobs:
       - run: corepack yarn npm:build
         env:
           CARGO_NET_OFFLINE: "true"
+      - run: node --test npm/aot-dom/bench/production-budget.test.mjs scripts/conformance/check-aot-dom-peers.test.mjs
+      - name: Check AOT DOM production sizes and runtime dependencies
+        run: node npm/aot-dom/bench/production.mjs ./target/debug/wake
       - run: git diff --exit-code -- crates/wake_app/assets/federation-runtime.mjs
       - uses: actions/upload-artifact@v7
         with:
@@ -565,6 +568,9 @@ jobs:
         run: cargo build --locked --offline -p wake_test_host -p wake_cli
         env:
           CARGO_NET_OFFLINE: "true"
+      - name: Test packed AOT DOM with a precompiled component in Chrome
+        if: matrix.target == 'linux-x64-gnu'
+        run: node -r ./.pnp.cjs scripts/conformance/check-aot-dom-consumer.mjs
       - name: Docs Demo visual browser regression
         id: docs_demo
         if: matrix.target == 'linux-x64-gnu'

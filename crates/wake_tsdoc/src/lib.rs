@@ -281,10 +281,21 @@ impl FrozenDeclarationGraph {
                     .expect("reachable declaration module is frozen");
                 let output_file = &output_paths[source];
                 let mut code = String::new();
+                let mut has_local = false;
+                let mut explicit_exports = false;
 
                 for (item_index, item) in module.facts.items().iter().enumerate() {
                     if !module.included_items[item_index] {
                         continue;
+                    }
+                    match item.kind() {
+                        DeclarationItemKind::Import => {}
+                        DeclarationItemKind::Export | DeclarationItemKind::ReExport => {
+                            explicit_exports = true;
+                        }
+                        // Includes `export = api`, which forbids another export.
+                        DeclarationItemKind::Ambient => explicit_exports |= item.is_exported(),
+                        _ => has_local |= !item.is_exported(),
                     }
                     let frozen_requests = &module.requests[item_index];
                     debug_assert!(frozen_requests.iter().all(|request| {
@@ -337,7 +348,11 @@ impl FrozenDeclarationGraph {
                     }
                 }
 
-                if code.is_empty() {
+                // In ambient declarations, export modifiers alone don't prevent
+                // implicit exports of local helpers. An explicit clause does.
+                if code.is_empty()
+                    || (has_local && !explicit_exports && !is_declaration_file_path(source))
+                {
                     code.push_str("export {};\n");
                 }
                 DeclarationFile {
@@ -627,7 +642,9 @@ pub fn validate_ambient_declaration_body(
 ///
 /// Type syntax is copied from the source rather than reconstructed from Wake's runtime AST. Local
 /// module specifiers are redirected into the declaration output tree. Public values must carry an
-/// explicit annotation; Wake deliberately fails instead of inventing `any`.
+/// explicit annotation; Wake deliberately fails instead of inventing `any`. Private declarations
+/// needed by an exported signature must stay local to the generated module. Hand-authored
+/// declaration inputs keep their original ambient export semantics.
 pub fn emit_library_declarations(
     project_root: impl AsRef<Path>,
     entry: impl AsRef<Path>,

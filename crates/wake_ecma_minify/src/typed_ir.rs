@@ -846,6 +846,7 @@ pub struct TypedProgram {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TypedLoweringPlan {
     pub(crate) bundled_commonjs: bool,
+    pub(crate) aot_imports: crate::LinkerAotImports,
     elided_top_level_export_functions: Vec<usize>,
     elided_top_level_export_consts: Vec<usize>,
 }

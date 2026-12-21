@@ -4,6 +4,35 @@ import { createTextCell, flushSync, keyed, mount, useCell, useEffect, useList } 
 import { jsx, jsxTemplate } from '../dist/jsx-runtime.mjs'
 import { cell } from '../dist/scope.mjs'
 
+test('keyed rejects unsupported keys before rendering the row and recovers on the next write', () => {
+  const root = document.createElement('main')
+  const rendered = []
+  let write
+  function App() {
+    const [items, set] = useCell([1, '1', 1n])
+    write = set
+    return keyed(items, {
+      key: id => id,
+      render: id => { rendered.push(id); return jsx('b', { children: typeof id }) },
+    })
+  }
+  const stop = mount(root, jsx(App, {}))
+  try {
+    const first = root.firstChild
+    for (const value of [{}, false, Symbol(), () => {}, null, undefined]) {
+      assert.throws(() => flushSync(() => write([value])), /Expected a list key/)
+      assert.equal(root.firstChild, first)
+    }
+    assert.deepEqual(rendered, [1, '1', 1n])
+    for (const pair of [[0, -0], [NaN, NaN]]) {
+      assert.throws(() => flushSync(() => write(pair)), /Duplicate key/)
+    }
+    flushSync(() => write([1n, '1', 1]))
+    assert.equal(root.querySelectorAll('b')[2], first)
+    assert.equal(root.textContent, 'bigintstringnumber')
+  } finally { stop() }
+})
+
 const shape = ['article', ['className', 0], [
   ['b', [], 1], ['a', ['onClick', 2], 3],
 ]]

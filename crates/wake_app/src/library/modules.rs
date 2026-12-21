@@ -157,7 +157,7 @@ pub fn build_library_modules(
             WakeError::new("WAKE_LIBRARY_BUILD", "no TypeScript modules under src").at(&src),
         );
     }
-    let compiler = LibraryModules::default();
+    let mut compiler = LibraryModules::default();
     let mut outputs = Vec::new();
     let mut module_count = 0;
     for (source, relative, layout) in plans {
@@ -201,6 +201,9 @@ pub fn build_library_modules(
             ));
         }
     }
+    compiler
+        .validate()
+        .map_err(|e| WakeError::new("WAKE_LIBRARY_BUILD", e).at(&src))?;
     let candidates = outputs
         .iter()
         .map(|(path, _, code)| ExactOutput::write(path, code.as_bytes()))

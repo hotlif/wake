@@ -1,20 +1,27 @@
 import type { Key, Child, Cleanup, TextCell } from '../types/index.js'
 import type { Root, Source, Observer } from './reactivity.js'
 type RowSlot = Source & { name: string; before: unknown }
+type ActiveAttributes = Map<string, { value: unknown; detach?: Cleanup }>
 interface LiveRow {
   props: Record<string, unknown>
-  write?: (node: Element, name: string, value: unknown) => void
+  names: string[]
+  direct?: ActiveAttributes
+  targets?: Map<string, string>
+  write?: typeof attach
   track(name: string): void
   keys(): void
 }
 import { cell, hasSubscribers, isTracking, prepareRead, publish, signalReader, track, writeSignal } from './reactivity.js'
-import { binding, commit, inside, invalidate, observe, observeDirect, release as releaseScope, scope, stopObserving } from './scope.js'
+import { addCleanup, afterChildren, binding, commit, deferMutation, inside, invalidate, observe, observeDirect, registerMeasurement, release as releaseScope, runJob, scope, stopObserving } from './scope.js'
+import { attachRef } from './refs.js'
+export { mergeRefs } from './refs.js'
 
 const factory = Symbol('mount')
 const templateSpec = Symbol()
 const templateProps = Symbol()
 const refreshProps = Symbol()
 const propSource = Symbol()
+const propOrder = Symbol()
 const absentProp = Symbol()
 const accessorProp = Symbol()
 const spreads = new WeakMap()
@@ -22,11 +29,20 @@ const compareProps = new WeakMap()
 const batches = new WeakMap()
 const hostTemplates = new WeakMap()
 const templateGroupSeeds = new WeakMap()
-const templateGroupSize = 32
+const templateGroupSize = 32 // Power of two for the doubling loop in templateGroup.
 const html = 'http://www.w3.org/1999/xhtml'
 const svg = 'http://www.w3.org/2000/svg'
 const eventName = /^on[A-Za-z]/
 let openBatches = 0
+
+// Inserting a DocumentFragment transfers its ranges, not the fragment.
+// Resolve each range from its own marker. A private batch, in contrast,
+// still needs the destination parent for element and namespace creation.
+function rangeParent(parent, end) {
+  if (!end || parent.nodeType !== 11) return parent
+  const actual = end.parentNode
+  return !actual || (openBatches && batches.get(actual)?.parent === parent) ? parent : actual
+}
 
 function insertionParent(parent, end) {
   if (!openBatches || !end) return parent
@@ -34,10 +50,14 @@ function insertionParent(parent, end) {
   return actual !== parent && batches.get(actual)?.parent === parent ? actual : parent
 }
 
-function append(owner, parent, end, node) {
+function insert(parent, end, node) {
   const host = insertionParent(parent, end)
   if (host !== parent) flushTemplateRoots(batches.get(host))
   host.insertBefore(node, end)
+}
+
+function append(owner, parent, end, node) {
+  insert(parent, end, node)
   ;(owner.domNodes ??= []).push(node)
   return node
 }
@@ -83,17 +103,15 @@ function release(owner, batch?: ChildNode[][]) {
   if (failure) throw failure.error
 }
 
-function singleTree(owned: ChildNode[]) {
-  const root = owned[0]
-  for (let i = 1; i < owned.length; i++) if (!root.contains(owned[i])) return false
-  return true
-}
-
 function removeOwned(owned: ChildNode[]) {
-  if (singleTree(owned)) {
-    if (owned[0].parentNode) owned[0].remove()
-    return
+  // Compact only at removal time. An earlier sibling's disconnection
+  // can move a descendant after the bulk ownership check has failed.
+  let last = 0
+  for (let i = 1; i < owned.length; i++) {
+    if (!owned[last].contains(owned[i])) owned[++last] = owned[i]
   }
+  if (!last) return owned[0].parentNode && owned[0].remove()
+  owned.length = last + 1
   // Portals, multiple roots and descendants moved outside the row.
   const nodes = new Set<Node>(owned)
   let failure
@@ -107,6 +125,10 @@ function removeOwned(owned: ChildNode[]) {
   if (failure) throw failure.error
 }
 
+function sourceKeys(source): string[] {
+  return source[propOrder] ?? Object.keys(source)
+}
+
 // Hold the winning source for each name, so copying a spread never invokes
 // shadowed getters or changes their receiver. Refresh keys before child bindings.
 export function mergeProps(...sources) {
@@ -118,7 +140,12 @@ export function mergeProps(...sources) {
       const source = typeof input === 'function' ? input() : input
       if (source == null || source === false) continue
       if (byName && source === input) source[refreshProps]?.()
-      for (const key of Object.keys(source)) next[key] = source
+      for (const key of sourceKeys(source)) {
+        // The last occurrence determines precedence against other spellings
+        // of the same DOM target. Component props still expose both names.
+        if (Object.hasOwn(next, key)) delete next[key]
+        next[key] = source
+      }
     }
     return next
   }
@@ -143,30 +170,11 @@ export function mergeProps(...sources) {
   }
   spreads.set(view, { read, publish })
   Object.defineProperties(view, {
+    [propOrder]: { get: () => Object.keys(byName) },
     [refreshProps]: { value: () => publish(read()) },
     [propSource]: { value: name => byName[name]?.[propSource]?.(name) ?? byName[name] },
   })
   return view
-}
-
-export function mergeRefs(...refs) {
-  return node => {
-    const cleanups = []
-    function clear() {
-      let failure
-      while (cleanups.length) {
-        try { cleanups.pop()() } catch (error) { failure ??= error }
-      }
-      if (failure) throw failure
-    }
-    try {
-      for (const ref of refs) if (ref) cleanups.push(attach(node, 'ref', ref))
-    } catch (error) {
-      clear()
-      throw error
-    }
-    return clear
-  }
 }
 
 function applyStyle(node, style, previous) {
@@ -178,30 +186,86 @@ function applyStyle(node, style, previous) {
     else if (value == null) css.removeProperty(name)
     else css.setProperty(name, String(value))
   }
-  if (previous) {
-    for (const name of Object.keys(previous)) if (!style || !Object.hasOwn(style, name)) set(name, null)
+  const keys = previous && Object.keys(previous)
+  let replay = false
+  if (keys) for (const name of keys) {
+    if (!style || !Object.hasOwn(style, name)) {
+      set(name, null)
+      replay = true
+    }
   }
-  if (style) for (const [name, value] of Object.entries(style)) {
-    if (!previous || !Object.is(previous[name], value)) set(name, value)
+  if (!style) return
+  // Let the inline CSSOM resolve overlaps instead of maintaining a list of
+  // shorthands. A changed declaration can invalidate later unchanged ones.
+  // A removal may also reveal an earlier declaration, so start at the front.
+  let index = 0
+  for (const [name, value] of Object.entries(style)) {
+    if (!keys || keys[index++] !== name || !Object.is(previous[name], value)) {
+      set(name, value)
+      replay = true
+    } else if (replay) {
+      const current = name.includes('-') ? css.getPropertyValue(name) : css[name]
+      if (current !== String(value ?? '')) set(name, value)
+    }
   }
 }
 
-function svgAttribute(node, name, value) {
+function svgName(name) {
   const qualified = /^(xlink|xml)(?::(.+)|([A-Z].*))$/.exec(name)
-  if (qualified) {
-    const ns = qualified[1] === 'xml' ? 'http://www.w3.org/XML/1998/namespace' : 'http://www.w3.org/1999/xlink'
-    const local = qualified[2] ?? qualified[3].toLowerCase()
-    if (value == null) node.removeAttributeNS(ns, local)
-    else node.setAttributeNS(ns, qualified[1] + ':' + local, String(value))
-    return
-  }
+  if (qualified) return qualified[1] + ':' + (qualified[2] ?? qualified[3].toLowerCase())
   // Only presentation attributes use these aliases. SVG also has many native
   // mixed-case names (viewBox, gradientUnits) which must stay case-sensitive.
   if (/^(accentHeight|alignmentBaseline|arabicForm|baselineShift|capHeight|clipPath|clipRule|colorInterpolation(Filters)?|colorProfile|colorRendering|dominantBaseline|enableBackground|fillOpacity|fillRule|floodColor|floodOpacity|font(Family|Size(Adjust)?|Stretch|Style|Variant|Weight)|glyph(Name|OrientationHorizontal|OrientationVertical)|horiz(AdvX|OriginX)|imageRendering|letterSpacing|lightingColor|marker(End|Mid|Start)|overline(Position|Thickness)|paintOrder|panose1|pointerEvents|renderingIntent|shapeRendering|stop(Color|Opacity)|strikethrough(Position|Thickness)|stroke(Dasharray|Dashoffset|Linecap|Linejoin|Miterlimit|Opacity|Width)|text(Anchor|Decoration|Rendering)|transformOrigin|underline(Position|Thickness)|unicode(Bidi|Range)|unitsPerEm|v(Alphabetic|Hanging|Ideographic|Mathematical)|vectorEffect|vert(AdvY|OriginX|OriginY)|wordSpacing|writingMode|xHeight)$/.test(name)) {
     name = name.replace(/[A-Z1]/g, letter => '-' + letter.toLowerCase())
   }
+  return name
+}
+
+function svgAttribute(node, name, value) {
+  name = svgName(name)
+  if (/^(xml|xlink):/.test(name)) {
+    const ns = name.startsWith('xml:') ? 'http://www.w3.org/XML/1998/namespace' : 'http://www.w3.org/1999/xlink'
+    if (value == null) node.removeAttributeNS(ns, name.slice(name.indexOf(':') + 1))
+    else node.setAttributeNS(ns, name, String(value))
+    return
+  }
   if (value == null) node.removeAttribute(name)
   else node.setAttribute(name, String(value))
+}
+
+// A select's options may belong to independently scheduled descendants.
+// Capture the latest value in the normal binding, then reconcile with the
+// final option set without evaluating the binding a second time.
+function applySelection(node, value, defaults = false) {
+  const values = Array.isArray(value) ? value : [value]
+  if (!defaults && !node.multiple) {
+    if (!values.length) { node.selectedIndex = -1; return }
+    const next = String(values[0])
+    if (node.value !== next || node.selectedIndex < 0) node.value = next
+    return
+  }
+  const selected = new Set(values.map(String))
+  for (const option of node.options) {
+    const next = selected.has(option.value)
+    if (next && !node.multiple) selected.clear()
+    // Form reset reads the selected attribute, not the live selected flag.
+    if (defaults) writeHtml(option, 'selected', next)
+    if (option.selected !== next) option.selected = next
+  }
+}
+
+type Control = { composing?: boolean; value?: unknown; cancel?: Cleanup }
+function controlSelection(owner, node, value, state: Control = {}) {
+  if (!Object.hasOwn(state, 'value')) addCleanup(owner, () => state.cancel?.())
+  state.value = value
+  if (value == null) {
+    state.cancel?.()
+    state.cancel = undefined
+  } else if (!state.cancel) {
+    const settle = () => applySelection(node, state.value)
+    settle()
+    state.cancel = afterChildren(owner, settle)
+  }
 }
 
 function attribute(node, name, value, previous?: unknown) {
@@ -212,24 +276,26 @@ function attribute(node, name, value, previous?: unknown) {
   if (name === 'htmlFor') name = 'for'
   if (name === 'style') return applyStyle(node, value, previous)
   if (node.namespaceURI === svg) return svgAttribute(node, name, value)
-  if (name === 'value' && node.localName === 'select' && Array.isArray(value)) {
-    const selected = new Set(value.map(String))
-    for (const option of node.options) {
-      const next = selected.has(option.value)
-      if (option.selected !== next) option.selected = next
-    }
+  if (name === 'value' && node.localName === 'option') {
+    // Without an attribute the value tracks the option's text.
+    if (value == null) node.removeAttribute('value')
+    else if (node.getAttribute('value') !== String(value)) node.setAttribute('value', String(value))
     return
   }
   if (/^(checked|defaultChecked|defaultValue|disabled|hidden|indeterminate|multiple|muted|open|readOnly|required|selected|value)$/.test(name) && name in node) {
-    const current = node[name]
-    const next = typeof current === 'string' ? String(value ?? '') : value ?? (typeof current === 'boolean' ? false : '')
-    if (Object.is(current, next)) return
-    if (name === 'value' && node.selectionStart != null && node.getRootNode().activeElement === node) {
-      const { selectionStart, selectionEnd, selectionDirection } = node
-      node.value = next
-      node.setSelectionRange(selectionStart, selectionEnd, selectionDirection)
-    } else node[name] = next
+    writeProperty(node, name, value)
   } else writeHtml(node, name, value)
+}
+
+function writeProperty(node, name, value) {
+  const current = node[name]
+  const next = typeof current === 'string' ? String(value ?? '') : value ?? (typeof current === 'boolean' ? false : '')
+  if (Object.is(current, next)) return
+  if (name === 'value' && node.selectionStart != null && node.getRootNode().activeElement === node) {
+    const { selectionStart, selectionEnd, selectionDirection } = node
+    node.value = next
+    node.setSelectionRange(selectionStart, selectionEnd, selectionDirection)
+  } else node[name] = next
 }
 
 // The compiler excludes property setters, style and namespaced or aliased
@@ -244,11 +310,17 @@ function simpleAttribute(node, name, value) {
 }
 
 function writeHtml(node, name, value) {
-  if (value == null || (value === false && !/^(aria-|data-)/.test(name))) {
-    node.removeAttribute(name)
-  } else {
-    node.setAttribute(name, value === true && !/^(aria-|data-)/.test(name) ? '' : String(value))
+  if (typeof value === 'boolean' && !/^(?:aria-|data-|contenteditable$|draggable$|spellcheck$)/i.test(name)) {
+    value = value ? '' : null
   }
+  if (value == null) node.removeAttribute(name)
+  else node.setAttribute(name, String(value))
+}
+
+function eventTarget(name) {
+  const capture = name.endsWith('Capture') && !name.endsWith('PointerCapture')
+  const type = name.slice(2, capture ? -7 : undefined).toLowerCase()
+  return { event: type === 'doubleclick' ? 'dblclick' : type, capture }
 }
 
 function listen(node, name, value) {
@@ -258,41 +330,34 @@ function listen(node, name, value) {
     node.addEventListener('click', value, false)
     return () => node.removeEventListener('click', value, false)
   }
-  const capture = name.endsWith('Capture') && !name.endsWith('PointerCapture')
-  const type = name.slice(2, capture ? -7 : undefined).toLowerCase()
-  const event = type === 'doubleclick' ? 'dblclick' : type
+  const { event, capture } = eventTarget(name)
   node.addEventListener(event, value, capture)
   return () => node.removeEventListener(event, value, capture)
 }
 
-function attachRef(node, value) {
-  if (typeof value === 'function') {
-    const cleanup = value(node)
-    return typeof cleanup === 'function' ? cleanup : () => value(null)
-  }
-  value.current = node
-  return () => { if (value.current === node) value.current = null }
-}
-
-function attach(node, name, value, previous?: unknown, input?: { composing?: boolean }) {
+function attach(node, name, value, owner: Root, previous?: unknown, input?: Control) {
   if (name === 'ref') {
     if (!value) return
     const batch = openBatches && batches.get(node.getRootNode())
-    if (!batch) return attachRef(node, value)
+    if (!batch) return attachRef(node, value, owner)
     let cancelled = false
     let detach
     ;(batch.refs ??= []).push(() => {
       if (cancelled) return
-      detach = attachRef(node, value)
+      detach = attachRef(node, value, owner)
       if (cancelled) detach()
     })
     return () => { cancelled = true; detach?.() }
   }
   if (eventName.test(name)) return listen(node, name, value)
-  if (input) {
-    if (input.composing === undefined) watchComposition(node, input)
-    if (input.composing) return
+  if (node.localName === 'select' && node.namespaceURI === html) {
+    if (name === 'value') return controlSelection(owner, node, value, input)
+    if (name === 'defaultValue') {
+      if (value != null) applySelection(node, value, true)
+      return
+    }
   }
+  if (input) return writeField(node, name, value, owner, previous, input)
   attribute(node, name, value, previous)
 }
 
@@ -306,11 +371,53 @@ function readAttribute(props, name) {
   return isReader(name, value) ? value() : value
 }
 
+function simpleTarget(name: string) {
+  if (eventName.test(name)) {
+    const { event, capture } = eventTarget(name)
+    return 'on' + event + (capture ? 'Capture' : '')
+  }
+  return name === 'className' ? 'class' : name === 'htmlFor' ? 'for' : name
+}
+
+function attributeTarget(node, name: string) {
+  const target = simpleTarget(name)
+  if (eventName.test(name)) return target
+  return node.namespaceURI === svg ? svgName(target) : target.toLowerCase()
+}
+
+// Choose sources before reading any of them, including descriptor getters.
+// Keep the surviving attributes in their original application order.
+function winningKeys(names: string[], target: (name: string) => string) {
+  if (names.length < 2) return names
+  if (names.length === 2) return target(names[0]) === target(names[1]) ? names.slice(1) : names
+  const seen = new Set<string>()
+  let start = names.length
+  for (let i = names.length - 1; i >= 0; i--) {
+    const key = target(names[i])
+    if (seen.has(key)) continue
+    seen.add(key)
+    names[--start] = names[i]
+  }
+  return start ? names.slice(start) : names
+}
+
 function attributeKeys(node, source) {
-  const names = Object.keys(source)
-  // Option selection depends on the final multiple flag.
-  if (names.length > 1 && node.localName === 'select') names.sort((a, b) => +(a === 'value') - +(b === 'value'))
+  const names = winningKeys(sourceKeys(source), name => attributeTarget(node, name))
+  // Select values need the final multiple flag. Refs observe the result.
+  if (names.length > 1 && node.localName === 'select') {
+    const rank = name => name === 'ref' ? 3 : name === 'value' ? 2 : name === 'defaultValue' ? 1 : 0
+    names.sort((a, b) => rank(a) - rank(b))
+  }
   return names
+}
+
+function writeField(node, name, value, _owner?, _previous?, input?) {
+  if (input) {
+    if (input.composing === undefined) watchComposition(node, input)
+    if (input.composing) return
+  }
+  if (node.namespaceURI !== svg && name in node) writeProperty(node, name, value)
+  else simpleAttribute(node, name, value)
 }
 
 function watchComposition(node, input) {
@@ -322,56 +429,76 @@ function watchComposition(node, input) {
     // Let the native compositionend and input handlers see the draft first.
     queueMicrotask(() => {
       if (owner.active && !input.composing && active.has('value')) {
-        attribute(node, 'value', readAttribute(row?.props ?? props, 'value'))
+        writeField(node, 'value', readAttribute(row?.props ?? props, 'value'))
       }
     })
   }
   for (const name of ['compositionstart', 'compositionend']) {
     node.addEventListener(name, track, true)
-    owner.cleanups.push(() => node.removeEventListener(name, track, true))
+    addCleanup(owner, () => node.removeEventListener(name, track, true))
   }
 }
 
 function liveAttributes(owner, node, props, row, write) {
   const active = new Map()
-  let input
-  function update(name, next) {
-    const before = active.get(name)
+  let input, registered
+  function update(name, next, target) {
+    const before = active.get(target)
+    const same = before && Object.is(before.value, next)
     // Controlled fields can drift even with an unchanged application value.
-    if (before && Object.is(before.value, next) && name !== 'value' && name !== 'checked') return
+    if (same && name !== 'value' && name !== 'checked') return
     if (before?.detach) {
-      const detach = before.detach
-      before.detach = undefined
-      detach()
+      // A failed detach or replacement must not leave a cached connection.
+      active.delete(target)
+      before.detach()
+      if (!owner.active) return
     }
     const apply = row?.write ?? write
-    const control = name === 'value' && (node.localName === 'input' || node.localName === 'textarea')
-      ? input ??= { owner, active, row, props } : undefined
-    const detach = apply(node, name, next, before?.value, control)
-    if (!before || !Object.is(before.value, next)) active.set(name, { value: next, detach })
-  }
-  function detachActive() {
-    let failure
-    for (const item of active.values()) {
-      try { item.detach?.() } catch (error) { failure ??= error }
+    const control = name !== 'value' ? undefined
+      : node.localName === 'select' && node.namespaceURI === html ? input ??= {}
+      : node.localName === 'input' || node.localName === 'textarea' ? input ??= { owner, active, row, props }
+      : undefined
+    const detach = apply(node, name, next, owner, before?.value, control)
+    // A ref can dispose its scope before its cleanup has been registered.
+    if (!owner.active) { detach?.(); return }
+    if (!same) active.set(target, { value: next, detach })
+    // A data-only host has no external resources to visit during disposal.
+    if (detach && !registered) {
+      registered = true
+      addCleanup(owner, () => {
+        let failure
+        for (const item of active.values()) {
+          try { item.detach?.() } catch (error) { failure ??= { error } }
+        }
+        if (failure) throw failure.error
+      })
     }
-    if (failure) throw failure
   }
-  function watch(name) {
+  function watch(name, target = name) {
     return observe(owner, () => {
       row?.track(name)
       const source = row?.props ?? props
       return !row || Object.hasOwn(source, name) ? readAttribute(source, name) : undefined
-    }, value => update(name, value), name === 'value' || name === 'checked')
+    }, value => update(name, value, target), name === 'value' || name === 'checked')
   }
-  owner.cleanups.push(detachActive)
   return {
-    watch,
-    remove(name) { update(name, undefined); active.delete(name) },
+    watch, update, active,
+    remove(name, target) { update(name, undefined, target); active.delete(target) },
   }
 }
 
+function plainTargets(props, targets: Map<string, string>, active?: ActiveAttributes) {
+  for (const [target, name] of targets) {
+    if (name === 'value' || name === 'checked' || name === 'ref') return false
+    const field = Object.getOwnPropertyDescriptor(props, name)
+    if (!field || field.get || isReader(name, field.value)) return false
+    if (active && !Object.is(active.get(target)?.value, field.value)) return false
+  }
+  return true
+}
+
 function attributes(owner, node, props, write, row?: LiveRow, connectStyle?: () => void) {
+  if (!owner.active) return
   if (row) row.write = write
   let live = row || connectStyle ? liveAttributes(owner, node, props, row, write) : undefined
   if (connectStyle) {
@@ -381,30 +508,73 @@ function attributes(owner, node, props, write, row?: LiveRow, connectStyle?: () 
     connectStyle()
   }
   if (row) {
-    const watches = new Map()
+    let watches, previous
+    let mounting = true
     observe(owner, () => {
       row.keys()
-      return attributeKeys(node, row.props).filter(name =>
-        name !== 'children' && name !== 'key' && !(connectStyle && name === 'nonce'))
+      return row.names
     }, names => {
-      const next = new Set(names)
-      for (const [name, observer] of watches) {
-        if (next.has(name)) continue
-        stopObserving(observer)
-        live.remove(name)
-        watches.delete(name)
+      if (names !== previous) {
+        const next = new Map()
+        for (const name of attributeKeys(node, row.props)) {
+          if (name !== 'children' && name !== 'key' && !(connectStyle && name === 'nonce'))
+            next.set(attributeTarget(node, name), name)
+        }
+        // The attachment belongs to the target, even if the source changes.
+        if (row.targets) for (const [target, name] of row.targets) {
+          if (next.get(target) === name) continue
+          const old = watches?.get(target)
+          if (old) { stopObserving(old); watches.delete(target) }
+          if (!next.has(target)) live.remove(name, target)
+          if (!owner.active) return
+        }
+        previous = names
+        row.targets = next
       }
-      for (const name of names) if (!watches.has(name)) watches.set(name, live.watch(name))
+      const targets = row.targets
+      // Compare committed values rather than props identity. A retained
+      // factory may receive the same object with changed fields.
+      if (!watches) {
+        if (!connectStyle && node.localName !== 'select' && plainTargets(row.props, targets)) {
+          row.direct = live.active
+          for (const [target, name] of targets) {
+            live.update(name, row.props[name], target)
+            if (!owner.active) return
+          }
+          return
+        }
+        row.direct = undefined
+        watches = new Map()
+      }
+      // A new ref runs synchronously. Validate earlier retained fields first,
+      // so it sees this publication even when their jobs are still queued.
+      for (const [target, name] of targets) {
+        if (!owner.active) return
+        if (name === 'defaultValue' && node.localName === 'select') {
+          if (mounting) write(node, name, readAttribute(row.props, name), owner)
+          continue
+        }
+        const old = watches.get(target)
+        if (!old) watches.set(target, live.watch(name, target))
+        else if (targets.get('ref') === 'ref' && !watches.has('ref')) runJob(old, false)
+      }
     })
+    mounting = false
     return
   }
   for (const name of attributeKeys(node, props)) {
+    if (!owner.active) return
     if (name === 'children' || name === 'key' || (connectStyle && name === 'nonce')) continue
+    if (name === 'defaultValue' && node.localName === 'select') {
+      write(node, name, readAttribute(props, name), owner)
+      continue
+    }
     if (!Object.getOwnPropertyDescriptor(props, name)?.get) {
       const value = props[name]
       if (!isReader(name, value)) {
-        const detach = write(node, name, value)
-        if (detach) owner.cleanups.push(detach)
+        const detach = write(node, name, value, owner)
+        if (!owner.active) { detach?.(); return }
+        addCleanup(owner, detach)
         continue
       }
     }
@@ -415,7 +585,7 @@ function attributes(owner, node, props, write, row?: LiveRow, connectStyle?: () 
       let before: unknown = absentProp
       observe(owner, () => readAttribute(props, name), value => {
         if (Object.is(before, value)) return
-        write(node, name, value)
+        write(node, name, value, owner)
         before = value
       })
     }
@@ -461,9 +631,11 @@ function rowProps(props, type, scope) {
   RowProps ??= class {
     declare props: Record<PropertyKey, unknown>
     declare type: unknown
-    declare scope: Root & { skipInheritedRefresh?: boolean }
+    declare scope: Root
     declare write?: LiveRow['write']
     declare names: string[]
+    declare direct?: ActiveAttributes
+    declare targets?: Map<string, string>
     declare view?: Record<string, unknown>
     declare keySource?: Source
     declare single?: RowSlot
@@ -507,6 +679,7 @@ function rowProps(props, type, scope) {
     ownKeys(target) { this.materialize(target); this.keys(); return Reflect.ownKeys(target) }
     has(target, name) { this.materialize(target); this.keys(); return Reflect.has(target, name) }
     get(target, name, receiver) {
+      if (name === propOrder) { this.keys(); return this.names.slice() }
       if (typeof name === 'string') {
         if (!this.view) {
           this.track(name)
@@ -566,7 +739,7 @@ function rowProps(props, type, scope) {
     }
 
     publish() {
-      const names = Object.keys(this.props)
+      const names = sourceKeys(this.props)
       const keys = this.names
       let different = names.length !== keys.length
       for (let index = 0; !different && index < names.length; index++) different = names[index] !== keys[index]
@@ -579,10 +752,10 @@ function rowProps(props, type, scope) {
           }
         }
         this.names = names
-        if (this.keySource) {
-          this.keySource.version++
-          publish(this.keySource, true)
-        }
+      }
+      if (this.keySource && (different || (this.direct && !plainTargets(this.props, this.targets, this.direct)))) {
+        this.keySource.version++
+        publish(this.keySource, true)
       }
       if (this.single) {
         if (hasSubscribers(this.single)) this.syncSlot(this.single)
@@ -601,6 +774,7 @@ function rowProps(props, type, scope) {
       this.spread = spread && observe(this.scope, spread.read, next => {
         if (spread.publish(next)) this.publish()
       })
+      if (this.spread && typeof this.type === 'function') this.spread.prepare = true
     }
 
     refresh(owner, item) {
@@ -625,7 +799,7 @@ function rowProps(props, type, scope) {
 }
 
 function rowSources(row) {
-  row.names = Object.keys(row.props)
+  row.names = sourceKeys(row.props)
   row.connectSpread()
 }
 
@@ -636,11 +810,35 @@ function createElement(parent, type) {
     ? doc.createElementNS(svg, type) : doc.createElement(type)
 }
 
-function element(owner, parent, end, type, props, row?: LiveRow, node = createElement(parent, type)) {
+// In a retained host, ordinary JSX may describe the same fixed children
+// that a compiled template would clone. Give those positions private
+// identities, distinct from every caller key. Mixed lists and components
+// keep their own branch semantics.
+function hostChildren(row: LiveRow, retained: boolean) {
+  let positions: symbol[] | undefined
+  const host = child => child?.[factory] === true && typeof child.type === 'string' && child.withKey
+  return () => {
+    row.track('children')
+    const next = row.props.children
+    if (!retained || !next) return next
+    if (Array.isArray(next)) {
+      for (const item of next) if (!host(item)) return next
+      positions ??= []
+      positions.length = next.length
+      return next.map((item, index) => item.withKey(positions[index] ??= Symbol()))
+    }
+    const withKey = host(next)
+    if (!withKey) return next
+    positions ??= []
+    return withKey(positions[0] ??= Symbol())
+  }
+}
+
+function element(owner, parent, end, type, props, row?: LiveRow, node = createElement(parent, type), retained = false) {
   append(owner, parent, end, node)
   // HTML void elements must not receive even an empty dynamic marker.
   if (/^(area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/i.test(type) && node.namespaceURI !== svg) return node
-  if (row) dynamic(owner, node, null, () => { row.track('children'); return row.props.children })
+  if (row) dynamic(owner, node, null, hostChildren(row, retained))
   else if (Object.getOwnPropertyDescriptor(props, 'children')?.get) dynamic(owner, node, null, () => props.children)
   else render(owner, node, null, props.children)
   return node
@@ -660,8 +858,8 @@ function unpackHostProps([, attrs, children]: HostBranch, slots) {
     else props[name === 'class' ? 'className' : name] = value
   }
   if (Array.isArray(children)) {
-    if (singleHostBranch(children)) props.children = jsxHtml(children[0], unpackHostProps(children, slots))
-    else props.children = children.map(child => jsxHtml(child[0], unpackHostProps(child, slots)))
+    if (singleHostBranch(children)) props.children = jsx(children[0], unpackHostProps(children, slots))
+    else props.children = children.map(child => jsx(child[0], unpackHostProps(child, slots)))
   } else if (children) {
     props.children = slots['s' + children]
   }
@@ -702,11 +900,15 @@ function makeHostTemplate(parent, [type, attrs, children]: HostBranch) {
   return { node, names, branches }
 }
 
+function isTextPrimitive(value: unknown): value is string | number | bigint {
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint'
+}
+
 function bindTemplateValue(owner, node, marker, child) {
   if (typeof child === 'function' && !child[factory]) {
     owner.domNodes.push(marker)
     dynamic(owner, node, null, child, marker)
-  } else if (typeof child === 'string' || typeof child === 'number' || typeof child === 'bigint') {
+  } else if (isTextPrimitive(child)) {
     owner.domNodes.push(marker)
     marker.data = String(child)
   } else {
@@ -715,18 +917,26 @@ function bindTemplateValue(owner, node, marker, child) {
   }
 }
 
-function bindTemplateClass(owner, node, slots, key) {
-  if (!Object.getOwnPropertyDescriptor(slots, key)?.get) {
-    const value = slots[key]
-    if (!isReader('className', value)) {
-      if (value !== '') simpleAttribute(node, 'className', value)
-      return
-    }
+function templateAttribute(node, name, value) {
+  if (name === 'defaultValue' && name in node) {
+    const next = String(value ?? '')
+    if (node[name] !== next) node[name] = next
+  } else simpleAttribute(node, name, value)
+}
+
+function bindTemplateAttribute(owner, node, slots, key, name) {
+  const before = name === 'className' ? '' : absentProp
+  if (!Object.getOwnPropertyDescriptor(slots, key)?.get && !isReader(name, slots[key])) {
+    if (slots[key] !== before) templateAttribute(node, name, slots[key])
+    return
   }
-  let before = ''
-  observe(owner, () => readAttribute(slots, key), next => {
+  observeTemplateAttribute(owner, node, name, before, () => readAttribute(slots, key))
+}
+
+function observeTemplateAttribute(owner, node, name, before, read) {
+  observe(owner, read, next => {
     if (Object.is(before, next)) return
-    simpleAttribute(node, 'className', next)
+    templateAttribute(node, name, next)
     before = next
   })
 }
@@ -748,11 +958,8 @@ function bindHostTemplate(owner, node, slots, template) {
   for (let index = 0; index < names.length; index += 2) {
     const name = names[index]
     const key = names[index + 1]
-    if (name === 'className') bindTemplateClass(owner, node, slots, key)
-    else {
-      const detach = listen(node, name, slots[key])
-      if (detach) owner.cleanups.push(detach)
-    }
+    if (eventName.test(name)) addCleanup(owner, listen(node, name, slots[key]))
+    else bindTemplateAttribute(owner, node, slots, key, name)
   }
 }
 
@@ -775,7 +982,11 @@ function templateGroup(document, template, repeated) {
   if (seed?.template !== template) {
     if (!repeated) return
     const fragment = document.createDocumentFragment()
-    for (let index = 0; index < templateGroupSize; index++) fragment.appendChild(template.node.cloneNode(true))
+    // Clone only detached, unbound structure. The first copy seeds one
+    // root and each subsequent fragment copy doubles the number of roots.
+    for (let size = 1; size <= templateGroupSize; size *= 2) {
+      fragment.appendChild((size === 1 ? template.node : fragment).cloneNode(true))
+    }
     seed = { template, fragment }
     templateGroupSeeds.set(document, seed)
   }
@@ -802,39 +1013,40 @@ function takeTemplateRoot(document, batch, template) {
   return node
 }
 
-function mountHostTemplate(owner, parent, end, slots, spec, connect = bindHostTemplate) {
+// Both staging paths clone the same inert HTML skeleton. Bound rows and
+// their slot values never enter the document's bounded cache.
+function htmlTemplate(parent, spec) {
+  const document = parent.ownerDocument
+  let templates = hostTemplates.get(document)
+  if (!templates) hostTemplates.set(document, templates = new Map())
+  let template = templates.get(spec)
+  if (!template) {
+    template = makeHostTemplate(parent, spec)
+    if (templates.size === 64) templates.delete(templates.keys().next().value)
+    templates.set(spec, template)
+  }
+  return template
+}
+
+function mountHostTemplate(owner, parent, end, slots, spec) {
   const host = insertionParent(parent, end)
   const document = parent.ownerDocument
-  let template
   // Only detached HTML batches share a cached skeleton. Everywhere else
   // instantiate in the actual namespace and bind once, without first
   // reconstructing JSX factories for each descendant.
-  if (openBatches && parent.namespaceURI === html && (host !== parent || !parent.isConnected)) {
-    let templates = hostTemplates.get(document)
-    if (!templates) hostTemplates.set(document, templates = new Map())
-    template = templates.get(spec)
-    if (!template && templates.size < 64) {
-      template = makeHostTemplate(parent, spec)
-      templates.set(spec, template)
-    }
-  }
-  if (!template) {
-    const fresh = makeHostTemplate(parent, spec)
-    const node = append(owner, parent, end, fresh.node)
-    connect(owner, node, slots, fresh)
-    return node
-  }
-  const batch = host !== parent && batches.get(host)
+  const staged = openBatches && parent.namespaceURI === html && (host !== parent || !parent.isConnected)
+  const template = staged ? htmlTemplate(parent, spec) : makeHostTemplate(parent, spec)
+  const batch = staged && host !== parent && batches.get(host)
   if (batch && end === batch.tail && typeof host.append === 'function') {
     const grouped = takeTemplateRoot(document, batch, template)
     const node = grouped ?? template.node.cloneNode(true)
     ;(owner.domNodes ??= []).push(node)
     // Dynamic children can still mount refs, portals or nested keyed lists.
     if (grouped) {
-      connect(owner, node, slots, template)
+      bindHostTemplate(owner, node, slots, template)
     } else {
       batches.set(node, batch)
-      try { connect(owner, node, slots, template) }
+      try { bindHostTemplate(owner, node, slots, template) }
       finally { batches.delete(node) }
       ;(batch.roots ??= []).push(node)
     }
@@ -842,8 +1054,8 @@ function mountHostTemplate(owner, parent, end, slots, spec, connect = bindHostTe
     batch.lastRoot = node
     return node
   }
-  const node = append(owner, parent, end, template.node.cloneNode(true))
-  connect(owner, node, slots, template)
+  const node = append(owner, parent, end, staged ? template.node.cloneNode(true) : template.node)
+  bindHostTemplate(owner, node, slots, template)
   return node
 }
 
@@ -875,32 +1087,28 @@ export function createTextCell(initial: string) {
   return text
 }
 
-// Fixed text and class slots keep the original nodes and native listeners.
+// Fixed text and attribute slots keep the original nodes and native listeners.
 const snapshotPlans = new WeakMap()
 function snapshotPlan(spec) {
   let plan = snapshotPlans.get(spec)
   if (plan) return plan
-  plan = { steps: [], values: [], clicks: [], events: [], texts: [], supported: true }
+  plan = { steps: [], values: [], events: [], supported: true }
   // The template always contains the same element/text nodes. A nonnegative
   // step takes a first child, a complemented index takes the next sibling.
   function visit([, attrs, children]: HostBranch, index: number) {
     for (let i = 0; i < attrs.length; i += 2) {
       if (typeof attrs[i + 1] !== 'number') continue
       const field = 's' + attrs[i + 1]
-      // Encode the write target once. A class uses the complemented element
-      // index, a text slot uses its child index directly.
-      if (attrs[i] === 'className') plan.values.push(field, ~index)
+      // Text slots have no attribute name. Both use the same node index.
+      const name = attrs[i] as string
+      if (!eventName.test(name)) plan.values.push(field, index, name)
       else {
-        plan.events.push(field)
-        if (attrs[i] === 'onClick') plan.clicks.push(field, index)
-        else plan.supported = false
+        plan.events.push(field, index)
+        if (name !== 'onClick') plan.supported = false
       }
     }
     if (typeof children === 'number') {
-      if (children) {
-        plan.texts.push('s' + children)
-        plan.values.push('s' + children, plan.steps.push(index))
-      }
+      if (children) plan.values.push('s' + children, plan.steps.push(index), undefined)
     } else if (children) {
       let step = index
       for (const branch of singleHostBranch(children) ? [children] : children) {
@@ -917,27 +1125,23 @@ function snapshotPlan(spec) {
 
 function snapshotSlots(plan, { props: slots, dataOnly }) {
   if (!plan.supported) return false
-  for (let i = 0; i < plan.values.length; i += 2) {
+  for (let i = 0; i < plan.values.length; i += 3) {
     const key = plan.values[i]
     // Only the compiler can prove the slots were emitted without getters.
     // The values themselves may still need the live template path.
-    let value
-    if (dataOnly) value = slots[key]
-    else {
+    if (!dataOnly) {
       const field = Object.getOwnPropertyDescriptor(slots, key)
       if (!field || field.get) return false
-      value = field.value
     }
-    if (typeof value === 'function' && plan.values[i + 1] >= 0 && value[textSource]) continue
-    if (value != null && typeof value !== 'string' && typeof value !== 'number'
-      && typeof value !== 'bigint' && typeof value !== 'boolean') return false
+    const value = slots[key]
+    if (typeof value === 'function') {
+      if (plan.values[i + 2] || !value[textSource]) return false
+    } else if (!emptyChild(value) && !isTextPrimitive(value)) return false
   }
   return true
 }
 
-function snapshotText(value) {
-  return value == null || typeof value === 'boolean' ? '' : String(value)
-}
+function emptyChild(value) { return value == null || typeof value === 'boolean' }
 
 function writeCellText() {
   if (!this.active) return
@@ -967,55 +1171,100 @@ function detachCellText(row, target?) {
 }
 
 function bindSnapshot(row, owner) {
-  const { steps, values } = row.plan
+  const { steps } = row.plan
   const nodes = row.domNodes
+  row.start = row.end = nodes[0]
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i]
     nodes[i + 1] = step < 0 ? nodes[~step].nextSibling : nodes[step].firstChild
   }
-  for (let i = 0; i < values.length; i += 2) {
-    const value = row.props[values[i]]
-    const target = values[i + 1]
-    if (typeof value === 'function') bindCellText(owner, row, nodes[target], value)
-    else if (target >= 0) nodes[target].data = snapshotText(value)
-    else if (value !== '') simpleAttribute(nodes[~target], 'className', value)
+  writeSnapshot(row, owner)
+  if (row.plan.events.length) owner.clicks(row.start, row.key)
+}
+
+function writeSnapshot(row, owner, before?) {
+  const fields = row.plan.values
+  const nodes = row.domNodes
+  for (let i = 0; i < fields.length; i += 3) {
+    const field = fields[i]
+    const value = row.props[field]
+    const node = nodes[fields[i + 1]]
+    const name = fields[i + 2]
+    if (before) {
+      if (Object.is(before[field], value)) continue
+      if (typeof before[field] === 'function') detachCellText(row, node)
+    }
+    if (typeof value === 'function') bindCellText(owner, row, node, value)
+    else if (!name) node.data = emptyChild(value) ? '' : String(value)
+    else if (before || value !== '' || name !== 'className') templateAttribute(node, name, value)
+  }
+}
+
+function rowReader(row, field) {
+  return () => { row.track(field); return readAttribute(row.props, field) }
+}
+
+function rowListener(row, field) {
+  return function (event) { return row.props[field]?.call(this, event) }
+}
+
+function activateSnapshot(owner, row) {
+  const fields = row.plan.events
+  row.scope = scope(owner)
+  row.scope.domNodes = row.domNodes
+  for (let i = 0; i < fields.length; i += 2) {
+    addCleanup(row.scope, listen(row.domNodes[fields[i + 1]], 'onClick', rowListener(row, fields[i])))
+  }
+}
+
+// The compiler shape owns the nodes. A slot that outgrows its direct
+// binding changes how we observe the row, never the identity of that row.
+// Attach the existing slots first, then publish the new props through the
+// same subscriptions as a row that started live.
+function promoteSnapshot(owner, row) {
+  // A live subtree may also own nodes outside the observed container.
+  if (owner.exclusive) loseGroup(owner)
+  if (!row.scope) activateSnapshot(owner, row)
+  if (row.texts) detachCellText(row)
+  // Start with committed text, not a detached cell's pending write. A
+  // retained cell will subscribe again when the new props are published.
+  const live = fixedRow({}, row.type)
+  live.scope = row.scope
+  const fields = row.plan.values
+  for (let i = 0; i < fields.length; i += 3) {
+    const field = fields[i]
+    const node = row.domNodes[fields[i + 1]]
+    const name = fields[i + 2]
+    const read = rowReader(live, field)
+    const initial = live.props[field] = name ? row.props[field] : node.data
+    if (name) observeTemplateAttribute(row.scope, node, name, initial, read)
+    else dynamic(row.scope, node.parentNode, null, read, node, initial)
+  }
+  row.refresh = (owner, item) => {
+    row.props = item.props
+    live.refresh(owner, item)
   }
 }
 
 function refreshSnapshot(owner, item) {
-  const before = this.props
-  const after = this.props = item.props
-  if (before === after) return
-  const fields = this.plan.values
-  for (let i = 0; i < fields.length; i += 2) {
-    const field = fields[i]
-    const value = after[field]
-    if (Object.is(before[field], value)) continue
-    const target = fields[i + 1]
-    if (typeof before[field] === 'function') detachCellText(this, this.domNodes[target])
-    if (typeof value === 'function') bindCellText(owner, this, this.domNodes[target], value)
-    else if (target >= 0) this.domNodes[target].data = snapshotText(value)
-    else simpleAttribute(this.domNodes[~target], 'className', value)
+  // An aligned data-only patch can arrive directly as a JSX descriptor.
+  if (!item.plan && !item[templateSpec]) {
+    promoteSnapshot(owner, this)
+    return this.refresh(owner, item)
   }
+  const before = this.props
+  if (before === item.props) return
+  this.props = item.props
+  writeSnapshot(this, owner, before)
 }
 
-function snapshotRow(props, type) {
-  return { props, type, plan: this.plan, refresh: refreshSnapshot }
-}
-
-function mountSnapshot(parent, end, row, owner) {
-  const node = mountHostTemplate(row, parent, end, row, this.type, () => bindSnapshot(row, owner))
-  if (this.plan.clicks.length) this.clicks(node, this.key)
-  row.start = row.end = node
-}
-
-// A move removes and reinserts the same root in the same parent. Counts
-// alone would also accept a foreign replacement or an escaped descendant.
-function rootMoved(parent, node, out: MutationRecord, into: MutationRecord) {
-  return out.target === parent && into.target === parent
-    && !out.addedNodes.length && !into.removedNodes.length
-    && out.removedNodes.length === 1 && into.addedNodes.length === 1
-    && out.removedNodes[0] === node && into.addedNodes[0] === node
+// A deletion has just the outgoing half of a move. Counts alone would
+// also accept a foreign replacement or an escaped descendant.
+function rootEdit(parent, node, out: MutationRecord, into?: MutationRecord) {
+  return out.target === parent && !out.addedNodes.length
+    && out.removedNodes.length === 1 && out.removedNodes[0] === node
+    && (!into || into.target === parent && !into.removedNodes.length
+      && into.addedNodes.length === 1 && into.addedNodes[0] === node)
 }
 
 function loseGroup(owner) {
@@ -1028,15 +1277,15 @@ function loseGroup(owner) {
 function watchSnapshots(owner, parent) {
   if (!owner.groupObserver) {
     const observer = owner.groupObserver = new MutationObserver(() => loseGroup(owner))
-    owner.cleanups.push(() => observer.disconnect())
+    addCleanup(owner, () => observer.disconnect())
   }
   owner.exclusive = parent
   owner.groupObserver.observe(parent, { childList: true, subtree: true })
 }
 
 function takeSnapshots(owner, parent, rows) {
-  if (owner.exclusive !== parent || owner.snapshots !== rows) return false
-  const untouched = !owner.children.size && !owner.groupObserver.takeRecords().length
+  if (owner.exclusive !== parent || owner.snapshots !== rows || owner.children.size) return false
+  const untouched = !owner.groupObserver.takeRecords().length
   loseGroup(owner)
   return untouched
 }
@@ -1069,46 +1318,52 @@ function releaseSnapshots(owner, parent, end, rows, roots = []) {
 
 // The batch has one fixed template and no hooks, refs or dynamic subtrees.
 // Clone it in groups and insert the fragments directly at the list marker.
-function mountSnapshots(owner, parent, end, list, previous) {
-  const first = list[0]
-  const plan = first.plan
+function cloneSnapshots(owner, parent, list, start, stop, pool?: { left: number; node?: Node }) {
+  const first = list[start]
   const document = parent.ownerDocument
-  const templates = plan.templates ??= new WeakMap()
-  let template = templates.get(document)
-  if (!template) {
-    template = makeHostTemplate(parent, first.type)
-    templates.set(document, template)
-  }
+  const template = htmlTemplate(parent, first.type)
   const roots = []
-  const seed = list.length >= templateGroupSize && templateGroup(document, template, true)
-  let node
-  for (let i = 0; i < list.length; i++) {
+  let node = pool?.node, whole, seed
+  for (let i = start; i < stop; i++) {
     if (!node) {
-      if (list.length - i >= templateGroupSize) {
-        const group = seed.cloneNode(true)
-        roots.push(group)
-        node = group.firstChild
-      } else {
-        node = template.node.cloneNode(true)
-        roots.push(node)
-      }
+      whole = stop - i >= templateGroupSize
+      // Whole groups transfer directly. Split only a warm, detached copy
+      // when enough new rows remain across this and subsequent gaps.
+      const batch = (whole || pool && pool.left >= templateGroupSize) && (seed ??= templateGroup(document, template, whole))
+      const root = (batch || template.node).cloneNode(true)
+      if (whole) roots.push(root)
+      node = batch ? root.firstChild : root
     }
+    if (pool) pool.left--
+    if (!whole) roots.push(node)
     const row = list[i]
     row.index = i
-    row.start = row.end = node
-    row.domNodes = new Array(plan.steps.length + 1)
+    row.domNodes = new Array(first.plan.steps.length + 1)
     row.domNodes[0] = node
     bindSnapshot(row, owner)
-    if (plan.clicks.length) row.clicks(node, row.key)
     node = node.nextSibling
   }
-  const replace = previous.size && takeSnapshots(owner, parent, previous)
-  if (!replace && previous.size) releaseRows(owner, parent, end, previous)
-  const exclusive = replace || parent.firstChild === end && parent.lastChild === end
-  if (replace) releaseSnapshots(owner, parent, end, previous, roots)
-  else end.before(...roots)
-  if (exclusive && list.length >= templateGroupSize && typeof MutationObserver === 'function'
-    && typeof parent.replaceChildren === 'function') watchSnapshots(owner, parent)
+  if (pool) pool.node = node
+  return roots
+}
+
+function mountGroup(owner, parent, end, list, previous, index) {
+  // A failed clone or insertion must release any direct text subscriptions.
+  try {
+    const roots = cloneSnapshots(owner, parent, list, 0, list.length)
+    const replace = previous.size && takeSnapshots(owner, parent, previous)
+    if (!replace && previous.size) releaseRows(owner, parent, end, previous, takeSnapshots)
+    if (!owner.active) return index
+    const exclusive = replace || parent.firstChild === end && parent.lastChild === end
+    if (replace) releaseSnapshots(owner, parent, end, previous, roots)
+    else end.before(...roots)
+    if (exclusive && list.length >= templateGroupSize && typeof MutationObserver === 'function'
+      && typeof parent.replaceChildren === 'function') watchSnapshots(owner, parent)
+    return index
+  } catch (error) {
+    detachGroupText(owner, index)
+    throw error
+  }
 }
 
 // Keep live bindings on the normal scope path. A template's slot names are
@@ -1116,33 +1371,59 @@ function mountSnapshots(owner, parent, end, list, previous) {
 function liveTemplate(view, key, plan, spec) {
   const item = (owner, parent, end, row) => {
     const slots = fixedView(view.props, row)
-    for (const field of plan.texts) {
-      Object.defineProperty(slots, field, { value: () => {
-        row.track(field)
-        return readAttribute(row.props, field)
-      } })
+    for (let i = 0; i < plan.values.length; i += 3) {
+      if (plan.values[i + 2]) continue
+      const field = plan.values[i]
+      Object.defineProperty(slots, field, { value: rowReader(row, field) })
     }
-    for (const field of plan.events) {
-      Object.defineProperty(slots, field, { value: function (event) {
-        return row.props[field]?.call(this, event)
-      } })
+    for (let i = 0; i < plan.events.length; i += 2) {
+      const field = plan.events[i]
+      Object.defineProperty(slots, field, { value: rowListener(row, field) })
     }
     return mountHostTemplate(owner, parent, end, slots, spec)
   }
-  item.type = plan
+  item.type = spec
   item.key = key
   item.props = view.props
   item.createRow = fixedRow
   return item
 }
 
+export function checkListKey(id: unknown): asserts id is Key {
+  if (!isTextPrimitive(id)) throw new TypeError('Expected a list key')
+}
+
 // Use the row Map's SameValueZero comparison for selection, including NaN.
 function sameKey(a, b) { return a === b || (a !== a && b !== b) }
 
+// Prove one deletion from the committed order before changing any index.
+// Live rows may need a fallback refresh even for identical props.
+function removeSnapshot(owner, rows, views, records, items) {
+  // Check the rows directly. A deletion does not need a key lookup for
+  // every surviving record just to verify the template kind.
+  for (const row of rows.values()) if (row.refresh !== refreshSnapshot) return false
+  let skip = items.length
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (i < skip && !Object.is(records[i], item)) skip = i
+    if (i >= skip && !Object.is(records[i + 1], item)) return false
+  }
+  const id = views[skip].key
+  const row = rows.get(id)
+  // Publish the surviving order before detaching a listener can throw.
+  rows.delete(id)
+  views.splice(skip, 1)
+  for (let i = skip; i < views.length; i++) rows.get(views[i].key).index = i
+  releaseRow(owner, row)
+  if (owner.exclusive) snapshotGroups.checkMoves(owner, row)
+  return true
+}
+
 export function keyed(read, { key, render, selected = () => undefined }) {
   const mountList = (parentOwner, parent, end) => {
-    const owner: Root & { snapshots?: Pick<Map<Key, unknown>, 'values'>; snapshotGroups?: typeof snapshotGroups } = scope(parentOwner)
+    const owner: Root & { snapshots?: Pick<Map<Key, unknown>, 'values'>; snapshotGroups?: typeof snapshotGroups; clicks?: typeof clicks } = scope(parentOwner)
     owner.snapshotGroups = snapshotGroups
+    owner.clicks = clicks
     const marker = anchor(owner, parent, end)
     const htmlParent = parent.namespaceURI === html
     let rows = new Map()
@@ -1164,17 +1445,15 @@ export function keyed(read, { key, render, selected = () => undefined }) {
         lastSpec = spec
       }
       if (!htmlParent || !snapshotSlots(plan, view)) return liveTemplate(view, id, plan, spec)
-      // A whole-group mount promotes these views to rows in place.
-      return {
-        type: spec, key: id, props: view.props, plan, clicks, createRow: snapshotRow, mountSnapshot, mountSnapshots,
-        index: undefined, start: undefined, end: undefined, domNodes: undefined, refresh: refreshSnapshot, texts: undefined,
-      }
+      // Both mounting paths promote this private descriptor in place.
+      // Mounting operations and delegated clicks belong to the list.
+      return { type: spec, key: id, props: view.props, plan, refresh: refreshSnapshot }
     }
     function clicks(node, id) {
       if (!clickKey) {
         clickKey = Symbol()
         parent.addEventListener('click', capture, true)
-        owner.cleanups.push(() => parent.removeEventListener('click', capture, true))
+        addCleanup(owner, () => parent.removeEventListener('click', capture, true))
       }
       node[clickKey] = id
     }
@@ -1186,23 +1465,16 @@ export function keyed(read, { key, render, selected = () => undefined }) {
       if (!node || node[clickKey] == null) return
       const row = rows.get(node[clickKey])
       if (!owner.active || row?.start !== node || row.scope) return
-      const fields = row.plan.clicks
-      row.scope = scope(owner)
-      row.scope.domNodes = row.domNodes
-      for (let i = 0; i < fields.length; i += 2) {
-        const field = fields[i]
-        row.scope.cleanups.push(listen(row.domNodes[fields[i + 1]], 'onClick', function (event) {
-          return row.props[field].call(this, event)
-        }))
-      }
+      activateSnapshot(owner, row)
     }
-    observe(owner, () => [read(), selected()], ([items, selection]) => {
+    let watcher: Observer
+    watcher = observe(owner, () => [read(), selected()], ([items, selection]) => {
       const version = swap && source.value === items ? source.version : undefined
       const previous = committedVersion
       const sameSelection = sameKey(selection, previousSelection)
       // A failed commit or any write outside the certified run forces a scan.
       committedVersion = undefined
-      if (swap && previous !== undefined && previous >= swap.since && version > previous && version === swap.version
+      if (!watcher?.prepare && swap && previous !== undefined && previous >= swap.since && version > previous && version === swap.version
         && sameSelection && items.length === views.length && rows.size === views.length) {
         const even = (version - previous) % 2 === 0
         const right = even ? undefined : rows.get(views[swap.last].key)
@@ -1211,6 +1483,17 @@ export function keyed(read, { key, render, selected = () => undefined }) {
           committedVersion = version
           return
         }
+      }
+      // Committed records and views always share their length and order.
+      if (sameSelection && !watcher?.prepare && items.length
+        && items.length + 1 === records.length && records.length === rows.size) {
+        try {
+          if (removeSnapshot(owner, rows, views, records, items)) {
+            records = items
+            committedVersion = version
+            return
+          }
+        } catch (error) { records = views = []; throw error }
       }
       // Keep a sparse patch list while keys stay in place. Allocate the
       // replacement order only if some position actually changes identity.
@@ -1239,7 +1522,7 @@ export function keyed(read, { key, render, selected = () => undefined }) {
           continue
         }
         const id = same ? views[i].key : key(data)
-        if (id == null) throw new TypeError('Expected a list key')
+        checkListKey(id)
         const active = sameKey(id, selection)
         // A whole-group mount stores the actual row at its array position.
         // Its key and index prove identity without another hash lookup.
@@ -1264,7 +1547,7 @@ export function keyed(read, { key, render, selected = () => undefined }) {
           }
           // The prefix is identical. A crossed pair plus an unchanged
           // suffix proves uniqueness without a second sweep of the key map.
-          if (!patches && sameSelection && row?.plan && cached === item
+          if (!watcher?.prepare && !patches && sameSelection && row?.plan && cached === item
             && swapRecords(owner, parent, marker, views, records, items, i, row)) {
             records = items
             committedVersion = version
@@ -1282,21 +1565,46 @@ export function keyed(read, { key, render, selected = () => undefined }) {
       }
       // Only the changed objects need refreshing. Finish validating every
       // position before writing anything, including when a later key repeats.
-      if (next) {
-        rows = owner.snapshots = reconcile(owner, parent, marker, next, rows)
-        views = next
-      } else if (patches) {
-        for (let i = 0; i < patches.length; i += 2) {
-          const row = patches[i]
-          const patch = patches[i + 1]
-          row.refresh(owner, patch)
-          if (!patch[templateSpec]) views[row.index] = patch
-        }
+      let prepared: Set<object> | undefined
+      if (watcher?.prepare && owner.measurements) {
+        try { prepared = owner.measurements.stage(watcher, write, rows, next, patches) }
+        catch (error) { records = views = []; throw error }
+        if (prepared) return
       }
-      previousSelection = selection
-      records = items
-      committedVersion = version
+      write()
+      function write() {
+        try {
+          if (next) {
+            rows = owner.snapshots = reconcile(owner, parent, marker, next, rows, undefined, prepared)
+            views = next
+            if (watcher) watcher.prepare = !!owner.measurements
+          } else if (patches) {
+            for (let i = 0; i < patches.length; i += 2) {
+              const row = patches[i]
+              const patch = patches[i + 1]
+              if (!prepared?.has(row)) row.refresh(owner, patch)
+              if (!patch[templateSpec]) views[row.index] = patch
+            }
+          }
+        } catch (error) {
+          // Earlier patches may already be visible, even on a cached template
+          // row. Rebuild descriptors on retry but keep the surviving instances.
+          if (owner.snapshots instanceof Map) rows = owner.snapshots
+          if (rows.size && rows.size !== views.length) {
+            // Removals can leave gaps. The next commit may clear or swap rows
+            // directly, and Map insertion order can differ from DOM order.
+            let index = 0
+            for (const row of orderedRows(rows)) if (row) row.index = index++
+          }
+          records = views = []
+          throw error
+        }
+        previousSelection = selection
+        records = items
+        committedVersion = version
+      }
     })
+    watcher.prepare = !!owner.measurements
   }
   mountList[factory] = true
   return mountList
@@ -1310,14 +1618,17 @@ export function memo(type, equal) {
 
 // A closed production module can omit the property diff, composition, style
 // and SVG alias code. The parser proves these events are literal functions.
-export function jsxBasic(type, props, write: typeof simpleAttribute = listen) {
+export function jsxBasic(type, props, write: typeof simpleAttribute = listen, field?) {
   const child = (owner, parent, end) => {
     if (typeof type === 'function') return component(owner, parent, end, type, Object.create(null))
     const node = element(owner, parent, end, type, props)
-    for (const name of Object.keys(props)) {
+    for (const name of winningKeys(Object.keys(props), simpleTarget)) {
       if (name === 'children') continue
-      const detach = write(node, name, props[name])
-      if (detach) owner.cleanups.push(detach)
+      if (field && (name === 'value' || name === 'checked')) {
+        field(owner, node, props, name)
+        continue
+      }
+      addCleanup(owner, write(node, name, props[name]))
     }
     if (!type.includes('-')) return node
   }
@@ -1327,6 +1638,18 @@ export function jsxBasic(type, props, write: typeof simpleAttribute = listen) {
 
 export function jsxBasicAttrs(type, props) {
   return jsxBasic(type, props, simpleAttribute)
+}
+
+// A closed control has a fixed set of props. Share the live field binding
+// with the full writer without pulling in select, style, ref or keyed rows.
+function bindField(owner, node, props, name) {
+  if (!Object.getOwnPropertyDescriptor(props, name).get && !isReader(name, props[name])) {
+    writeField(node, name, props[name])
+  } else liveAttributes(owner, node, props, undefined, writeField).watch(name)
+}
+
+export function jsxFields(type, props) {
+  return jsxBasic(type, props, simpleAttribute, bindField)
 }
 
 // A single construction site fixes the property names for the life of the
@@ -1375,15 +1698,14 @@ function fixedRow(props, type) {
 // listeners still need to detach the old function when a prop changes.
 function plainElement(owner, parent, end, type, props) {
   const node = element(owner, parent, end, type, props)
-  for (const name of Object.keys(props)) {
+  for (const name of winningKeys(Object.keys(props), simpleTarget)) {
     if (name === 'children' || name === 'key') continue
     if (!Object.getOwnPropertyDescriptor(props, name).get && !isReader(name, props[name])) {
-      const stop = simpleAttribute(node, name, props[name])
-      if (stop) owner.cleanups.push(stop)
+      addCleanup(owner, simpleAttribute(node, name, props[name]))
     } else {
       let stop
       let before: unknown = absentProp
-      if (eventName.test(name)) owner.cleanups.push(() => stop?.())
+      if (eventName.test(name)) addCleanup(owner, () => stop?.())
       observe(owner, () => readAttribute(props, name), value => {
         if (Object.is(before, value)) return
         stop?.()
@@ -1441,7 +1763,7 @@ function createFactory(type, props, key, write) {
       const node = createElement(parent, type)
       return attributes(owner, node, props, write, row, () => element(owner, parent, end, type, props, row, node))
     }
-    const node = element(owner, parent, end, type, props, row)
+    const node = element(owner, parent, end, type, props, row, undefined, keyed)
     attributes(owner, node, props, write, row)
     if (!type.includes('-') && !Object.hasOwn(props, 'ref') && !spread) return node
   }
@@ -1480,35 +1802,51 @@ export function Fragment(props) {
 }
 
 function render(owner, parent, end, child) {
-  if (child == null || typeof child === 'boolean') return
+  if (!owner.active || emptyChild(child)) return
+  parent = rangeParent(parent, end)
   if (Array.isArray(child)) {
-    for (const item of child) render(owner, parent, end, item)
+    for (const item of child) {
+      render(owner, parent, end, item)
+      if (!owner.active) break
+    }
   } else if (typeof child === 'function') {
     if (child[factory]) return child(owner, parent, end)
     dynamic(owner, parent, end, child)
   } else if (typeof child === 'object') {
     if (typeof child.nodeType !== 'number') throw new TypeError('Invalid AOT DOM child')
-    append(owner, parent, end, child)
+    if (child.nodeType === 11) {
+      // Snapshot the live collection before insertion empties it. A future
+      // reuse of the fragment must not add nodes to this scope's cleanup.
+      const nodes = [...child.childNodes]
+      insert(parent, end, child)
+      if (!nodes.length) return
+      if (!owner.active) return removeOwned(nodes)
+      const owned = owner.domNodes ??= []
+      for (const node of nodes) owned.push(node)
+    } else append(owner, parent, end, child)
   } else {
     append(owner, parent, end, parent.ownerDocument.createTextNode(String(child)))
   }
 }
 
-function moveNode(parent, node, target, nativeMove) {
-  if (nativeMove) parent.moveBefore(node, target)
-  else parent.insertBefore(node, target)
+function canMove(host) {
+  return typeof host.moveBefore === 'function' && host.isConnected
 }
 
-function moveBefore(parent, row, target, nativeMove, swapping = false) {
-  // For a swap the two insertion points already prove the destination
-  // differs. A fixed template has exactly one root, so no walk is needed.
-  if (swapping && row.plan) return moveNode(parent, row.start, target, nativeMove)
-  if (row.end.nextSibling === target) return
+function swapMode(host) {
+  // A focused fallback range needs the pinned subsequence path.
+  return canMove(host) || (host.contains(host.getRootNode().activeElement) ? null : false)
+}
+
+function moveBefore(parent, row, target, nativeMove, swapping?: boolean) {
+  // A swap has already read both insertion points. For other moves the
+  // adjacency check is the only sibling read needed for a single root.
+  if (!swapping && row.end.nextSibling === target) return
   let node = row.start
   while (node) {
-    const next = node.nextSibling
-    moveNode(parent, node, target, nativeMove)
-    if (node === row.end) break
+    const next = node === row.end ? null : node.nextSibling
+    if (nativeMove) parent.moveBefore(node, target)
+    else parent.insertBefore(node, target)
     node = next
   }
 }
@@ -1518,8 +1856,7 @@ function focusedIndex(parent, items, previous) {
   if (!focused || !parent.contains(focused)) return -1
   return items.findIndex(item => {
     const row = previous.get(item.key)
-    if (!row) return false
-    for (let node = row.start; node; node = node.nextSibling) {
+    for (let node = row?.start; node; node = node.nextSibling) {
       if (node.contains(focused)) return true
       if (node === row.end) break
     }
@@ -1620,16 +1957,12 @@ function rowText(item) {
   const names = Object.keys(props)
   if (names.length !== 1 || names[0] !== 'children' || props[refreshProps]) return
   const value = Object.getOwnPropertyDescriptor(props, 'children')?.value
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint') return String(value)
+  if (isTextPrimitive(value)) return String(value)
 }
 
 function releaseRow(owner, row, batch?: ChildNode[][]) {
   if (row.texts) owner.snapshotGroups.detachCellText(row)
-  if (row.domNodes && !row.scope) {
-    if (batch) batch.push(row.domNodes)
-    else removeOwned(row.domNodes)
-    return
-  }
+  if (row.domNodes && !row.scope) return batch ? batch.push(row.domNodes) : removeOwned(row.domNodes)
   if (!row.text) return release(row.scope, batch)
   owner.textRows.delete(row)
   if (batch) return batch.push([row.start, row.text])
@@ -1637,27 +1970,32 @@ function releaseRow(owner, row, batch?: ChildNode[][]) {
   row.start.remove()
 }
 
-function releaseRows(owner, parent, end, rows) {
+function orderedRows(rows) {
+  const ordered = new Array(rows.size)
+  for (const row of rows.values()) ordered[row.index] = row
+  return ordered
+}
+
+function releaseRows(owner, parent, end, rows, certify?: (owner, parent, rows) => boolean) {
   const batch = rows.size > 1 && parent.lastChild === end && typeof parent.replaceChildren === 'function'
     ? [] : undefined
   // The snapshot key index survives swaps. Only the fallback ownership
   // check needs the original DOM order, not the map's insertion order.
-  let ordered
-  if (batch && owner.snapshots === rows) {
-    ordered = new Array(rows.size)
-    for (const row of rows.values()) ordered[row.index] = row
-  }
   let failure
-  for (const row of ordered ?? rows.values()) {
+  for (const row of batch && owner.snapshots === rows ? orderedRows(rows) : rows.values()) {
+    if (!owner.active) break
     try { releaseRow(owner, row, batch) } catch (error) { failure ??= { error } }
   }
   rows.clear()
   if (batch?.length) {
     // A later cleanup can move an earlier row's descendants. Check both
     // containment and exclusive ownership only after the last cleanup.
+    // Click scopes have now released their listeners. Any edits during
+    // cleanup are still pending on the same subtree observer.
+    const certified = certify?.(owner, parent, rows)
     let node = parent.firstChild
     let index = 0
-    while (index < batch.length && node === batch[index][0] && singleTree(batch[index])) {
+    while (index < batch.length && node === batch[index][0] && (certified || batch[index].every(node.contains, node))) {
       node = node.nextSibling
       index++
     }
@@ -1685,7 +2023,7 @@ function refreshTextRow(owner, row, item) {
   row.text = undefined
   inside(row.scope, () => {
     rowSources(row)
-    dynamic(row.scope, row.start, null, () => { row.track('children'); return row.props.children }, marker, marker.data)
+    dynamic(row.scope, row.start, null, hostChildren(row, true), marker, marker.data)
     attributes(row.scope, row.start, row.props, item.write, row)
   })
 }
@@ -1708,8 +2046,8 @@ function moveRecords(owner, parent, end, views, i, right) {
   const left = owner.snapshots.get(views[i].key)
   if (!left.plan) return false
   const host = insertionParent(parent, end)
-  const nativeMove = typeof host.moveBefore === 'function' && host.isConnected
-  if (!nativeMove && host.contains(host.getRootNode().activeElement)) return false
+  const nativeMove = swapMode(host)
+  if (nativeMove === null) return false
   swapRows(owner, host, left, right, nativeMove)
   const saved = views[i]
   views[i] = views[j]
@@ -1722,7 +2060,7 @@ function swapRows(owner, host, left, right, nativeMove) {
   const adjacent = afterLeft === right.start
   moveBefore(host, left, right.end.nextSibling, nativeMove, true)
   if (!adjacent) moveBefore(host, right, afterLeft, nativeMove, true)
-  if (owner.exclusive === host) owner.snapshotGroups.checkMoves(owner, host, left, right, adjacent)
+  if (owner.exclusive === host) owner.snapshotGroups.checkMoves(owner, left, right, adjacent)
   const first = left.index
   left.index = right.index
   right.index = first
@@ -1730,7 +2068,7 @@ function swapRows(owner, host, left, right, nativeMove) {
 
 // Exactly two crossed positions certify a permutation, including uniqueness.
 // Its LIS omits one adjacent range or both non-adjacent ranges.
-function trySwap(owner, host, list, previous) {
+function trySwap(owner, host, list, previous, prepared?: Set<object>) {
   let first = -1
   let left, right
   for (let i = 0; i < list.length; i++) {
@@ -1743,32 +2081,33 @@ function trySwap(owner, host, list, previous) {
     else return
   }
   if (!left) return
-  const nativeMove = typeof host.moveBefore === 'function' && host.isConnected
-  if (!nativeMove && host.contains(host.getRootNode().activeElement)) return
+  const nativeMove = swapMode(host)
+  if (nativeMove === null) return
   const next = new Map()
   for (const item of list) {
     const row = previous.get(item.key)
-    if (!row.plan || row.props !== item.props) row.refresh(owner, item)
+    if (!prepared?.has(row) && (!row.plan || row.props !== item.props)) row.refresh(owner, item)
     next.set(item.key, row)
   }
   swapRows(owner, host, left, right, nativeMove)
   return next
 }
 
-// The offset from the first key indexes the rows while the key set is
-// contiguous. Keep that order separate from the visual order after a swap.
+// Deletions leave vacant offsets. Only size shrinks, the key span and
+// remaining offsets stay stable even when the visual order changes.
 const rangeRows = {
   get(key: Key) {
-    if (typeof key !== 'number' || !Number.isSafeInteger(key)) return
-    const offset = key - this.first
-    if (offset >= 0 && offset < this.size) return this.byKey[offset]
+    if (!Number.isSafeInteger(key)) return
+    const offset = (key as number) - this.first
+    if (offset >= 0 && offset < this.byKey.length) return this.byKey[offset]
   },
   has(key: Key) { return !!this.get(key) },
-  values() { return this.byKey.values() },
+  delete(key) { this.byKey[key - this.first] = undefined; this.size-- },
+  *values() { for (const row of this.byKey) if (row) yield row },
   clear() { this.byKey.length = this.size = 0 },
   asMap() {
     const index = new Map()
-    for (const row of this.byKey) index.set(row.key, row)
+    for (const row of this.values()) index.set(row.key, row)
     return index
   },
 }
@@ -1780,55 +2119,81 @@ function freshRange(list, previous) {
   if (!Number.isSafeInteger(last)) return
   if (previous.size) {
     if (!previous.byKey) return
-    if (last >= previous.first && first <= previous.first + (previous.size - 1)) return
+    if (last >= previous.first && first <= previous.first + (previous.byKey.length - 1)) return
   }
   // Endpoints alone cannot establish uniqueness or template homogeneity.
   for (let i = 1; i < list.length; i++) {
-    if (list[i].key !== first + i || list[i].type !== list[0].type) return
+    if (list[i].key !== first + i || !list[i].plan || list[i].type !== list[0].type) return
   }
   return { __proto__: rangeRows, first, size: list.length, byKey: list.slice() }
-}
-
-function mountGroup(owner, host, end, list, previous, index) {
-  // Text subscriptions are linked while the new nodes are still detached.
-  // A failed clone or insertion must not keep those subscriptions alive.
-  try { list[0].mountSnapshots(owner, host, end, list, previous) }
-  catch (error) {
-    detachGroupText(owner, index)
-    throw error
-  }
-  return index
 }
 
 // Only keyed() creates snapshot rows. Keep the bulk mounting and disposal
 // paths reachable through that entry, not through every JSX key.
 const snapshotGroups = {
   freshRange, mountGroup, detachCellText,
-  checkMoves(owner, host, left, right, adjacent) {
+  eligible(list, end) {
+    return list[0]?.plan && typeof end.before === 'function' && list.length <= templateGroupSize * 1024
+  },
+  insert(owner, host, target, list, start, stop, pool) {
+    const roots = cloneSnapshots(owner, host, list, start, stop, pool)
+    if (roots.length === 1) host.insertBefore(roots[0], target)
+    else target.before(...roots)
+  },
+  checkMoves(owner, left, right?, adjacent?) {
     // Drain only the expected moves. Foreign edits invalidate exclusive ownership.
     const edits = owner.groupObserver.takeRecords()
-    if (edits.length !== (adjacent ? 2 : 4)
-      || !rootMoved(host, left.start, edits[0], edits[1])
-      || (!adjacent && !rootMoved(host, right.start, edits[2], edits[3]))) loseGroup(owner)
+    const host = owner.exclusive
+    if (edits.length !== (!right ? 1 : adjacent ? 2 : 4)
+      || !rootEdit(host, left.start, edits[0], edits[1])
+      || (right && !adjacent && !rootEdit(host, right.start, edits[2], edits[3]))) loseGroup(owner)
   },
   release(owner, host, end, rows) {
     if (takeSnapshots(owner, host, rows)) releaseSnapshots(owner, host, end, rows)
-    else releaseRows(owner, host, end, rows)
+    else releaseRows(owner, host, end, rows, takeSnapshots)
   },
 }
 
-function reconcile(owner, parent, end, list, previous) {
+export function useBeforeUpdate(fn, deps) {
+  registerMeasurement(fn, deps, prepareRows)
+}
+
+// Publish props only for retained JSX rows with measurements. Text and
+// template refreshes may write DOM directly. Patches are already aligned
+// by key, whereas a new order must be validated before the first publish.
+function prepareRows(job: Observer, apply: Cleanup, rows, list, patches?) {
+  if (!deferMutation(job, apply)) return
+  const prepared = new Set<object>()
+  function prepare(row, item) {
+    if (!row?.scope?.measurements || row.type !== item.type || row.plan) return
+    row.refresh(job.root, item)
+    prepared.add(row)
+  }
+  if (list?.length) {
+    const keys = new Set()
+    for (const { key } of list) {
+      if (keys.has(key)) throw new Error('Duplicate key: ' + String(key))
+      keys.add(key)
+    }
+    for (const item of list) prepare(rows.get(item.key), item)
+  } else if (patches) {
+    for (let i = 0; i < patches.length; i += 2) prepare(patches[i], patches[i + 1])
+  }
+  return prepared
+}
+
+function reconcile(owner, parent, end, list, previous, beforeMount?: () => void, prepared?: Set<object>) {
+  parent = rangeParent(parent, end)
   const groups = owner.snapshotGroups
   const host = insertionParent(parent, end)
-  let group = groups && list[0]?.mountSnapshots && typeof end.before === 'function'
-    && list.length <= templateGroupSize * 1024
+  let group = groups?.eligible(list, end)
   if (group && list.length >= templateGroupSize) {
     const range = groups.freshRange(list, previous)
     if (range) return groups.mountGroup(owner, host, end, list, previous, range)
   }
   let prefix = retainedPrefix(list, previous)
   if (prefix < 0 && previous.size === list.length) {
-    const swapped = trySwap(owner, host, list, previous)
+    const swapped = trySwap(owner, host, list, previous, prepared)
     if (swapped) return swapped
   }
   const retained = Math.max(0, prefix)
@@ -1841,86 +2206,114 @@ function reconcile(owner, parent, end, list, previous) {
       throw new Error('Duplicate key: ' + String(item.key))
     }
     if (replace && previous.get(item.key)?.type === item.type) replace = false
-    if (group && item.type !== list[0].type) group = false
+    if (group && (!item.plan || item.type !== list[0].type)) group = false
+  }
+  // A switch from ordinary children has an empty index. Keep those children
+  // and their resources intact until all incoming keys have been validated.
+  if (beforeMount) {
+    beforeMount()
+    if (!owner.active) return
   }
   if ((replace || prefix === 0) && group) {
     return groups.mountGroup(owner, host, end, list, previous, next)
   }
-  // A partially retained set can gain holes or non-numeric keys. Only
-  // materialize its mutable index after checking all incoming keys.
-  if (!replace && previous.byKey) previous = previous.asMap()
+  // Convert the range only after validating all keys. Publish the mutable
+  // index before removals so a failed mount cannot revive released rows.
+  if (!replace && previous.byKey) previous = owner.snapshots = previous.asMap()
   if (replace) {
     if (groups) groups.release(owner, host, end, previous)
     else releaseRows(owner, host, end, previous)
+    if (!owner.active) return
     prefix = 0
   } else if (prefix < 0) {
     for (const [key, old] of previous) {
       if (old.type !== next.get(key)?.type) {
         previous.delete(key)
         releaseRow(owner, old)
+        if (!owner.active) return
       }
     }
   }
-  const positions = prefix < 0 && previous.size ? list.map(item => previous.get(item.key)?.index ?? -1) : []
-  let previousPosition = -1
-  const reordered = positions.some(position => {
-    if (position < 0) return false
-    if (position < previousPosition) return true
-    previousPosition = position
-    return false
-  })
-  const nativeMove = reordered && typeof host.moveBefore === 'function' && host.isConnected
+  let lastPosition = -1, reordered = false
+  const positions = prefix < 0 && previous.size ? list.map(item => {
+    const row = previous.get(item.key)
+    if (!row) return -1
+    if (row.index < lastPosition) reordered = true
+    return lastPosition = row.index
+  }) : []
+  const nativeMove = reordered && canMove(host)
   const stationary = reordered
     ? stationaryRows(positions, nativeMove ? -1 : focusedIndex(host, list, previous))
     : undefined
   const insertionPoints = []
-  let before = end
+  // Only interleaved gaps need to share a detached tail. A contiguous
+  // append clones whole groups directly. cloneSnapshots checks the size.
+  const pool = group && positions.length && { left: list.length - previous.size }
+  let before = end, gapEnd = list.length
   for (let index = positions.length - 1; index >= 0; index--) {
-    if (positions[index] < 0) insertionPoints[index] = before
-    else if (!stationary || stationary.has(index)) before = previous.get(list[index].key).start
+    // After the LIS pass a negative position can also carry the number
+    // of new rows left in this gap. Every retained row flushes the batch,
+    // even when it will move and the insertion anchor stays the same.
+    if (positions[index] < 0) {
+      positions[index] = index - gapEnd
+      insertionPoints[index] = before
+    } else {
+      gapEnd = index
+      if (!stationary || stationary.has(index)) before = previous.get(list[index].key).start
+    }
   }
-  let batch
+  let batch, complete = false
   function flushBatch() {
-    if (!batch) return
+    if (!batch) return owner.active
     const current = batch
     batch = undefined
-    insertBatch(current)
+    if (owner.active) insertBatch(current)
+    else closeBatch(current)
+    // Publishing a ref can dispose this entire list, including the anchor.
+    return owner.active
   }
   try {
     for (let index = 0; index < retained; index++) {
       const item = list[index]
-      previous.get(item.key).refresh(owner, item)
+      const row = previous.get(item.key)
+      if (!prepared?.has(row)) row.refresh(owner, item)
     }
-    let index = retained
+    // Iterate the validated descriptors even if mounting a component calls
+    // user code. Each homogeneous gap binds its own entries in place.
+    let index = retained - 1, stop = 0
     for (const [key, item] of next) {
+      if (++index < stop) continue
       let row = prefix < 0 ? previous.get(key) : undefined
       if (row) {
-        flushBatch()
-        row.refresh(owner, item)
+        if (!flushBatch()) return
+        if (!prepared?.has(row)) row.refresh(owner, item)
         next.set(key, row)
       } else {
-        const target = positions.length ? insertionPoints[index] : end
+        const target = insertionPoints[index] ?? end
+        const left = positions.length ? -positions[index] : list.length - index
+        // Validated, homogeneous snapshots have no refs or mount hooks.
+        // Insert exactly this gap, leaving retained rows and their inputs live.
+        if (groups && item.plan) {
+          if (!flushBatch()) return
+          stop = index + (group ? left : 1)
+          groups.insert(owner, host, target, list, index, stop, pool)
+          continue
+        }
         row = item.createRow(item.props, item.type)
         const text = row.readText?.(parent)
         const isolated = text !== undefined && !batch && positions[index + 1] >= 0
         if (!isolated && (!batch || batch.target !== target)) {
-          flushBatch()
+          if (!flushBatch()) return
           batch = openBatch(parent, target)
         }
         if (prefix >= 0) row.index = index
         next.set(key, row)
         if (text !== undefined) {
           row.mountText(owner, host, target, batch, text)
-          index++
           continue
         }
         const { fragment, tail } = batch
-        batch.rowsLeft = list.length - index
-        if (item.mountSnapshot) {
-          item.mountSnapshot(parent, tail, row, owner)
-          index++
-          continue
-        }
+        batch.rowsLeft = left
         const child = row.scope = scope(owner)
         const preceding = batch.lastRoot ?? tail.previousSibling
         const hostNode = inside(child, () => item(child, parent, tail, row))
@@ -1935,16 +2328,20 @@ function reconcile(owner, parent, end, list, previous) {
           row.end = anchor(child, fragment, tail)
         }
       }
-      index++
     }
-    flushBatch()
-  } catch (error) {
-    if (batch) closeBatch(batch)
-    for (const [key, row] of next) {
-      if ((!row.scope && !row.text && !row.domNodes) || previous.has(key)) continue
-      try { releaseRow(owner, row) } catch { /* Keep the original failure and finish rollback. */ }
+    if (!flushBatch()) return
+    complete = true
+  } finally {
+    if (!complete) {
+      if (batch) closeBatch(batch)
+      for (const [key, row] of next) {
+        // Disposal already collected scoped and plain text rows. New template
+        // nodes may have reached the DOM before joining the owner's index.
+        if (!owner.active && !row.domNodes) continue
+        if ((!row.scope && !row.text && !row.domNodes) || previous.has(key)) continue
+        try { releaseRow(owner, row) } catch { /* Keep the original failure and finish rollback. */ }
+      }
     }
-    throw error
   }
   if (stationary) {
     before = end
@@ -1966,46 +2363,83 @@ function reconcile(owner, parent, end, list, previous) {
   return next
 }
 
+// Match render's empty children, including holes in sparse arrays.
+// Dense keyed arrays keep their identity and need no copy.
+function keyedChildren(next) {
+  if (!Array.isArray(next)) return typeof next?.[factory] === 'function' ? [next] : undefined
+  let dense = true
+  for (let i = 0; i < next.length; i++) {
+    const item = next[i]
+    if (emptyChild(item)) dense = false
+    else if (typeof item[factory] !== 'function') return
+  }
+  return dense ? next : next.filter(item => !emptyChild(item))
+}
+
 function dynamic(owner, parent, end, read, textNode?: Text, initialText?: string) {
   let marker = textNode ?? (openBatches && !parent.isConnected ? undefined : anchor(owner, parent, end))
-  let last = initialText
+  let last: unknown = initialText
   let branch
   let rows
+  let watcher: Observer
   let listInput: WeakSet<object> | undefined
   let text = initialText ?? ''
+  function clearBranch() {
+    last = absentProp
+    if (branch) {
+      release(branch)
+      branch = undefined
+    }
+  }
   function update(next) {
-    if (marker && (listInput ? listInput.has(next) : Object.is(last, next))) return
-    if (branch) { release(branch); branch = undefined }
-    const keyed = typeof next?.[factory] === 'function' ? [next] : next
-    const list = Array.isArray(keyed) && keyed.length && keyed.every(item => typeof item?.[factory] === 'function')
-    if (!list && rows) {
+    if (marker && (rows ? listInput?.has(next) : Object.is(last, next))) return
+    // Both removal and reconciliation can throw after changing the row set.
+    // Only a successful commit can certify the input identity again.
+    listInput = undefined
+    const list = keyedChildren(next)
+    if (watcher?.prepare && owner.measurements) {
+      const prepared = owner.measurements.stage(watcher, () => write(next, list, prepared), rows, list)
+      if (prepared) return
+    }
+    write(next, list)
+  }
+  function write(next, list, prepared?: Set<object>) {
+    if (list?.length) {
+      marker ??= anchor(owner, parent, end)
+      // New rows must be direct children of the updating owner. Its refresh
+      // snapshot then excludes rows already initialized during this update.
+      rows = list[0][factory](owner, parent, marker, list, rows ?? new Map(), branch || text ? () => {
+        clearBranch()
+        if (owner.active && text) marker.data = text = ''
+      } : undefined, prepared)
+      if (watcher) watcher.prepare = !!owner.measurements
+      // The keyed index owns the mounted rows. Remember input identity without
+      // retaining the array of factories (and all their captured props).
+      listInput = new WeakSet([next])
+      return
+    }
+    clearBranch()
+    if (!owner.active) return
+    if (rows) {
       releaseRows(owner, parent, marker, rows)
       rows = undefined
+      watcher.prepare = false
+      if (!owner.active) return
     }
     const nested = next != null && (typeof next === 'object' || typeof next === 'function')
-    const value = next == null || nested || typeof next === 'boolean' ? '' : String(next)
+    const value = nested || emptyChild(next) ? '' : String(next)
     if (!marker) marker = append(owner, parent, end, parent.ownerDocument.createTextNode(value))
     else if (text !== value) marker.data = value
     text = value
 
-    if (list) {
-      // New rows must be direct children of the updating owner. Its refresh
-      // snapshot then excludes rows already initialized during this update.
-      rows = keyed[0][factory](owner, parent, marker, keyed, rows ?? new Map())
-      // The keyed index owns the mounted rows. Remember input identity without
-      // retaining the array of factories (and all their captured props).
-      listInput = new WeakSet([next])
-      last = undefined
-    } else {
-      if (nested) {
-        branch = scope(owner)
-        inside(branch, () => render(branch, parent, marker, next))
-      }
-      listInput = undefined
-      last = next
+    if (!list && nested) {
+      branch = scope(owner)
+      inside(branch, () => render(branch, parent, marker, next))
     }
+    last = next
   }
-  observe(owner, read, update)
+  watcher = observe(owner, read, update)
+  if (rows) watcher.prepare = !!owner.measurements
 }
 
 export function createPortal(child, container) {
@@ -2020,6 +2454,7 @@ export function ErrorBoundary(props) {
     const branch = scope(owner)
     const fail = error => {
       release(branch)
+      if (!owner.active) return
       inside(owner, () => render(owner, parent, marker, props.fallback(error)))
     }
     branch.catchError = fail

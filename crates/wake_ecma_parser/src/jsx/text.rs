@@ -113,6 +113,7 @@ impl Locals {
     ) -> bool {
         match expr {
             Expression::Identifier(id) => self.reads.contains(&id.name),
+            Expression::Binary(_) | Expression::Conditional(_) => self.scalar(expr, None),
             Expression::Array(a) => a
                 .elements
                 .iter()
@@ -136,8 +137,8 @@ impl Locals {
                     let ObjectMember::Property(p) = member else {
                         return false;
                     };
-                    if fixed_attribute(interner, p) {
-                        return true;
+                    if scalar_attribute(interner, p, true) {
+                        return self.scalar(p.value, None);
                     }
                     let PropertyKey::Ident(id) = p.key else {
                         return false;
@@ -158,7 +159,11 @@ impl Locals {
 }
 
 impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
-    pub(super) fn specialize_text_mount(&mut self, body: &mut [Statement<'a>]) -> bool {
+    pub(super) fn specialize_text_mount(
+        &mut self,
+        body: &mut [Statement<'a>],
+        scalar: bool,
+    ) -> bool {
         let [
             Statement::Import(import),
             components @ ..,
@@ -182,10 +187,16 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 return false;
             };
             let helper = match self.interner.resolve(original.name).as_str() {
-                "mount" => "mountText",
+                "mount" => {
+                    if scalar {
+                        "mountScalar"
+                    } else {
+                        "mountText"
+                    }
+                }
                 "useState" => {
                     state = Some(local.name);
-                    "textState"
+                    if scalar { "scalarState" } else { "textState" }
                 }
                 _ => return false,
             };

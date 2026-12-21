@@ -20,6 +20,8 @@ pub enum AutomaticJsxBinding {
     Jsxs,
     /// Static host tree and instance-local slots, without a JSX key.
     JsxTemplate,
+    /// Fixed host structure with named attribute slots and native text fields.
+    JsxRecord,
     Fragment,
     JsxDev,
     /// Ordered JSX property groups and spread sources in the AOT DOM runtime.
@@ -36,6 +38,7 @@ impl AutomaticJsxBinding {
             Self::Jsx => "jsx",
             Self::Jsxs => "jsxs",
             Self::JsxTemplate => "jsxTemplate",
+            Self::JsxRecord => "jsxRecord",
             Self::Fragment => "Fragment",
             Self::JsxDev => "jsxDEV",
             Self::MergeProps => "mergeProps",
@@ -49,6 +52,7 @@ impl AutomaticJsxBinding {
             Self::Jsx => "_jsx",
             Self::Jsxs => "_jsxs",
             Self::JsxTemplate => "_jsxTemplate",
+            Self::JsxRecord => "_jsxRecord",
             Self::Fragment => "_Fragment",
             Self::JsxDev => "_jsxDEV",
             Self::MergeProps => "_mergeProps",
@@ -57,7 +61,7 @@ impl AutomaticJsxBinding {
         }
     }
 
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u16 {
         match self {
             Self::Jsx => 1 << 0,
             Self::Jsxs => 1 << 1,
@@ -67,6 +71,7 @@ impl AutomaticJsxBinding {
             Self::Derive => 1 << 5,
             Self::JsxTemplate => 1 << 6,
             Self::HookArgs => 1 << 7,
+            Self::JsxRecord => 1 << 8,
         }
     }
 }
@@ -77,7 +82,7 @@ impl AutomaticJsxBinding {
 /// The parser carries this value only as a derived usage fact and uses it to filter the canonical
 /// runtime import order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct AutomaticJsxUsage(u8);
+pub struct AutomaticJsxUsage(u16);
 
 impl AutomaticJsxUsage {
     pub fn insert(&mut self, binding: AutomaticJsxBinding) {
@@ -93,10 +98,11 @@ impl AutomaticJsxUsage {
     }
 }
 
-const PRODUCTION_JSX_IMPORTS: [AutomaticJsxBinding; 7] = [
+const PRODUCTION_JSX_IMPORTS: [AutomaticJsxBinding; 8] = [
     AutomaticJsxBinding::Jsx,
     AutomaticJsxBinding::Jsxs,
     AutomaticJsxBinding::JsxTemplate,
+    AutomaticJsxBinding::JsxRecord,
     AutomaticJsxBinding::Fragment,
     AutomaticJsxBinding::MergeProps,
     AutomaticJsxBinding::Derive,
@@ -160,6 +166,9 @@ pub enum AutomaticJsxCallKind<'a> {
     Template {
         helper: Atom,
     },
+    Record {
+        helper: Atom,
+    },
     Development {
         jsx_dev: Atom,
         source: Expression<'a>,
@@ -183,6 +192,11 @@ pub fn lower_automatic_jsx_call<'a>(
     arguments.push(call.props);
 
     let (callee, binding) = match kind {
+        AutomaticJsxCallKind::Record { helper } => {
+            debug_assert!(call.key.is_none());
+            let callee = Expression::Identifier(arena.alloc(Ident::new(call.span, helper)));
+            (callee, AutomaticJsxBinding::JsxRecord)
+        }
         AutomaticJsxCallKind::Template { helper } => {
             debug_assert!(call.key.is_none());
             let callee = Expression::Identifier(arena.alloc(Ident::new(call.span, helper)));

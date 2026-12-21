@@ -54,6 +54,8 @@
 - [ADR 0097: AOT DOM 自动派生与副作用订阅](0097-aot-dom-automatic-derivations.md) — `accepted`
 - [ADR 0098: AOT DOM 生产入口按需引入宿主模板](0098-aot-dom-factory-selection.md) — `proposed`
 - [ADR 0100: AOT DOM 组件值语义与安全重构](0100-aot-dom-authoring.md) — `proposed`
+- [ADR 0116: AOT DOM 列表的可中断提交](0116-aot-dom-progressive-list.md) — `proposed`
+- [ADR 0117: AOT DOM 可编辑记录的宿主模板](0117-aot-dom-record-templates.md) — `proposed`
 
 ### build
 

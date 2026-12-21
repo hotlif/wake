@@ -72,6 +72,26 @@ fn conformance(environment: &str) {
         include_str!("aot_dom_conformance/component-updates.test.tsx"),
     )
     .unwrap();
+    fs::write(
+        fixture.path().join("semantics.test.tsx"),
+        include_str!("aot_dom_conformance/semantics.test.tsx"),
+    )
+    .unwrap();
+    fs::write(
+        fixture.path().join("host.test.tsx"),
+        include_str!("aot_dom_conformance/host.test.tsx"),
+    )
+    .unwrap();
+    fs::write(
+        fixture.path().join("hooks.ts"),
+        include_str!("aot_dom_conformance/hooks.ts"),
+    )
+    .unwrap();
+    fs::write(
+        fixture.path().join("barrel.ts"),
+        include_str!("aot_dom_conformance/barrel.ts"),
+    )
+    .unwrap();
     // The entry imports the adapter transitively. Literal source scans miss this edge.
     fs::write(
         fixture.path().join("helpers.ts"),
@@ -211,7 +231,7 @@ fn conformance(environment: &str) {
     })
     .unwrap();
     assert!(result.success, "{result:#?}");
-    assert_eq!(result.counts.tests.passed, 24, "{result:#?}");
+    assert_eq!(result.counts.tests.passed, 46, "{result:#?}");
     if environment == "browser" {
         assert!(!result.environment.browser.unwrap().version.is_empty());
     }

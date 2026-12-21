@@ -24,6 +24,7 @@ use wake_compiler_core::{
 use wake_ecma_vm::{ScriptSource, Vm, VmError, VmHandle, VmOptions};
 use wake_resolver::{ResolutionEnvironment, ResolutionProfile, Resolver};
 
+mod esm_links;
 mod happy_dom_sources;
 
 const HAPPY_DOM_PREFIX: &str = "__wake_internal__/happy-dom/";
@@ -209,9 +210,24 @@ fn transpile_module_with_mappings(
     path: &Path,
     source: &str,
 ) -> Result<TranspiledModule, RuntimeError> {
+    let backend = CompilerBackend::new();
+    let (parsed, rewrite_map) = parse_source(&backend, path, source)?;
+    transpile_parsed(
+        &backend,
+        path,
+        &parsed,
+        rewrite_map,
+        &OptimizeLinkFacts::default(),
+    )
+}
+
+fn parse_source(
+    backend: &CompilerBackend,
+    path: &Path,
+    source: &str,
+) -> Result<(ParsedModule, TextRewriteMap), RuntimeError> {
     let source_type = source_type(path);
     let (rewritten_source, rewrite_map) = rewrite_esm_create_require(source);
-    let backend = CompilerBackend::new();
     let parsed = backend
         .parse_module(ParseInput::new(&rewritten_source, source_type).with_jsx(
             "@crab-dev/aot-dom",
@@ -233,6 +249,16 @@ fn transpile_module_with_mappings(
                 .collect(),
         });
     }
+    Ok((parsed, rewrite_map))
+}
+
+fn transpile_parsed(
+    backend: &CompilerBackend,
+    path: &Path,
+    parsed: &ParsedModule,
+    rewrite_map: TextRewriteMap,
+    links: &OptimizeLinkFacts,
+) -> Result<TranspiledModule, RuntimeError> {
     let filename = module_id(path);
     let directory = path
         .parent()
@@ -258,9 +284,9 @@ fn transpile_module_with_mappings(
     options.module_name = Some(filename);
     let optimized = backend
         .optimize_module(
-            &parsed,
+            parsed,
             &options,
-            &OptimizeLinkFacts::default(),
+            links,
             &TransformEdits::default(),
             LifetimeMode::OneShot,
         )
@@ -268,7 +294,7 @@ fn transpile_module_with_mappings(
             path: path.to_path_buf(),
             messages: vec![error.message().to_owned()],
         })?;
-    let final_facts = runtime_finalize_facts(&parsed);
+    let final_facts = runtime_finalize_facts(parsed);
     let emitted = backend
         .emit_module(&optimized, &final_facts, MapMode::SourceMap)
         .map_err(|error| RuntimeError::Parse {
@@ -1226,6 +1252,7 @@ fn compile_module_graph_interruptible(
     let entry = canonical_module_path(entry);
     let context = ModuleResolutionContext::new(&entry)?;
     let mut pending = vec![(entry.clone(), Some(entry_source.to_string()))];
+    let mut compiler = esm_links::GraphCompiler::default();
     let mut visited = BTreeSet::new();
     let mut modules = Vec::new();
     while let Some((path, supplied_source)) = pending.pop() {
@@ -1253,6 +1280,7 @@ fn compile_module_graph_interruptible(
         } else {
             None
         };
+        let (supplied_source, prepared) = compiler.take(&path, supplied_source);
         let source = match (supplied_source, embedded) {
             (Some(source), _) => Cow::Owned(source),
             (None, Some(file)) => Cow::Borrowed(file.source()),
@@ -1285,7 +1313,8 @@ fn compile_module_graph_interruptible(
             })
         } else {
             Arc::new(
-                transpile_module_with_mappings(&path, &source)
+                compiler
+                    .compile(&context, &path, &source, prepared, is_cancelled)
                     .map_err(|error| context.wrap_error_for_path(error, &path))?,
             )
         };
@@ -1339,7 +1368,7 @@ fn compile_module_graph_interruptible(
                 });
                 continue;
             }
-            let resolved = context.resolve(&path, specifier, mode)?;
+            let resolved = compiler.resolve(&context, &path, specifier, mode)?;
             let resolved_id = module_id(&resolved);
             let dependency_specifier = specifier.to_string();
             resolutions.insert(request, resolved_id.clone());
