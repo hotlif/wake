@@ -352,13 +352,13 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@crab-dev/aot-dom@npm:0.4.3, @crab-dev/aot-dom@workspace:npm/aot-dom":
+"@crab-dev/aot-dom@npm:0.5.0, @crab-dev/aot-dom@workspace:npm/aot-dom":
   version: 0.0.0-use.local
   resolution: "@crab-dev/aot-dom@workspace:npm/aot-dom"
   languageName: unknown
   linkType: soft
 
-"@crab-dev/css@npm:0.4.3, @crab-dev/css@workspace:npm/css":
+"@crab-dev/css@npm:0.5.0, @crab-dev/css@workspace:npm/css":
   version: 0.0.0-use.local
   resolution: "@crab-dev/css@workspace:npm/css"
   dependencies:
@@ -367,31 +367,31 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-core-darwin-arm64@npm:0.4.3, @crab-dev/wake-core-darwin-arm64@workspace:npm/wake-core-darwin-arm64":
+"@crab-dev/wake-core-darwin-arm64@npm:0.5.0, @crab-dev/wake-core-darwin-arm64@workspace:npm/wake-core-darwin-arm64":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-core-darwin-arm64@workspace:npm/wake-core-darwin-arm64"
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-core-darwin-x64@npm:0.4.3, @crab-dev/wake-core-darwin-x64@workspace:npm/wake-core-darwin-x64":
+"@crab-dev/wake-core-darwin-x64@npm:0.5.0, @crab-dev/wake-core-darwin-x64@workspace:npm/wake-core-darwin-x64":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-core-darwin-x64@workspace:npm/wake-core-darwin-x64"
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-core-linux-arm64-gnu@npm:0.4.3, @crab-dev/wake-core-linux-arm64-gnu@workspace:npm/wake-core-linux-arm64-gnu":
+"@crab-dev/wake-core-linux-arm64-gnu@npm:0.5.0, @crab-dev/wake-core-linux-arm64-gnu@workspace:npm/wake-core-linux-arm64-gnu":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-core-linux-arm64-gnu@workspace:npm/wake-core-linux-arm64-gnu"
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-core-linux-x64-gnu@npm:0.4.3, @crab-dev/wake-core-linux-x64-gnu@workspace:npm/wake-core-linux-x64-gnu":
+"@crab-dev/wake-core-linux-x64-gnu@npm:0.5.0, @crab-dev/wake-core-linux-x64-gnu@workspace:npm/wake-core-linux-x64-gnu":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-core-linux-x64-gnu@workspace:npm/wake-core-linux-x64-gnu"
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-core-win32-x64-msvc@npm:0.4.3, @crab-dev/wake-core-win32-x64-msvc@workspace:npm/wake-core-win32-x64-msvc":
+"@crab-dev/wake-core-win32-x64-msvc@npm:0.5.0, @crab-dev/wake-core-win32-x64-msvc@workspace:npm/wake-core-win32-x64-msvc":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-core-win32-x64-msvc@workspace:npm/wake-core-win32-x64-msvc"
   languageName: unknown
@@ -401,11 +401,11 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-core@workspace:npm/wake-core"
   dependencies:
-    "@crab-dev/wake-core-darwin-arm64": "npm:0.4.3"
-    "@crab-dev/wake-core-darwin-x64": "npm:0.4.3"
-    "@crab-dev/wake-core-linux-arm64-gnu": "npm:0.4.3"
-    "@crab-dev/wake-core-linux-x64-gnu": "npm:0.4.3"
-    "@crab-dev/wake-core-win32-x64-msvc": "npm:0.4.3"
+    "@crab-dev/wake-core-darwin-arm64": "npm:0.5.0"
+    "@crab-dev/wake-core-darwin-x64": "npm:0.5.0"
+    "@crab-dev/wake-core-linux-arm64-gnu": "npm:0.5.0"
+    "@crab-dev/wake-core-linux-x64-gnu": "npm:0.5.0"
+    "@crab-dev/wake-core-win32-x64-msvc": "npm:0.5.0"
   dependenciesMeta:
     "@crab-dev/wake-core-darwin-arm64":
       optional: true
@@ -422,13 +422,13 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-darwin-arm64@npm:0.4.3, @crab-dev/wake-darwin-arm64@workspace:npm/wake-darwin-arm64":
+"@crab-dev/wake-darwin-arm64@npm:0.5.0, @crab-dev/wake-darwin-arm64@workspace:npm/wake-darwin-arm64":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-darwin-arm64@workspace:npm/wake-darwin-arm64"
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-darwin-x64@npm:0.4.3, @crab-dev/wake-darwin-x64@workspace:npm/wake-darwin-x64":
+"@crab-dev/wake-darwin-x64@npm:0.5.0, @crab-dev/wake-darwin-x64@workspace:npm/wake-darwin-x64":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-darwin-x64@workspace:npm/wake-darwin-x64"
   languageName: unknown
@@ -440,19 +440,19 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-linux-arm64-gnu@npm:0.4.3, @crab-dev/wake-linux-arm64-gnu@workspace:npm/wake-linux-arm64-gnu":
+"@crab-dev/wake-linux-arm64-gnu@npm:0.5.0, @crab-dev/wake-linux-arm64-gnu@workspace:npm/wake-linux-arm64-gnu":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-linux-arm64-gnu@workspace:npm/wake-linux-arm64-gnu"
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-linux-x64-gnu@npm:0.4.3, @crab-dev/wake-linux-x64-gnu@workspace:npm/wake-linux-x64-gnu":
+"@crab-dev/wake-linux-x64-gnu@npm:0.5.0, @crab-dev/wake-linux-x64-gnu@workspace:npm/wake-linux-x64-gnu":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-linux-x64-gnu@workspace:npm/wake-linux-x64-gnu"
   languageName: unknown
   linkType: soft
 
-"@crab-dev/wake-win32-x64-msvc@npm:0.4.3, @crab-dev/wake-win32-x64-msvc@workspace:npm/wake-win32-x64-msvc":
+"@crab-dev/wake-win32-x64-msvc@npm:0.5.0, @crab-dev/wake-win32-x64-msvc@workspace:npm/wake-win32-x64-msvc":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-win32-x64-msvc@workspace:npm/wake-win32-x64-msvc"
   languageName: unknown
@@ -462,13 +462,13 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake@workspace:npm/wake"
   dependencies:
-    "@crab-dev/aot-dom": "npm:0.4.3"
-    "@crab-dev/css": "npm:0.4.3"
-    "@crab-dev/wake-darwin-arm64": "npm:0.4.3"
-    "@crab-dev/wake-darwin-x64": "npm:0.4.3"
-    "@crab-dev/wake-linux-arm64-gnu": "npm:0.4.3"
-    "@crab-dev/wake-linux-x64-gnu": "npm:0.4.3"
-    "@crab-dev/wake-win32-x64-msvc": "npm:0.4.3"
+    "@crab-dev/aot-dom": "npm:0.5.0"
+    "@crab-dev/css": "npm:0.5.0"
+    "@crab-dev/wake-darwin-arm64": "npm:0.5.0"
+    "@crab-dev/wake-darwin-x64": "npm:0.5.0"
+    "@crab-dev/wake-linux-arm64-gnu": "npm:0.5.0"
+    "@crab-dev/wake-linux-x64-gnu": "npm:0.5.0"
+    "@crab-dev/wake-win32-x64-msvc": "npm:0.5.0"
     "@types/node": "npm:^26.6.12"
   dependenciesMeta:
     "@crab-dev/wake-darwin-arm64":
@@ -4455,8 +4455,8 @@ __metadata:
   resolution: "wake-workspace@workspace:."
   dependencies:
     "@changesets/cli": "npm:3.2.0"
-    "@crab-dev/aot-dom": "npm:0.4.3"
-    "@crab-dev/css": "npm:0.4.3"
+    "@crab-dev/aot-dom": "npm:0.5.0"
+    "@crab-dev/css": "npm:0.5.0"
     "@crab-dev/wake": "workspace:*"
     "@napi-rs/cli": "npm:3.12.0"
     "@types/node": "npm:^26.6.12"

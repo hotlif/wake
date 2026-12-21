@@ -1,5 +1,33 @@
 # @crab-dev/aot-dom
 
+## 0.5.0
+
+### Minor Changes
+
+- Limit mixed keyed inserts to the row templates needed in each gap. Add optional `frameBudgetMs` to progressive lists and individual transitions so later batches can respond to browser frame timing within the existing edit cap. Fixed batches remain the default.
+- Add an optional scheduler entry with useProgressiveList for cancellable list updates, synchronous completion and automatic cancellation on unmount.
+
+### Patch Changes
+
+- Keep other roots updating when a measurement or effect fails and let outer error boundaries handle failures in fallback content. Preserve derived updates across failed commits, cancel pending work on disposal, and release refs and subscriptions exactly once. Keyed lists can retry a previous input after an interrupted update without remounting surviving rows.
+- Avoid scheduling unchanged host attributes during reorders and skip redundant queue and cleanup work when disposing retained DOM subtrees.
+- Reduce the number of nodes indexed when disposing multiple DOM subtrees. Start large, frame-budgeted in-place refreshes with a smaller batch and allow a rendering turn without depending on page-wide input counters. Overlap timer latency with frame-budgeted permutations from the first exchange. Fixed-size transitions keep their existing scheduling thresholds.
+- Reuse inert DOM templates for fixed editable rows with named attributes and uncontrolled text inputs. Preserve drafts across same-key updates. Upgrade the compiler and runtime together before consuming libraries that import the new internal `jsxRecord` helper.
+- Limit the second batch of an adaptive refresh or permutation when a timer runs before the next frame despite a yield. Use the reduced allowance to estimate throughput without adding more timer turns.
+- Preserve keyed rows, focused inputs and selections across empty children and template updates. Clean up transferred DocumentFragment contents on unmount. Publish context before measurements, recheck mixed binding dependencies and settle select values after option updates.
+
+  Resolve DOM attribute and event aliases in source order, preserve CSS shorthand precedence and write enumerated HTML booleans as strings. Type conditional prop overrides and select values more accurately.
+- Share subscriptions for plain attributes on retained DOM elements. When a ref is added during an update, refresh earlier retained attributes before calling it.
+- Keep the keyed index when removing one immutable template row. Reduce allocations for host attributes, component cleanups, text subscriptions and nested updates.
+- Avoid redundant progressive list commits for shared prefixes and publish both final records when an exchange settles both positions.
+- Align the static SVG and template helper declarations with generated calls. Preserve two-argument templates. Prevent unsafe widening of writable progressive lists under strict function types. Both keyed and progressive lists now reject keys outside the documented string, number and bigint types.
+- Account for all progressive batches that share a render interval. Yield an extra timer turn when the previous interval used most of the frame budget. Overlap timer waits for fast same-length updates within a request and expire that optimization after a rendering delay.
+- Settle progressive list requests after the outermost commit. Nested finishes now report unhandled failures from the list's mount root, preserve cancellation during commit, and keep unrelated root failures from rejecting successful updates.
+- Reuse detached template clones across short gaps when restoring homogeneous keyed lists. Retained rows keep their DOM nodes and editors. Unused clones stay local to the current update.
+- Compile closed scalar expressions and controlled text fields with smaller DOM helpers. Load pre-update measurement logic only when requested. Align the runtime declarations with the published exports and keep private helpers in generated library declarations local. Upgrade Wake and the DOM runtime together, then rebuild precompiled components.
+- Insert contiguous gaps in keyed template lists without allocating temporary markers for each gap. Scale timer overlap with the requested frame budget when adaptive scheduling is enabled.
+- Share HTML templates across staged and keyed mounts, reduce per-row storage, and avoid redundant descendant checks when clearing a table after a verified deletion.
+
 ## 0.4.3
 
 No changes in this release.
