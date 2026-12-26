@@ -1,0 +1,2 @@
+[alias]
+syntax = "run --locked --offline -p wake_conformance --"

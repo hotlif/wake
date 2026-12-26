@@ -97,6 +97,7 @@
     "wake_common",
     "wake_compiler",
     "wake_compiler_core",
+    "wake_conformance",
     "wake_config",
     "wake_css",
     "wake_css_in_js",

@@ -1,0 +1,13 @@
+{
+  "revision": "local",
+  "inputs": "afa09344dffd747cba06ac829d7c0ad1f84f918dba2fd9a2e98d8d1fb10d443b",
+  "results": {
+    "binding.invalid.js": "pass",
+    "fragment.jsx": "pass",
+    "generic.tsx": "pass",
+    "grouped.js": "pass",
+    "mapped.ts": "pass",
+    "mixed.invalid.js": "fail:accepted-invalid",
+    "optional.js": "pass"
+  }
+}

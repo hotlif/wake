@@ -1,0 +1,18 @@
+[test262]
+repository = "tc39/test262"
+revision = "3bdf15a6e251c469fea90cc613486b84272785a7"
+sha256 = "85e9e9fecb4ccfcb45271d563a928643750b6b6a556a97d8571f934999956dd6"
+paths = ["test/language", "features.txt"]
+
+[typescript]
+# microsoft/TypeScript v7.1.2
+repository = "microsoft/TypeScript"
+revision = "715a8bf8d11b6ffac48be74167ea8caefa09e7a7"
+sha256 = "b99296e570919e70675a3bfbf3379fa0a69399c99ff89841e58342eeda6de5e4"
+paths = ["tsc/testdata/tests/cases/compiler", "tsc/testdata/tests/cases/conformance", "tsc/testdata/baselines/reference/compiler", "tsc/testdata/baselines/reference/conformance"]
+
+[babel]
+repository = "babel/babel"
+revision = "47844bcdf682e78c2723cd3afa199577c97c4471"
+sha256 = "4fc348b504a60db48ba05e7da358d072499c565e42d624fea3fdadfe00e11499"
+paths = ["packages/babel-parser/test/fixtures"]
