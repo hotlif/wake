@@ -78,7 +78,9 @@ impl std::fmt::Debug for Atom {
 // never move or become vacant, so the first empty slot proves absence.
 const WIDTH: usize = 128;
 // A directory bounds linked depth even for pathological hash collisions.
-const GROUP: usize = 256;
+// Most compilation units use just one page per occupied shard. Keep the
+// first directory small without changing the index, probe order or capacity.
+const GROUP: usize = 64;
 struct Page<T> {
     slots: [OnceBox<T>; WIDTH],
 }
@@ -340,6 +342,24 @@ mod tests {
             assert_eq!(id.shard(), expected);
             assert_eq!(table.lookup(name.as_str()), Some(id));
             assert_eq!(table.intern(name.as_str(), |_| unreachable!()), id);
+        }
+    }
+
+    #[test]
+    fn colliding_names_cross_directory_boundary() {
+        // Use the same hash for every key to exercise the linked directory.
+        #[derive(Eq, PartialEq)]
+        struct Key(usize);
+        impl std::hash::Hash for Key {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(0);
+            }
+        }
+        let table = Table::<Key>::new();
+        for i in 0..=GROUP {
+            let atom = table.intern(&Key(i), |key| Key(key.0));
+            assert_eq!(table.resolve(atom).0, i);
+            assert_eq!(table.lookup(&Key(i)), Some(atom));
         }
     }
 

@@ -80,6 +80,21 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     pub(crate) fn parse_assignment_expression(&mut self) -> Expression<'a> {
         let lo = self.start();
 
+        // A delimited identifier cannot have a member, operator or arrow tail.
+        // Use the normal primary parser for escape checks and source recording.
+        if self.at(TokenKind::Ident)
+            && matches!(
+                self.peek().kind,
+                TokenKind::Comma
+                    | TokenKind::RParen
+                    | TokenKind::RBracket
+                    | TokenKind::RBrace
+                    | TokenKind::Semicolon
+            )
+        {
+            return self.parse_primary_expression();
+        }
+
         // yield（生成器内）。
         if self.ctx.in_generator && self.at_keyword(Keyword::Yield) {
             return self.parse_yield(lo);
@@ -1528,12 +1543,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     fn parse_array_expression(&mut self) -> Expression<'a> {
         let lo = self.start();
         let source_list = self.source_list_start(SourceListKind::Array);
-        // Raw assignment/for targets such as `[{a, ...rest}] = rhs` and
-        // `for ([a, ...rest] of values)` have no surrounding cover parens. Scan only for this
-        // array's matching `]` before parsing, so nested rest is not prematurely lowered as
-        // expression spread.
+        // Only eager lowering needs to know in advance whether nested spreads
+        // are assignment targets. Otherwise check_target validates the completed
+        // expression. Actual parenthesized covers still track arrow bindings.
         let previous_cover = self.in_cover_paren;
-        if !previous_cover
+        if LOWER
+            && !previous_cover
             && self.delimited_expression_needs_cover(TokenKind::LBracket, TokenKind::RBracket)
         {
             self.in_cover_paren = true;
@@ -1613,7 +1628,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let lo = self.start();
         let source_list = self.source_list_start(SourceListKind::Object);
         let previous_cover = self.in_cover_paren;
-        if !previous_cover
+        if LOWER
+            && !previous_cover
             && self.delimited_expression_needs_cover(TokenKind::LBrace, TokenKind::RBrace)
         {
             self.in_cover_paren = true;
@@ -2314,6 +2330,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         is_async: bool,
     ) -> Expression<'a> {
         let body_lo = self.cur.span.lo;
+        let var_mark = self.hoisted.len();
         let saved_jumps = self.enter_function_jumps();
         let saved_static = self.ctx.env.static_block;
         self.ctx.env.static_block = false;
@@ -2368,6 +2385,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             is_async,
             false,
         );
+        self.hoisted.truncate(var_mark);
         self.ctx.jumps = saved_jumps;
         self.ctx.env.static_block = saved_static;
         self.ctx.in_async = saved_async;
