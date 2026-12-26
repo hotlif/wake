@@ -25,6 +25,22 @@ fn expected(errors: &str) -> Option<bool> {
     }
     (found && type_only).then_some(false)
 }
+// The tsc fixture harness strips leading compiler directives before scanning a hashbang.
+fn fixture_source(text: String) -> String {
+    let mut remaining = text.as_str();
+    while remaining.trim_start().starts_with("// @") {
+        let Some((_, rest)) = remaining.split_once('\n') else {
+            break;
+        };
+        remaining = rest;
+    }
+    if remaining.starts_with("#!") && remaining.len() != text.len() {
+        remaining.to_owned()
+    } else {
+        text
+    }
+}
+
 fn suite(root: &Path, dir: &str) -> Vec<Case> {
     let cases = root.join("tests/cases");
     let refs = root.join("baselines/reference").join(dir);
@@ -92,7 +108,24 @@ fn suite(root: &Path, dir: &str) -> Vec<Case> {
                 Some("js") => SourceType::Script,
                 _ => return skip("unsupported-extension"),
             };
-            Case::new(&name, src, kind, negative)
+            let commonjs = src
+                .lines()
+                .map(str::trim)
+                .take_while(|l| l.is_empty() || l.starts_with("//"))
+                .filter_map(|l| {
+                    l.strip_prefix("//")?
+                        .trim()
+                        .strip_prefix('@')?
+                        .split_once(':')
+                })
+                .any(|(key, value)| {
+                    key.trim().eq_ignore_ascii_case("module")
+                        && value.trim().eq_ignore_ascii_case("commonjs")
+                });
+            let mut case = Case::new(&name, fixture_source(src), kind, negative);
+            case.syntax.legacy_import_call = kind.is_typescript() && commonjs;
+            case.syntax.allow_await_identifier = kind.is_typescript();
+            case
         })
         .collect()
 }
@@ -113,4 +146,14 @@ fn type_errors_are_not_syntax_errors() {
         Some(true)
     );
     assert_eq!(expected("a.ts(1,1): error TS9999: unknown"), None);
+}
+
+#[test]
+fn hashbang_only_moves_past_fixture_directives() {
+    assert_eq!(
+        fixture_source("// @target: es2015\r\n#!/bin/js\nx()".into()),
+        "#!/bin/js\nx()"
+    );
+    let ordinary = "// user comment\n#!/bin/js";
+    assert_eq!(fixture_source(ordinary.into()), ordinary);
 }

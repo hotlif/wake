@@ -7,7 +7,7 @@
     "generic.tsx": "pass",
     "grouped.js": "pass",
     "mapped.ts": "pass",
-    "mixed.invalid.js": "fail:accepted-invalid",
+    "mixed.invalid.js": "pass",
     "optional.js": "pass"
   }
 }
