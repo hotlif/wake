@@ -193,7 +193,9 @@ async function startDev({ cwd, exe }) {
   assert.ok(initial.includes('2026.8'))
   const started = ns()
   const child = spawn(exe, ['dev', '--port', String(port), '--ui', 'plain', '--entry', 'input/entry.js'],
-    { cwd, windowsHide: true, stdio: 'ignore' })
+    // Both revisions must publish full reloads. A module patch has a different
+    // payload and does not measure the full-script fetch below.
+    { cwd, windowsHide: true, stdio: 'ignore', env: { ...process.env, WAKE_DEV_MODULE_HOT: '0' } })
   const stopped = once(child, 'exit').catch(() => {})
   const read = async path => {
     const response = await fetch('http://' + address + path, { signal: AbortSignal.timeout(10000) })
