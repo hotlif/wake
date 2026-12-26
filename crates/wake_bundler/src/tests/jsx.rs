@@ -436,8 +436,8 @@ fn aot_dom_jsx_spread_preserves_live_getters_and_honors_overrides() {
             include_str!("../../../../npm/aot-dom/dist/dom.mjs"),
         ),
         (
-            "node_modules/@crab-dev/aot-dom/microtask.mjs",
-            include_str!("../../../../npm/aot-dom/dist/microtask.mjs"),
+            "node_modules/@crab-dev/aot-dom/static.mjs",
+            include_str!("../../../../npm/aot-dom/dist/static.mjs"),
         ),
         (
             "node_modules/@crab-dev/aot-dom/scope.mjs",
