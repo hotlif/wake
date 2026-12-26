@@ -1480,14 +1480,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     fn parse_parameter_binding_element(&mut self) -> Pattern<'a> {
         let lo = self.start();
         let pattern = self.parse_binding_pattern();
-        if self.ts {
-            if self.eat(TokenKind::Question)
-                && !self.ctx.ambient
-                && !matches!(pattern, Pattern::Ident(_))
-                && self.at(TokenKind::Comma)
-            {
-                self.error(pattern.span(), "绑定模式参数不能是可选的");
-            }
+        if self.ts
+            && self.eat(TokenKind::Question)
+            && !self.ctx.ambient
+            && !matches!(pattern, Pattern::Ident(_))
+            && self.at(TokenKind::Comma)
+        {
+            self.error(pattern.span(), "绑定模式参数不能是可选的");
         }
         let annotation = self.ts_type_annotation();
         self.record_annotation(pattern.span(), annotation);
