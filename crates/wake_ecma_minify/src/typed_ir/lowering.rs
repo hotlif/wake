@@ -13,7 +13,9 @@ use wake_ecma_ast::{
     MemberProperty, ModuleExportName, ObjectMember, Pattern, Program, PropertyKey, PropertyKind,
     Statement,
 };
-use wake_ecma_semantic::{DeclKind, SemanticModel, SymbolId};
+use wake_ecma_semantic::{SemanticModel, SymbolId};
+use wake_transform::Transform;
+use wake_transform_aot_dom::AotDom;
 
 /// Lower one parser-validated expression into a lifetime-independent owner.
 ///
@@ -28,7 +30,11 @@ pub fn lower_expression_owner(
     let root = lowerer.expression(expression, NameRole::Reference);
     lowerer.ir.root = root;
     lowerer.ir.validate_root(false)?;
-    Ok(TypedExpressionOwner { ir: lowerer.ir })
+    Ok(TypedExpressionOwner {
+        root,
+        ir: Arc::new(lowerer.ir),
+        fingerprint: Default::default(),
+    })
 }
 
 impl TypedProgram {
@@ -54,6 +60,37 @@ impl TypedProgram {
         Self::lower_with_plan(program, interner, semantic, &TypedLoweringPlan::default())
     }
 
+    /// Reserve the import sentinels and their argument lists alongside the
+    /// original syntax. Limit the hint, not the accepted program size.
+    pub(crate) fn lower_effects(
+        program: &Program<'_>,
+        interner: &Interner,
+        imports: usize,
+        arguments: usize,
+    ) -> Result<Self, TypedIrError> {
+        let count = program.body.len().min(128);
+        let imports = imports.min(count);
+        // Include the original import and its synthetic request. Each
+        // direct member call adds six nodes plus its literal arguments.
+        // Cap the estimate at the old 128-statement arena budget.
+        let calls = count - imports;
+        let mut lowerer = Lowerer::new(interner, None, Default::default());
+        let nodes = imports * 7 + calls * 6 + arguments.min(1024);
+        lowerer.ir.nodes.reserve_exact(1 + nodes.min(128 * 8));
+        lowerer.ir.lists.reserve_exact(1 + imports * 2 + calls);
+        lowerer.ir.names.reserve_exact(imports + calls * 2);
+        // The caller proved this body contains only bare imports and
+        // simple calls. No export elision or AOT helper filtering is possible.
+        let body = program
+            .body
+            .iter()
+            .map(|stmt| lowerer.statement(stmt))
+            .collect();
+        lowerer.ir.root = lowerer.finish_program(program, body);
+        lowerer.ir.validate()?;
+        Ok(lowerer.ir)
+    }
+
     /// Lower one program while honoring parser-semantic work-elision decisions owned by the
     /// optimizer adapter. This is crate-private because callers without the matching semantic
     /// proof must use [`Self::lower`].
@@ -63,17 +100,13 @@ impl TypedProgram {
         semantic: Option<&SemanticModel>,
         plan: &TypedLoweringPlan,
     ) -> Result<Self, TypedIrError> {
-        let aot = semantic.map_or_else(Default::default, |m| {
-            let imports = plan.aot_imports.bindings();
-            let mut aot = wake_aot_dom::analyze_with_imports(program, interner, m, imports);
-            if plan.bundled_commonjs || !imports.is_empty() {
-                // A linked barrel need not export useCell under that name.
-                // Reader names mark reusable standalone component libraries.
-                aot.reader_exports.clear();
-            } else {
-                aot.validate_reader_exports(program, m);
+        let aot = semantic.map_or_else(Default::default, |semantic| {
+            AotDom {
+                semantic,
+                linked: plan.aot_imports.bindings(),
+                bundled_commonjs: plan.bundled_commonjs,
             }
-            aot
+            .transform(program, interner)
         });
         let mut lowerer = Lowerer::new(interner, semantic, aot);
         if let Some((span, message)) = lowerer.aot.diagnostic {
@@ -82,18 +115,7 @@ impl TypedProgram {
                 format!("AOT DOM at {}..{}: {message}", span.lo, span.hi),
             ));
         }
-        for (span, name) in lowerer.aot.bindings.drain(..) {
-            let kind = if lowerer.aot.rest_helpers.contains(&span) {
-                DeclKind::Function
-            } else if lowerer.aot.key_parameters.contains(&span) {
-                DeclKind::Param
-            } else if lowerer.aot.branch_values.contains(&span)
-                || lowerer.aot.keyed_factories.contains_key(&span)
-            {
-                DeclKind::Let
-            } else {
-                DeclKind::Const
-            };
+        for (span, name, kind) in lowerer.aot.take_bindings() {
             let symbol = lowerer.ir.allocate_symbol(name.clone(), kind)?;
             lowerer.fields.insert(span, (name, symbol));
         }
@@ -134,6 +156,22 @@ struct NameResolver {
     spellings: FxHashMap<Atom, Arc<str>>,
 }
 
+// Reuse only the backing storage. Atom IDs are interner-local, so no
+// spelling may survive a lowering, even on a worker serving multiple builds.
+thread_local! {
+    static SPELLINGS: std::cell::Cell<Option<FxHashMap<Atom, Arc<str>>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl Drop for NameResolver {
+    fn drop(&mut self) {
+        if self.spellings.capacity() <= 256 {
+            self.spellings.clear();
+            SPELLINGS.set(Some(std::mem::take(&mut self.spellings)));
+        }
+    }
+}
+
 impl NameResolver {
     // Keep ownership local to this lowering. Occurrences and optimized copies
     // share only immutable text, never IDs, renames or a reference to the interner.
@@ -146,6 +184,7 @@ impl NameResolver {
 
     fn new(semantic: Option<&SemanticModel>) -> Self {
         let mut resolver = Self::default();
+        resolver.spellings = SPELLINGS.take().unwrap_or_default();
         let Some(semantic) = semantic else {
             return resolver;
         };
@@ -226,7 +265,7 @@ struct Lowerer<'i> {
     ir: TypedProgram,
     interner: &'i Interner,
     resolver: NameResolver,
-    aot: wake_aot_dom::Plan<'i>,
+    aot: wake_transform_aot_dom::Plan<'i>,
     fields: wake_common::FxHashMap<Span, (String, SymbolId)>,
     rest_declarations: Vec<NodeId>,
 }
@@ -235,7 +274,7 @@ impl<'i> Lowerer<'i> {
     fn new(
         interner: &'i Interner,
         semantic: Option<&SemanticModel>,
-        aot: wake_aot_dom::Plan<'i>,
+        aot: wake_transform_aot_dom::Plan<'i>,
     ) -> Self {
         let mut resolver = NameResolver::new(semantic);
         // Use occurrence counts as a bounded initial size. A large program may
@@ -462,6 +501,10 @@ impl<'i> Lowerer<'i> {
         // Only emit helpers reached by retained statements. Function declarations
         // are hoisted even when a component is invoked before its source definition.
         body.append(&mut self.rest_declarations);
+        self.finish_program(program, body)
+    }
+
+    fn finish_program(&mut self, program: &Program<'_>, body: Vec<NodeId>) -> NodeId {
         let parent = self.next_node();
         let body = self.list_for(parent, ChildRole::ProgramBody, body);
         self.finish(
@@ -1138,7 +1181,7 @@ impl<'i> Lowerer<'i> {
     }
 
     fn input_value(&mut self, span: Span, key: Span, raw: NodeId) -> NodeId {
-        let Some(&wake_aot_dom::HookInput {
+        let Some(&wake_transform_aot_dom::HookInput {
             frame,
             index,
             default,
@@ -1526,7 +1569,10 @@ impl<'i> Lowerer<'i> {
         if name_role == NameRole::Reference
             && self.aot.thunks.contains(&span)
             && let Expression::Identifier(id) = expression
-            && matches!(self.aot.reads.get(&span), Some(wake_aot_dom::Read::Call))
+            && matches!(
+                self.aot.reads.get(&span),
+                Some(wake_transform_aot_dom::Read::Call)
+            )
         {
             let name = self.ident(**id, name_role);
             return self.finish(span, IrNodeData::Identifier { name });
@@ -1652,15 +1698,15 @@ impl<'i> Lowerer<'i> {
                 let read = (name_role == NameRole::Reference)
                     .then(|| self.aot.reads.get(&span).copied())
                     .flatten();
-                if let Some(wake_aot_dom::Read::Input(key)) = read {
+                if let Some(wake_transform_aot_dom::Read::Input(key)) = read {
                     let name = self.ident(**identifier, name_role);
                     let raw = self.finish(span, IrNodeData::Identifier { name });
                     return self.input_value(span, key, raw);
                 }
-                if let Some(wake_aot_dom::Read::Rest(owner)) = read {
+                if let Some(wake_transform_aot_dom::Read::Rest(owner)) = read {
                     return self.aot_rest(**identifier, owner);
                 }
-                if let Some(wake_aot_dom::Read::Index(owner, index)) = read {
+                if let Some(wake_transform_aot_dom::Read::Index(owner, index)) = read {
                     let object = self.projection_source(span, owner);
                     let property = self.finish(
                         span,
@@ -1678,7 +1724,7 @@ impl<'i> Lowerer<'i> {
                         },
                     );
                 }
-                if let Some(wake_aot_dom::Read::Field(owner, key)) = read {
+                if let Some(wake_transform_aot_dom::Read::Field(owner, key)) = read {
                     let object = self.projection_source(span, owner);
                     let (property, property_kind) =
                         if let Some(&atom) = self.aot.quoted.get(&(owner, key)) {
@@ -2056,6 +2102,16 @@ impl<'i> Lowerer<'i> {
                         optional: call.optional,
                     },
                 )
+            }
+            Expression::Jsx(e) => {
+                let callee = self.expression(&e.tag, NameRole::Reference);
+                let items = std::iter::once(&e.props)
+                    .chain(e.children.iter())
+                    .map(|value| self.expression(value, NameRole::Reference))
+                    .collect();
+                let parent = self.next_node();
+                let arguments = self.list_for(parent, ChildRole::Arguments, items);
+                self.finish(e.span, IrNodeData::JsxElement { callee, arguments })
             }
             Expression::New(new_expression) => {
                 let callee = self.expression(&new_expression.callee, NameRole::Reference);

@@ -10,35 +10,29 @@
 //! `is_file`/`is_dir` 探测、bundler 的源码读取、codegen 全都无需改动即可命中 zip 内文件
 //! （DESIGN §3.3：编译核心只认 `FileSystem` trait）。非 PnP 项目根本不构造它，零回归。
 
+use arc_swap::ArcSwap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 
 use wake_common::zip::ZipArchive;
-use wake_common::{FileSystem, FxHashMap, fs::normalize};
+use wake_common::{FileSystem, fs::normalize, index::AppendIndex};
 
 use crate::pnp::resolve_virtual;
 
 /// 包裹内层 FS，叠加虚拟路径解析 + zip 归档读取。
 pub struct PnpFileSystem {
     inner: Arc<dyn FileSystem>,
-    /// 已解析归档与失效 revision。revision 使失效能胜过并发中的首次打开。
-    archive_cache: Mutex<ArchiveCache>,
-}
-
-#[derive(Default)]
-struct ArchiveCache {
-    full_revision: u64,
-    revisions: FxHashMap<PathBuf, u64>,
-    /// 归档路径（归一化）→ 已解析归档。首次访问某 zip 时读盘+解目录，之后复用。
-    entries: FxHashMap<PathBuf, Arc<ZipArchive>>,
+    archive_cache: ArcSwap<AppendIndex<PathBuf, ArcSwap<Option<Arc<ZipArchive>>>>>,
 }
 
 impl PnpFileSystem {
     pub fn new(inner: Arc<dyn FileSystem>) -> PnpFileSystem {
         PnpFileSystem {
             inner,
-            archive_cache: Mutex::new(ArchiveCache::default()),
+            archive_cache: ArcSwap::from_pointee(AppendIndex::default()),
         }
     }
 
@@ -91,10 +85,7 @@ impl PnpFileSystem {
 
     /// 清除 archive 级缓存；PnP 清单或 lock 变化后下一 generation 重新打开归档。
     pub fn clear_cache(&self) {
-        let mut cache = self.archive_cache.lock().unwrap();
-        cache.full_revision = cache.full_revision.wrapping_add(1);
-        cache.entries.clear();
-        cache.revisions.clear();
+        self.archive_cache.store(Arc::default());
     }
 
     /// Evict the one cached archive addressed by a physical watcher path.
@@ -115,44 +106,43 @@ impl PnpFileSystem {
             }
             None => return false,
         };
-        let mut cache = self.archive_cache.lock().unwrap();
-        if let Some(revision) = cache.revisions.get_mut(&archive) {
-            *revision = revision.wrapping_add(1);
-        }
-        cache.entries.remove(&archive).is_some()
+        self.archive_cache
+            .load()
+            .get(&archive)
+            .is_some_and(|entry| entry.swap(Arc::new(None)).is_some())
     }
 
-    /// 打开（或复用缓存）一个 zip 归档。
     fn open_archive(&self, zip_path: &Path) -> io::Result<Arc<ZipArchive>> {
         let key = normalize(zip_path);
         loop {
-            let (observed_full_revision, observed_archive_revision) = {
-                let mut cache = self.archive_cache.lock().unwrap();
-                if let Some(archive) = cache.entries.get(&key) {
-                    return Ok(archive.clone());
-                }
-                let full_revision = cache.full_revision;
-                let archive_revision = *cache.revisions.entry(key.clone()).or_default();
-                (full_revision, archive_revision)
-            };
-
-            // 不持锁读盘+解析（zip 可达数 MB），避免序列化所有首次打开；竞态下可重解一次。
+            let generation = self.archive_cache.load_full();
+            let slot = generation.get(&key).unwrap_or_else(|| {
+                generation
+                    .insert(key.clone(), ArcSwap::from_pointee(None))
+                    .0
+            });
+            // Holding the exact empty version prevents ABA on invalidation.
+            let observed = slot.load_full();
+            if let Some(archive) = observed.as_ref() {
+                return Ok(archive.clone());
+            }
             let parsed = self
                 .inner
                 .read(zip_path)
                 .and_then(ZipArchive::parse)
                 .map(Arc::new);
-            let mut cache = self.archive_cache.lock().unwrap();
-            if cache.full_revision != observed_full_revision
-                || cache.revisions.get(&key).copied().unwrap_or_default()
-                    != observed_archive_revision
+            if !Arc::ptr_eq(&generation, &self.archive_cache.load())
+                || !Arc::ptr_eq(&observed, &slot.load())
             {
-                // A watcher invalidation linearized while I/O was in flight. Discard both stale
-                // bytes and stale errors, then reopen against the new filesystem generation.
                 continue;
             }
             let archive = parsed?;
-            return Ok(cache.entries.entry(key.clone()).or_insert(archive).clone());
+            let prior = slot.compare_and_swap(&observed, Arc::new(Some(archive.clone())));
+            if Arc::ptr_eq(&prior, &observed)
+                && Arc::ptr_eq(&generation, &self.archive_cache.load())
+            {
+                return Ok(archive);
+            }
         }
     }
 }

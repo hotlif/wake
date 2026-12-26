@@ -332,7 +332,7 @@ fn build_plan<'input>(
 
     for edit in &input.expression_edits {
         validate_source_span(edit.target)?;
-        edit.owner.validate()?;
+        debug_assert!(edit.owner.validate().is_ok());
         let node = resolve_unique_target(program, edit.target, TypedEditTargetKind::Expression)?;
         if in_write_context(program, node) {
             return Err(TypedEditError::UnsupportedContext {
@@ -384,8 +384,8 @@ fn build_plan<'input>(
 }
 
 fn validate_defines(input: &TypedEditInput) -> Result<(), TypedEditError> {
-    let mut keys = HashSet::with_capacity(input.defines.len());
-    for define in &input.defines {
+    let mut keys = HashSet::new();
+    for (index, define) in input.defines.iter().enumerate() {
         if !valid_define_key(&define.key) {
             return Err(TypedEditError::InvalidInput {
                 message: format!(
@@ -394,13 +394,22 @@ fn validate_defines(input: &TypedEditInput) -> Result<(), TypedEditError> {
                 ),
             });
         }
-        if !keys.insert(define.key.as_str()) {
+        // Small batches (including the default defines) need no hash table.
+        let duplicate = if input.defines.len() <= 8 {
+            input.defines[..index]
+                .iter()
+                .any(|prior| prior.key == define.key)
+        } else {
+            !keys.insert(define.key.as_str())
+        };
+        if duplicate {
             return Err(TypedEditError::InvalidInput {
                 message: format!("define key {:?} is duplicated", define.key),
             });
         }
         if let TypedDefineValue::Expression(owner) = &define.value {
-            owner.validate()?;
+            // Standalone owners were validated at construction and are immutable.
+            debug_assert!(owner.validate().is_ok());
         }
     }
     for dependency in &input.dependencies {
@@ -500,6 +509,7 @@ fn is_expression_occurrence(program: &TypedProgram, node: NodeId) -> bool {
         | IrNodeData::AssignmentExpression { .. }
         | IrNodeData::ConditionalExpression { .. }
         | IrNodeData::CallExpression { .. }
+        | IrNodeData::JsxElement { .. }
         | IrNodeData::NewExpression { .. }
         | IrNodeData::MemberExpression { .. }
         | IrNodeData::SequenceExpression { .. }
@@ -625,6 +635,7 @@ fn is_statement_occurrence(program: &TypedProgram, node: NodeId) -> bool {
         | IrNodeData::AssignmentExpression { .. }
         | IrNodeData::ConditionalExpression { .. }
         | IrNodeData::CallExpression { .. }
+        | IrNodeData::JsxElement { .. }
         | IrNodeData::NewExpression { .. }
         | IrNodeData::MemberExpression { .. }
         | IrNodeData::SequenceExpression { .. }
@@ -785,36 +796,59 @@ fn collect_define_candidates(
     if defines.is_empty() {
         return Ok(Vec::new());
     }
-    let by_key = defines
-        .iter()
-        .enumerate()
-        .map(|(index, define)| (define.key.as_str(), index))
-        .collect::<HashMap<_, _>>();
-    let mut candidates: Vec<DefineCandidate> = Vec::new();
-    for node in program.preorder_validated()? {
-        if candidates
+    // All supported chains (including import.meta) start at a Name.
+    // Absence is conclusive even if the arena includes detached names.
+    if defines.len() <= 4
+        && !defines.iter().any(|define| {
+            let root = define.key.split('.').next().unwrap();
+            program
+                .names()
+                .iter()
+                .any(|name| name.original().starts_with(root))
+        })
+    {
+        return Ok(Vec::new());
+    }
+    let by_key = (defines.len() > 4).then(|| {
+        defines
             .iter()
-            .any(|candidate| is_descendant(program, node, candidate.node))
-        {
-            continue;
-        }
-        if in_write_context(program, node) {
-            continue;
-        }
-        let Some(chain) = static_unresolved_chain(program, node) else {
-            continue;
-        };
-        let Some(&define) = by_key.get(chain.as_str()) else {
-            continue;
-        };
-        let IrOrigin::Source(target) = program.node(node).expect("validated node").origin() else {
-            continue;
-        };
-        candidates.push(DefineCandidate {
-            target,
-            node,
-            define,
-        });
+            .enumerate()
+            .map(|(index, define)| (define.key.as_str(), index))
+            .collect::<HashMap<_, _>>()
+    });
+    let mut candidates = Vec::new();
+    // A selected parent consumes the whole expression. Prune its children
+    // rather than chasing ancestors against every earlier candidate.
+    program.collect_subtree(
+        program.root(),
+        |node| {
+            let record = program.node(node).expect("validated node");
+            let IrOrigin::Source(target) = record.origin() else {
+                return true;
+            };
+            let Some(chain) = static_unresolved_chain(program, node) else {
+                return true;
+            };
+            let index = match &by_key {
+                Some(keys) => keys.get(chain.as_str()).copied(),
+                None => defines.iter().position(|d| d.key == chain),
+            };
+            if let Some(define) = index
+                && !in_write_context(program, node)
+            {
+                candidates.push(DefineCandidate {
+                    target,
+                    node,
+                    define,
+                });
+                return false;
+            }
+            true
+        },
+        |_| None::<()>,
+    )?;
+    if candidates.len() < 2 {
+        return Ok(candidates);
     }
     let mut spans = HashMap::new();
     for candidate in &candidates {
@@ -860,21 +894,21 @@ fn static_unresolved_chain(program: &TypedProgram, node: NodeId) -> Option<Strin
                     let IrNodeData::Name { name } = program.node(*property)?.data() else {
                         return None;
                     };
-                    program.name(*name)?.original().to_owned()
+                    program.name(*name)?.original()
                 }
                 PropertyKeyKind::String => match program.node(*property)?.data() {
-                    IrNodeData::StringLiteral { value } => value.as_str()?.to_owned(),
+                    IrNodeData::StringLiteral { value } => value.as_str()?,
                     _ => return None,
                 },
                 PropertyKeyKind::Number | PropertyKeyKind::Computed | PropertyKeyKind::Private => {
                     return None;
                 }
             };
-            if !valid_identifier_segment(&property) {
+            if !valid_identifier_segment(property) {
                 return None;
             }
             chain.push('.');
-            chain.push_str(&property);
+            chain.push_str(property);
             Some(chain)
         }
         _ => None,
@@ -1721,11 +1755,11 @@ fn retain_live_dependencies(
     if dependencies.is_empty() {
         return Ok(Vec::new());
     }
-    let live_origins = program
-        .preorder_validated()?
-        .into_iter()
-        .map(|node| program.node(node).expect("validated live node").origin())
-        .collect::<Vec<_>>();
+    let live_origins = program.collect_subtree(
+        program.root(),
+        |_| true,
+        |node| Some(program.node(node)?.origin()),
+    )?;
     Ok(dependencies
         .iter()
         .filter(|dependency| {

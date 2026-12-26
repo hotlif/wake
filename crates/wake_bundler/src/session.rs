@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use wake_common::FileSystem;
-use wake_ecma_transform::TargetEnv;
+use wake_transform_ecma_env::TargetEnv;
 
 use crate::{BuildOutput, BuildPlatform, IncrementalBundler, ModuleFormat, ResolveOptions};
 
@@ -15,6 +15,7 @@ thread_local! {
 /// JSX automatic runtime options owned by a build session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsxOptions {
+    pub script: wake_common::ScriptOptions,
     /// Emit development-runtime calls and source locations.
     pub development: bool,
     /// Package prefix used for `jsx-runtime` / `jsx-dev-runtime` imports.
@@ -24,6 +25,7 @@ pub struct JsxOptions {
 impl Default for JsxOptions {
     fn default() -> Self {
         Self {
+            script: Default::default(),
             development: false,
             import_source: "@crab-dev/aot-dom".to_string(),
         }
@@ -91,7 +93,10 @@ pub struct BuildOptions {
     pub minify: bool,
     pub dead_module_elimination: bool,
     pub source_map: bool,
+    /// Capture synchronous factories for self-accepted development updates.
+    pub module_hot: bool,
     pub css_in_js: bool,
+    pub auto_import_style: crate::AutoImportStyle,
     pub drop_console: bool,
     pub drop_debugger: bool,
     pub tree_shaking: bool,
@@ -108,6 +113,7 @@ pub struct BuildOptions {
     pub persistent_cache: Option<PathBuf>,
     /// Absolute directory for independent persistent module caches of this build's top-level native Workers.
     pub worker_cache_dir: Option<PathBuf>,
+    pub typescript_files: Vec<PathBuf>,
     pub jsx: JsxOptions,
     pub federation: FederationBuildPlan,
     /// 已规范化的浏览器目标。
@@ -139,7 +145,9 @@ impl Default for BuildOptions {
             minify: false,
             dead_module_elimination: false,
             source_map: false,
+            module_hot: false,
             css_in_js: false,
+            auto_import_style: Default::default(),
             drop_console: false,
             drop_debugger: false,
             tree_shaking: false,
@@ -151,6 +159,7 @@ impl Default for BuildOptions {
             single_chunk_content_hash: false,
             persistent_cache: None,
             worker_cache_dir: None,
+            typescript_files: Vec::new(),
             jsx: JsxOptions::default(),
             federation: FederationBuildPlan::default(),
             target_env: TargetEnv::default(),
@@ -176,9 +185,6 @@ impl BuildRequest {
 pub struct BuildSession {
     bundler: IncrementalBundler,
     options: BuildOptions,
-    // Inherited pure emit callbacks share counters. Serialize related builds, while each build
-    // retains its internal parallelism and unrelated sessions keep independent gates.
-    build_gate: Arc<Mutex<()>>,
     lifetime: SessionLifetime,
     generation: u64,
     committed: Option<CommittedBuild>,
@@ -190,10 +196,22 @@ enum SessionLifetime {
     OneShot,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    Eager,
+    Deferred,
+    Http,
+    Files,
+}
+
 struct CommittedBuild {
+    http: bool,
     generation: u64,
     entry: PathBuf,
-    output: BuildOutput,
+    output: Arc<BuildOutput>,
+    files_only: bool,
+    deferred: Option<Arc<crate::DeferredChunk>>,
+    eager_layout: Option<Arc<crate::DeferredChunk>>,
     recheck: Option<crate::incremental::Recheck>,
 }
 
@@ -203,10 +221,10 @@ impl BuildSession {
         let mut bundler = IncrementalBundler::new(fs);
         apply_options(&mut bundler, options.clone());
         bundler.enable_load_cache();
+        bundler.fixed_output_options = true;
         Self {
             bundler,
             options,
-            build_gate: Arc::new(Mutex::new(())),
             lifetime: SessionLifetime::Retained,
             generation: 0,
             committed: None,
@@ -224,7 +242,6 @@ impl BuildSession {
         Self {
             bundler,
             options,
-            build_gate: Arc::new(Mutex::new(())),
             lifetime: SessionLifetime::OneShot,
             generation: 0,
             committed: None,
@@ -255,7 +272,7 @@ impl BuildSession {
     /// # }
     /// ```
     pub fn build_once(self, request: BuildRequest) -> BuildOutput {
-        self.build_once_inner(request, None, None)
+        self.build_once_inner(request, None, None, false)
     }
 
     pub(crate) fn build_once_inner(
@@ -263,6 +280,7 @@ impl BuildSession {
         request: BuildRequest,
         linked: Option<&mut Vec<crate::LinkedModule>>,
         publication: Option<&mut crate::incremental::PublicationStore>,
+        files_only: bool,
     ) -> BuildOutput {
         assert_eq!(
             self.lifetime,
@@ -271,10 +289,9 @@ impl BuildSession {
         );
         #[cfg(test)]
         ONE_SHOT_BUILDS.set(ONE_SHOT_BUILDS.get() + 1);
-        let output = match (linked, publication) {
-            (None, None) => self.bundler.build(&request.entry),
-            (linked, store) => self.bundler.build_with_store(&request.entry, linked, store),
-        };
+        let output =
+            self.bundler
+                .build_output(&request.entry, linked, publication, None, files_only);
         #[cfg(test)]
         ONE_SHOT_BODY_EMISSIONS.set(ONE_SHOT_BODY_EMISSIONS.get() + output.updated_module_count);
         output
@@ -315,6 +332,57 @@ impl BuildSession {
 
     /// `build_current` 的零拷贝形式，供 watch/dev server 直接读取会话内已提交产物。
     pub fn build_current_ref(&mut self, request: BuildRequest) -> &BuildOutput {
+        self.ensure_current(request, Publication::Eager);
+        let committed = self.committed.as_mut().unwrap();
+        if let Some(mut pending) = committed.deferred.take() {
+            let output = Arc::make_mut(&mut committed.output);
+            let chunk = output
+                .chunks
+                .iter_mut()
+                .find(|c| c.chunk_id == pending.id())
+                .unwrap();
+            chunk.code = crate::DeferredChunk::eager_code(&mut pending);
+            if chunk.is_entry {
+                output.bundle = crate::DeferredChunk::eager_bundle(&chunk.code);
+            }
+            committed.eager_layout = Some(pending);
+        }
+        &committed.output
+    }
+
+    /// Immutable directory publication. Read every file from chunks/assets,
+    /// including the entry. The compatibility bundle is intentionally empty.
+    /// An outstanding writer can retain this generation across invalidations.
+    #[doc(hidden)]
+    pub fn build_files(&mut self, request: BuildRequest) -> Arc<BuildOutput> {
+        self.ensure_current(request, Publication::Files);
+        Arc::clone(&self.committed.as_ref().unwrap().output)
+    }
+
+    /// HTTP publication only. If present, the returned handle owns the code
+    /// for its chunk (and bundle for chunk zero) until the first request.
+    pub fn build_for_dev(
+        &mut self,
+        request: BuildRequest,
+    ) -> (&BuildOutput, Option<Arc<crate::DeferredChunk>>) {
+        self.ensure_current(request, Publication::Deferred);
+        let committed = self.committed.as_ref().unwrap();
+        (&committed.output, committed.deferred.clone())
+    }
+
+    /// The development server owns the stable bundle.js route. Only this
+    /// publication may skip hashing a single deferred entry. Other requests
+    /// retain their normal filenames, even within the same generation.
+    pub fn build_for_dev_server(
+        &mut self,
+        request: BuildRequest,
+    ) -> (&BuildOutput, Option<Arc<crate::DeferredChunk>>) {
+        self.ensure_current(request, Publication::Http);
+        let committed = self.committed.as_ref().unwrap();
+        (&committed.output, committed.deferred.clone())
+    }
+
+    fn ensure_current(&mut self, request: BuildRequest, publication: Publication) {
         self.assert_retained_api();
         if let Some(committed) = &mut self.committed
             && let Some(check) = committed.recheck.take()
@@ -323,16 +391,21 @@ impl BuildSession {
         {
             // The filesystem generation still advances together with the dev server.
             committed.generation = self.generation;
-            committed.output.cached_module_count += committed.output.updated_module_count;
-            committed.output.updated_module_count = 0;
+            if committed.output.updated_module_count != 0 {
+                let output = Arc::make_mut(&mut committed.output);
+                output.cached_module_count += output.updated_module_count;
+                output.updated_module_count = 0;
+            }
         }
         let needs_build = self.committed.as_ref().is_none_or(|committed| {
-            committed.generation != self.generation || committed.entry != request.entry
+            committed.generation != self.generation
+                || committed.entry != request.entry
+                || committed.files_only != (publication == Publication::Files)
+                || committed.http != (publication == Publication::Http)
         });
         if needs_build {
-            self.rebuild_and_commit(request, None);
+            self.commit_output(request, None, publication);
         }
-        &self.committed.as_ref().expect("build committed").output
     }
 
     fn rebuild_and_commit(
@@ -340,17 +413,56 @@ impl BuildSession {
         request: BuildRequest,
         linked: Option<&mut Vec<crate::LinkedModule>>,
     ) -> &BuildOutput {
+        self.commit_output(request, linked, Publication::Eager)
+    }
+
+    fn commit_output(
+        &mut self,
+        request: BuildRequest,
+        linked: Option<&mut Vec<crate::LinkedModule>>,
+        publication: Publication,
+    ) -> &BuildOutput {
+        let files_only = publication == Publication::Files;
+        let defer = matches!(publication, Publication::Http | Publication::Deferred);
+        let http = publication == Publication::Http;
         let _progress =
             wake_common::progress::phase("rebuild", || request.entry.display().to_string());
-        let _guard = self
-            .build_gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let output = self.bundler.build_recorded(&request.entry, linked);
+        let previous = self.committed.as_mut().and_then(|old| {
+            // A deferred snapshot owns its pages but has no eager text to patch.
+            // Its ID vector can still move to another deferred publication.
+            let layout = if defer {
+                old.deferred.as_ref().or(old.eager_layout.as_ref())
+            } else {
+                old.eager_layout.as_ref()
+            }?;
+            Some((layout, Arc::get_mut(&mut old.output)?))
+        });
+        let mut chunks = crate::incremental::SessionChunks {
+            http,
+            defer,
+            previous,
+            layout: None,
+        };
+        let output = self.bundler.build_output(
+            &request.entry,
+            linked,
+            None,
+            (!files_only || !self.bundler.module_hot).then_some(&mut chunks),
+            files_only,
+        );
+        let (deferred, eager_layout) = if defer {
+            (chunks.layout, None)
+        } else {
+            (None, chunks.layout)
+        };
         self.committed = Some(CommittedBuild {
+            http,
             generation: self.generation,
             entry: request.entry,
-            output,
+            output: Arc::new(output),
+            files_only,
+            deferred,
+            eager_layout,
             recheck: None,
         });
         &self.committed.as_ref().expect("build committed").output
@@ -413,15 +525,10 @@ impl BuildSession {
         changes: Option<(&[PathBuf], bool)>,
     ) -> Self {
         self.assert_retained_api();
-        let _guard = self
-            .build_gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let mut candidate = Self::new(fs, options);
         if candidate.options == self.options
             && candidate.bundler.inherit_compilation(&mut self.bundler)
         {
-            candidate.build_gate = Arc::clone(&self.build_gate);
             match changes {
                 None => candidate.bundler.invalidate_filesystem(),
                 Some((paths, structural)) => candidate.bundler.invalidate_paths(paths, structural),
@@ -485,7 +592,9 @@ fn apply_options(bundler: &mut IncrementalBundler, options: BuildOptions) {
         minify,
         dead_module_elimination,
         source_map,
+        module_hot,
         css_in_js,
+        auto_import_style,
         drop_console,
         drop_debugger,
         tree_shaking,
@@ -497,15 +606,18 @@ fn apply_options(bundler: &mut IncrementalBundler, options: BuildOptions) {
         single_chunk_content_hash,
         persistent_cache,
         worker_cache_dir,
+        typescript_files,
         jsx,
         federation,
         target_env,
     } = options;
+    bundler.typescript_files = typescript_files;
     if code_splitting
         && platform == BuildPlatform::Browser
         && module_format == ModuleFormat::Iife
         && federation == FederationBuildPlan::default()
     {
+        bundler.module_hot = module_hot && !experimental_isolated_chunks && !minify;
         if experimental_isolated_chunks {
             bundler.enable_isolated_chunks();
         }
@@ -535,7 +647,7 @@ fn apply_options(bundler: &mut IncrementalBundler, options: BuildOptions) {
         .set_asset_inline_limit(asset_inline_limit)
         .set_public_path(public_path)
         .set_content_hash(content_hash)
-        .set_jsx_runtime(jsx.development, jsx.import_source);
+        .set_script_options(jsx.development, jsx.import_source, jsx.script);
     bundler.set_target_env(target_env);
 
     if let Some(entry_export) = entry_export {
@@ -570,6 +682,7 @@ fn apply_options(bundler: &mut IncrementalBundler, options: BuildOptions) {
     if source_map {
         bundler.enable_sourcemap();
     }
+    bundler.set_auto_import_style(auto_import_style);
     if css_in_js {
         bundler.enable_css_in_js();
     }

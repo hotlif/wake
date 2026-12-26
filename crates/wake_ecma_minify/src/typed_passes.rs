@@ -10,9 +10,10 @@ use std::fmt;
 
 use wake_ecma_ast::{BinaryOperator, LogicalOperator, UnaryOperator, VarKind};
 
+use crate::typed_analysis::TypedAnalysis;
 use crate::typed_ir::{
-    ChildRole, DerivedOriginKind, IrNodeData, IrOrigin, ListId, NameRole, NameSyntax, NodeId,
-    PropertyKeyKind, SyntheticOriginKind, TypedIrError, TypedProgram,
+    ChildRole, DerivedOriginKind, IrNodeData, IrOrigin, ListId, NodeId, PropertyKeyKind,
+    SyntheticOriginKind, TypedIrError, TypedProgram,
 };
 use crate::{ConstVal, write_number_minified};
 
@@ -238,36 +239,86 @@ impl<'a> StructuralPasses<'a> {
         }
     }
 
+    pub(crate) fn program(&self) -> &TypedProgram {
+        self.program
+    }
+
+    // Keep the snapshot tied to this one exclusive owner. A rewrite in any
+    // consumer invalidates both the order and the derived statement lists.
+    pub(crate) fn with_preorder<T, E: From<TypedIrError>>(
+        &mut self,
+        run: impl FnOnce(&mut TypedProgram, &[NodeId]) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.ensure_order()?;
+        let revision = self.program.revision();
+        let result = run(self.program, self.nodes.as_deref().unwrap());
+        self.invalidate_if_changed(revision);
+        result
+    }
+
+    fn ensure_order(&mut self) -> Result<(), TypedIrError> {
+        if self.nodes.is_none() {
+            self.nodes = Some(self.program.preorder_validated()?);
+            #[cfg(test)]
+            {
+                self.walks += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_if_changed(&mut self, revision: u64) {
+        if self.program.revision() != revision {
+            self.nodes = None;
+            self.lists = None;
+        }
+    }
+
+    pub(crate) fn simplify(&mut self, branches: BranchCandidates) -> Result<usize, TypedIrError> {
+        let revision = self.program.revision();
+        let result = branches.simplify(self.program);
+        self.invalidate_if_changed(revision);
+        result
+    }
+
     pub(crate) fn run(
         &mut self,
         options: TypedPassOptions,
         pass: TypedPassKind,
     ) -> Result<usize, TypedIrError> {
+        self.run_with_analysis(options, pass, None)
+    }
+
+    pub(crate) fn run_with_analysis(
+        &mut self,
+        options: TypedPassOptions,
+        pass: TypedPassKind,
+        analysis: Option<&mut TypedAnalysis>,
+    ) -> Result<usize, TypedIrError> {
+        if pass != TypedPassKind::ConfiguredDrops {
+            self.ensure_order()?;
+        }
         let program = &mut *self.program;
         let revision = program.revision();
         let mut changes = ChangeTracker::default();
         match pass {
-            TypedPassKind::PrimitiveFolding => {
-                fold_primitive_constants(program, &mut changes, |_| {})?
-            }
+            TypedPassKind::PrimitiveFolding => fold_primitive_constants(
+                program,
+                &mut changes,
+                self.nodes.as_deref().unwrap(),
+                |_| {},
+            )?,
             TypedPassKind::BranchSimplification => {
-                let nodes = program.preorder_validated()?;
-                simplify_known_branches(program, &mut changes, nodes.into_iter().rev())?;
+                let nodes = self.nodes.as_deref().unwrap();
+                simplify_known_branches(program, &mut changes, nodes.iter().rev().copied())?;
             }
             TypedPassKind::ConfiguredDrops => configured_drops(program, options, &mut changes)?,
             TypedPassKind::DeadStatementCleanup
             | TypedPassKind::StatementMerging
             | TypedPassKind::LatePeephole => {
-                if self.nodes.is_none() {
-                    self.nodes = Some(program.preorder_validated()?);
-                    #[cfg(test)]
-                    {
-                        self.walks += 1;
-                    }
-                }
                 let nodes = self.nodes.as_deref().expect("walk just populated");
                 if pass == TypedPassKind::LatePeephole {
-                    late_peephole(program, &mut changes, nodes)?;
+                    late_peephole(program, &mut changes, nodes, analysis)?;
                 } else {
                     let lists = self
                         .lists
@@ -275,15 +326,12 @@ impl<'a> StructuralPasses<'a> {
                     if pass == TypedPassKind::DeadStatementCleanup {
                         cleanup_dead_statements(program, &mut changes, lists)?;
                     } else {
-                        merge_statements(program, &mut changes, lists)?;
+                        merge_statements(program, &mut changes, lists, analysis)?;
                     }
                 }
             }
         }
-        if program.revision() != revision {
-            self.nodes = None;
-            self.lists = None;
-        }
+        self.invalidate_if_changed(revision);
         Ok(changes.count())
     }
 }
@@ -352,9 +400,17 @@ fn primitive(program: &TypedProgram, node: NodeId) -> Option<Primitive> {
 pub(crate) struct BranchCandidates(Vec<NodeId>);
 
 impl BranchCandidates {
-    pub(crate) fn fold(&mut self, program: &mut TypedProgram) -> Result<usize, TypedIrError> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn fold(
+        &mut self,
+        program: &mut TypedProgram,
+        nodes: &[NodeId],
+    ) -> Result<usize, TypedIrError> {
         let mut changes = ChangeTracker::default();
-        fold_primitive_constants(program, &mut changes, |node| self.0.push(node))?;
+        fold_primitive_constants(program, &mut changes, nodes, |node| self.0.push(node))?;
         Ok(changes.count())
     }
 
@@ -368,10 +424,10 @@ impl BranchCandidates {
 fn fold_primitive_constants(
     program: &mut TypedProgram,
     changes: &mut ChangeTracker,
+    nodes: &[NodeId],
     mut branch: impl FnMut(NodeId),
 ) -> Result<(), TypedIrError> {
-    let nodes = program.preorder_validated()?;
-    for node in nodes.into_iter().rev() {
+    for &node in nodes.iter().rev() {
         let Some(record) = program.node(node) else {
             continue;
         };
@@ -807,7 +863,7 @@ fn identifier_is_unresolved_name(program: &TypedProgram, node: NodeId, expected:
         .is_some_and(|name| name.symbol().is_none() && name.original() == expected)
 }
 
-fn name_text(program: &TypedProgram, node: NodeId) -> Option<&str> {
+pub(crate) fn name_text(program: &TypedProgram, node: NodeId) -> Option<&str> {
     let IrNodeData::Name { name } = program.node(node)?.data() else {
         return None;
     };
@@ -944,10 +1000,11 @@ fn merge_statements(
     program: &mut TypedProgram,
     changes: &mut ChangeTracker,
     lists: &[ListId],
+    mut analysis: Option<&mut TypedAnalysis>,
 ) -> Result<(), TypedIrError> {
     for &list in lists {
-        merge_declaration_runs(program, list, changes)?;
-        merge_expression_runs(program, list, changes)?;
+        merge_declaration_runs(program, list, changes, analysis.as_deref_mut())?;
+        merge_expression_runs(program, list, changes, analysis.as_deref_mut())?;
     }
     Ok(())
 }
@@ -956,6 +1013,7 @@ fn merge_declaration_runs(
     program: &mut TypedProgram,
     list: ListId,
     changes: &mut ChangeTracker,
+    analysis: Option<&mut TypedAnalysis>,
 ) -> Result<(), TypedIrError> {
     let Some(statements) = program.list(list) else {
         return Ok(());
@@ -964,7 +1022,12 @@ fn merge_declaration_runs(
         variable_kind(program, statement).filter(|kind| !kind.is_using())
     });
     if !runs.is_empty() {
+        let current = analysis.filter(|a| a.revision() == program.revision());
+        let items = current.as_ref().map(|_| statements.items().to_vec());
         program.merge_declarations(list, &runs, rewrite_origin)?;
+        if let (Some(a), Some(items)) = (current, items) {
+            a.merged_statements(program, &items, &runs);
+        }
         changes.record(runs.iter().map(|run| run.len() - 1).sum());
     }
     Ok(())
@@ -974,16 +1037,41 @@ fn merge_expression_runs(
     program: &mut TypedProgram,
     list: ListId,
     changes: &mut ChangeTracker,
+    analysis: Option<&mut TypedAnalysis>,
 ) -> Result<(), TypedIrError> {
-    let items = program
-        .list(list)
-        .map(|list| list.items().to_vec())
-        .unwrap_or_default();
-    let runs = mergeable_runs(&items, |statement| {
+    let Some(statements) = program.list(list) else {
+        return Ok(());
+    };
+    let items = statements.items();
+    let runs = mergeable_runs(items, |statement| {
         (expression_statement(program, statement).is_some()
             && !statement_is_directive(program, statement))
         .then_some(())
     });
+    if runs.is_empty() {
+        return Ok(());
+    }
+    // Existing comma expressions still need flattening, which changes subtree IDs.
+    if !runs.iter().any(|run| {
+        items[run.clone()].iter().any(|&id| {
+            matches!(
+                expression_statement(program, id)
+                    .and_then(|e| program.node(e))
+                    .map(|n| n.data()),
+                Some(IrNodeData::SequenceExpression { .. })
+            )
+        })
+    }) {
+        let current = analysis.filter(|a| a.revision() == program.revision());
+        let snapshot = current.as_ref().map(|_| items.to_vec());
+        program.merge_expression_statements(list, &runs, rewrite_origin)?;
+        if let (Some(a), Some(items)) = (current, snapshot) {
+            a.merged_statements(program, &items, &runs);
+        }
+        changes.record(runs.iter().map(|run| run.len() - 1).sum());
+        return Ok(());
+    }
+    let items = items.to_vec();
     let mut removed_before = 0;
     for run in runs {
         let index = run.start - removed_before;
@@ -1102,6 +1190,7 @@ fn late_peephole(
     program: &mut TypedProgram,
     changes: &mut ChangeTracker,
     nodes: &[NodeId],
+    mut analysis: Option<&mut TypedAnalysis>,
 ) -> Result<(), TypedIrError> {
     for &node in nodes.iter().rev() {
         let Some(record) = program.node(node) else {
@@ -1131,45 +1220,26 @@ fn late_peephole(
                 changes.changed();
             }
             IrNodeData::MemberExpression {
-                object,
                 property,
                 property_kind: PropertyKeyKind::Computed,
-                optional,
+                ..
             } => {
                 let Some(IrNodeData::StringLiteral { value }) =
                     program.node(property).map(|node| node.data())
                 else {
                     continue;
                 };
-                let Some(value) = value.as_str() else {
-                    continue;
-                };
-                if !is_ascii_identifier_name(value) {
+                if !value.as_str().is_some_and(is_ascii_identifier_name) {
                     continue;
                 }
-                let value = value.to_owned();
-                let member_origin = rewrite_origin(record.origin());
-                let property_origin = program
-                    .node(property)
-                    .ok_or_else(|| missing_node(property))?
-                    .origin();
-                let object = program.clone_detached_subtree(object)?;
-                let property = program.append_detached_name(
-                    value,
-                    NameRole::Property,
-                    NameSyntax::Identifier,
-                    None,
-                    property_origin,
-                )?;
-                let replacement = program.append_detached_node_with(member_origin, |_| {
-                    Ok(IrNodeData::MemberExpression {
-                        object,
-                        property,
-                        property_kind: PropertyKeyKind::Identifier,
-                        optional,
-                    })
-                })?;
-                program.replace_node(node, replacement)?;
+                let current = analysis
+                    .as_deref_mut()
+                    .filter(|a| a.revision() == program.revision());
+                let (key, name) =
+                    program.simplify_member_key(node, rewrite_origin(record.origin()))?;
+                if let Some(a) = current {
+                    a.simplified_key(program, key, name);
+                }
                 changes.changed();
             }
             IrNodeData::SequenceExpression { expressions } => {

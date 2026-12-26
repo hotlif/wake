@@ -1,5 +1,6 @@
+use super::OutputChunk;
 use super::{BodyPlacement, path_to_slash};
-use super::{ModuleRec, OutputChunk};
+use crate::incremental::ModuleTable;
 use std::path::Path;
 use std::sync::Arc;
 mod dev;
@@ -41,6 +42,87 @@ impl<'a> MapPass<'a> {
         }
     }
 
+    // Align only new module-local fragments on workers. The final source and
+    // name indices, fences and rebased coordinates still follow chunk order.
+    fn prepare_pages(
+        &mut self,
+        chunk: &super::DeferredChunk,
+        sources: &FxHashMap<u32, (String, Option<String>)>,
+        bundler: &super::IncrementalBundler,
+    ) {
+        let Some(next) = &mut self.next else { return };
+        let workers = bundler.exec.num_threads();
+        if workers < 2 {
+            return;
+        }
+        let dirty: Vec<_> = self
+            .bodies
+            .iter()
+            .filter_map(|(id, body)| {
+                let facts = self.facts.get(id)?;
+                if self
+                    .previous
+                    .as_ref()
+                    .and_then(|old| old.get(id))
+                    .is_some_and(|prior| {
+                        Arc::ptr_eq(&prior.facts, facts) && Arc::ptr_eq(&prior.original, body)
+                    })
+                {
+                    return None;
+                }
+                let (name, _) = sources.get(id)?;
+                Some((*id, (body, facts, bundler.jsx.dev && dev::internal(name))))
+            })
+            .collect();
+        if dirty.len() < 256 {
+            return;
+        }
+        let dirty: FxHashMap<_, _> = dirty.into_iter().collect();
+        let mut jobs = Vec::with_capacity(dirty.len());
+        for page in chunk.pages() {
+            for p in &page.placements {
+                if let Some(&(body, facts, ignored)) = dirty.get(&p.module_id) {
+                    jobs.push((
+                        p.module_id,
+                        body.clone(),
+                        facts.clone(),
+                        ignored,
+                        page.clone(),
+                        p.generated_offset,
+                        p.len,
+                    ));
+                }
+            }
+        }
+        let size = super::factory_pages::batch_size(jobs.len(), workers, 64);
+        let mut jobs = jobs.into_iter();
+        let batches = bundler.exec.fan_out(|submit| {
+            while jobs.len() > 0 {
+                let batch: Vec<_> = jobs.by_ref().take(size).collect();
+                submit(move || {
+                    batch
+                        .into_iter()
+                        .map(|(id, original, facts, ignored, page, start, len)| {
+                            let emitted = &page.text[start..start + len];
+                            let local = align_fragment(&original, emitted, &facts, ignored);
+                            (
+                                id,
+                                Arc::new(Fragment {
+                                    original,
+                                    facts,
+                                    ignored,
+                                    emitted: emitted.to_owned(),
+                                    local,
+                                }),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                });
+            }
+        });
+        next.extend(batches.into_iter().flatten());
+    }
+
     pub(super) fn finish(self) -> Option<Arc<Fragments>> {
         self.next.map(Arc::new)
     }
@@ -51,9 +133,10 @@ impl<'a> MapPass<'a> {
         &mut self,
         chunk: &mut OutputChunk,
         placements: &[BodyPlacement],
-        modules: &FxHashMap<u32, ModuleRec>,
+        modules: &ModuleTable,
         bundler: &super::IncrementalBundler,
         base: Option<&Path>,
+        pending: Option<&super::DeferredChunk>,
     ) {
         let mut sources = FxHashMap::default();
         for placement in placements {
@@ -84,12 +167,16 @@ impl<'a> MapPass<'a> {
                 (name, Some(content))
             });
         }
+        if let Some(chunk) = pending {
+            self.prepare_pages(chunk, &sources, bundler);
+        }
         let mut map = self.merge_bundle_map(
             &chunk.code,
             placements,
             &sources,
             Some(chunk.file_name.clone()),
             bundler.jsx.dev,
+            pending,
         );
         let debug = if bundler.jsx.dev {
             dev::annotate(&mut map, modules, &sources, bundler)
@@ -645,6 +732,7 @@ impl MapPass<'_> {
         sources: &FxHashMap<u32, (String, Option<String>)>,
         file: Option<String>,
         development: bool,
+        pending: Option<&super::DeferredChunk>,
     ) -> SourceMap {
         let _progress =
             wake_common::progress::step("sourcemap-merge", || file.clone().unwrap_or_default());
@@ -668,13 +756,24 @@ impl MapPass<'_> {
             }
         }
         let body_of: FxHashMap<u32, _> = self.bodies.iter().map(|(id, body)| (*id, body)).collect();
-        let base_positions = generated_positions(bundle, body_placements);
+        let base_positions = pending
+            .is_none()
+            .then(|| generated_positions(bundle, body_placements));
+        let mut fragments = pending.map(|chunk| chunk.fragments());
         // Everything before the first module body is bundler-owned wrapper code. A one-field segment
         // at the file origin prevents that prologue from inheriting a source association.
         sm.mappings.push(Mapping::unmapped(0, 0));
         for (placement_index, placement) in body_placements.iter().enumerate() {
             let id = placement.module_id;
-            let (base_line, base_col) = base_positions[placement_index];
+            let ((base_line, base_col), emitted) = if let Some(parts) = &mut fragments {
+                parts.next().expect("one fragment per factory")
+            } else {
+                let start = placement.generated_offset;
+                (
+                    base_positions.as_ref().unwrap()[placement_index],
+                    &bundle[start..start + placement.len],
+                )
+            };
             // Each placement is an island of module-owned code inside wrapper/concat glue. Fence both
             // edges even when token alignment later drops every local source anchor.
             sm.mappings.push(Mapping::unmapped(base_line, base_col));
@@ -682,29 +781,21 @@ impl MapPass<'_> {
                 (self.facts.get(&id), src_index.get(&id), body_of.get(&id))
             else {
                 let (end_line, end_col) =
-                    advance_generated_position((base_line, base_col), &placement.emitted);
+                    advance_generated_position((base_line, base_col), emitted);
                 sm.mappings.push(Mapping::unmapped(end_line, end_col));
                 continue;
             };
-            debug_assert_eq!(
-                bundle.get(
-                    placement.generated_offset
-                        ..placement.generated_offset + placement.emitted.len()
-                ),
-                Some(placement.emitted.as_str())
-            );
             // Chrome skips a function only when its entire generated range is ignored.
             // Keep the placement fences but don't punch holes at every synthetic comma.
             let ignored = development && dev::internal(&sm.sources[si as usize]);
             let scratch;
             let local = if let Some(next) = &mut self.next {
-                let prior = self
-                    .previous
-                    .as_ref()
-                    .and_then(|old| old.get(&id))
+                let prior = next
+                    .get(&id)
+                    .or_else(|| self.previous.as_ref().and_then(|old| old.get(&id)))
                     .filter(|item| {
                         item.ignored == ignored
-                            && item.emitted == placement.emitted
+                            && item.emitted == emitted
                             && (Arc::ptr_eq(&item.original, original) || item.original == *original)
                             && (Arc::ptr_eq(&item.facts, mm)
                                 || (item.facts.mappings == mm.mappings
@@ -714,15 +805,15 @@ impl MapPass<'_> {
                     Arc::new(Fragment {
                         facts: Arc::clone(mm),
                         original: Arc::clone(original),
-                        emitted: placement.emitted.clone(),
+                        emitted: emitted.to_owned(),
                         ignored,
-                        local: align_fragment(original, &placement.emitted, mm, ignored),
+                        local: align_fragment(original, emitted, mm, ignored),
                     })
                 });
                 next.insert(id, fragment);
                 &next[&id].local
             } else {
-                scratch = align_fragment(original, &placement.emitted, mm, ignored);
+                scratch = align_fragment(original, emitted, mm, ignored);
                 &scratch
             };
             for m in local {
@@ -758,8 +849,7 @@ impl MapPass<'_> {
                     });
                 }
             }
-            let (end_line, end_col) =
-                advance_generated_position((base_line, base_col), &placement.emitted);
+            let (end_line, end_col) = advance_generated_position((base_line, base_col), emitted);
             sm.mappings.push(Mapping::unmapped(end_line, end_col));
         }
         sm.mappings.sort_by_key(|m| (m.gen_line, m.gen_col));

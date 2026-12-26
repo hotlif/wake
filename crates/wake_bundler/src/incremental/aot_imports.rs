@@ -1,6 +1,6 @@
 //! Resolve AOT DOM API names across linked ESM re-exports.
 
-use super::ModuleRec;
+use crate::incremental::ModuleTable;
 use wake_common::{Atom, FxHashMap, FxHashSet, Interner};
 use wake_ecma_minify::{LinkerExportStar, LinkerExportStarResolution};
 use wake_graph::ModuleLiveness;
@@ -42,7 +42,7 @@ fn star_names(star: &LinkerExportStar) -> &[String] {
 }
 
 pub(super) fn resolve(
-    modules: &FxHashMap<u32, ModuleRec>,
+    modules: &ModuleTable,
     lookup: &dyn Fn(u32, &str) -> Option<u32>,
     interner: &Interner,
     stars: &FxHashMap<u32, Vec<LinkerExportStar>>,

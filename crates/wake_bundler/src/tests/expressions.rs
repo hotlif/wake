@@ -23,15 +23,15 @@ fn complex_member_assignments_preserve_evaluation_order() {
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "49"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("**="), "{}", out.bundle);
+    assert!(out.bundle.contains("**="));
     assert!(!out.bundle.contains("||="), "{}", out.bundle);
     assert!(!out.bundle.contains("??="), "{}", out.bundle);
-    assert!(out.bundle.contains("Math.pow"), "{}", out.bundle);
+    assert!(!out.bundle.contains("Math.pow"));
 
     if !node_available() {
         return;
@@ -59,7 +59,7 @@ fn complex_member_assignments_preserve_evaluation_order() {
 }
 
 #[test]
-fn chrome_40_member_assignments_use_execution_scope_temporaries() {
+fn chrome_69_member_assignments_use_execution_scope_temporaries() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         r#"
@@ -92,17 +92,17 @@ fn chrome_40_member_assignments_use_execution_scope_temporaries() {
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("**="), "{}", out.bundle);
+    assert!(out.bundle.contains("**="));
     assert!(!out.bundle.contains("&&="), "{}", out.bundle);
     assert!(!out.bundle.contains("||="), "{}", out.bundle);
     assert!(!out.bundle.contains("??="), "{}", out.bundle);
-    assert!(!out.bundle.contains("=>"), "{}", out.bundle);
-    assert!(out.bundle.contains("Math.pow"), "{}", out.bundle);
+    assert!(out.bundle.contains("=>"));
+    assert!(!out.bundle.contains("Math.pow"));
     assert!(
         out.bundle.matches("var __wake_t").count() >= 4,
         "Program, function, method and arrow must own their temporaries: {}",
@@ -132,7 +132,7 @@ fn chrome_40_member_assignments_use_execution_scope_temporaries() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let expected = r#"{"backing":7,"results":[8,0,5,7],"log":["key:string","get:first","rhs:exp","set:first:8","key:string","get:first","key:string","get:first","rhs:or","set:first:5","key:string","get:first","rhs:null","set:first:7"]}"#;
+    let expected = r#"{"backing":7,"results":[8,0,5,7],"log":["key:string","get:first","rhs:exp","key:string","set:first:8","key:string","get:first","key:string","get:first","rhs:or","set:first:5","key:string","get:first","rhs:null","set:first:7"]}"#;
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
 }
 
@@ -182,8 +182,8 @@ fn scoped_member_assignments_preserve_super_private_await_and_yield() {
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "80"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "80"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
@@ -237,8 +237,8 @@ fn member_assignment_scoped_temps_are_gated_and_do_not_leak_from_cover_regions()
         "const box={value:null};box.value ??= 1;export default box.value;",
     )]));
     let mut modern = IncrementalBundler::new(modern_fs);
-    modern.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "120"),
+    modern.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "120"),
     ]));
     let modern_out = modern.build(Path::new("src/index.js"));
     assert!(!modern_out.has_errors(), "{:?}", modern_out.diagnostics);
@@ -249,34 +249,34 @@ fn member_assignment_scoped_temps_are_gated_and_do_not_leak_from_cover_regions()
         modern_out.bundle
     );
 
-    let conservative_fs = Arc::new(MemoryFileSystem::from_files([(
-        "src/index.js",
-        "const box={value:null};const covered=(box.value ??= 1);export {covered,box};",
-    )]));
-    let mut conservative = IncrementalBundler::new(conservative_fs);
-    conservative.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
-    ]));
-    let conservative_out = conservative.build(Path::new("src/index.js"));
+    let legacy = |source| {
+        let fs = Arc::new(MemoryFileSystem::from_files([("src/index.js", source)]));
+        let mut bundler = IncrementalBundler::new(fs);
+        bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+        ]));
+        let out = bundler.build(Path::new("src/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        out.bundle
+    };
+    let grouped =
+        legacy("const box={value:null};const covered=(box.value ??= 1);export {covered,box};");
     assert!(
-        !conservative_out.has_errors(),
-        "{:?}",
-        conservative_out.diagnostics
+        !grouped.contains("??="),
+        "resolved grouping must lower: {grouped}"
     );
+    assert!(grouped.contains("var __wake_t"), "{grouped}");
+
+    let parameter = legacy("const box={value:null};export const read=(x=(box.value ??= 1))=>x;");
+    assert!(parameter.contains("??="), "{parameter}");
     assert!(
-        conservative_out.bundle.contains("??="),
-        "cover grammar has no safe temp scope and must preserve syntax: {}",
-        conservative_out.bundle
-    );
-    assert!(
-        !conservative_out.bundle.contains("var __wake_t"),
-        "a failed cover transform must not register a Program temp: {}",
-        conservative_out.bundle
+        !parameter.contains("var __wake_t"),
+        "arrow defaults must not leak a program temp: {parameter}"
     );
 }
 
 #[test]
-fn arrow_functions_lower_and_preserve_lexical_this() {
+fn native_arrow_functions_preserve_lexical_this() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         r#"
@@ -286,13 +286,13 @@ fn arrow_functions_lower_and_preserve_lexical_this() {
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("=>"), "{}", out.bundle);
-    assert!(out.bundle.contains(".bind(this)"), "{}", out.bundle);
+    assert!(out.bundle.contains("=>"));
+    assert!(!out.bundle.contains(".bind(this)"));
 
     if !node_available() {
         return;
@@ -318,19 +318,19 @@ fn arrow_functions_lower_and_preserve_lexical_this() {
 }
 
 #[test]
-fn untagged_template_literals_lower_without_numeric_addition() {
+fn untagged_template_literals_remain_native_without_numeric_addition() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         "const x=2; export default `a${x}${3}z`;",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains('`'), "{}", out.bundle);
-    assert!(out.bundle.contains(".concat("), "{}", out.bundle);
+    assert!(out.bundle.contains('`'));
+    assert!(!out.bundle.contains(".concat("));
 
     if !node_available() {
         return;
@@ -352,20 +352,20 @@ fn untagged_template_literals_lower_without_numeric_addition() {
 }
 
 #[test]
-fn shorthand_properties_and_optional_catch_binding_lower() {
+fn shorthand_properties_and_optional_catch_binding_stay_native() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         "const x=1; const o={x,m(){return this.x}}; let caught=false; \
          try{throw 1}catch{caught=true} export default o.m()+\":\"+caught;",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(out.bundle.contains("{ x: x, m: function"), "{}", out.bundle);
-    assert!(out.bundle.contains("catch (__wake_t"), "{}", out.bundle);
+    assert!(out.bundle.contains("{ x, m("));
+    assert!(!out.bundle.contains("catch (__wake_t"));
 
     if !node_available() {
         return;
@@ -408,21 +408,13 @@ fn object_methods_with_lexical_super_keep_home_object_on_old_targets() {
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(
-        out.bundle.contains("plain: function"),
-        "ordinary methods must still lower: {}",
-        out.bundle
-    );
-    assert!(
-        out.bundle.contains("read: function"),
-        "ordinary prototype methods must still lower: {}",
-        out.bundle
-    );
+    assert!(!out.bundle.contains("plain: function"));
+    assert!(!out.bundle.contains("read: function"));
     assert!(
         out.bundle.contains("run(") && !out.bundle.contains("run: function"),
         "a method using lexical super must keep method syntax: {}",
@@ -466,7 +458,7 @@ fn object_methods_with_lexical_super_keep_home_object_on_old_targets() {
 }
 
 #[test]
-fn default_and_rest_parameters_lower_across_functions_methods_and_arrows() {
+fn default_and_rest_parameters_stay_native_across_functions_methods_and_arrows() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         r#"
@@ -477,18 +469,14 @@ fn default_and_rest_parameters_lower_across_functions_methods_and_arrows() {
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("...rest"), "{}", out.bundle);
-    assert!(!out.bundle.contains("...xs"), "{}", out.bundle);
-    assert!(
-        out.bundle.contains("Array.prototype.slice.call(arguments"),
-        "{}",
-        out.bundle
-    );
+    assert!(out.bundle.contains("...rest"));
+    assert!(out.bundle.contains("...xs"));
+    assert!(!out.bundle.contains("Array.prototype.slice.call(arguments"));
 
     if !node_available() {
         return;

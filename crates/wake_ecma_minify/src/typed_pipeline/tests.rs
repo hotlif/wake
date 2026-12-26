@@ -423,7 +423,7 @@ fn trivial_module_runs_late_peephole_without_semantic_or_fixed_point() {
 }
 
 #[test]
-fn analysis_planned_trivial_module_runs_the_same_late_compaction() {
+fn indexed_trivial_module_runs_the_same_late_compaction() {
     let program = lower_as(
         r#"globalThis.__reg||(globalThis.__reg={});globalThis.__reg["secondary_key"]=2;"#,
         SourceType::Module,
@@ -451,7 +451,7 @@ fn analysis_planned_trivial_module_runs_the_same_late_compaction() {
     assert_eq!(report.stats.iterations, 0);
     assert_eq!(
         report.stats.pass(OptimizationPass::BuildSemanticModel).runs,
-        1
+        0
     );
     assert_eq!(report.stats.pass(OptimizationPass::LatePeephole).runs, 1);
     assert_eq!(report.stats.pass(OptimizationPass::LatePeephole).changes, 1);
@@ -494,9 +494,9 @@ fn module_plan_is_built_before_the_fixed_point_and_sealed_after_names() {
     program = next;
     assert!(report.stats.iterations >= 1);
     assert_eq!(
-        CONTROL_FLOW_BUILDS.get() + 1,
+        CONTROL_FLOW_BUILDS.get(),
         report.stats.pass(OptimizationPass::BuildSemanticModel).runs,
-        "module planning needs current bindings but no control flow graph"
+        "static planning skips the pre-lowering binding pass"
     );
     assert!(!dynamic_scope_hazard);
     assert_eq!(plan.sealed_revision(), Some(program.revision()));
@@ -507,4 +507,271 @@ fn module_plan_is_built_before_the_fixed_point_and_sealed_after_names() {
     );
     assert_eq!(plan.requests()[0].specifier, "dep");
     program.validate().unwrap();
+}
+
+#[test]
+fn readable_effect_imports_match_full_pipeline_without_rebinding() {
+    for source in [
+        "import './a'; import './b'; logger.info('ok');",
+        "logger.info('ok');",
+    ] {
+        let input = lower_as(source, SourceType::Module);
+        let run = |drop_debugger| {
+            run_typed_pipeline_with_modules(
+                input.clone(),
+                &TypedEditInput::default(),
+                &TypedPipelineOptions {
+                    drop_debugger,
+                    ..Default::default()
+                },
+                &TypedModuleOptions {
+                    mode: TypedModuleMode::BundledCommonJs,
+                    preserve_all_exports: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let (fast, report, plan, hazard) = run(false);
+        let (normal, _, expected, _) = run(true);
+        assert_eq!(fast.nodes(), normal.nodes());
+        assert_eq!(fast.lists(), normal.lists());
+        assert_eq!(fast.names(), normal.names());
+        assert_eq!(plan.requests(), expected.requests());
+        assert_eq!(plan.runtime_capabilities(), expected.runtime_capabilities());
+        assert_eq!(fast.symbols().len() + 4, normal.symbols().len());
+        assert!(!hazard);
+        assert_eq!(
+            report.stats.pass(OptimizationPass::BuildSemanticModel).runs,
+            0
+        );
+    }
+    for source in [
+        "eval('x')",
+        "require('./x')",
+        "import x from './x'; x.run('a')",
+        "obj.run(() => eval('x'))",
+    ] {
+        let (_, report, _, _) = run_typed_pipeline_with_modules(
+            lower_as(source, SourceType::Module),
+            &TypedEditInput::default(),
+            &Default::default(),
+            &TypedModuleOptions {
+                mode: TypedModuleMode::BundledCommonJs,
+                preserve_all_exports: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.stats.pass(OptimizationPass::BuildSemanticModel).runs > 0);
+    }
+}
+
+#[test]
+fn unchanged_minifying_round_shares_the_walk_across_inlining_and_cleanup() {
+    use crate::typed_ir::PREORDER_WALKS;
+    let mut program = lower("consume();");
+    PREORDER_WALKS.set(0);
+    run_typed_pipeline(
+        &mut program,
+        &TypedEditInput::default(),
+        &TypedPipelineOptions {
+            minify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // One walk for the fixed point and one for mangling.
+    assert!(PREORDER_WALKS.get() <= 2, "walks: {}", PREORDER_WALKS.get());
+}
+
+#[test]
+fn discard_stale_bindings_before_building_control_flow() {
+    use crate::typed_analysis::CONTROL_FLOW_BUILDS;
+    let mut program = lower("consume(1+2);");
+    CONTROL_FLOW_BUILDS.set(0);
+    let report = run_typed_pipeline(
+        &mut program,
+        &TypedEditInput::default(),
+        &TypedPipelineOptions {
+            minify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(report.stats.iterations >= 2);
+    assert_eq!(CONTROL_FLOW_BUILDS.get(), 1);
+    CONTROL_FLOW_BUILDS.set(0);
+    run_typed_pipeline(
+        &mut program,
+        &TypedEditInput::default(),
+        &TypedPipelineOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(CONTROL_FLOW_BUILDS.get(), 0);
+}
+
+#[test]
+fn binding_only_readable_output_preserves_dynamic_scope_hazards() {
+    use crate::typed_analysis::CONTROL_FLOW_BUILDS;
+
+    let program = lower_as(
+        "export const x = eval('globalThis.value');",
+        SourceType::Module,
+    );
+    CONTROL_FLOW_BUILDS.set(0);
+    let (program, _, plan, hazard) = run_typed_pipeline_with_modules(
+        program,
+        &TypedEditInput::default(),
+        &TypedPipelineOptions::default(),
+        &TypedModuleOptions {
+            mode: TypedModuleMode::BundledCommonJs,
+            preserve_all_exports: true,
+            ..TypedModuleOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(hazard);
+    assert_eq!(CONTROL_FLOW_BUILDS.get(), 0);
+    assert_eq!(plan.sealed_revision(), Some(program.revision()));
+    program.validate().unwrap();
+}
+
+#[test]
+fn strict_module_defers_post_plan_binding_until_after_folding() {
+    let program = lower_as(
+        "import 'dep';while(test()){consume(1+2)}",
+        SourceType::Module,
+    );
+    let (program, report, plan, _) = run_typed_pipeline_with_modules(
+        program,
+        &TypedEditInput::default(),
+        &TypedPipelineOptions {
+            minify: true,
+            ..Default::default()
+        },
+        &TypedModuleOptions {
+            mode: TypedModuleMode::BundledCommonJs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.requests().len(), 1);
+    assert_eq!(
+        report.stats.pass(OptimizationPass::BuildSemanticModel).runs,
+        1
+    );
+    assert_eq!(
+        report
+            .stats
+            .pass(OptimizationPass::InlineClosedFunctions)
+            .runs,
+        0
+    );
+    assert_eq!(
+        report
+            .stats
+            .pass(OptimizationPass::SimplifyControlFlow)
+            .runs,
+        0
+    );
+    program.validate().unwrap();
+}
+
+#[test]
+fn local_rewrites_preserve_closure_facts_without_rebinding() {
+    for source in [
+        "function outer(x){first(x);second(()=>x)} keep(outer);",
+        "function run(x){return x['ready']} keep(run);",
+        "function run(x){let a=first(x);let b=second(x);return ()=>a+b} keep(run);",
+    ] {
+        let mut program = lower(source);
+        let report = run_typed_pipeline(
+            &mut program,
+            &TypedEditInput::default(),
+            &TypedPipelineOptions {
+                minify: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.stats.pass(OptimizationPass::BuildSemanticModel).runs,
+            1,
+            "{source}"
+        );
+        program.validate().unwrap();
+    }
+}
+
+#[test]
+fn readable_folding_skips_empty_branch_pass() {
+    let mut program = lower("use(FLAG,1+2);");
+    let edits = TypedEditInput {
+        defines: vec![TypedValidatedDefine::primitive(
+            "FLAG",
+            ConstVal::Bool(true),
+        )],
+        ..Default::default()
+    };
+    let report =
+        run_typed_pipeline(&mut program, &edits, &TypedPipelineOptions::default()).unwrap();
+    assert_eq!(
+        report
+            .stats
+            .pass(OptimizationPass::SimplifyControlFlow)
+            .runs,
+        0
+    );
+}
+
+#[test]
+fn static_import_planning_needs_only_post_lowering_binding() {
+    for (source, expected) in [
+        ("import {f} from 'dep';consume(()=>f());", 1),
+        ("import {f} from 'dep';eval('f()');", 2),
+        ("import {f} from 'dep';f++;", 2),
+    ] {
+        let (_, report, _, _) = run_typed_pipeline_with_modules(
+            lower_as(source, SourceType::Module),
+            &TypedEditInput::default(),
+            &TypedPipelineOptions::default(),
+            &TypedModuleOptions {
+                mode: TypedModuleMode::BundledCommonJs,
+                preserve_all_exports: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.stats.pass(OptimizationPass::BuildSemanticModel).runs,
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn readable_dce_solves_flow_only_for_observable_initialization_reads() {
+    use crate::typed_analysis::CONTROL_FLOW_BUILDS;
+    for (source, expected) in [
+        ("import {f} from 'dep';consume(()=>f());", 0),
+        ("consume(1);const unused=2;", 0),
+        ("read;let read=1;consume(read);", 1),
+    ] {
+        CONTROL_FLOW_BUILDS.set(0);
+        let (program, _, _, _) = run_typed_pipeline_with_modules(
+            lower_as(source, SourceType::Module),
+            &TypedEditInput::default(),
+            &TypedPipelineOptions::default(),
+            &TypedModuleOptions {
+                mode: TypedModuleMode::BundledCommonJs,
+                preserve_all_exports: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        program.validate().unwrap();
+        assert_eq!(CONTROL_FLOW_BUILDS.get(), expected, "{source}");
+    }
 }

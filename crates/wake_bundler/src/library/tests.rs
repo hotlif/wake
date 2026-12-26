@@ -636,3 +636,21 @@ fn direct_commonjs_import_write_targets_are_never_replaced() {
         reparsed.diagnostics
     );
 }
+
+#[test]
+fn library_resolves_esm_requests_to_typescript_sources() {
+    let project = tempdir().unwrap();
+    let root = project.path();
+    write(&root.join("package.json"), r#"{"name":"example"}"#);
+    write(&root.join("index.ts"), "export { n } from './dep.js';");
+    write(&root.join("dep.ts"), "export const n = 1;");
+    let options = LibraryGraphOptions::new(root, "index.ts");
+    let graph = LibraryGraph::scan(options).unwrap();
+    assert!(graph.dependency(0, "./dep.js").is_some());
+    let esm = graph.emit(PreserveModuleFormat::EsModule).unwrap();
+    assert!(
+        esm.modules
+            .iter()
+            .any(|m| m.code.contains("./_wake/dep.mjs"))
+    );
+}

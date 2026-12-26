@@ -19,10 +19,13 @@ use wake_compiler_core::{
 use wake_ecma_ast::SourceType;
 pub use wake_ecma_codegen::PreserveModuleFormat;
 use wake_resolver::{ModuleIdentity, ResolutionEnvironment, ResolveOptions};
+use wake_transform::Transform;
+use wake_transform_css_in_js::{CssInJs, ScopeTarget, static_scope};
 
 /// Compile a typed module once, even if many public entries import it.
 #[derive(Default)]
 pub struct LibraryModules {
+    pub jsx: crate::JsxOptions,
     compiler: CompilerBackend,
     sources: FxHashMap<PathBuf, aot::Module>,
 }
@@ -43,7 +46,15 @@ impl LibraryModules {
         };
         let parsed = self
             .compiler
-            .parse_module(ParseInput::new(body, source_type(path)?))
+            .parse_module(
+                ParseInput::new(body, source_type(path)?)
+                    .with_script(self.jsx.script.clone())
+                    .with_jsx(
+                        &self.jsx.import_source,
+                        self.jsx.development,
+                        &path.to_string_lossy(),
+                    ),
+            )
             .map_err(|error| error.to_string())?;
         if parsed.has_errors() {
             return Err(parsed
@@ -214,6 +225,7 @@ pub struct LibraryJavaScriptOutput {
 
 #[derive(Clone, Debug)]
 pub struct LibraryGraphOptions {
+    pub jsx: crate::JsxOptions,
     pub project_root: PathBuf,
     pub entry: PathBuf,
     /// Bare package names that static evaluation is allowed to inspect. They remain runtime
@@ -225,6 +237,7 @@ pub struct LibraryGraphOptions {
 impl LibraryGraphOptions {
     pub fn new(project_root: impl Into<PathBuf>, entry: impl Into<PathBuf>) -> Self {
         Self {
+            jsx: Default::default(),
             project_root: project_root.into(),
             entry: entry.into(),
             analysis_packages: Vec::new(),
@@ -325,7 +338,15 @@ impl LibraryGraph {
                 .map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
             let source_type = source_type(&path)?;
             let parsed = compiler
-                .parse_module(ParseInput::new(&source, source_type))
+                .parse_module(
+                    ParseInput::new(&source, source_type)
+                        .with_script(options.jsx.script.clone())
+                        .with_jsx(
+                            &options.jsx.import_source,
+                            options.jsx.development,
+                            &path.to_string_lossy(),
+                        ),
+                )
                 .map_err(|error| format!("cannot parse `{}`: {}", path.display(), error))?;
             if parsed.has_errors() {
                 let messages = parsed
@@ -520,15 +541,14 @@ impl LibraryGraph {
                 .ast()
                 .with_ast(|program| -> Result<String, String> {
                     let seed = self.css_seed(&module.path);
-                    let scope = scopes.get(&id).cloned().unwrap_or_default();
-                    let transformed = wake_css_in_js::transform_with_class_prefix(
-                        program,
-                        self.compiler.interner(),
-                        module.parsed.source(),
-                        &seed,
-                        &scope,
-                        Some(&self.class_prefix),
-                    );
+                    let empty = wake_css_in_js::value::Scope::default();
+                    let transformed = CssInJs::Library {
+                        seed: &seed,
+                        imported: scopes.get(&id).unwrap_or(&empty),
+                        source: module.parsed.source(),
+                        class_prefix: &self.class_prefix,
+                    }
+                    .transform(program, self.compiler.interner());
                     if transformed
                         .diagnostics
                         .iter()
@@ -545,16 +565,8 @@ impl LibraryGraph {
                             module.path.display()
                         ));
                     }
-                    css.push_str(&transformed.css);
-                    let mut edits = TransformEdits::default();
-                    for (span, replacement) in &transformed.replacements {
-                        edits.replace_expression(*span, replacement.clone());
-                    }
-                    for span in &transformed.removable_import_spans {
-                        edits.remove_statement(*span);
-                    }
-                    for span in &transformed.removable_import_binding_spans {
-                        edits.remove_binding(*span);
+                    if let Some(style) = &transformed.style {
+                        css.push_str(style);
                     }
                     let mut optimize_options = match format {
                         PreserveModuleFormat::EsModule => OptimizeOptions::preserve_esm(),
@@ -567,7 +579,7 @@ impl LibraryGraph {
                             &module.parsed,
                             &optimize_options,
                             &OptimizeLinkFacts::default(),
-                            &edits,
+                            &transformed.edits,
                             LifetimeMode::OneShot,
                         )
                         .map_err(|error| error.message().to_owned())?;
@@ -597,8 +609,6 @@ impl LibraryGraph {
     }
 
     fn css_scopes(&self) -> FxHashMap<u32, wake_css_in_js::value::Scope> {
-        use wake_css_in_js::value::{Scope, collect_imports, collect_static_reexports};
-
         let mut order = Vec::with_capacity(self.modules.len());
         let mut state = FxHashMap::default();
         let mut roots = self.modules.keys().copied().collect::<Vec<_>>();
@@ -629,87 +639,52 @@ impl LibraryGraph {
             }
         }
 
-        let mut exports_of: FxHashMap<u32, wake_css_in_js::StaticExports> = FxHashMap::default();
-        let mut scopes: FxHashMap<u32, Scope> = FxHashMap::default();
-        for id in order {
-            let module = &self.modules[&id];
-            let imports = module
+        let mut opaque = Vec::new();
+        for module in self.modules.values() {
+            let escapes = module
                 .parsed
                 .ast()
-                .with_ast(|program| collect_imports(program, self.compiler.interner()));
-            let mut scope = Scope::default();
-            for (local, specifier, imported_name) in imports {
-                let Some(target) = module
+                .with_ast(|p| wake_css_in_js::value::escaping_imports(p, self.compiler.interner()));
+            opaque.extend(
+                module
                     .dependencies
                     .iter()
-                    .find(|dependency| dependency.specifier == specifier)
-                    .and_then(dependency_analysis_target)
-                else {
-                    continue;
-                };
-                let Some(exports) = exports_of.get(&target) else {
-                    continue;
-                };
-                if imported_name == "*" {
-                    let mut namespace = exports
-                        .iter()
-                        .map(|(name, value)| (name.clone(), value.clone()))
-                        .collect::<Vec<_>>();
-                    namespace.sort_by(|left, right| left.0.cmp(&right.0));
-                    scope.insert(local, wake_css_in_js::StaticValue::Obj(namespace));
-                } else if let Some(value) = exports.get(&imported_name) {
-                    scope.insert(local, value.clone());
-                }
-            }
-
+                    .filter(|dep| escapes.contains(&dep.specifier))
+                    .filter_map(dependency_analysis_target),
+            );
+        }
+        let blocked = wake_transform_css_in_js::blocked_providers(opaque, |id, pending| {
+            pending.extend(
+                self.modules[&id]
+                    .dependencies
+                    .iter()
+                    .filter_map(dependency_analysis_target),
+            );
+        });
+        let mut exports_of: FxHashMap<u32, wake_css_in_js::StaticExports> = FxHashMap::default();
+        let mut scopes = FxHashMap::default();
+        for id in order {
+            let module = &self.modules[&id];
             let seed = self.css_seed(&module.path);
-            let mut exports = module.parsed.ast().with_ast(|program| {
-                wake_css_in_js::collect_static_exports_with_class_prefix(
+            let target = ScopeTarget::Library {
+                class_prefix: &self.class_prefix,
+            };
+            let (scope, mut exports) = module.parsed.ast().with_ast(|program| {
+                static_scope(
                     program,
                     self.compiler.interner(),
                     &seed,
-                    &scope,
-                    Some(&self.class_prefix),
+                    target,
+                    |specifier| {
+                        let dep = module
+                            .dependencies
+                            .iter()
+                            .find(|dep| dep.specifier == specifier)?;
+                        exports_of.get(&dependency_analysis_target(dep)?)
+                    },
                 )
             });
-            let reexports = module
-                .parsed
-                .ast()
-                .with_ast(|program| collect_static_reexports(program, self.compiler.interner()));
-            for reexport in reexports {
-                let Some(target) = module
-                    .dependencies
-                    .iter()
-                    .find(|dependency| dependency.specifier == reexport.specifier)
-                    .and_then(dependency_analysis_target)
-                else {
-                    continue;
-                };
-                let Some(dependency_exports) = exports_of.get(&target) else {
-                    continue;
-                };
-                match (reexport.imported, reexport.exported) {
-                    (Some(imported), Some(exported)) => {
-                        if let Some(value) = dependency_exports.get(&imported) {
-                            exports.insert(exported, value.clone());
-                        }
-                    }
-                    (None, Some(exported)) => {
-                        let mut namespace = dependency_exports
-                            .iter()
-                            .map(|(name, value)| (name.clone(), value.clone()))
-                            .collect::<Vec<_>>();
-                        namespace.sort_by(|left, right| left.0.cmp(&right.0));
-                        exports.insert(exported, wake_css_in_js::StaticValue::Obj(namespace));
-                    }
-                    (None, None) => {
-                        for (name, value) in dependency_exports {
-                            exports.entry(name.clone()).or_insert_with(|| value.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            wake_transform_css_in_js::check_exports(&mut exports, blocked.contains(&id));
             exports_of.insert(id, exports);
             scopes.insert(id, scope);
         }

@@ -309,13 +309,21 @@ fn module_identity_storage_scales_with_directories_and_resets_with_package_owner
             ModuleIdentity::File(normalize(&path))
         );
     }
-    assert_eq!(resolver.module_identities.read().unwrap().len(), 2);
+    assert_eq!(resolver.cache.load().module_identities.iter().count(), 2);
     fs.insert(
         "app/child/package.json",
         r#"{"name":"child","version":"2"}"#,
     );
     resolver.clear_cache();
-    assert!(resolver.module_identities.read().unwrap().is_empty());
+    assert!(
+        resolver
+            .cache
+            .load()
+            .module_identities
+            .iter()
+            .next()
+            .is_none()
+    );
     for name in ["a", "b"] {
         let path = format!("app/child/src/../src/{name}.js");
         assert!(matches!(
@@ -1107,4 +1115,23 @@ fn cache_returns_same() {
     let first = r.resolve("./a", Path::new("src")).unwrap();
     let second = r.resolve("./a", Path::new("src")).unwrap();
     assert_eq!(first, second);
+}
+
+#[test]
+fn esm_runtime_candidates_cover_jsx_and_mts_without_declarations() {
+    let r = resolver(&[
+        ("src/Button.jsx", ""),
+        ("src/scale.mts", ""),
+        ("src/types.d.ts", ""),
+    ]);
+    let src = Path::new("src");
+    assert_eq!(
+        r.resolve("./Button.js", src).unwrap(),
+        src.join("Button.jsx")
+    );
+    assert_eq!(
+        r.resolve("./scale.mjs", src).unwrap(),
+        src.join("scale.mts")
+    );
+    assert!(r.resolve("./types.js", src).is_err());
 }

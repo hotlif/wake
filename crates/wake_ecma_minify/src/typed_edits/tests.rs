@@ -480,3 +480,24 @@ fn nonmatching_validated_defines_keep_the_owned_arena_in_place() {
     assert_eq!(program.lists().as_ptr(), lists);
     assert_eq!(program.names().as_ptr(), names);
 }
+
+#[test]
+fn selected_define_prunes_its_children_but_not_later_siblings() {
+    let program = lower("config.flags.debug; config.flags; config.flags.debug;");
+    let mut defines = vec![
+        TypedValidatedDefine::primitive("config", ConstVal::Bool(false)),
+        TypedValidatedDefine::primitive("config.flags", ConstVal::Bool(false)),
+        TypedValidatedDefine::primitive("config.flags.debug", ConstVal::Bool(true)),
+    ];
+    for _ in 0..2 {
+        let indices: Vec<_> = collect_define_candidates(&program, &defines)
+            .unwrap()
+            .into_iter()
+            .map(|candidate| candidate.define)
+            .collect();
+        assert_eq!(indices, [2, 1, 2]);
+        for name in ["unused", "other"] {
+            defines.push(TypedValidatedDefine::primitive(name, ConstVal::Bool(false)));
+        }
+    }
+}

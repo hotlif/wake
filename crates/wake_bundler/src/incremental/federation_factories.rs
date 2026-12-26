@@ -5,10 +5,7 @@ use wake_ecma_ast::Expression;
 use wake_ecma_ast::visit::{Visit, walk_expression};
 use wake_federation_contract::component::INSTANCE;
 
-pub(super) fn discovery(
-    modules: &FxHashMap<u32, ModuleRec>,
-    diagnostics: Vec<Diagnostic>,
-) -> BuildOutput {
+pub(super) fn discovery(modules: &ModuleTable, diagnostics: Vec<Diagnostic>) -> BuildOutput {
     let mut dependencies = Vec::new();
     for issuer in modules.values() {
         for dep in &issuer.dep_ids {
@@ -26,7 +23,7 @@ pub(super) fn discovery(
     }
     dependencies.sort();
     dependencies.dedup();
-    let mut output = crate::single_chunk(String::new(), modules.len(), diagnostics, vec![]);
+    let mut output = crate::single_chunk(String::new(), modules.len(), diagnostics, vec![], false);
     output.component_plan = Some(crate::ComponentPlan::Dependencies(dependencies));
     output
 }
@@ -73,7 +70,7 @@ pub(super) fn single_graph(
 
 pub(super) fn shared_requirements(
     chunks: &[OutputChunk],
-    modules: &FxHashMap<u32, ModuleRec>,
+    modules: &ModuleTable,
     names: &FxHashMap<u32, GeneratedModuleRuntimeNames>,
 ) -> BTreeMap<u32, Vec<String>> {
     chunks
@@ -115,7 +112,7 @@ impl IncrementalBundler {
 
     pub(super) fn validate_component_modules(
         &self,
-        modules: &FxHashMap<u32, ModuleRec>,
+        modules: &ModuleTable,
         ids: &[u32],
         diagnostics: &mut Vec<Diagnostic>,
     ) {

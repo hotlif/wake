@@ -222,7 +222,7 @@ fn tdz_solver_distinguishes_reads_before_and_after_initialization() {
 }
 
 #[test]
-fn one_word_initialization_skips_projection_and_preserves_symbol_boundaries() {
+fn small_initialization_states_skip_projection_and_preserve_symbol_boundaries() {
     for n in [1, 63, 64, 65, 129] {
         let mut source = String::new();
         for i in 0..n {
@@ -232,11 +232,11 @@ fn one_word_initialization_skips_projection_and_preserves_symbol_boundaries() {
         assert_eq!(program.symbols().len(), n);
         DOMAIN_PROJECTIONS.set(0);
         let analysis = TypedAnalysis::rebuild(&program).unwrap();
-        assert_eq!(DOMAIN_PROJECTIONS.get(), usize::from(n > 64));
+        assert_eq!(DOMAIN_PROJECTIONS.get(), 0);
         assert_eq!(
             analysis.definitely_initialized_reads,
             initialization_reference::solve_definite_initialization(
-                &analysis.cfg,
+                analysis.cfg(),
                 program.names().len(),
                 n,
             )
@@ -277,7 +277,7 @@ fn initialization_matches_full_module_reference_for_control_flow_and_captures() 
     let program = lower_source(source, SourceType::Script);
     let analysis = TypedAnalysis::rebuild(&program).unwrap();
     for seed in 0..32 {
-        let mut cfg = analysis.cfg.clone();
+        let mut cfg = analysis.cfg().clone();
         if seed != 0 {
             // Exercise disconnected blocks, rootless cycles and joins between multiple
             // roots in addition to graphs currently produced by the syntax builder.
@@ -314,7 +314,7 @@ fn initialization_matches_reference_across_word_boundaries_and_back_edges() {
     source.push_str("if(flag) continue; use(x0,x63,x64,x127,x128); }");
     let program = lower_source(&source, SourceType::Script);
     let analysis = TypedAnalysis::rebuild(&program).unwrap();
-    let mut cfg = analysis.cfg.clone();
+    let mut cfg = analysis.cfg().clone();
     let expected = initialization_reference::solve_definite_initialization(
         &cfg,
         program.names().len(),
@@ -365,15 +365,17 @@ fn independent_function_initialization_state_scales_with_local_reads() {
         ));
     }
     let program = lower_source(&source, SourceType::Script);
+    DOMAIN_PROJECTIONS.set(0);
     let analysis = TypedAnalysis::rebuild(&program).unwrap();
-    let domains = initialization_domains(&analysis.cfg);
+    assert_eq!(DOMAIN_PROJECTIONS.get(), 1);
+    let domains = initialization_domains(analysis.cfg());
     assert_eq!(domains.len(), 256);
     assert!(domains.iter().all(|domain| domain.symbol_count == 3));
     let local_words: usize = domains
         .iter()
         .map(|domain| domain.cfg.blocks.len() * domain.symbol_count.div_ceil(64))
         .sum();
-    let full_words = analysis.cfg.blocks.len() * program.symbols().len().div_ceil(64);
+    let full_words = analysis.cfg().blocks.len() * program.symbols().len().div_ceil(64);
     assert!(
         local_words * 8 < full_words,
         "state must not multiply each function by unrelated symbols"
@@ -381,7 +383,7 @@ fn independent_function_initialization_state_scales_with_local_reads() {
     assert_eq!(
         analysis.definitely_initialized_reads,
         initialization_reference::solve_definite_initialization(
-            &analysis.cfg,
+            analysis.cfg(),
             program.names().len(),
             program.symbols().len()
         )

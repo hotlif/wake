@@ -91,6 +91,42 @@ fn direct_worklist_matches_general_marking_for_cycles_aliases_and_unknown_export
                 Some(general_live_keep(&facts, &resolve, 0, &force)),
                 "graph={graph} bits={bits}"
             );
+            let expected = general_live_keep(&facts, &resolve, 0, &force);
+            let rows = modules
+                .into_iter()
+                .enumerate()
+                .map(|(id, facts)| {
+                    (
+                        std::sync::Arc::new(facts),
+                        id == 0 || force.contains(&(id as u32)),
+                    )
+                })
+                .collect::<Vec<_>>();
+            // Deliver the second range first, including cyclic demands
+            // against a range whose initial work is still in flight.
+            let mut queue = LiveQueue::new(3, 2);
+            let lookup = |id: u32| Some(rows[id as usize].clone());
+            let first = queue.dispatch(&lookup).unwrap();
+            let second = queue.dispatch(&lookup).unwrap();
+            queue.complete(second(), &resolve);
+            queue.complete(first(), &resolve);
+            while let Some(work) = queue.dispatch(&lookup) {
+                queue.complete(work(), &resolve);
+            }
+            assert_eq!(
+                queue.finish().unwrap(),
+                expected,
+                "graph={graph} bits={bits}"
+            );
+            let batches = rows
+                .chunks(2)
+                .map(|rows| LiveBatch::analyze(rows.to_vec()).unwrap())
+                .collect();
+            assert_eq!(
+                LiveBatch::finish(batches, &resolve),
+                expected,
+                "graph={graph} bits={bits}"
+            );
         }
     }
 }
@@ -655,4 +691,48 @@ fn export_star_plan_deduplicates_one_binding_and_closes_cycles() {
         plans[&5][0].resolution,
         ExportStarResolution::Exact(vec![a_name])
     );
+}
+
+#[test]
+fn wide_star_plan_does_not_resolve_unique_forwarders_twice() {
+    let interner = Interner::new();
+    let count = 64;
+    let names: Vec<_> = (0..count)
+        .map(|i| interner.intern(&format!("x{i}")))
+        .collect();
+    let root = ModuleLiveness {
+        reexport_star: (1..=count).map(|n| n.to_string()).collect(),
+        ..Default::default()
+    };
+    let leaves: Vec<_> = names
+        .iter()
+        .map(|&name| ModuleLiveness {
+            reexport_named: vec![(name, "source".into(), name)],
+            ..Default::default()
+        })
+        .collect();
+    let mut mods = FxHashMap::from_iter([(0, &root)]);
+    for (i, leaf) in leaves.iter().enumerate() {
+        mods.insert(i as u32 + 1, leaf);
+    }
+    let lookups = std::cell::Cell::new(0);
+    let resolve = |_: u32, spec: &str| {
+        if spec == "source" {
+            lookups.set(lookups.get() + 1);
+            None
+        } else {
+            spec.parse().ok()
+        }
+    };
+    let plans = compute_export_star_plans(
+        &mods,
+        &resolve,
+        &mods.keys().copied().collect(),
+        interner.intern("default"),
+    );
+    assert_eq!(plans[&0].len(), count);
+    for (plan, name) in plans[&0].iter().zip(names) {
+        assert_eq!(plan.resolution, ExportStarResolution::Exact(vec![name]));
+    }
+    assert_eq!(lookups.get(), count);
 }

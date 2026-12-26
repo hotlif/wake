@@ -203,7 +203,7 @@ fn roundtrip_encode_decode() {
     let c = sample();
     let bytes = c.encode().unwrap();
     assert_eq!(&bytes[..4], MAGIC);
-    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 15);
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 24);
     assert_eq!(
         u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize,
         bytes.len() - HEADER_LEN
@@ -301,7 +301,7 @@ fn roundtrip_encode_decode() {
 
 #[test]
 fn bad_magic_and_schema_have_distinct_outcomes() {
-    for previous in [13_u32, 14] {
+    for previous in [13_u32, 14, 21, 22, 23] {
         let mut bytes = sample().encode().unwrap();
         bytes[4..8].copy_from_slice(&previous.to_le_bytes());
         assert!(
@@ -894,6 +894,10 @@ fn compaction_counts_the_same_nested_items_as_the_decoder() {
                 decls: vec![("x".into(), vec!["a".into(), "b".into()])],
                 named_imports: vec![CachedNamedImport::default()],
                 namespace_imports: vec![("ns".into(), "./a".into())],
+                namespace_members: vec![("ns".into(), "keep".into())],
+                pure_exports: vec!["make".into()],
+                discarded_calls: vec![("build".into(), 10, 25)],
+                dynamic_members: vec![("./dep".into(), "used".into())],
                 reexport_star: vec!["./b".into()],
                 ns_reexports: vec![("all".into(), "./c".into())],
                 reexport_named: vec![("y".into(), "./d".into(), "z".into())],
@@ -903,7 +907,23 @@ fn compaction_counts_the_same_nested_items_as_the_decoder() {
             ..Default::default()
         },
     );
-    let restored = loaded(load_bytes(&cache.encode().unwrap()));
+    let mut restored = loaded(load_bytes(&cache.encode().unwrap()));
+    assert_eq!(
+        restored.summary(2).unwrap().liveness.namespace_members,
+        vec![("ns".into(), "keep".into())]
+    );
+    assert_eq!(
+        restored.summary(2).unwrap().liveness.dynamic_members,
+        vec![("./dep".into(), "used".into())]
+    );
+    assert_eq!(
+        restored.summary(2).unwrap().liveness.discarded_calls,
+        vec![("build".into(), 10, 25)]
+    );
+    assert_eq!(
+        restored.summary(2).unwrap().liveness.pure_exports,
+        vec!["make".to_owned()]
+    );
     assert_eq!(cache.usage().items, restored.snapshot.unwrap().items);
 }
 
@@ -1269,14 +1289,14 @@ fn strict_decoder_rejects_invalid_bool_and_dependency_kind() {
     put_u64(&mut invalid_kind, 7).unwrap();
     put_u32(&mut invalid_kind, 1).unwrap();
     put_str(&mut invalid_kind, "./dep.js").unwrap();
-    put_u8(&mut invalid_kind, 4).unwrap();
+    put_u8(&mut invalid_kind, 5).unwrap();
     put_u32(&mut invalid_kind, 0).unwrap();
     put_u32(&mut invalid_kind, 1).unwrap();
     assert!(matches!(
         load_bytes(&envelope(&invalid_kind)),
         CacheLoadOutcome::Corrupt(CacheDecodeError::InvalidTag {
             field: "dependency kind",
-            value: 4
+            value: 5
         })
     ));
 }

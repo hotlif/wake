@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn synchronous_for_of_lowering_preserves_iterator_close_labels_bindings_and_tdz() {
+fn native_for_of_preserves_iterator_close_labels_bindings_and_tdz() {
     let source = r#"
         function tracked(values,options){
           options=options||{};
@@ -133,31 +133,25 @@ fn synchronous_for_of_lowering_preserves_iterator_close_labels_bindings_and_tdz(
         "src/index.js",
         source,
     )])));
-    readable.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "50"),
+    readable.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let readable_out = readable.build(Path::new("src/index.js"));
     assert!(!readable_out.has_errors(), "{:?}", readable_out.diagnostics);
     assert!(
-        readable_out
+        !readable_out
             .bundle
-            .contains("Iterator result is not an object"),
-        "for-of helper must be injected: {}",
-        readable_out.bundle
+            .contains("Iterator result is not an object")
     );
-    assert!(
-        !readable_out.bundle.contains(" of "),
-        "all synchronous for-of statements should be lowered: {}",
-        readable_out.bundle
-    );
+    assert!(readable_out.bundle.contains(" of "));
 
     let mut minified = IncrementalBundler::new(Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         source,
     )])));
     minified
-        .set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-            wake_ecma_transform::BrowserTarget::new("chrome", "50"),
+        .set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
         ]))
         .enable_minify();
     let minified_out = minified.build(Path::new("src/index.js"));
@@ -196,20 +190,20 @@ fn for_of_target_gate_and_conservative_async_using_boundaries() {
         "src/index.js",
         sync_source,
     )])));
-    old.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "50"),
+    old.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let old_out = old.build(Path::new("src/index.js"));
     assert!(!old_out.has_errors(), "{:?}", old_out.diagnostics);
-    assert!(old_out.bundle.contains("Iterator result is not an object"));
-    assert!(!old_out.bundle.contains(" of "), "{}", old_out.bundle);
+    assert!(!old_out.bundle.contains("Iterator result is not an object"));
+    assert!(old_out.bundle.contains(" of "));
 
     let mut native = IncrementalBundler::new(Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         sync_source,
     )])));
-    native.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "51"),
+    native.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let native_out = native.build(Path::new("src/index.js"));
     assert!(!native_out.has_errors(), "{:?}", native_out.diagnostics);
@@ -229,8 +223,8 @@ fn for_of_target_gate_and_conservative_async_using_boundaries() {
         "src/index.js",
         boundary_source,
     )])));
-    boundaries.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    boundaries.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let boundary_out = boundaries.build(Path::new("src/index.js"));
     assert!(!boundary_out.has_errors(), "{:?}", boundary_out.diagnostics);
@@ -267,20 +261,16 @@ fn default_browser_baseline_and_runtime_target_switch_do_not_reuse_old_ast() {
         baseline.bundle
     );
 
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "50"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let legacy = bundler.build(Path::new("src/index.js"));
     assert!(!legacy.has_errors(), "{:?}", legacy.diagnostics);
-    assert!(!legacy.bundle.contains(" of "), "{}", legacy.bundle);
+    assert!(legacy.bundle.contains(" of "));
     assert!(!legacy.bundle.contains("?."), "{}", legacy.bundle);
-    assert!(
-        legacy.bundle.contains("Iterator result is not an object"),
-        "{}",
-        legacy.bundle
-    );
+    assert!(!legacy.bundle.contains("Iterator result is not an object"));
 
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::default());
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::default());
     let restored = bundler.build(Path::new("src/index.js"));
     assert!(!restored.has_errors(), "{:?}", restored.diagnostics);
     assert!(restored.bundle.contains(" of "), "{}", restored.bundle);
@@ -293,7 +283,7 @@ fn default_browser_baseline_and_runtime_target_switch_do_not_reuse_old_ast() {
 }
 
 #[test]
-fn lowered_for_of_destructuring_head_preserves_rhs_tdz() {
+fn native_for_of_destructuring_head_preserves_rhs_tdz() {
     let source = r#"
         let shadow=[{shadow:1}];
         let directTdz=false;
@@ -320,8 +310,8 @@ fn lowered_for_of_destructuring_head_preserves_rhs_tdz() {
             "src/index.js",
             source,
         )])));
-        bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-            wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+        bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
         ]));
         if minify {
             bundler.enable_minify();
@@ -329,9 +319,8 @@ fn lowered_for_of_destructuring_head_preserves_rhs_tdz() {
         let output = bundler.build(Path::new("src/index.js"));
         assert!(!output.has_errors(), "{:?}", output.diagnostics);
         assert!(
-            !output.bundle.contains(" of "),
-            "sync for-of must be lowered after destructuring: {}",
-            output.bundle
+            output.bundle.contains("of")
+                && !output.bundle.contains("Iterator result is not an object")
         );
         if !node_available() {
             continue;

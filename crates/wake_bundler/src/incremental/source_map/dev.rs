@@ -1,6 +1,7 @@
 //! Developer-only annotations on the final chunk map. Never rewrite emitted JavaScript.
-use super::{FxHashMap, Mapping, ModuleRec, SourceMap};
+use super::{FxHashMap, Mapping, SourceMap};
 use crate::IncrementalBundler;
+use crate::incremental::ModuleTable;
 use wake_ecma_ast::{ArrowBody, Expression, ObjectMember, SourceType, Visit, walk_expression};
 mod scopes;
 
@@ -23,7 +24,7 @@ pub(super) fn internal(name: &str) -> bool {
 
 pub(super) fn annotate(
     map: &mut SourceMap,
-    modules: &FxHashMap<u32, ModuleRec>,
+    modules: &ModuleTable,
     sources: &FxHashMap<u32, (String, Option<String>)>,
     bundler: &IncrementalBundler,
 ) -> DebugInfo {

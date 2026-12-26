@@ -15,7 +15,8 @@ fn branch_candidates_match_a_fresh_walk_after_folding() {
     let mut reference = lower(source);
     let mut fused = reference.clone();
     let mut candidates = BranchCandidates::default();
-    let folds = candidates.fold(&mut fused).unwrap();
+    let nodes = fused.preorder_validated().unwrap();
+    let folds = candidates.fold(&mut fused, &nodes).unwrap();
     assert_eq!(candidates.0.len(), 4);
     let branches = candidates.simplify(&mut fused).unwrap();
     assert!(folds > 0 && branches > 0);
@@ -743,4 +744,86 @@ fn canonical_void_zero_and_nested_console_drop_reach_a_real_fixed_point() {
             }
         )
     }));
+}
+
+#[test]
+fn retained_semantics_match_rebuild_after_each_local_edit() {
+    for source in [
+        "function f(x){first(x);second(()=>x);third(x['key'])} keep(f)",
+        "let a=g();let b=()=>a;log(a);log(b['name']);",
+        "function f(x){try{a();b(x)}catch(e){fail(e);retry(()=>e)}finally{c();d()}}",
+        "function f(x){if(x){use(a);let a=0;let b=1;use(a);use(b)}else{a();b()}}",
+        "function f(x){eval('x');use(x);return x['one']['two']}",
+        "function f(x){with(x){a();b(()=>x['v'])}}",
+        "function f(x){switch(x){case 1: a();b();break;default:c();d()}}",
+    ] {
+        let mut program = lower(source);
+        let mut analysis = TypedAnalysis::rebuild(&program).unwrap();
+        let mut passes = StructuralPasses::new(&mut program);
+        for kind in [TypedPassKind::StatementMerging, TypedPassKind::LatePeephole] {
+            passes
+                .run_with_analysis(TypedPassOptions::default(), kind, Some(&mut analysis))
+                .unwrap();
+            let p = passes.program();
+            let full = TypedAnalysis::rebuild(p).unwrap();
+            assert_eq!(*analysis, *full, "{source}");
+            for node in p.nodes() {
+                assert_eq!(
+                    analysis.effect(node.id()),
+                    full.effect(node.id()),
+                    "{source}"
+                );
+            }
+            for id in p.nodes().iter().filter_map(|node| match node.data() {
+                IrNodeData::Name { name } => Some(*name),
+                _ => None,
+            }) {
+                assert_eq!(
+                    analysis.read_is_definitely_initialized(id),
+                    full.read_is_definitely_initialized(id),
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn local_edits_do_not_revalidate_stale_facts() {
+    for source in [
+        "function f(x){a(x['p']);return void 0} keep(f)",
+        "function f(x){(a(),b());c(x['p'])} keep(f)",
+    ] {
+        let mut program = lower(source);
+        let mut analysis = TypedAnalysis::rebuild(&program).unwrap();
+        let mut passes = StructuralPasses::new(&mut program);
+        for kind in [TypedPassKind::StatementMerging, TypedPassKind::LatePeephole] {
+            passes
+                .run_with_analysis(TypedPassOptions::default(), kind, Some(&mut analysis))
+                .unwrap();
+        }
+        assert_ne!(analysis.revision(), passes.program().revision(), "{source}");
+        passes.program().validate().unwrap();
+    }
+}
+
+#[test]
+fn moving_expression_runs_preserves_nested_function_identity() {
+    let mut program = lower("first();second(function inner(x){return x['key']});");
+    let original = program
+        .nodes()
+        .iter()
+        .find(|node| matches!(node.data(), IrNodeData::Function { .. }))
+        .unwrap()
+        .id();
+    let size = program.nodes().len();
+    for kind in [TypedPassKind::StatementMerging, TypedPassKind::LatePeephole] {
+        assert_eq!(
+            run_typed_pass(&mut program, TypedPassOptions::default(), kind).unwrap(),
+            1
+        );
+    }
+    assert_eq!(program.nodes().len(), size + 1);
+    assert!(!program.node(original).unwrap().is_tombstone());
+    program.validate().unwrap();
 }
