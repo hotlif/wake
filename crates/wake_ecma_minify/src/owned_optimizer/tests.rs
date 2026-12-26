@@ -724,3 +724,59 @@ fn retained_module_dependencies_use_sealed_request_origin_not_only_specifier() {
         );
     });
 }
+
+#[test]
+fn reuse_bindings_only_for_the_same_parse_and_interner() {
+    let source = "export function f(x:number){ const y=1;return x+y; }";
+    let interner = Interner::new();
+    let first = parse(source, &interner, SourceType::TypeScript).module;
+    let fresh = parse(source, &interner, SourceType::TypeScript).module;
+    let bindings = wake_ecma_semantic::BoundModule::bind(&first, &interner);
+    assert!(bindings.model_for(&first, &Interner::new()).is_none());
+    let mut input = OptimizeInput::new(source);
+    input.bindings = Some(&bindings);
+    SEMANTIC_FALLBACKS.set(0);
+    let shared = crate::optimize(first.clone(), &interner, &input).unwrap();
+    let once = crate::optimize_one_shot(first, &interner, &input).unwrap();
+    assert_eq!(SEMANTIC_FALLBACKS.get(), 0);
+    let fallback = crate::optimize(fresh, &interner, &input).unwrap();
+    assert_eq!(SEMANTIC_FALLBACKS.get(), 1);
+    assert_eq!(shared.typed_program(), fallback.typed_program());
+    assert_eq!(once.typed_program(), fallback.typed_program());
+}
+
+#[test]
+fn readable_effect_modules_match_bound_lowering_without_rebinding() {
+    let interner = Interner::new();
+    for (source, fallback) in [
+        (
+            "import './a.js';import './b.js';console.log('ok', true, null);",
+            0,
+        ),
+        ("console.log('ok');", 0),
+        (
+            "import './a.js'; __wake_static_import_request.log('collision');",
+            0,
+        ),
+        ("module.log(null); exports.log(true);", 0),
+        ("import './a.js'; console.log('a', 'b', 'c', 'd', 'e');", 0),
+        ("import {log} from './a.js'; log('ok');", 1),
+        ("const x = 'ok'; console.log(x);", 1),
+        ("console.log(eval('x'));", 1),
+        ("console[foo]('ok');", 1),
+    ] {
+        let parsed = parse(source, &interner, SourceType::Module);
+        assert!(!parsed.has_errors());
+        let mut input = OptimizeInput::new(source);
+        input.set_bundled_commonjs(true);
+        input.minify = false;
+        SEMANTIC_FALLBACKS.set(0);
+        let actual = crate::optimize_one_shot(parsed.module.clone(), &interner, &input).unwrap();
+        assert_eq!(SEMANTIC_FALLBACKS.get(), fallback, "{source}");
+        let bindings = wake_ecma_semantic::BoundModule::bind(&parsed.module, &interner);
+        input.bindings = Some(&bindings);
+        let expected = crate::optimize_one_shot(parsed.module, &interner, &input).unwrap();
+        assert_eq!(actual.typed_program(), expected.typed_program(), "{source}");
+        assert_eq!(actual.typed_module_plan(), expected.typed_module_plan());
+    }
+}

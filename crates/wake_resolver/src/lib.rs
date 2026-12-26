@@ -8,8 +8,10 @@
 //! 内部重定向最多 256 次，防止通配符重写不断增长而无法终止。
 //! `exports` 与 `imports` 的活动条件命中 null 时停止，不继续选择后面的 default。
 
+use arc_swap::ArcSwap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use wake_common::index::AppendIndex;
 
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use wake_common::{FileSystem, FxHashMap, fs::normalize};
@@ -56,6 +58,20 @@ pub enum ModuleIdentity {
     File(PathBuf),
 }
 
+impl ModuleIdentity {
+    /// File identities and local packages with an explicit root cannot
+    /// collapse two independent installations into a single logical ID.
+    pub fn is_path_scoped(&self) -> bool {
+        match self {
+            Self::File(_) => true,
+            Self::Package { package, .. } => package
+                .context
+                .as_deref()
+                .is_some_and(|context| context.starts_with("root:")),
+        }
+    }
+}
+
 /// 路径解析与逻辑身份解析的组合结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedModule {
@@ -77,9 +93,16 @@ pub struct ResolutionProfile {
     pub main_fields: Vec<String>,
 }
 
-type ResolutionCache =
-    FxHashMap<PathBuf, FxHashMap<ResolutionKey, Result<PathBuf, ResolveErrorKind>>>;
-type PackageRootCache = FxHashMap<PathBuf, FxHashMap<String, Arc<[PathBuf]>>>;
+// A request publishes into the exact generation that it consulted. Clearing
+// the resolver detaches all five indexes, even while readers are in flight.
+#[derive(Default)]
+struct Generation {
+    paths: AppendIndex<(PathBuf, ResolutionKey), Result<PathBuf, ResolveErrorKind>>,
+    package_configs: AppendIndex<PathBuf, Option<PackageConfig>>,
+    module_identities: AppendIndex<PathBuf, Option<Arc<PackageOwner>>>,
+    package_contexts: AppendIndex<PathBuf, Option<String>>,
+    package_roots: AppendIndex<(PathBuf, String), Arc<[PathBuf]>>,
+}
 
 /// 解析选项。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,18 +335,7 @@ struct PackageOwner {
 pub struct Resolver {
     fs: Arc<dyn FileSystem>,
     options: ResolveOptions,
-    /// 两级缓存：`from_dir → specifier → 解析结果`（`None` = 未找到）。
-    /// `Mutex` 而非 `RefCell`：使 `Resolver: Sync`，让打包器能经 `Arc<Resolver>` 在工作窃取
-    /// 执行器上**并行 resolve**（临界区仅包住 cache 的 get/insert，昂贵的 FS 探测在锁外，竞争极小）。
-    cache: Mutex<ResolutionCache>,
-    /// package.json 路径 → 入口与 exports。失败也缓存，避免不同 issuer 重复读取清单。
-    package_configs: Mutex<FxHashMap<PathBuf, Option<PackageConfig>>>,
-    /// 规范化目录 → 最近包的完整身份。无包或最近包缺少名称、版本时均使用文件身份。
-    module_identities: RwLock<FxHashMap<PathBuf, Option<Arc<PackageOwner>>>>,
-    /// package root → 部署无关的 peer/PnP/pnpm context。
-    package_contexts: Mutex<FxHashMap<PathBuf, Option<String>>>,
-    /// issuer 目录 → 包名 → 向上搜索到的全部 package root。
-    package_roots: Mutex<PackageRootCache>,
+    cache: ArcSwap<Generation>,
     /// Yarn PnP 清单。`Some` 时裸说明符走 PnP 依赖图（不走 `node_modules` 上溯）。
     pnp: Option<Arc<PnpManifest>>,
     /// `ResolutionEnvironment` 所有的按 issuer registry；支持嵌套 PnP 根与重新加载。
@@ -339,11 +351,7 @@ impl Resolver {
         Resolver {
             fs,
             options,
-            cache: Mutex::new(FxHashMap::default()),
-            package_configs: Mutex::new(FxHashMap::default()),
-            module_identities: RwLock::default(),
-            package_contexts: Mutex::new(FxHashMap::default()),
-            package_roots: Mutex::new(FxHashMap::default()),
+            cache: ArcSwap::from_pointee(Generation::default()),
             pnp: None,
             pnp_registry: None,
         }
@@ -367,11 +375,7 @@ impl Resolver {
         Resolver {
             fs,
             options,
-            cache: Mutex::new(FxHashMap::default()),
-            package_configs: Mutex::new(FxHashMap::default()),
-            module_identities: RwLock::default(),
-            package_contexts: Mutex::new(FxHashMap::default()),
-            package_roots: Mutex::new(FxHashMap::default()),
+            cache: ArcSwap::from_pointee(Generation::default()),
             pnp: Some(manifest),
             pnp_registry: None,
         }
@@ -385,11 +389,7 @@ impl Resolver {
         Resolver {
             fs,
             options,
-            cache: Mutex::new(FxHashMap::default()),
-            package_configs: Mutex::new(FxHashMap::default()),
-            module_identities: RwLock::default(),
-            package_contexts: Mutex::new(FxHashMap::default()),
-            package_roots: Mutex::new(FxHashMap::default()),
+            cache: ArcSwap::from_pointee(Generation::default()),
             pnp: None,
             pnp_registry: Some(registry),
         }
@@ -440,20 +440,12 @@ impl Resolver {
             conditions: profile.conditions.clone(),
             main_fields: profile.main_fields.clone(),
         };
-        let cached = self
-            .cache
-            .lock()
-            .unwrap()
-            .get(from_dir)
-            .and_then(|by_specifier| by_specifier.get(&key))
-            .cloned();
-        // 先取 cache（锁瞬间释放：`.cloned()` 拷出 Option 后 guard 即析构）——**关键**是别把锁
-        // 持到 `resolve_uncached` 的 FS 探测期间，否则并行退化为串行。
+        let generation = self.cache.load();
+        let key = (from_dir.to_path_buf(), key);
+        let cached = generation.paths.get(&key).cloned();
         if let Some(resolved) = cached {
             return resolved.map_err(|kind| self.err(specifier, from_dir, kind));
         }
-        // 未命中：昂贵的 FS 探测在锁外进行（并行的收益全在这里）。两个线程同 key 竞争时都会算一遍
-        // 再各自 insert——幂等无害，换取零锁争用。
         let resolved = self
             .resolve_uncached(specifier, from_dir, profile)
             .and_then(|path| {
@@ -468,12 +460,7 @@ impl Resolver {
                     None => Ok(path),
                 }
             });
-        self.cache
-            .lock()
-            .unwrap()
-            .entry(from_dir.to_path_buf())
-            .or_default()
-            .insert(key, resolved.clone());
+        generation.paths.insert(key, resolved.clone());
         resolved.map_err(|kind| self.err(specifier, from_dir, kind))
     }
 
@@ -610,11 +597,7 @@ impl Resolver {
     ///
     /// Resolver 会缓存成功与失败；watch 中新增、删除或重命名文件后，旧结果都可能失效。
     pub fn clear_cache(&self) {
-        self.cache.lock().unwrap().clear();
-        self.package_configs.lock().unwrap().clear();
-        self.module_identities.write().unwrap().clear();
-        self.package_contexts.lock().unwrap().clear();
-        self.package_roots.lock().unwrap().clear();
+        self.cache.store(Arc::new(Generation::default()));
     }
 
     fn err(&self, specifier: &str, from_dir: &Path, kind: ResolveErrorKind) -> ResolveError {
@@ -1009,13 +992,12 @@ impl Resolver {
         // `module_identity` already normalized `path`, so cache hits can probe the borrowed parent
         // directly without allocating another normalized `PathBuf` per module.
         let start = path.parent()?;
+        let generation = self.cache.load();
         let mut visited = Vec::new();
         for dir in start.ancestors() {
-            // 只在短临界区读缓存；真实 FS 探测始终在锁外，保持并行 resolver
-            // 的锁粒度。同 key 首次竞争时可能重复少量幂等探测，结果一致。
-            let cached = self.module_identities.read().unwrap().get(dir).cloned();
+            let cached = generation.module_identities.get(dir).cloned();
             if let Some(owner) = cached {
-                self.remember_package_owner(&visited, owner.clone());
+                Self::remember_package_owner(&generation, &visited, owner.clone());
                 return owner;
             }
             visited.push(dir.to_path_buf());
@@ -1049,19 +1031,23 @@ impl Resolver {
                         },
                     }))
                 });
-                self.remember_package_owner(&visited, owner.clone());
+                Self::remember_package_owner(&generation, &visited, owner.clone());
                 return owner;
             }
         }
-        self.remember_package_owner(&visited, None);
+        Self::remember_package_owner(&generation, &visited, None);
         None
     }
 
-    fn remember_package_owner(&self, directories: &[PathBuf], owner: Option<Arc<PackageOwner>>) {
+    fn remember_package_owner(
+        generation: &Generation,
+        directories: &[PathBuf],
+        owner: Option<Arc<PackageOwner>>,
+    ) {
         if directories.is_empty() {
             return;
         }
-        let mut owners = self.module_identities.write().unwrap();
+        let owners = &generation.module_identities;
         for directory in directories {
             owners.insert(directory.clone(), owner.clone());
         }
@@ -1072,13 +1058,13 @@ impl Resolver {
     }
 
     fn package_context(&self, root: &Path, config: &PackageConfig) -> Option<String> {
-        if let Some(context) = self.package_contexts.lock().unwrap().get(root).cloned() {
+        let generation = self.cache.load();
+        if let Some(context) = generation.package_contexts.get(root).cloned() {
             return context;
         }
         let context = self.package_context_inner(root, config, &mut Vec::new(), true);
-        self.package_contexts
-            .lock()
-            .unwrap()
+        generation
+            .package_contexts
             .insert(root.to_path_buf(), context.clone());
         context
     }
@@ -1181,15 +1167,10 @@ impl Resolver {
     }
 
     fn package_roots(&self, pkg_name: &str, from_dir: &Path) -> Arc<[PathBuf]> {
-        if let Some(roots) = self
-            .package_roots
-            .lock()
-            .unwrap()
-            .get(from_dir)
-            .and_then(|by_package| by_package.get(pkg_name))
-            .cloned()
-        {
-            return roots;
+        let generation = self.cache.load();
+        let key = (from_dir.to_path_buf(), pkg_name.to_owned());
+        if let Some(roots) = generation.package_roots.get(&key) {
+            return roots.clone();
         }
         let mut roots = Vec::new();
         let mut dir = Some(normalize(from_dir));
@@ -1201,12 +1182,7 @@ impl Resolver {
             dir = d.parent().map(Path::to_path_buf);
         }
         let roots: Arc<[PathBuf]> = roots.into();
-        self.package_roots
-            .lock()
-            .unwrap()
-            .entry(from_dir.to_path_buf())
-            .or_default()
-            .insert(pkg_name.to_owned(), Arc::clone(&roots));
+        generation.package_roots.insert(key, roots.clone());
         roots
     }
 
@@ -1217,7 +1193,8 @@ impl Resolver {
     }
 
     fn read_package_config(&self, pkg: &Path) -> Option<PackageConfig> {
-        if let Some(config) = self.package_configs.lock().unwrap().get(pkg) {
+        let generation = self.cache.load();
+        if let Some(config) = generation.package_configs.get(pkg) {
             return config.clone();
         }
         let config = self.fs.read_to_string(pkg).ok().and_then(|text| {
@@ -1256,9 +1233,8 @@ impl Resolver {
                 peer_dependencies,
             })
         });
-        self.package_configs
-            .lock()
-            .unwrap()
+        generation
+            .package_configs
             .insert(pkg.to_path_buf(), config.clone());
         config
     }
@@ -1327,16 +1303,16 @@ fn resolve_conditional_target(value: &OrderedJsonValue, conditions: &[String]) -
 
 /// TS 的 `.js`-扩展名导入约定：`import "./x.js"` 磁盘上可能是 `./x.ts`/`.tsx`。
 /// 返回把 JS 扩展名换成 TS 对应扩展名后的候选路径（按优先级）；非 JS 扩展名返回 `None`。
-fn ts_twin_candidates(path: &Path) -> Option<Vec<PathBuf>> {
+fn ts_twin_candidates(path: &Path) -> Option<impl Iterator<Item = PathBuf> + '_> {
     let ext = path.extension()?.to_str()?;
     let twins: &[&str] = match ext {
-        "js" => &["ts", "tsx"],
+        "js" => &["ts", "tsx", "jsx"],
         "jsx" => &["tsx"],
         "mjs" => &["mts"],
         "cjs" => &["cts"],
         _ => return None,
     };
-    Some(twins.iter().map(|t| path.with_extension(t)).collect())
+    Some(twins.iter().map(move |t| path.with_extension(t)))
 }
 
 /// 追加扩展名（`src/foo` + `.js` → `src/foo.js`）。

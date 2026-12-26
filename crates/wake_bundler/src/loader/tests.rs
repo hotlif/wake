@@ -66,7 +66,7 @@ fn package_jsx_entry_is_never_replaced_by_a_renderer_shim() {
             &LoadOptions::default(),
         )
         .unwrap();
-        assert_eq!(loaded.source, "exports.jsxDEV = original;");
+        assert_eq!(loaded.source.as_ref(), "exports.jsxDEV = original;");
     }
 }
 
@@ -131,7 +131,7 @@ module.exports = cx('alert', bait);"#;
     ] {
         let loaded = load_source(&fs, Path::new(path), &LoadOptions::default()).expect("load");
         assert_eq!(
-            loaded.source,
+            loaded.source.as_ref(),
             format!("{original}\nimport \"../css/index.css\";\n"),
             "loader may only append the existing style dependency for {path}"
         );
@@ -148,7 +148,7 @@ module.exports = cx('alert', bait);"#;
     )
     .expect("ordinary source load");
     assert_eq!(
-        loaded.source,
+        loaded.source.as_ref(),
         "import { cx } from '@linaria/core'; export default cx('app');"
     );
 }
@@ -177,7 +177,7 @@ fn crab_component_workspace_pnp_virtual_and_zip_entries_auto_import_their_styles
         ]);
         let entry = format!("{root}/esm/index.mjs");
         assert_eq!(
-            crab_component_package_dir(&fs, Path::new(&entry)),
+            wake_transform_auto_import_style::crab_component_package_dir(&fs, Path::new(&entry)),
             Some(Path::new(root)),
             "manifest identity must not depend on installation layout"
         );

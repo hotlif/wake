@@ -571,6 +571,7 @@ impl<'a> Visit<'a> for AstCoverage {
             }
             Expression::Conditional(_) => "conditional",
             Expression::Call(_) => "call",
+            Expression::Jsx(_) => "jsx",
             Expression::New(_) => "new",
             Expression::Member(member) => {
                 self.member_properties.insert(match member.property {
@@ -651,6 +652,23 @@ fn source_type(path: &str) -> Option<SourceType> {
 
 fn collect_ast_coverage() -> AstCoverage {
     let mut coverage = AstCoverage::default();
+    let interner = Interner::new();
+    let script = wake_common::ScriptOptions {
+        jsx: wake_common::JsxMode::Preserve,
+        ..Default::default()
+    };
+    let parsed = wake_ecma_parser::parse_configured(
+        "const view=<div/>;",
+        &interner,
+        SourceType::Jsx,
+        Default::default(),
+        false,
+        Some(&script),
+    );
+    assert!(!parsed.has_errors());
+    parsed
+        .module
+        .with_ast(|program| coverage.visit_program(program));
     let mut visited = BTreeSet::new();
     for fixture in FIXTURES {
         for &(path, source) in fixture.files {
@@ -999,9 +1017,9 @@ const TYPESCRIPT_ERASURE: &[(&str, &str)] = &[(
     r#"
 import type { RemoteShape } from "./missing-types.js";
 import type LegacyTypes = require("./missing-legacy-types.js");
-import { type RemoteOptions } from "./also-missing.js";
+import type { RemoteOptions } from "./also-missing.js";
 export type { RemoteResult } from "./missing-result.js";
-export { type RemoteConfig } from "./missing-config.js";
+export type { RemoteConfig } from "./missing-config.js";
 export as namespace WakeOwnedMatrix;
 interface Row { readonly id: string; label?: string }
 type Producer<out Value> = () => Value;
@@ -1343,6 +1361,7 @@ fn matrix_covers_every_ast_enum_variant_and_operator() {
             "assignment",
             "conditional",
             "call",
+            "jsx",
             "new",
             "member",
             "sequence",

@@ -347,7 +347,12 @@ fn clean_notifications_reuse_the_committed_generation_without_linking() {
     let initial = session.build_current(req.clone());
     assert!(!initial.has_errors());
     let loads = session.load_exec_count();
-    for paths in [vec![], vec!["unused.js".into()], vec!["dep.js".into()]] {
+    for paths in [
+        vec![],
+        vec!["unused.js".into()],
+        vec!["dep.js".into()],
+        vec!["dep.js".into(), "entry.js".into()],
+    ] {
         let generation = session.generation();
         assert_eq!(session.invalidate_paths(&paths, false), generation + 1);
         let out = session.build_current_ref(req.clone());
@@ -357,7 +362,7 @@ fn clean_notifications_reuse_the_committed_generation_without_linking() {
         assert_eq!(session.topology_reuse_count(), 0, "unnecessary graph walk");
         assert_eq!(session.link_plan_reuse_count(), 0, "unnecessary link");
     }
-    assert_eq!(session.load_exec_count() - loads, 1);
+    assert_eq!(session.load_exec_count() - loads, 3);
 
     // A subsequent irrelevant notification must not hide pending edits.
     session.invalidate_paths(&["dep.js".into()], false);
@@ -451,10 +456,12 @@ fn stable_link_inputs_track_semantic_changes_and_isolate_forks() {
     assert_eq!(fork.link_plan_reuse_count(), 0);
     use crate::incremental::{FULL_LINK_HASHES, NEW_LINK_INPUTS};
     let work = (FULL_LINK_HASHES.get(), NEW_LINK_INPUTS.get());
+    let jobs = crate::incremental::OPTIMIZER_JOBS.get();
     fs.insert("dep.js", "export const a = 3, b = 2;");
     session.invalidate_paths(&["dep.js".into()], false);
     let edited = session.build_current(req.clone());
     assert_eq!(work, (FULL_LINK_HASHES.get(), NEW_LINK_INPUTS.get()));
+    assert_eq!(crate::incremental::OPTIMIZER_JOBS.get() - jobs, 1);
     let cold = BuildSession::new(fs, options).build_current(req);
     assert_published_outputs_equal(&edited, &cold);
     assert_eq!(session.link_plan_reuse_count(), 1);
@@ -1390,6 +1397,7 @@ fn one_shot_session_owns_jsx_options_and_skips_retained_load_cache() {
         external_packages: vec!["@example/jsx".to_string()],
         jsx: JsxOptions {
             development: true,
+            script: Default::default(),
             import_source: String::from("@example/jsx"),
         },
         entry_chunk_name: Some("client".to_string()),
@@ -1503,4 +1511,230 @@ fn federation_build_plan_applies_every_bundler_scoped_input() {
             .code
             .contains("__wake_federation_asset_context__.buildId")
     );
+}
+
+#[test]
+fn mixed_batch_reads_each_input_once_and_matches_cold() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("entry.js", "import './a.js'; import './b.js';"),
+        ("a.js", "console.log('a');"),
+        ("b.js", "console.log('b');"),
+    ]));
+    let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+    let req = BuildRequest::new("entry.js");
+    assert!(!session.build_current_ref(req.clone()).has_errors());
+    for text in [
+        "console.log('new');",
+        "import './a.js'; console.log('new');",
+    ] {
+        let before = session.load_exec_count();
+        session.invalidate_paths(&["a.js".into(), "b.js".into(), "a.js".into()], false);
+        fs.insert("b.js", text);
+        let next = session.build_current(req.clone());
+        assert_eq!(session.load_exec_count() - before, 2);
+        let cold =
+            BuildSession::new(fs.clone(), BuildOptions::default()).build_current(req.clone());
+        assert_published_outputs_equal(&next, &cold);
+    }
+}
+
+#[test]
+fn registration_rescan_rereads_sources_and_reuses_verified_optimizer_jobs() {
+    use crate::incremental::OPTIMIZER_JOBS;
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("entry.js", "import './dep.js';"),
+        ("dep.js", "console.log('old');"),
+    ]));
+    let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+    let req = BuildRequest::new("entry.js");
+    let first = session.build_current(req.clone());
+    let loads = session.load_exec_count();
+    let jobs = OPTIMIZER_JOBS.get();
+    session.invalidate_filesystem();
+    let same = session.build_current(req.clone());
+    assert_published_outputs_equal(&first, &same);
+    assert_eq!(session.load_exec_count() - loads, 2);
+    assert_eq!(OPTIMIZER_JOBS.get() - jobs, 0);
+    fs.insert("dep.js", "console.log('new');");
+    session.invalidate_filesystem();
+    let edited = session.build_current(req.clone());
+    assert_eq!(OPTIMIZER_JOBS.get() - jobs, 1);
+    assert_ne!(edited.bundle, first.bundle);
+    let cold = BuildSession::new(fs, BuildOptions::default()).build_current(req);
+    assert_published_outputs_equal(&edited, &cold);
+}
+
+#[test]
+fn moving_an_import_preserves_hot_linkage_and_refreshes_source_positions() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("entry.js", "import './field.js';"),
+        ("field.js", "import './dep.js'; console.log(1);"),
+        ("dep.js", "console.log('dependency');"),
+    ]));
+    let options = BuildOptions {
+        source_map: true,
+        module_hot: true,
+        code_splitting: true,
+        tree_shaking: true,
+        ..Default::default()
+    };
+    let req = BuildRequest::new("entry.js");
+    let mut session = BuildSession::new(fs.clone(), options.clone());
+    let previous = session.build_current(req.clone());
+    let reused = session.link_plan_reuse_count();
+    fs.insert(
+        "field.js",
+        "// 移动位置 😀\nimport './dep.js'; console.log(2);",
+    );
+    session.invalidate_paths(&["field.js".into()], false);
+    let changed = session.build_current(req.clone());
+    let cold = BuildSession::new(fs, options).build_current(req);
+    assert_published_outputs_equal(&changed, &cold);
+    assert_eq!(changed.entry().source_map, cold.entry().source_map);
+    assert_eq!(changed.updated_module_count, 1);
+    assert_eq!(session.link_plan_reuse_count(), reused + 1);
+    let old = previous.hot.as_ref().unwrap();
+    for output in [&changed, &cold] {
+        let (_, factory) = output.hot.as_ref().unwrap().replacement(old).unwrap();
+        assert!(factory.contains("console.log(2)"));
+    }
+}
+
+#[test]
+fn static_edit_only_requests_changed_body_and_keeps_hot_maps() {
+    use crate::incremental::BODY_REQUESTS;
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("entry.js", "import './a.js'; import './b.js';"),
+        ("a.js", "console.log(0)"),
+        ("b.js", "console.log('unchanged')"),
+    ]));
+    let options = BuildOptions {
+        source_map: true,
+        module_hot: true,
+        tree_shaking: true,
+        code_splitting: true,
+        ..Default::default()
+    };
+    let req = BuildRequest::new("entry.js");
+    let mut session = BuildSession::new(fs.clone(), options.clone());
+    let mut prior = session.build_current(req.clone());
+    for value in ["one", "two", "三"] {
+        fs.insert("a.js", format!("console.log('{value}')"));
+        session.invalidate_paths(&["a.js".into()], false);
+        let before = BODY_REQUESTS.get();
+        let next = session.build_current(req.clone());
+        assert_eq!(BODY_REQUESTS.get() - before, 1);
+        let cold = BuildSession::new(fs.clone(), options.clone()).build_current(req.clone());
+        assert_published_outputs_equal(&next, &cold);
+        assert_eq!(next.entry().source_map, cold.entry().source_map);
+        assert!(
+            next.hot
+                .as_ref()
+                .unwrap()
+                .replacement(prior.hot.as_ref().unwrap())
+                .is_some()
+        );
+        prior = next;
+    }
+    fs.insert("a.js", "await Promise.resolve(1)");
+    session.invalidate_paths(&["a.js".into()], false);
+    let next = session.build_current(req.clone());
+    let cold = BuildSession::new(fs, options).build_current(req);
+    assert_published_outputs_equal(&next, &cold);
+    assert!(
+        next.hot
+            .unwrap()
+            .replacement(prior.hot.as_ref().unwrap())
+            .is_none()
+    );
+}
+
+#[test]
+fn dense_session_moves_entry_ids_only_while_layout_is_stable() {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let mut entry = String::new();
+    for id in 0..1024 {
+        entry.push_str(&format!("import './m{id}.js';"));
+        fs.insert(format!("m{id}.js"), format!("console.log({id});"));
+    }
+    fs.insert("entry.js", entry);
+    let options = BuildOptions {
+        module_hot: true,
+        entry_chunk_name: Some("application".to_string()),
+        tree_shaking: true,
+        code_splitting: true,
+        ..Default::default()
+    };
+    let req = BuildRequest::new("entry.js");
+    let mut session = BuildSession::new(fs.clone(), options.clone());
+    let ptr = session
+        .build_current_ref(req.clone())
+        .entry()
+        .module_ids
+        .as_ptr();
+    fs.insert("m999.js", "console.log('new');");
+    session.invalidate_paths(&["m999.js".into()], false);
+    let out = session.build_current_ref(req.clone());
+    assert_eq!(out.entry().module_ids.as_ptr(), ptr);
+    assert!(out.entry().module_ids.iter().copied().eq(0..1025));
+    for value in ["x", "longer text 🦀", "edited text 🦀", "z"] {
+        fs.insert("m999.js", format!("console.log('{value}');"));
+        session.invalidate_paths(&["m999.js".into()], false);
+        let out = session.build_current_ref(req.clone());
+        let hash = xxhash_rust::xxh3::xxh3_64(out.bundle.as_bytes()) as u32;
+        assert_eq!(out.entry().file_name, format!("application.{hash:08x}.js"));
+        assert_eq!(out.entry().code, out.bundle);
+    }
+    // Two deferred publications can reuse IDs, but their immutable text
+    // snapshots must remain independent, even across a later eager edit.
+    let mut previous = None;
+    for rev in [1, 2] {
+        fs.insert("m999.js", format!("console.log('dev-{rev}');"));
+        session.invalidate_paths(&["m999.js".into()], false);
+        let (out, snapshot) = session.build_for_dev(req.clone());
+        assert_eq!(out.entry().module_ids.as_ptr(), ptr);
+        let snapshot = snapshot.unwrap();
+        assert!(!snapshot.is_materialized());
+        if let Some(old) = previous.replace(snapshot) {
+            assert!(old.code().contains("dev-1"));
+        }
+    }
+    fs.insert("m999.js", "console.log('eager');");
+    session.invalidate_paths(&["m999.js".into()], false);
+    let eager = session.build_current_ref(req.clone());
+    assert!(eager.bundle.contains("eager"));
+    assert!(previous.unwrap().code().contains("dev-2"));
+    fs.insert("m999.js", "import('./extra.js');");
+    fs.insert("extra.js", "console.log('extra');");
+    session.invalidate_paths(&["m999.js".into()], false);
+    let next = session.build_current_ref(req.clone());
+    let cold = BuildSession::new(fs, options).build_current(req);
+    assert_published_outputs_equal(next, &cold);
+}
+
+#[test]
+fn fixed_output_session_skips_unused_mappings_but_mapped_fork_rebuilds_them() {
+    use wake_compiler_core::MapMode;
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("entry.js", "import './leaf.js';"),
+        ("leaf.js", "console.log('leaf');"),
+    ]));
+    let mut plain = BuildSession::new(fs.clone(), BuildOptions::default());
+    assert_eq!(plain.bundler.direct_map_mode(), MapMode::None);
+    let req = BuildRequest::new("entry.js");
+    let output = plain.build_files(req.clone());
+    assert!(!output.has_errors());
+    assert!(output.entry().source_map.is_none());
+    let options = BuildOptions {
+        source_map: true,
+        ..Default::default()
+    };
+    let mut fork = plain.fork(fs.clone(), options.clone(), Some((&[], false)));
+    assert_eq!(fork.bundler.direct_map_mode(), MapMode::SourceMap);
+    let mapped = fork.build_files(req.clone());
+    let cold = BuildSession::new(fs, options).build_files(req);
+    assert!(!mapped.has_errors());
+    assert!(mapped.entry().source_map.is_some());
+    assert_eq!(mapped.entry().source_map, cold.entry().source_map);
+    assert_eq!(mapped.entry().code, output.entry().code);
 }

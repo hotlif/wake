@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use wake_common::{Diagnostic, MemoryFileSystem, OsFileSystem, Severity};
-use wake_ecma_transform::TargetEnv;
+use wake_transform_ecma_env::TargetEnv;
 
 use crate::{BuildOutput, BuildPlatform, Bundler, IncrementalBundler, ModuleFormat};
 
@@ -958,6 +958,5 @@ const CRAB_CSS_PKG_JSON: &str = r#"{"name":"@crab-dev/css","version":"0.1.16","m
 const CRAB_CSS_INDEX: &str = "export const css = () => { throw new Error('css should be compiled away'); };\n\
      export const keyframes = css; export const globalStyle = css;\n\
      export const createVar = () => 'runtime-var';\n\
-     export const assignVars = (values) => values;\n\
      export const defineTokens = (value) => value;\n\
      export const cx = (...a) => a.filter(Boolean).join(' ');\n";

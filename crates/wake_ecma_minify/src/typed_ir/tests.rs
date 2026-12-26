@@ -724,6 +724,9 @@ fn standalone_expression_owner_is_owned_and_imports_as_distinct_subtrees() {
         })
     };
     owner.validate().unwrap();
+    let copy = owner.clone();
+    assert!(std::sync::Arc::ptr_eq(&owner.ir, &copy.ir));
+    assert_eq!(owner.root(), copy.root());
     let owner_fingerprint = owner.fingerprint();
     assert_eq!(owner_fingerprint, owner.fingerprint());
     assert!(
@@ -1074,4 +1077,52 @@ fn directive_provenance_distinguishes_parentheses_and_prologue_boundaries() {
         vec![true, false, false]
     );
     ir.validate().unwrap();
+}
+
+#[test]
+fn effect_lowering_reserves_space_for_planned_import_requests() {
+    use crate::typed_modules::{TypedModuleMode, TypedModuleOptions, try_plan_readable_effects};
+    let interner = Interner::new();
+    let options = TypedModuleOptions {
+        mode: TypedModuleMode::BundledCommonJs,
+        ..Default::default()
+    };
+    let capacities = |ir: &TypedProgram| {
+        (
+            ir.nodes.capacity(),
+            ir.lists.capacity(),
+            ir.names.capacity(),
+        )
+    };
+    for (source, imports, args) in [
+        ("import './a'; logger.info('ok');", 1, 1),
+        (
+            "import './a'; import './b'; import './c'; logger.info('ok', null, true);",
+            3,
+            3,
+        ),
+        ("import './side-effect';", 1, 0),
+    ] {
+        let parsed = wake_ecma_parser::parse(source, &interner, SourceType::Module);
+        assert!(!parsed.has_errors());
+        parsed.module.with_ast(|program| {
+            let ir = TypedProgram::lower_effects(program, &interner, imports, args).unwrap();
+            let before = capacities(&ir);
+            let (planned, plan) = try_plan_readable_effects(ir, &options).unwrap();
+            assert!(plan.is_some());
+            assert_eq!(capacities(&planned), before, "{source}");
+        });
+    }
+}
+
+#[test]
+fn validation_reuses_checked_edges_and_rejects_duplicate_list_items() {
+    let mut ir = lower_source("let x=0;consume(x);", SourceType::Script);
+    CHILD_ENUMERATIONS.set(0);
+    ir.validate().unwrap();
+    assert_eq!(CHILD_ENUMERATIONS.get(), 0);
+    let body = root_body(&ir);
+    let items = &mut ir.lists[body.index()].items;
+    items.push(items[0]);
+    assert!(ir.validate().is_err());
 }

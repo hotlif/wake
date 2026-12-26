@@ -1,15 +1,16 @@
 //! Read-only analysis of the emitted graph. Never use it to plan chunks or to
 //! guess function sizes from minified text.
 use super::{
-    BTreeSet, FxHashMap, FxHashSet, IncrementalBundler, LiveResult, ModuleEdges, ModuleRec,
-    ModuleRequestKind, compute_live_keep, map_source_name,
+    BTreeSet, FxHashMap, FxHashSet, IncrementalBundler, LiveResult, ModuleEdges, ModuleRequestKind,
+    compute_live_keep, map_source_name,
 };
+use crate::incremental::ModuleTable;
 use crate::{MixedExport, OutputChunk, RootExportUse};
 
 impl IncrementalBundler {
     pub(super) fn mixed_exports(
         &self,
-        modules: &FxHashMap<u32, ModuleRec>,
+        modules: &ModuleTable,
         edges: &FxHashMap<u32, ModuleEdges>,
         entry: u32,
         chunks: &[OutputChunk],

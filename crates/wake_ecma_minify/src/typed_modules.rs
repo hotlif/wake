@@ -175,11 +175,14 @@ pub struct TypedModulePlan {
     observed_export_names: BTreeSet<String>,
     prepared_revision: u64,
     sealed_revision: Option<u64>,
+    // Top-level statement indices, in the same order as requests. Only
+    // the readable, binding-free planner can establish this proof.
+    effect_sites: Option<Vec<usize>>,
     static_import_request: TypedRuntimeBinding,
-    require_request: TypedRuntimeBinding,
-    dynamic_request: TypedRuntimeBinding,
-    default_read: TypedRuntimeBinding,
-    namespace_read: TypedRuntimeBinding,
+    require_request: Option<TypedRuntimeBinding>,
+    dynamic_request: Option<TypedRuntimeBinding>,
+    default_read: Option<TypedRuntimeBinding>,
+    namespace_read: Option<TypedRuntimeBinding>,
     runtime: TypedModuleRuntimeBindings,
     runtime_capabilities: TypedModuleRuntimeCapabilities,
     namespace_requests: Vec<NamespaceRequest>,
@@ -189,6 +192,8 @@ pub struct TypedModulePlan {
     default_snapshot: Option<SymbolId>,
     retained_liveness: BTreeSet<TypedModuleSymbol>,
     requests: Vec<TypedModuleRequestEdge>,
+    // Preorder of abstract loader calls in the sealed revision only.
+    request_sites: Option<Box<[NodeId]>>,
     has_top_level_await: bool,
     had_esm: bool,
     finalized: bool,
@@ -270,7 +275,7 @@ impl TypedModulePlan {
         for star in &self.export_stars {
             hash.write(format!("export_star={star:?};").as_bytes());
         }
-        for binding in self.sentinel_bindings().into_iter().chain([
+        for binding in self.sentinel_bindings().into_iter().flatten().chain([
             &self.runtime.module,
             &self.runtime.exports,
             &self.runtime.export_live,
@@ -321,29 +326,34 @@ impl TypedModulePlan {
         hash.finish()
     }
 
-    fn sentinel_bindings(&self) -> [&TypedRuntimeBinding; 5] {
+    /// Available only on the original sealed, unmodified revision.
+    pub(crate) fn effect_sites(&self) -> Option<&[usize]> {
+        self.effect_sites.as_deref()
+    }
+
+    fn sentinel_bindings(&self) -> [Option<&TypedRuntimeBinding>; 5] {
         [
-            &self.static_import_request,
-            &self.require_request,
-            &self.dynamic_request,
-            &self.default_read,
-            &self.namespace_read,
+            Some(&self.static_import_request),
+            self.require_request.as_ref(),
+            self.dynamic_request.as_ref(),
+            self.default_read.as_ref(),
+            self.namespace_read.as_ref(),
         ]
     }
 
-    fn pending_bindings(&self) -> [&TypedRuntimeBinding; 11] {
+    fn pending_bindings(&self) -> [Option<&TypedRuntimeBinding>; 11] {
         [
-            &self.static_import_request,
-            &self.require_request,
-            &self.dynamic_request,
-            &self.default_read,
-            &self.namespace_read,
-            &self.runtime.export_live,
-            &self.runtime.export_all,
-            &self.runtime.mark_esmodule,
-            &self.runtime.internal_require_async,
-            &self.runtime.internal_import,
-            &self.runtime.external_require,
+            Some(&self.static_import_request),
+            self.require_request.as_ref(),
+            self.dynamic_request.as_ref(),
+            self.default_read.as_ref(),
+            self.namespace_read.as_ref(),
+            Some(&self.runtime.export_live),
+            Some(&self.runtime.export_all),
+            Some(&self.runtime.mark_esmodule),
+            Some(&self.runtime.internal_require_async),
+            Some(&self.runtime.internal_import),
+            Some(&self.runtime.external_require),
         ]
     }
 
@@ -651,92 +661,50 @@ struct CurrentBinding {
 fn allocate_module_plan(
     program: &mut TypedProgram,
     options: &TypedModuleOptions,
+    effect_sites: Option<Vec<usize>>,
     reserved: &mut HashSet<String>,
 ) -> Result<TypedModulePlan, TypedModuleError> {
-    let static_import_request = allocate_runtime_binding(
-        program,
-        reserved,
-        "__wake_static_import_request",
-        DeclKind::Function,
-    )?;
-    let require_request = allocate_runtime_binding(
-        program,
-        reserved,
-        "__wake_require_request",
-        DeclKind::Function,
-    )?;
-    let dynamic_request = allocate_runtime_binding(
-        program,
-        reserved,
-        "__wake_dynamic_request",
-        DeclKind::Function,
-    )?;
-    let default_read =
-        allocate_runtime_binding(program, reserved, "__wake_default_read", DeclKind::Function)?;
-    let namespace_read = allocate_runtime_binding(
-        program,
-        reserved,
-        "__wake_namespace_read",
-        DeclKind::Function,
-    )?;
+    // The fixed names below are distinct. A proven effect-only module
+    // with no reserved names has no later binding allocations during planning.
+    // Avoid building a temporary hash set just to drop it after this block.
+    let fixed = effect_sites.is_some() && reserved.is_empty();
+    program.reserve_symbols(if effect_sites.is_some() { 10 } else { 14 });
+    // Each call site has a fixed spelling. Share only the immutable text
+    // on this worker, never symbol IDs or collision-dependent names.
+    macro_rules! allocate {
+        ($name:literal, $kind:expr, $wrapper:literal) => {{
+            if fixed || ($wrapper && options.mode != TypedModuleMode::BundledCommonJs) {
+                thread_local! {
+                    static NAME: std::sync::Arc<str> = $name.into();
+                }
+                allocate_exact_runtime_binding(program, NAME.with(Clone::clone), $kind)
+            } else {
+                allocate_runtime_binding(program, reserved, $name, $kind)
+            }
+        }};
+    }
+    let static_import_request =
+        allocate!("__wake_static_import_request", DeclKind::Function, false)?;
+    let mut optional = |name: &str| {
+        effect_sites
+            .is_none()
+            .then(|| allocate_runtime_binding(program, reserved, name, DeclKind::Function))
+            .transpose()
+    };
+    let require_request = optional("__wake_require_request")?;
+    let dynamic_request = optional("__wake_dynamic_request")?;
+    let default_read = optional("__wake_default_read")?;
+    let namespace_read = optional("__wake_namespace_read")?;
     let runtime = TypedModuleRuntimeBindings {
-        module: allocate_wrapper_runtime_binding(
-            program,
-            reserved,
-            options.mode,
-            "module",
-            DeclKind::Var,
-        )?,
-        exports: allocate_wrapper_runtime_binding(
-            program,
-            reserved,
-            options.mode,
-            "exports",
-            DeclKind::Var,
-        )?,
-        export_live: allocate_runtime_binding(
-            program,
-            reserved,
-            "__wake_export_live",
-            DeclKind::Function,
-        )?,
-        export_all: allocate_runtime_binding(
-            program,
-            reserved,
-            "__wake_export_all",
-            DeclKind::Function,
-        )?,
-        mark_esmodule: allocate_runtime_binding(
-            program,
-            reserved,
-            "__wake_mark_esmodule",
-            DeclKind::Function,
-        )?,
-        internal_require: allocate_wrapper_runtime_binding(
-            program,
-            reserved,
-            options.mode,
-            "__wake_require__",
-            DeclKind::Function,
-        )?,
-        internal_require_async: allocate_runtime_binding(
-            program,
-            reserved,
-            "__wake_require_async",
-            DeclKind::Function,
-        )?,
-        internal_import: allocate_runtime_binding(
-            program,
-            reserved,
-            "__wake_import",
-            DeclKind::Function,
-        )?,
-        external_require: allocate_runtime_binding(
-            program,
-            reserved,
-            "__wake_external_require",
-            DeclKind::Function,
-        )?,
+        module: allocate!("module", DeclKind::Var, true)?,
+        exports: allocate!("exports", DeclKind::Var, true)?,
+        export_live: allocate!("__wake_export_live", DeclKind::Function, false)?,
+        export_all: allocate!("__wake_export_all", DeclKind::Function, false)?,
+        mark_esmodule: allocate!("__wake_mark_esmodule", DeclKind::Function, false)?,
+        internal_require: allocate!("__wake_require__", DeclKind::Function, true)?,
+        internal_require_async: allocate!("__wake_require_async", DeclKind::Function, false)?,
+        internal_import: allocate!("__wake_import", DeclKind::Function, false)?,
+        external_require: allocate!("__wake_external_require", DeclKind::Function, false)?,
     };
     let retained_liveness = options
         .linker_liveness
@@ -745,7 +713,7 @@ fn allocate_module_plan(
         .copied()
         .filter(|root| root.module == options.module_id)
         .collect();
-    let has_top_level_await = contains_top_level_await(program)?;
+    let has_top_level_await = effect_sites.is_none() && contains_top_level_await(program)?;
     Ok(TypedModulePlan {
         mode: options.mode,
         module_id: options.module_id,
@@ -754,6 +722,7 @@ fn allocate_module_plan(
         observed_export_names: options.observed_export_names.clone(),
         prepared_revision: 0,
         sealed_revision: None,
+        effect_sites,
         static_import_request,
         require_request,
         dynamic_request,
@@ -766,6 +735,7 @@ fn allocate_module_plan(
         default_snapshot: None,
         retained_liveness,
         requests: Vec::new(),
+        request_sites: None,
         has_top_level_await,
         had_esm: false,
         finalized: false,
@@ -783,7 +753,7 @@ pub(crate) fn plan_typed_modules(
     options: &TypedModuleOptions,
 ) -> Result<TypedModulePlan, TypedModuleError> {
     program.validate()?;
-    let (planned, plan) = plan_owned_typed_modules(program.clone(), analysis, options)?;
+    let (planned, plan, _) = plan_owned_typed_modules(program.clone(), Some(analysis), options)?;
     *program = planned;
     Ok(plan)
 }
@@ -792,13 +762,15 @@ pub(crate) fn plan_typed_modules(
 /// clone the complete arena merely to provide rollback for a value no caller can observe again.
 pub(crate) fn plan_owned_typed_modules(
     mut working: TypedProgram,
-    analysis: &TypedBindings,
+    supplied: Option<&TypedBindings>,
     options: &TypedModuleOptions,
-) -> Result<(TypedProgram, TypedModulePlan), TypedModuleError> {
+) -> Result<(TypedProgram, TypedModulePlan, bool), TypedModuleError> {
     // The consuming production scheduler owns a validated epoch. The borrowed test adapter above
     // validates before cloning, while the planner validates the complete result before returning.
     debug_assert!(working.validate().is_ok());
-    if analysis.revision() != working.revision() {
+    if let Some(analysis) = supplied
+        && analysis.revision() != working.revision()
+    {
         return Err(TypedModuleError::StaleAnalysis {
             program_revision: working.revision(),
             analysis_revision: analysis.revision(),
@@ -806,21 +778,32 @@ pub(crate) fn plan_owned_typed_modules(
     }
     validate_liveness(&working, options)?;
 
-    let repaired;
-    let analysis = if repair_parser_lowered_import_bindings(&mut working)? {
+    let supplied = if repair_parser_lowered_import_bindings(&mut working)? {
         working.validate()?;
-        repaired = TypedAnalysis::bind_validated(&working).bindings;
-        &repaired
+        None
     } else {
-        analysis
+        supplied
+    };
+    let mut rebuilt = false;
+    let fallback;
+    let facts = if options.mode == TypedModuleMode::PreserveEsm {
+        ModuleFacts::default()
+    } else if let Some(bindings) = supplied {
+        ModuleFacts::bound(bindings)
+    } else if let Some(index) = ModuleFacts::index(&working) {
+        index
+    } else {
+        fallback = TypedAnalysis::module_bindings(&working);
+        rebuilt = true;
+        ModuleFacts::bound(&fallback)
     };
     let mut reserved = collect_reserved_names(&working);
-    let mut plan = allocate_module_plan(&mut working, options, &mut reserved)?;
+    let mut plan = allocate_module_plan(&mut working, options, None, &mut reserved)?;
 
     match options.mode {
         TypedModuleMode::PreserveEsm => collect_native_module_requests(&working, &mut plan)?,
         TypedModuleMode::PreserveCommonJs | TypedModuleMode::BundledCommonJs => {
-            lower_esm_to_common_js(&mut working, analysis, options, &mut plan, &mut reserved)?;
+            lower_esm_to_common_js(&mut working, &facts, options, &mut plan, &mut reserved)?;
         }
     }
     abstractify_runtime_requests(&mut working, &mut plan)?;
@@ -829,7 +812,133 @@ pub(crate) fn plan_owned_typed_modules(
     }
     working.validate()?;
     plan.prepared_revision = working.revision();
-    Ok((working, plan))
+    Ok((working, plan, rebuilt))
+}
+
+/// Readable output keeps these calls intact. Restrict the proof to ordinary
+/// global member calls with literal arguments: no eval, require, bindings,
+/// computed keys, nested expressions or wrapper references.
+fn plain_effect_call(program: &TypedProgram, expression: NodeId) -> bool {
+    let Some(IrNodeData::CallExpression {
+        callee,
+        arguments,
+        optional: false,
+    }) = program.node(expression).map(|node| node.data())
+    else {
+        return false;
+    };
+    let Some(IrNodeData::MemberExpression {
+        object,
+        property_kind: PropertyKeyKind::Identifier,
+        optional: false,
+        ..
+    }) = program.node(*callee).map(|node| node.data())
+    else {
+        return false;
+    };
+    matches!(
+        program.node(*object).map(|n| n.data()),
+        Some(IrNodeData::Identifier { .. })
+    ) && name_record(program, *object).is_some_and(|(_, name)| {
+        name.symbol().is_none()
+            && !matches!(
+                name.original(),
+                "module" | "exports" | "__wake_require__" | "require" | "eval"
+            )
+    }) && program.list(*arguments).is_some_and(|args| {
+        args.items().iter().all(|&arg| {
+            matches!(
+                program.node(arg).map(|n| n.data()),
+                Some(
+                    IrNodeData::StringLiteral { .. }
+                        | IrNodeData::BooleanLiteral { .. }
+                        | IrNodeData::NullLiteral
+                )
+            )
+        })
+    })
+}
+
+/// Bare imports need only the normal static request sentinels. Prove the
+/// whole body first so a failed proof returns the exact original arena.
+pub(crate) fn try_plan_readable_effects(
+    mut program: TypedProgram,
+    options: &TypedModuleOptions,
+) -> Result<(TypedProgram, Option<TypedModulePlan>), TypedModuleError> {
+    if options.mode != TypedModuleMode::BundledCommonJs
+        || !options.export_stars.is_empty()
+        || !options.linker_liveness.roots.is_empty()
+        || !program.symbols().is_empty()
+    {
+        return Ok((program, None));
+    }
+    let body = program_body(&program)?;
+    let mut sites = Vec::new();
+    let mut requests = Vec::new();
+    for (index, &stmt) in program
+        .list(body)
+        .expect("validated body")
+        .items()
+        .iter()
+        .enumerate()
+    {
+        let record = program.node(stmt).expect("validated statement");
+        match *record.data() {
+            IrNodeData::ImportDeclaration {
+                specifiers,
+                source,
+                attributes: None,
+            } if program
+                .list(specifiers)
+                .is_some_and(|list| list.items().is_empty()) =>
+            {
+                let Some(text) = string_value(&program, source) else {
+                    return Ok((program, None));
+                };
+                sites.push(index);
+                requests.push(TypedModuleRequestEdge {
+                    specifier: text.to_owned(),
+                    kind: TypedModuleRequestKind::StaticImport,
+                    origin: derived_origin(record.origin()),
+                });
+            }
+            IrNodeData::ExpressionStatement { expression, .. }
+                if plain_effect_call(&program, expression) => {}
+            _ => return Ok((program, None)),
+        }
+    }
+    validate_liveness(&program, options)?;
+    let mut reserved = collect_reserved_names(&program);
+    let mut plan = allocate_module_plan(&mut program, options, Some(sites), &mut reserved)?;
+    plan.had_esm = !requests.is_empty();
+    let mut edits = Vec::with_capacity(requests.len());
+    for (&index, edge) in plan.effect_sites.as_deref().unwrap().iter().zip(&requests) {
+        let stmt = program.list(body).expect("validated body").items()[index];
+        let origin = program.node(stmt).expect("validated import").origin();
+        let request = request_statement(
+            &SyntheticFactory::new(&mut program),
+            &plan.static_import_request,
+            &edge.specifier,
+            origin,
+        )?;
+        edits.push((index, [request]));
+    }
+    plan.requests = requests;
+    if !edits.is_empty() {
+        program.replace_imports(body, &edits)?;
+        program.validate()?;
+    }
+    plan.prepared_revision = program.revision();
+    // Requests were created above, in body order. No subsequent pass edits
+    // this revision. Check against the full sealing traversal in debug builds.
+    plan.sealed_revision = Some(program.revision());
+    #[cfg(debug_assertions)]
+    {
+        let mut check = plan.clone();
+        seal_typed_module_plan(&program, &mut check)?;
+        debug_assert_eq!(check, plan);
+    }
+    Ok((program, Some(plan)))
 }
 
 /// Plan an exact binding-free bundled module without constructing a whole-program semantic
@@ -916,7 +1025,7 @@ pub(crate) fn try_plan_owned_trivial_bundled_module(
         replace_program_statement(&mut working, statement, &[])?;
     }
     let mut reserved = collect_reserved_names(&working);
-    let mut plan = allocate_module_plan(&mut working, options, &mut reserved)?;
+    let mut plan = allocate_module_plan(&mut working, options, None, &mut reserved)?;
     plan.had_esm = had_esm;
     working.validate()?;
     plan.prepared_revision = working.revision();
@@ -1153,6 +1262,7 @@ pub fn finalize_owned_typed_modules(
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static REQUEST_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FINALIZATION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1175,7 +1285,7 @@ fn finalize_typed_modules_in_place(
         });
     }
     if plan.finalized {
-        validate_no_pending_module_requests_after_validation(program, plan)?;
+        validate_no_pending_module_requests(program, plan)?;
         return Err(TypedModuleError::InvalidInput {
             phase: TypedModulePhase::Finalize,
             message: "module plan was already finalized".into(),
@@ -1201,41 +1311,58 @@ fn finalize_typed_modules_in_place(
     rewrite_resource_urls(program, facts)?;
     insert_esmodule_marker(program, plan, facts.no_esmodule)?;
     finalize_runtime_sentinels(program, plan)?;
-    program.validate()?;
-    validate_no_pending_module_requests_after_validation(program, plan)?;
+    validate_no_pending_module_requests(program, plan)?;
     plan.finalized = true;
     plan.sealed_revision = Some(program.revision());
     Ok(report)
 }
 
 /// Emission boundary invariant: no live request/default sentinel may reach typed codegen.
-#[cfg(test)]
 fn validate_no_pending_module_requests(
     program: &TypedProgram,
     plan: &TypedModulePlan,
 ) -> Result<(), TypedModuleError> {
-    program.validate()?;
-    validate_no_pending_module_requests_after_validation(program, plan)
+    check_pending_symbols(program, plan, false)
 }
 
 fn validate_no_pending_module_requests_after_validation(
     program: &TypedProgram,
     plan: &TypedModulePlan,
 ) -> Result<(), TypedModuleError> {
-    let sentinels = plan.pending_bindings().map(|binding| binding.symbol);
+    check_pending_symbols(program, plan, true)
+}
+
+fn check_pending_symbols(
+    program: &TypedProgram,
+    plan: &TypedModulePlan,
+    validated: bool,
+) -> Result<(), TypedModuleError> {
+    let sentinels = plan
+        .pending_bindings()
+        .map(|binding| binding.map(|b| b.symbol));
     let mut count = 0_usize;
     let mut found = BTreeSet::new();
-    for node in program.subtree_preorder(program.root())? {
-        let IrNodeData::Name { name } = program.node(node).expect("validated node").data() else {
-            continue;
-        };
-        let Some(symbol) = program.name(*name).expect("validated name").symbol() else {
-            continue;
-        };
-        if sentinels.contains(&symbol) {
+    let mut check = |symbol| {
+        if sentinels.contains(&Some(symbol)) {
             count += 1;
             found.insert(symbol);
         }
+    };
+    if validated {
+        program.collect_subtree(
+            program.root(),
+            |_| true,
+            |node| {
+                if let IrNodeData::Name { name } = program.node(node)?.data()
+                    && let Some(symbol) = program.name(*name)?.symbol()
+                {
+                    check(symbol);
+                }
+                None::<()>
+            },
+        )?;
+    } else {
+        program.validate_with_symbols(true, check)?;
     }
     if count == 0 {
         Ok(())
@@ -1261,182 +1388,224 @@ pub fn seal_typed_module_plan(
             message: "a finalized module plan cannot be resealed".into(),
         });
     }
-    // These queries observe one immutable revision. Keep their diagnostic order,
-    // but build the ordered list of reachable nodes only once. Commit the plan
-    // after all fallible checks so an invalid request leaves the old seal intact.
-    let nodes = program.preorder_validated()?;
-    let requests = live_module_requests(program, plan, &nodes)?;
+    // Collect all facts from one immutable revision. Keep the first shape
+    // error pending so malformed requests still take diagnostic precedence.
+    let mut request_sites = Vec::new();
+    let mut requests = Vec::new();
+    let mut capabilities = TypedModuleRuntimeCapabilities::default();
     let mut live_symbols = if plan.retained_liveness.is_empty() {
         Vec::new()
     } else {
         vec![false; program.symbols().len()]
     };
-    validate_pending_request_shapes(program, plan, &nodes, &mut live_symbols)?;
-    plan.runtime_capabilities = collect_runtime_capabilities(program, plan, &nodes);
+    let sentinels = plan
+        .pending_bindings()
+        .map(|binding| binding.map(|b| b.symbol));
+    let mut request_status = Ok(());
+    let mut shape_status = Ok(());
+    program.collect_subtree(
+        program.root(),
+        |_| true,
+        |node| {
+            let record = program.node(node).expect("validated live node");
+            match record.data() {
+                IrNodeData::Name { .. } if shape_status.is_ok() => {
+                    shape_status = check_request_name(program, node, &sentinels, &mut live_symbols);
+                }
+                IrNodeData::MemberExpression {
+                    object,
+                    property,
+                    property_kind: PropertyKeyKind::Identifier,
+                    ..
+                } if !capabilities.meta_url
+                    && identifier_symbol(program, *object)
+                        == Some(plan.runtime.internal_require.symbol) =>
+                {
+                    capabilities.meta_url = name_record(program, *property)
+                        .is_some_and(|(_, name)| name.original() == "metaUrl");
+                }
+                IrNodeData::ImportDeclaration { .. }
+                | IrNodeData::ExportAllDeclaration { .. }
+                | IrNodeData::ExportNamedDeclaration { .. }
+                | IrNodeData::CallExpression { .. }
+                    if request_status.is_ok() =>
+                {
+                    request_status = collect_module_request(
+                        program,
+                        plan,
+                        node,
+                        &mut requests,
+                        &mut request_sites,
+                    );
+                }
+                _ => {}
+            }
+            None::<()>
+        },
+    )?;
+    request_status?;
+    shape_status?;
+    plan.runtime_capabilities = capabilities;
     plan.requests = requests;
+    // The effect-only planner already carries its own statement index.
+    plan.request_sites = plan
+        .effect_sites
+        .is_none()
+        .then(|| request_sites.into_boxed_slice());
     plan.retained_liveness
         .retain(|root| live_symbols.get(root.symbol as usize) == Some(&true));
     plan.sealed_revision = Some(program.revision());
     Ok(())
 }
 
-fn collect_runtime_capabilities(
+fn collect_module_request(
     program: &TypedProgram,
     plan: &TypedModulePlan,
-    nodes: &[NodeId],
-) -> TypedModuleRuntimeCapabilities {
-    let mut capabilities = TypedModuleRuntimeCapabilities::default();
-    for &node in nodes {
-        let IrNodeData::MemberExpression {
-            object,
-            property,
-            property_kind: PropertyKeyKind::Identifier,
+    node: NodeId,
+    output: &mut Vec<TypedModuleRequestEdge>,
+    sites: &mut Vec<NodeId>,
+) -> Result<(), TypedModuleError> {
+    let record = program.node(node).expect("validated live node");
+    match record.data() {
+        IrNodeData::ImportDeclaration { source, .. }
+        | IrNodeData::ExportAllDeclaration { source, .. }
+        | IrNodeData::ExportNamedDeclaration {
+            source: Some(source),
             ..
-        } = program.node(node).expect("validated live node").data()
-        else {
-            continue;
-        };
-        if identifier_symbol(program, *object) != Some(plan.runtime.internal_require.symbol) {
-            continue;
-        }
-        if name_record(program, *property).is_some_and(|(_, name)| name.original() == "metaUrl") {
-            capabilities.meta_url = true;
-            break;
-        }
-    }
-    capabilities
-}
-
-fn live_module_requests(
-    program: &TypedProgram,
-    plan: &TypedModulePlan,
-    nodes: &[NodeId],
-) -> Result<Vec<TypedModuleRequestEdge>, TypedModuleError> {
-    let mut output = Vec::new();
-    for &node in nodes {
-        let record = program.node(node).expect("validated live node");
-        match record.data() {
-            IrNodeData::ImportDeclaration { source, .. }
-            | IrNodeData::ExportAllDeclaration { source, .. }
-            | IrNodeData::ExportNamedDeclaration {
-                source: Some(source),
-                ..
-            } => {
-                let specifier = match native_module_source(program, *source) {
-                    Some(NativeModuleSource::Utf8(specifier)) => specifier,
-                    Some(NativeModuleSource::Unrepresentable) => continue,
-                    None => {
-                        return Err(module_error(
-                            TypedModulePhase::Plan,
-                            Some(*source),
-                            "live native module source is not a string literal",
-                        ));
-                    }
-                };
-                output.push(TypedModuleRequestEdge {
-                    specifier: specifier.to_owned(),
-                    kind: TypedModuleRequestKind::StaticImport,
-                    origin: record.origin(),
-                });
-            }
-            IrNodeData::CallExpression {
-                callee, arguments, ..
-            } => {
-                let Some(symbol) = identifier_symbol(program, *callee) else {
-                    continue;
-                };
-                let kind = if symbol == plan.static_import_request.symbol {
-                    Some(TypedModuleRequestKind::StaticImport)
-                } else if symbol == plan.require_request.symbol {
-                    Some(TypedModuleRequestKind::Require)
-                } else if symbol == plan.dynamic_request.symbol {
-                    Some(TypedModuleRequestKind::DynamicImport)
-                } else {
-                    None
-                };
-                let Some(kind) = kind else { continue };
-                let arguments = program
-                    .list(*arguments)
-                    .expect("validated request arguments")
-                    .items();
-                let Some(&source) = arguments.first() else {
+        } => {
+            let specifier = match native_module_source(program, *source) {
+                Some(NativeModuleSource::Utf8(specifier)) => specifier,
+                Some(NativeModuleSource::Unrepresentable) => return Ok(()),
+                None => {
                     return Err(module_error(
                         TypedModulePhase::Plan,
-                        Some(node),
-                        "live module sentinel has no source argument",
+                        Some(*source),
+                        "live native module source is not a string literal",
                     ));
-                };
-                let specifier = string_value(program, source).ok_or_else(|| {
-                    module_error(
-                        TypedModulePhase::Plan,
-                        Some(source),
-                        "live module sentinel source is not a string literal",
-                    )
-                })?;
-                output.push(TypedModuleRequestEdge {
-                    specifier: specifier.to_owned(),
-                    kind,
-                    origin: record.origin(),
-                });
-            }
-            _ => {}
+                }
+            };
+            output.push(TypedModuleRequestEdge {
+                specifier: specifier.to_owned(),
+                kind: TypedModuleRequestKind::StaticImport,
+                origin: record.origin(),
+            });
         }
+        IrNodeData::CallExpression {
+            callee, arguments, ..
+        } => {
+            let Some(symbol) = identifier_symbol(program, *callee) else {
+                return Ok(());
+            };
+            let kind = if symbol == plan.static_import_request.symbol {
+                Some(TypedModuleRequestKind::StaticImport)
+            } else if plan
+                .require_request
+                .as_ref()
+                .is_some_and(|b| symbol == b.symbol)
+            {
+                Some(TypedModuleRequestKind::Require)
+            } else if plan
+                .dynamic_request
+                .as_ref()
+                .is_some_and(|b| symbol == b.symbol)
+            {
+                Some(TypedModuleRequestKind::DynamicImport)
+            } else {
+                None
+            };
+            if kind.is_some()
+                || plan
+                    .default_read
+                    .as_ref()
+                    .is_some_and(|b| symbol == b.symbol)
+                || plan
+                    .namespace_read
+                    .as_ref()
+                    .is_some_and(|b| symbol == b.symbol)
+            {
+                sites.push(node);
+            }
+            let Some(kind) = kind else { return Ok(()) };
+            let arguments = program
+                .list(*arguments)
+                .expect("validated request arguments")
+                .items();
+            let Some(&source) = arguments.first() else {
+                return Err(module_error(
+                    TypedModulePhase::Plan,
+                    Some(node),
+                    "live module sentinel has no source argument",
+                ));
+            };
+            let specifier = string_value(program, source).ok_or_else(|| {
+                module_error(
+                    TypedModulePhase::Plan,
+                    Some(source),
+                    "live module sentinel source is not a string literal",
+                )
+            })?;
+            output.push(TypedModuleRequestEdge {
+                specifier: specifier.to_owned(),
+                kind,
+                origin: record.origin(),
+            });
+        }
+        _ => {}
     }
-    Ok(output)
+
+    Ok(())
 }
 
-fn validate_pending_request_shapes(
+fn check_request_name(
     program: &TypedProgram,
-    plan: &TypedModulePlan,
-    nodes: &[NodeId],
+    node: NodeId,
+    sentinels: &[Option<SymbolId>],
     live_symbols: &mut [bool],
 ) -> Result<(), TypedModuleError> {
-    let sentinels = plan.pending_bindings().map(|binding| binding.symbol);
-    for &node in nodes {
-        let IrNodeData::Name { name } = program.node(node).expect("validated node").data() else {
-            continue;
-        };
-        let record = program.name(*name).expect("validated name");
-        let Some(symbol) = record.symbol() else {
-            continue;
-        };
-        if let Some(live) = live_symbols.get_mut(symbol as usize) {
-            *live = true;
-        }
-        if !sentinels.contains(&symbol) {
-            continue;
-        }
-        let Some(identifier) = program.node(node).and_then(|node| node.parent()) else {
-            return Err(module_error(
-                TypedModulePhase::Plan,
-                Some(node),
-                "module sentinel name is detached from an identifier",
-            ));
-        };
-        let Some(call) = program
-            .node(identifier.parent())
-            .and_then(|node| node.parent())
-        else {
-            return Err(module_error(
-                TypedModulePhase::Plan,
-                Some(node),
-                "module sentinel identifier is not a call callee",
-            ));
-        };
-        if identifier.role() != ChildRole::IdentifierName
-            || call.role() != ChildRole::Callee
-            || !matches!(
-                program.node(call.parent()).map(|node| node.data()),
-                Some(IrNodeData::CallExpression { .. })
-            )
-        {
-            return Err(module_error(
-                TypedModulePhase::Plan,
-                Some(node),
-                "module sentinel occurs outside a direct call callee",
-            ));
-        }
+    let IrNodeData::Name { name } = program.node(node).expect("validated node").data() else {
+        return Ok(());
+    };
+    let record = program.name(*name).expect("validated name");
+    let Some(symbol) = record.symbol() else {
+        return Ok(());
+    };
+    if let Some(live) = live_symbols.get_mut(symbol as usize) {
+        *live = true;
     }
+    if !sentinels.contains(&Some(symbol)) {
+        return Ok(());
+    }
+    let Some(identifier) = program.node(node).and_then(|node| node.parent()) else {
+        return Err(module_error(
+            TypedModulePhase::Plan,
+            Some(node),
+            "module sentinel name is detached from an identifier",
+        ));
+    };
+    let Some(call) = program
+        .node(identifier.parent())
+        .and_then(|node| node.parent())
+    else {
+        return Err(module_error(
+            TypedModulePhase::Plan,
+            Some(node),
+            "module sentinel identifier is not a call callee",
+        ));
+    };
+    if identifier.role() != ChildRole::IdentifierName
+        || call.role() != ChildRole::Callee
+        || !matches!(
+            program.node(call.parent()).map(|node| node.data()),
+            Some(IrNodeData::CallExpression { .. })
+        )
+    {
+        return Err(module_error(
+            TypedModulePhase::Plan,
+            Some(node),
+            "module sentinel occurs outside a direct call callee",
+        ));
+    }
+
     Ok(())
 }
 
@@ -1511,28 +1680,15 @@ fn allocate_runtime_binding(
 
 fn allocate_exact_runtime_binding(
     program: &mut TypedProgram,
-    name: &str,
+    name: std::sync::Arc<str>,
     kind: DeclKind,
 ) -> Result<TypedRuntimeBinding, TypedModuleError> {
-    let symbol = program.allocate_symbol(name.to_owned(), kind)?;
+    let original_name = name.to_string();
+    let symbol = program.allocate_shared_symbol(name, kind)?;
     Ok(TypedRuntimeBinding {
         symbol,
-        original_name: name.to_owned(),
+        original_name,
     })
-}
-
-fn allocate_wrapper_runtime_binding(
-    program: &mut TypedProgram,
-    reserved: &mut HashSet<String>,
-    mode: TypedModuleMode,
-    name: &str,
-    kind: DeclKind,
-) -> Result<TypedRuntimeBinding, TypedModuleError> {
-    if mode == TypedModuleMode::BundledCommonJs {
-        allocate_runtime_binding(program, reserved, name, kind)
-    } else {
-        allocate_exact_runtime_binding(program, name, kind)
-    }
 }
 
 fn allocate_namespace_binding(
@@ -1848,9 +2004,148 @@ fn collect_native_module_requests(
     Ok(())
 }
 
+fn apply_import_edits(
+    program: &mut TypedProgram,
+    body: ListId,
+    edits: &[(usize, Vec<NodeId>)],
+) -> Result<(), TypedModuleError> {
+    match edits {
+        [] => {}
+        [(position, replacements)] => {
+            program.splice_list(body, *position..*position + 1, replacements)?;
+        }
+        edits => program.replace_imports(body, edits)?,
+    }
+
+    Ok(())
+}
+
+/// Only ordinary reads need rewriting. For static modules the owned IR already
+/// carries symbol identity, including references captured by nested functions.
+#[derive(Default)]
+struct ModuleFacts<'a> {
+    bindings: Option<&'a TypedBindings>,
+    reads: HashMap<SymbolId, Vec<(NameId, NodeId)>>,
+}
+
+impl<'a> ModuleFacts<'a> {
+    fn bound(bindings: &'a TypedBindings) -> Self {
+        Self {
+            bindings: Some(bindings),
+            ..Default::default()
+        }
+    }
+
+    fn index(program: &TypedProgram) -> Option<Self> {
+        let mut facts = Self::default();
+        let strict = matches!(
+            program.node(program.root())?.data(),
+            IrNodeData::Program { strict: true, .. }
+        );
+        for node in program.nodes() {
+            if node.is_tombstone() {
+                continue;
+            }
+            match *node.data() {
+                IrNodeData::WithStatement { .. } => return None,
+                IrNodeData::ImportSpecifier { local, .. } => {
+                    let (_, binding) = name_record(program, local)?;
+                    let symbol = program.symbol(binding.symbol()?)?;
+                    // The scope walk also handles legacy functions and frozen names.
+                    if !strict
+                        || symbol.decl_kind() != DeclKind::Import
+                        || symbol.original_name() == "arguments"
+                    {
+                        return None;
+                    }
+                }
+                IrNodeData::Name { name } => {
+                    let occurrence = program.name(name)?;
+                    let Some(symbol) = occurrence.symbol() else {
+                        // Missing export IDs need the top-level declaration map.
+                        if occurrence.role() == NameRole::ExportLocal
+                            || (occurrence.role() == NameRole::Reference
+                                && occurrence.original() == "eval")
+                        {
+                            return None;
+                        }
+                        continue;
+                    };
+                    if program.symbol(symbol)?.decl_kind() != DeclKind::Import {
+                        continue;
+                    }
+                    match occurrence.role() {
+                        NameRole::ImportBinding => continue,
+                        NameRole::ExportLocal => {}
+                        NameRole::Reference => {
+                            let identifier = program.node(node.parent()?.parent())?;
+                            if !matches!(identifier.data(), IrNodeData::Identifier { .. }) {
+                                return None;
+                            }
+                            let link = identifier.parent()?;
+                            if matches!(link.role(), ChildRole::UpdateArgument | ChildRole::ForLeft)
+                                || (link.role() == ChildRole::Left
+                                    && matches!(
+                                        program.node(link.parent())?.data(),
+                                        IrNodeData::AssignmentExpression { .. }
+                                    ))
+                            {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                    facts
+                        .reads
+                        .entry(symbol)
+                        .or_default()
+                        .push((name, node.id()));
+                }
+                _ => {}
+            }
+        }
+        // Detached edits may allocate nodes in a different order from NameIds.
+        for reads in facts.reads.values_mut() {
+            reads.sort_unstable_by_key(|&(name, _)| name);
+            if reads.windows(2).any(|w| w[0].0 == w[1].0) {
+                return None;
+            }
+        }
+        Some(facts)
+    }
+
+    fn has_reads(&self, symbol: SymbolId) -> bool {
+        self.reads.contains_key(&symbol)
+            || self
+                .bindings
+                .and_then(|b| b.symbol(symbol))
+                .is_some_and(|s| !s.reads().is_empty())
+    }
+
+    fn read_nodes(&self, symbol: SymbolId) -> impl Iterator<Item = NodeId> + '_ {
+        let indexed = self
+            .reads
+            .get(&symbol)
+            .into_iter()
+            .flatten()
+            .map(|&(_, node)| node);
+        let bound = self.bindings.into_iter().flat_map(move |b| {
+            b.symbol(symbol)
+                .into_iter()
+                .flat_map(|f| f.reads())
+                .filter_map(move |&id| {
+                    let usage = b.name_use(id)?;
+                    // Rewriting a read-write target would mutate the export.
+                    (usage.access() == NameAccess::Read).then_some(usage.node())
+                })
+        });
+        indexed.chain(bound)
+    }
+}
+
 fn lower_esm_to_common_js(
     program: &mut TypedProgram,
-    analysis: &TypedBindings,
+    analysis: &ModuleFacts<'_>,
     options: &TypedModuleOptions,
     plan: &mut TypedModulePlan,
     reserved: &mut HashSet<String>,
@@ -1873,8 +2168,8 @@ fn lower_esm_to_common_js(
     plan.had_esm = had_esm;
     let local_export_names = collect_local_export_names(program, &original)?;
     let module_bindings = analysis
-        .scopes()
-        .first()
+        .bindings
+        .and_then(|b| b.scopes().first())
         .into_iter()
         .flat_map(|scope| scope.symbols().iter().copied())
         .filter_map(|symbol| {
@@ -1910,16 +2205,16 @@ fn lower_esm_to_common_js(
         )?;
         import_edits.push((position, replacements));
     }
-    match import_edits.as_slice() {
-        [] => {}
-        [(position, replacements)] => {
-            program.splice_list(body, *position..*position + 1, replacements)?;
-        }
-        edits => program.replace_imports(body, edits)?,
+    apply_import_edits(program, body, &import_edits)?;
+
+    if let Some(bindings) = analysis.bindings {
+        refresh_imports_before_direct_eval(
+            program,
+            bindings,
+            plan.default_read.as_ref().expect("general module plan"),
+            &eval_snapshots,
+        )?;
     }
-
-    refresh_imports_before_direct_eval(program, analysis, &plan.default_read, &eval_snapshots)?;
-
     for statement in original.iter().copied() {
         if !matches!(
             program.node(statement).map(|node| node.data()),
@@ -2000,7 +2295,7 @@ fn collect_local_export_names(
 
 fn lower_import_declaration(
     program: &mut TypedProgram,
-    analysis: &TypedBindings,
+    analysis: &ModuleFacts<'_>,
     options: &TypedModuleOptions,
     plan: &mut TypedModulePlan,
     reserved: &mut HashSet<String>,
@@ -2082,12 +2377,11 @@ fn lower_import_declaration(
             None => None,
         };
         let frozen = analysis
-            .symbol(binding.symbol)
+            .bindings
+            .and_then(|b| b.symbol(binding.symbol))
             .is_some_and(|facts| facts.is_frozen());
         let live = frozen
-            || analysis
-                .symbol(binding.symbol)
-                .is_some_and(|facts| !facts.reads().is_empty())
+            || analysis.has_reads(binding.symbol)
             || options
                 .linker_liveness
                 .contains(options.module_id, binding.symbol)
@@ -2153,9 +2447,8 @@ fn lower_import_declaration(
         requires_namespace_interop: false,
     });
     let has_direct_eval = analysis
-        .scopes()
-        .iter()
-        .any(|scope| scope.contains_direct_eval());
+        .bindings
+        .is_some_and(|b| b.scopes().iter().any(|scope| scope.contains_direct_eval()));
 
     for entry in &entries {
         if !entry.live {
@@ -2180,7 +2473,7 @@ fn lower_import_declaration(
         replace_import_reads(
             program,
             analysis,
-            &plan.default_read,
+            plan.default_read.as_ref().expect("general module plan"),
             &imported,
             entry.frozen,
         )?;
@@ -2200,7 +2493,12 @@ fn lower_import_declaration(
     )?];
     if requires_namespace_interop {
         let raw = factory.reference(&request_namespace)?;
-        let initializer = request_call(&factory, &plan.namespace_read, vec![raw], origin)?;
+        let initializer = request_call(
+            &factory,
+            plan.namespace_read.as_ref().expect("general module plan"),
+            vec![raw],
+            origin,
+        )?;
         declarations.push(variable_declaration(
             &factory,
             VarKind::Const,
@@ -2220,7 +2518,12 @@ fn lower_import_declaration(
             kind: entry.kind,
             namespace: request_namespace.clone(),
         };
-        let initializer = import_value_expression(&factory, &plan.default_read, &imported, origin)?;
+        let initializer = import_value_expression(
+            &factory,
+            plan.default_read.as_ref().expect("general module plan"),
+            &imported,
+            origin,
+        )?;
         declarations.push(variable_declaration(
             &factory,
             if has_direct_eval {
@@ -2301,7 +2604,7 @@ fn import_namespace_reference(
 
 fn replace_import_reads(
     program: &mut TypedProgram,
-    analysis: &TypedBindings,
+    analysis: &ModuleFacts<'_>,
     default_read: &TypedRuntimeBinding,
     imported: &ImportedBinding,
     preserve_with_body_reads: bool,
@@ -2311,21 +2614,7 @@ fn replace_import_reads(
     {
         return Ok(());
     }
-    let reads = analysis
-        .symbol(imported.symbol)
-        .map(|facts| facts.reads().to_vec())
-        .unwrap_or_default();
-    for read in reads {
-        let Some(name_use) = analysis.name_use(read) else {
-            continue;
-        };
-        if name_use.access() != NameAccess::Read {
-            // Import bindings are immutable assignment targets. A read-write occurrence such as
-            // `value++` must retain the original local target so the runtime preserves its normal
-            // assignment error; replacing it with `namespace.value++` would mutate the export.
-            continue;
-        }
-        let name_node = name_use.node();
+    for name_node in analysis.read_nodes(imported.symbol) {
         let Some(identifier) = program
             .node(name_node)
             .and_then(|node| node.parent())
@@ -2834,7 +3123,12 @@ fn lower_export_declaration(
                     let local_name = local_name.expect("source re-export local name");
                     let object = factory.reference(namespace)?;
                     if local_name == "default" {
-                        request_call(&factory, &plan.default_read, vec![object], origin)?
+                        request_call(
+                            &factory,
+                            plan.default_read.as_ref().expect("general module plan"),
+                            vec![object],
+                            origin,
+                        )?
                     } else {
                         let property = factory.string(&local_name)?;
                         factory.computed_member(object, property)?
@@ -3188,9 +3482,12 @@ fn export_local_value(
             )?;
             Ok(factory.computed_member(namespace, property)?)
         }
-        ImportSpecifierKind::Default => {
-            request_call(factory, &plan.default_read, vec![namespace], origin)
-        }
+        ImportSpecifierKind::Default => request_call(
+            factory,
+            plan.default_read.as_ref().expect("general module plan"),
+            vec![namespace],
+            origin,
+        ),
     }
 }
 
@@ -3483,8 +3780,12 @@ fn abstractify_runtime_requests(
                 };
                 let source = program.clone_detached_subtree(items[0])?;
                 let factory = SyntheticFactory::new(program);
-                let replacement =
-                    request_call(&factory, &plan.require_request, vec![source], origin)?;
+                let replacement = request_call(
+                    &factory,
+                    plan.require_request.as_ref().expect("general module plan"),
+                    vec![source],
+                    origin,
+                )?;
                 factory
                     .program
                     .borrow_mut()
@@ -3508,7 +3809,12 @@ fn abstractify_runtime_requests(
                     arguments.push(options);
                 }
                 let factory = SyntheticFactory::new(program);
-                let replacement = request_call(&factory, &plan.dynamic_request, arguments, origin)?;
+                let replacement = request_call(
+                    &factory,
+                    plan.dynamic_request.as_ref().expect("general module plan"),
+                    arguments,
+                    origin,
+                )?;
                 factory
                     .program
                     .borrow_mut()
@@ -3657,6 +3963,24 @@ fn finalize_runtime_sentinels(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
 ) -> Result<(), TypedModuleError> {
+    // The ordinary synchronous internal loader is already final. Only
+    // materialize the reverse traversal when a sentinel can be present.
+    let runtime = &plan.runtime;
+    let symbols = [
+        runtime.export_live.symbol,
+        runtime.mark_esmodule.symbol,
+        runtime.export_all.symbol,
+        runtime.internal_require_async.symbol,
+        runtime.internal_import.symbol,
+        runtime.external_require.symbol,
+    ];
+    if !program
+        .names()
+        .iter()
+        .any(|name| name.symbol().is_some_and(|id| symbols.contains(&id)))
+    {
+        return Ok(());
+    }
     let nodes = program.preorder_validated()?;
     for node in nodes.into_iter().rev() {
         let Some(record) = program.node(node) else {

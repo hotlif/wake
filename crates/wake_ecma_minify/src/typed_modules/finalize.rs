@@ -14,9 +14,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use wake_ecma_ast::LogicalOperator;
 use wake_ecma_semantic::{DeclKind, SymbolId};
 
+type Resolved<'a> = HashMap<(&'a str, TypedModuleRequestKind), &'a TypedFinalModuleTarget>;
+
 pub(super) fn validate_final_facts(
     facts: &TypedFinalModuleFacts,
-) -> Result<HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>, TypedModuleError> {
+) -> Result<Resolved<'_>, TypedModuleError> {
     let mut resolved = HashMap::new();
     for module in &facts.modules {
         if module.specifier.is_empty() {
@@ -80,8 +82,8 @@ pub(super) fn validate_final_facts(
         }
         if resolved
             .insert(
-                (module.specifier.clone(), module.request_kind),
-                module.target.clone(),
+                (module.specifier.as_str(), module.request_kind),
+                &module.target,
             )
             .is_some()
         {
@@ -102,7 +104,7 @@ pub(super) fn validate_final_facts(
                 message: "kind-specific rewrites must have non-empty source and target".into(),
             });
         }
-        if !rewrite_keys.insert((rewrite.specifier.clone(), rewrite.request_kind)) {
+        if !rewrite_keys.insert((rewrite.specifier.as_str(), rewrite.request_kind)) {
             return Err(TypedModuleError::InvalidInput {
                 phase: TypedModulePhase::Finalize,
                 message: format!(
@@ -116,11 +118,11 @@ pub(super) fn validate_final_facts(
 }
 
 fn resolved_target<'a>(
-    resolved: &'a HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>,
+    resolved: &Resolved<'a>,
     specifier: &str,
     kind: TypedModuleRequestKind,
 ) -> Option<&'a TypedFinalModuleTarget> {
-    resolved.get(&(specifier.to_owned(), kind))
+    resolved.get(&(specifier, kind)).copied()
 }
 
 fn rewrite_with_kind<'a>(
@@ -156,12 +158,26 @@ fn apply_external_rewrite(
 pub(super) fn finalize_requests(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
-    resolved: &HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>,
+    resolved: &Resolved<'_>,
     facts: &TypedFinalModuleFacts,
     report: &mut TypedFinalModuleReport,
     generated_module_requests: &mut Vec<TypedGeneratedModuleRequest>,
 ) -> Result<(), TypedModuleError> {
-    let nodes = program.preorder_validated()?;
+    // The caller checked the sealed revision before any finalization edits.
+    // Consume nested calls first, as in the full walk for unindexed plans.
+    let nodes = if let Some(sites) = plan.request_sites.take() {
+        sites.into_vec()
+    } else {
+        #[cfg(test)]
+        super::REQUEST_SCANS.set(super::REQUEST_SCANS.get() + 1);
+        program.collect_subtree(
+            program.root(),
+            |_| true,
+            |id| {
+                matches!(program.node(id)?.data(), IrNodeData::CallExpression { .. }).then_some(id)
+            },
+        )?
+    };
     for node in nodes.into_iter().rev() {
         let Some(record) = program.node(node) else {
             continue;
@@ -180,18 +196,34 @@ pub(super) fn finalize_requests(
         };
         let kind = if symbol == plan.static_import_request.symbol {
             Some(TypedModuleRequestKind::StaticImport)
-        } else if symbol == plan.require_request.symbol {
+        } else if plan
+            .require_request
+            .as_ref()
+            .is_some_and(|b| symbol == b.symbol)
+        {
             Some(TypedModuleRequestKind::Require)
-        } else if symbol == plan.dynamic_request.symbol {
+        } else if plan
+            .dynamic_request
+            .as_ref()
+            .is_some_and(|b| symbol == b.symbol)
+        {
             Some(TypedModuleRequestKind::DynamicImport)
         } else {
             None
         };
-        if symbol == plan.default_read.symbol {
+        if plan
+            .default_read
+            .as_ref()
+            .is_some_and(|b| symbol == b.symbol)
+        {
             finalize_default_read(program, plan, node, *arguments, resolved, facts, report)?;
             continue;
         }
-        if symbol == plan.namespace_read.symbol {
+        if plan
+            .namespace_read
+            .as_ref()
+            .is_some_and(|b| symbol == b.symbol)
+        {
             finalize_namespace_read(program, plan, node, *arguments, resolved, facts)?;
             continue;
         }
@@ -672,7 +704,7 @@ fn finalize_namespace_read(
     plan: &mut TypedModulePlan,
     request: NodeId,
     arguments: ListId,
-    resolved: &HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>,
+    resolved: &Resolved<'_>,
     facts: &TypedFinalModuleFacts,
 ) -> Result<(), TypedModuleError> {
     let arguments = program
@@ -742,7 +774,7 @@ fn finalize_default_read(
     plan: &TypedModulePlan,
     request: NodeId,
     arguments: ListId,
-    resolved: &HashMap<(String, TypedModuleRequestKind), TypedFinalModuleTarget>,
+    resolved: &Resolved<'_>,
     facts: &TypedFinalModuleFacts,
     report: &mut TypedFinalModuleReport,
 ) -> Result<(), TypedModuleError> {

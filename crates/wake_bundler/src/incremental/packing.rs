@@ -1,6 +1,7 @@
 //! ADR 0094 P4. Regroup inside a single owner set before projecting static
 //! edges and CSS order. We never infer dependencies from generated text.
-use super::{Arc, FxHashMap, FxHashSet, ModuleEdges, ModuleRec, ModuleRequestKind, portable::Ids};
+use super::{Arc, FxHashMap, FxHashSet, ModuleEdges, ModuleRequestKind, portable::Ids};
+use crate::incremental::ModuleTable;
 use std::collections::BTreeMap;
 use wake_resolver::PackageKey;
 
@@ -18,7 +19,7 @@ pub(super) struct Packing<'a> {
 impl<'a> Packing<'a> {
     pub(super) fn new(
         edges: &FxHashMap<u32, ModuleEdges>,
-        modules: &FxHashMap<u32, ModuleRec>,
+        modules: &ModuleTable,
         bodies: &'a FxHashMap<u32, Arc<String>>,
         styles: &[(u32, String)],
         keys: &'a Ids,

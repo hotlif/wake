@@ -2,10 +2,11 @@
 mod node_modules;
 pub use node_modules::{NodeModulesPath, NodeModulesView};
 
+use arc_swap::ArcSwap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use wake_common::{FileSystem, FxHashMap, fs::normalize};
+use wake_common::{FileSystem, fs::normalize, index::AppendIndex};
 
 use crate::{PnpFileSystem, ResolveOptions, Resolver, pnp::PnpLoadError, pnp::PnpManifest};
 
@@ -27,8 +28,8 @@ pub struct ResolutionContext {
 pub(crate) struct PnpRegistry {
     fs: Arc<dyn FileSystem>,
     context: ResolutionContext,
-    roots: Mutex<FxHashMap<PathBuf, Option<PathBuf>>>,
-    manifests: Mutex<FxHashMap<PathBuf, Result<Arc<PnpManifest>, PnpLoadError>>>,
+    roots: ArcSwap<AppendIndex<PathBuf, Option<PathBuf>>>,
+    manifests: ArcSwap<AppendIndex<PathBuf, Result<Arc<PnpManifest>, PnpLoadError>>>,
 }
 
 impl PnpRegistry {
@@ -36,31 +37,30 @@ impl PnpRegistry {
         Self {
             fs,
             context,
-            roots: Mutex::new(FxHashMap::default()),
-            manifests: Mutex::new(FxHashMap::default()),
+            roots: ArcSwap::from_pointee(AppendIndex::default()),
+            manifests: ArcSwap::from_pointee(AppendIndex::default()),
         }
     }
 
     pub(crate) fn discover_root(&self, issuer_dir: &Path) -> Option<PathBuf> {
         let issuer_dir = normalize(issuer_dir);
-        if let Some(root) = self.roots.lock().unwrap().get(&issuer_dir).cloned() {
+        let cache = self.roots.load();
+        if let Some(root) = cache.get(&issuer_dir).cloned() {
             return root;
         }
         let root = PnpManifest::discover_root(self.fs.as_ref(), &issuer_dir);
-        self.roots.lock().unwrap().insert(issuer_dir, root.clone());
+        cache.insert(issuer_dir, root.clone());
         root
     }
 
     fn manifest(&self, root: &Path) -> Result<Arc<PnpManifest>, PnpLoadError> {
         let root = normalize(root);
-        if let Some(manifest) = self.manifests.lock().unwrap().get(&root).cloned() {
+        let cache = self.manifests.load();
+        if let Some(manifest) = cache.get(&root).cloned() {
             return manifest;
         }
         let manifest = PnpManifest::load(self.fs.as_ref(), &root).map(Arc::new);
-        self.manifests
-            .lock()
-            .unwrap()
-            .insert(root, manifest.clone());
+        cache.insert(root, manifest.clone());
         manifest
     }
 
@@ -112,8 +112,8 @@ impl PnpRegistry {
     }
 
     fn clear(&self) {
-        self.roots.lock().unwrap().clear();
-        self.manifests.lock().unwrap().clear();
+        self.roots.store(Arc::default());
+        self.manifests.store(Arc::default());
     }
 }
 

@@ -8,9 +8,10 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+use wake_common::index::{AppendIndex, Snapshot};
 
-use wake_common::{FileSystem, FxHashMap};
+use wake_common::FileSystem;
 
 use crate::BuildOutput;
 use crate::session::{BuildOptions, BuildRequest, BuildSession};
@@ -58,6 +59,20 @@ impl BuildGeneration {
         BuildSession::new_one_shot(self.fs.view(), options).build_once(request)
     }
 
+    /// Directory publication reads the entry from its chunk. The redundant
+    /// compatibility bundle is omitted, as in BuildSession::build_files.
+    #[doc(hidden)]
+    pub fn build_files_once(
+        &mut self,
+        options: BuildOptions,
+        request: BuildRequest,
+    ) -> Arc<BuildOutput> {
+        Arc::new(
+            BuildSession::new_one_shot(self.fs.view(), options)
+                .build_once_inner(request, None, None, true),
+        )
+    }
+
     /// Collect module placement from this same one-shot build, without parsing emitted scripts.
     #[doc(hidden)]
     pub fn build_once_with_linked_modules(
@@ -70,6 +85,7 @@ impl BuildGeneration {
             request,
             Some(&mut linked),
             None,
+            false,
         );
         (output, linked)
     }
@@ -88,6 +104,7 @@ impl BuildGeneration {
             request,
             None,
             Some(&mut pending),
+            false,
         );
         (output, move |result| pending.finish(result))
     }
@@ -130,7 +147,7 @@ pub(crate) struct GenerationFileSystem {
 struct GenerationShared {
     source: Arc<dyn FileSystem>,
     generation: AtomicU64,
-    active: RwLock<Arc<GenerationState>>,
+    active: Snapshot<GenerationState>,
 }
 
 #[derive(Default)]
@@ -151,7 +168,7 @@ impl GenerationFileSystem {
             shared: Arc::new(GenerationShared {
                 source,
                 generation: AtomicU64::new(0),
-                active: RwLock::new(Arc::new(GenerationState::default())),
+                active: Snapshot::default(),
             }),
         }
     }
@@ -162,20 +179,11 @@ impl GenerationFileSystem {
     }
 
     fn active(&self) -> Arc<GenerationState> {
-        self.shared
-            .active
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.shared.active.load()
     }
 
     fn advance_generation(&self) -> u64 {
-        *self
-            .shared
-            .active
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Arc::new(GenerationState::default());
+        self.shared.active.store(GenerationState::default());
         self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
@@ -233,28 +241,23 @@ impl FileSystem for GenerationFileSystem {
 }
 
 struct QueryCache<T> {
-    entries: Mutex<FxHashMap<OsString, Arc<OnceLock<T>>>>,
+    entries: AppendIndex<OsString, OnceLock<T>>,
 }
 
 impl<T> Default for QueryCache<T> {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(FxHashMap::default()),
+            entries: AppendIndex::default(),
         }
     }
 }
 
 impl<T> QueryCache<T> {
-    fn cell(&self, path: &Path) -> Arc<OnceLock<T>> {
-        let key = path.as_os_str().to_os_string();
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries
-            .entry(key)
-            .or_insert_with(|| Arc::new(OnceLock::new()))
-            .clone()
+    fn cell(&self, path: &Path) -> &OnceLock<T> {
+        let key = path.as_os_str();
+        self.entries
+            .get(key)
+            .unwrap_or_else(|| self.entries.insert(key.to_owned(), OnceLock::new()).0)
     }
 }
 

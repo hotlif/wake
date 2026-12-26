@@ -37,7 +37,7 @@ fn progress_parallel_child() {
     for worker in workers {
         worker.join().unwrap();
     }
-    wake_turbo::executor::global_executor().parallel(vec![|| {
+    wake_dataflow_engine::executor::global_executor().parallel(vec![|| {
         let _progress = wake_common::progress::task("read", || "unscoped.js".into());
     }]);
 }

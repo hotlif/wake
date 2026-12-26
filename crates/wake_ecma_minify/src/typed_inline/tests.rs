@@ -82,6 +82,7 @@ fn original_names(program: &TypedProgram) -> Vec<&str> {
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -192,6 +193,7 @@ fn inlines_zero_argument_primitive_function_and_its_definition_origin() {
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -762,4 +764,31 @@ fn output_is_deterministic_and_large_sources_do_not_disable_inline() {
     run_typed_inline_fixed_point(&mut right, &right_analysis).unwrap();
     assert!(left_stats.functions_inlined() >= 1);
     assert_eq!(left.fingerprint(), right.fingerprint());
+}
+
+#[test]
+fn deferred_readable_dce_matches_eager_flow() {
+    for source in [
+        "const x=1;const a=x;const b=x;consume(x);",
+        "const a=x;let x=1;consume(x);",
+        "let x; if(cond){x=1} x;const unused=()=>x;",
+        "function f(){a;let a=1;return a} keep(f);",
+        "const unused={ [key]: 1 };let key='x';",
+        "class A{[x](){} static y=z} let x='key',z=1;",
+        "try { use(t);let t=1; } catch (e) { e; }",
+        "let a=1;eval('a'); const b=a;",
+    ] {
+        let mut actual = lower(source);
+        let mut expected = actual.clone();
+        let nodes = actual.preorder_validated().unwrap();
+        let full = TypedAnalysis::rebuild(&expected).unwrap();
+        let plan = plan_locals_and_dce(&expected, &LocalFacts::Solved(&full), &nodes).unwrap();
+        // Only compare inputs with no eligible value inlining.
+        assert!(plan.inlines.is_empty(), "{source}");
+        let reference = commit_local_plan(&mut expected, plan).unwrap();
+        let pending = TypedAnalysis::bind_validated(&actual);
+        let stats = eliminate_dead_code_in_order(&mut actual, &pending, &nodes).unwrap();
+        assert_eq!(stats, reference, "{source}");
+        assert_eq!(actual, expected, "{source}");
+    }
 }

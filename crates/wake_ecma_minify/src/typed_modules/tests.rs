@@ -1489,3 +1489,83 @@ fn source_anchor_for_test(origin: IrOrigin) -> Option<wake_common::Span> {
         IrOrigin::Derived { anchor, .. } | IrOrigin::Synthetic { anchor, .. } => anchor,
     }
 }
+
+#[test]
+fn sealed_requests_do_not_rescan_unrelated_calls() {
+    let mut program = lower(
+        "import value from 'a'; consume(value); require('b'); import('c');",
+        SourceType::Module,
+    );
+    let mut plan = plan(&mut program, &cjs_options());
+    seal_typed_module_plan(&program, &mut plan).unwrap();
+    let mut reference = program.clone();
+    let mut fallback = plan.clone();
+    fallback.request_sites = None;
+    let expected = finalize_typed_modules(
+        &mut reference,
+        &mut fallback,
+        &TypedFinalModuleFacts::default(),
+    )
+    .unwrap();
+    REQUEST_SCANS.set(0);
+    let report =
+        finalize_typed_modules(&mut program, &mut plan, &TypedFinalModuleFacts::default()).unwrap();
+    assert_eq!(report.lowered_static_requests, 1);
+    assert_eq!(report.lowered_require_requests, 1);
+    assert_eq!(report.lowered_dynamic_requests, 1);
+    assert_eq!(REQUEST_SCANS.get(), 0);
+    assert_eq!(program, reference);
+    assert_eq!(plan, fallback);
+    assert_eq!(report, expected);
+}
+
+#[test]
+fn indexed_planning_matches_full_binding_with_shadowed_and_captured_imports() {
+    for (source, expect_index) in [
+        (
+            "import foo,{f as call} from 'dep';foo();call(foo);const x={foo};",
+            true,
+        ),
+        (
+            "import {v} from 'dep';function inner(v){return v} use(()=>v,inner);",
+            true,
+        ),
+        ("import * as ns from 'dep';use(ns.x,()=>ns.y);", true),
+        ("import {unused} from 'dep';export * from 'other';", true),
+        ("import {x} from 'dep';export {x as value};", false),
+        (
+            "import {v} from 'dep';function outer(){eval('v')} outer();",
+            false,
+        ),
+        ("import {v} from 'dep';v++;", false),
+        ("import {v} from 'dep';v+=1;", false),
+    ] {
+        for mode in [
+            TypedModuleMode::BundledCommonJs,
+            TypedModuleMode::PreserveCommonJs,
+        ] {
+            let options = TypedModuleOptions {
+                mode,
+                ..cjs_options()
+            };
+            let mut input = lower(source, SourceType::Module);
+            // Parser-lowered local exports may need scope-based lookup.
+            let export = input.nodes().iter().find_map(|node| match node.data() {
+                IrNodeData::Name { name } if input.name(*name)?.role() == NameRole::ExportLocal => {
+                    Some(*name)
+                }
+                _ => None,
+            });
+            if let Some(id) = export {
+                input.set_name_symbol(id, None).unwrap();
+            }
+            let mut reference = input.clone();
+            let expected = plan(&mut reference, &options);
+            let (actual, actual_plan, rebuilt) =
+                plan_owned_typed_modules(input, None, &options).unwrap();
+            assert_eq!(actual, reference, "{source}");
+            assert_eq!(actual_plan, expected, "{source}");
+            assert_eq!(!rebuilt, expect_index, "{source}");
+        }
+    }
+}

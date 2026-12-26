@@ -778,3 +778,194 @@ fn public_path_defaults_and_escapes() {
         out.bundle
     );
 }
+
+#[test]
+fn css_compat_changes_with_target_in_both_output_modes() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("index.js", "import './a.module.css';"),
+        (
+            "a.module.css",
+            ".box { inset: 2px; user-select: none; &:hover { color: oklch(60% 0.1 20); } }",
+        ),
+    ]));
+    for extract in [false, true] {
+        let mut bundler = IncrementalBundler::new(fs.clone());
+        if extract {
+            bundler.enable_css_extraction();
+        }
+        for (browser, version, prefix) in [
+            ("chrome", "69", false),
+            ("safari", "13", true),
+            ("chrome", "130", false),
+        ] {
+            bundler.set_target_env(TargetEnv::new(vec![
+                wake_transform_ecma_env::BrowserTarget::new(browser, version),
+            ]));
+            let out = bundler.build(Path::new("index.js"));
+            assert!(!out.has_errors(), "{:?}", out.diagnostics);
+            let css = if extract {
+                String::from_utf8(out.assets.iter().find(|a| a.is_css).unwrap().bytes.clone())
+                    .unwrap()
+            } else {
+                out.bundle
+            };
+            assert_eq!(css.contains("top:"), version != "130", "{css}");
+            assert_eq!(css.contains("-webkit-user-select:"), prefix, "{css}");
+            assert_eq!(css.contains("&:hover"), version == "130", "{css}");
+        }
+    }
+}
+
+#[test]
+fn css_compat_preserves_import_order_and_rewritten_asset_urls() {
+    let fs = MemoryFileSystem::from_files([
+        ("index.js", "import './theme.css';"),
+        (
+            "theme.css",
+            "@import './base.css';.hero{inset:2px;background-image:url(./dot.png?v=2#icon)}",
+        ),
+        ("base.css", ".base{inset:1px}"),
+        ("dot.png", "IMAGE"),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_extraction()
+        .set_asset_inline_limit(0)
+        .set_public_path("/assets/")
+        .set_target_env(TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+        ]));
+    let out = b.build(Path::new("index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let css = String::from_utf8_lossy(&out.assets.iter().find(|a| a.is_css).unwrap().bytes);
+    let img = out
+        .assets
+        .iter()
+        .find(|a| a.file_name.ends_with(".png"))
+        .unwrap();
+    assert!(
+        css.contains(&format!("/assets/{}?v=2#icon", img.file_name)),
+        "{css}"
+    );
+    assert!(css.find(".base").unwrap() < css.find(".hero").unwrap());
+    assert_eq!(css.matches("top:").count(), 2, "{css}");
+}
+
+#[test]
+fn css_polyfills_follow_usage_targets_and_lazy_chunks() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.js",
+            "import './base.css'; export function load(){return import('./lazy.js')}",
+        ),
+        ("base.css", ".base{color:red}"),
+        ("lazy.js", "import './panel.module.css'; export const n=1;"),
+        ("panel.module.css", ".panel:has(> .active){height:100dvh}"),
+    ]));
+    for extract in [false, true] {
+        let mut b = IncrementalBundler::new(fs.clone());
+        b.enable_code_splitting().enable_minify();
+        if extract {
+            b.enable_css_extraction();
+        }
+        for (version, usage, expected) in [
+            ("69", false, false),
+            ("69", true, true),
+            ("130", true, false),
+            ("69", false, false),
+        ] {
+            b.set_target_env(
+                TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(
+                    "chrome", version,
+                )])
+                .with_polyfills(usage),
+            );
+            let out = b.build(Path::new("index.js"));
+            assert!(!out.has_errors(), "{:?}", out.diagnostics);
+            let lazy = out.chunks.iter().find(|c| !c.is_entry).unwrap();
+            for (key, asset) in [
+                ("__wake_css_viewport__", "wake-css-viewport-"),
+                ("__wake_css_has__", "wake-css-has-"),
+            ] {
+                assert!(!lazy.code.contains(key));
+                assert!(!out.entry().code.contains(asset));
+                assert_eq!(
+                    out.assets.iter().any(|a| a.file_name.starts_with(asset)
+                        && String::from_utf8_lossy(&a.bytes).contains(key)),
+                    expected
+                );
+                assert!(!out.entry().code.contains(key));
+                assert_eq!(
+                    lazy.code.contains(asset),
+                    expected,
+                    "{key} {version} {usage} {extract}"
+                );
+            }
+            let css = if extract {
+                out.assets
+                    .iter()
+                    .filter(|a| a.is_css)
+                    .map(|a| String::from_utf8_lossy(&a.bytes))
+                    .collect::<String>()
+            } else {
+                lazy.code.clone()
+            };
+            assert_eq!(css.contains("--wake-dvh"), expected, "{css}");
+            assert_eq!(css.contains("data-wake-has-"), expected, "{css}");
+        }
+    }
+}
+
+#[test]
+fn css_compat_warnings_survive_incremental_reuse() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("index.js", "import './base.css'"),
+        ("base.css", ".x{scrollbar-gutter:stable}"),
+    ]));
+    let mut b = IncrementalBundler::new(fs);
+    for version in ["69", "69", "130"] {
+        b.set_target_env(
+            TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(
+                "chrome", version,
+            )])
+            .with_polyfills(true),
+        );
+        let output = b.build(Path::new("index.js"));
+        assert_eq!(
+            output
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.contains("scrollbar-gutter"))
+                .count(),
+            usize::from(version == "69")
+        );
+    }
+}
+
+#[test]
+fn auto_import_style_changes_invalidate_retained_graph() {
+    let fs = MemoryFileSystem::from_files([
+        ("pkg/package.json", r#"{"name":"@crab-dev/rc-card"}"#),
+        ("pkg/index.js", "export default 1;"),
+        ("pkg/css/index.css", ".card { color: red }"),
+        ("pkg/theme.css", ".custom { color: blue }"),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler.enable_css_extraction();
+    let custom =
+        serde_json::from_str(r#"[{"package":"@crab-dev/rc-card","style":"theme.css"}]"#).unwrap();
+    for (rules, expected) in [
+        (crate::AutoImportStyle::default(), Some(".card")),
+        (crate::AutoImportStyle::disabled(), None),
+        (custom, Some(".custom")),
+        (crate::AutoImportStyle::default(), Some(".card")),
+    ] {
+        bundler.set_auto_import_style(rules);
+        let out = bundler.build(Path::new("pkg/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let styles: Vec<_> = out.assets.iter().filter(|asset| asset.is_css).collect();
+        assert_eq!(styles.len(), usize::from(expected.is_some()));
+        if let Some(selector) = expected {
+            assert!(String::from_utf8_lossy(&styles[0].bytes).contains(selector));
+        }
+    }
+}

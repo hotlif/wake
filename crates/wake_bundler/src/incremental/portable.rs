@@ -2,8 +2,9 @@
 //! its physical paths stay intact for the next generation. Only the output view is folded.
 use super::{
     Arc, BTreeSet, ChunkGraph, Diagnostic, FxHashMap, FxHashSet, IncrementalBundler, ModuleEdges,
-    ModuleIdentity, ModuleRec, ModuleRequestKind, Path, path_to_slash,
+    ModuleIdentity, ModuleRequestKind, Path, path_to_slash,
 };
+use crate::incremental::ModuleTable;
 use crate::loader::digest128;
 use std::collections::VecDeque;
 
@@ -105,10 +106,10 @@ pub(super) struct Layout {
 impl IncrementalBundler {
     // Two copies can be used through different named imports. Keep their joint surface
     // available until equivalence has been proved rather than choosing the first importer.
-    pub(super) fn duplicate_origins(&self, modules: &FxHashMap<u32, ModuleRec>) -> FxHashSet<u32> {
+    pub(super) fn duplicate_origins(&self, modules: &ModuleTable) -> FxHashSet<u32> {
         let mut duplicates = FxHashSet::default();
         let mut seen = FxHashMap::default();
-        for (&id, rec) in modules {
+        for (&id, rec) in modules.iter() {
             if let identity @ ModuleIdentity::Package { .. } =
                 self.resolver.module_identity(&rec.path)
                 && let Some(previous) = seen.insert(identity, id)
@@ -121,7 +122,7 @@ impl IncrementalBundler {
 
     pub(super) fn portable_layout(
         &self,
-        modules: &FxHashMap<u32, ModuleRec>,
+        modules: &ModuleTable,
         entry: u32,
         edges: &mut FxHashMap<u32, ModuleEdges>,
         bodies: &FxHashMap<u32, Arc<String>>,

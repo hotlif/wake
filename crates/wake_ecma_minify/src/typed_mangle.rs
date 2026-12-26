@@ -528,6 +528,7 @@ impl Metadata {
                 | IrNodeData::PrivateInExpression { .. }
                 | IrNodeData::LogicalExpression { .. }
                 | IrNodeData::ConditionalExpression { .. }
+                | IrNodeData::JsxElement { .. }
                 | IrNodeData::NewExpression { .. }
                 | IrNodeData::SequenceExpression { .. }
                 | IrNodeData::TaggedTemplateExpression { .. }
@@ -661,6 +662,7 @@ fn is_anonymous_runtime_value(program: &TypedProgram, node: NodeId) -> bool {
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -743,6 +745,7 @@ fn static_property_spelling(program: &TypedProgram, node: NodeId) -> Option<Stri
         | IrNodeData::AssignmentExpression { .. }
         | IrNodeData::ConditionalExpression { .. }
         | IrNodeData::CallExpression { .. }
+        | IrNodeData::JsxElement { .. }
         | IrNodeData::NewExpression { .. }
         | IrNodeData::MemberExpression { .. }
         | IrNodeData::SequenceExpression { .. }
@@ -1148,6 +1151,7 @@ fn symbol_rename_does_not_grow(
                 | IrNodeData::AssignmentExpression { .. }
                 | IrNodeData::ConditionalExpression { .. }
                 | IrNodeData::CallExpression { .. }
+                | IrNodeData::JsxElement { .. }
                 | IrNodeData::NewExpression { .. }
                 | IrNodeData::MemberExpression { .. }
                 | IrNodeData::SequenceExpression { .. }
@@ -1309,6 +1313,7 @@ fn plan_private_names(
                 | IrNodeData::AssignmentExpression { .. }
                 | IrNodeData::ConditionalExpression { .. }
                 | IrNodeData::CallExpression { .. }
+                | IrNodeData::JsxElement { .. }
                 | IrNodeData::NewExpression { .. }
                 | IrNodeData::MemberExpression { .. }
                 | IrNodeData::SequenceExpression { .. }
@@ -1734,6 +1739,7 @@ fn closed_object_keys(
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
