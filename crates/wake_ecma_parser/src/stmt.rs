@@ -309,6 +309,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     // ==================================================================
 
     pub(crate) fn parse_block(&mut self) -> &'a BlockStatement<'a> {
+        self.parse_block_with_bindings(&[])
+    }
+
+    fn parse_block_with_bindings(
+        &mut self,
+        bindings: &[wake_common::Atom],
+    ) -> &'a BlockStatement<'a> {
         let lo = self.start();
         self.source_begin(SourceNodeKind::JsBlock, lo);
         self.expect(TokenKind::LBrace);
@@ -323,7 +330,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
         self.expect(TokenKind::RBrace);
         self.source_end(self.prev_end);
-        self.check_declarations(&body, &[], true);
+        self.check_declarations(&body, bindings, true);
         if self.ts && !self.ts_bindings.is_empty() {
             let mut enums = wake_common::FxHashSet::default();
             for stmt in &mut body {
@@ -348,7 +355,6 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         need_semi: bool,
     ) -> &'a VariableDeclaration<'a> {
         let lo = self.start();
-        self.saw_var |= kind == VarKind::Var;
         if kind.is_using()
             && self
                 .options
@@ -373,7 +379,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     wake_ecma_ast::SourceValueBindingKind::Using
                 }
             };
-            self.mark_source_pattern_bindings(id, source_kind);
+            if kind == VarKind::Var || self.source_syntax.is_some() {
+                self.mark_source_pattern_bindings(id, source_kind);
+            }
             let mut definite = false;
             let annotation = if self.ts {
                 if !self.newline_before() {
@@ -501,7 +509,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         kind: wake_ecma_ast::SourceValueBindingKind,
     ) {
         match pattern {
-            Pattern::Ident(identifier) => self.source_binding_kind(identifier.span, kind),
+            Pattern::Ident(identifier) => {
+                if kind == wake_ecma_ast::SourceValueBindingKind::Var {
+                    self.hoisted.push(*identifier);
+                }
+                self.source_binding_kind(identifier.span, kind);
+            }
             Pattern::Assignment(assignment) => {
                 self.mark_source_pattern_bindings(assignment.left, kind)
             }
@@ -1073,11 +1086,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             } else {
                 None
             };
-            let body = self.parse_block();
-            if let Some(pattern) = param
-                && !self.ts
-            {
-                let mut names = vec![];
+            let mut names = vec![];
+            if let Some(pattern) = param {
                 collect_pattern_bindings(&pattern, &mut names);
                 if names
                     .iter()
@@ -1086,10 +1096,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 {
                     self.error(pattern.span(), "catch 参数重复");
                 }
-                self.check_declarations(&body.body, &names, true);
-                if !matches!(pattern, Pattern::Ident(_)) {
-                    self.check_hoisted(&body.body, &names);
-                }
+            }
+            let body = self.parse_block_with_bindings(&names);
+            if !matches!(param, None | Some(Pattern::Ident(_))) {
+                self.check_hoisted(body.span, &names);
             }
             Some(self.alloc(CatchClause {
                 span: self.span_to(clo),
@@ -1199,6 +1209,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         };
         self.ctx.in_async = is_async;
         self.ctx.in_generator = is_generator;
+        let var_mark = self.hoisted.len();
         self.enter_function_jumps();
         self.ctx.top_level = false;
         self.push_transform_temp_scope(false);
@@ -1231,6 +1242,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             is_async,
             is_generator,
         );
+        self.hoisted.truncate(var_mark);
         self.ctx = saved;
 
         let function = self.alloc(Function {
@@ -1288,6 +1300,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         };
         self.ctx.in_async = is_async;
         self.ctx.in_generator = is_generator;
+        let var_mark = self.hoisted.len();
         self.enter_function_jumps();
         self.ctx.top_level = false;
         self.push_transform_temp_scope(false);
@@ -1325,6 +1338,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             is_async,
             is_generator,
         );
+        self.hoisted.truncate(var_mark);
         self.ctx = saved;
         let function = self.alloc(Function {
             span: self.span_to(lo),
@@ -1356,6 +1370,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         reference_mark: Option<usize>,
         params: &[Pattern<'a>],
     ) {
+        if reference_mark.is_none() {
+            return;
+        }
         let mut bindings = Vec::new();
         for parameter in params {
             collect_pattern_bindings(parameter, &mut bindings);
@@ -1700,12 +1717,21 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.push_transform_temp_scope(false);
         let private_mark = self.private_uses.len();
         let mut body = self.new_vec::<ClassMember>();
+        let mut constructor = false;
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             if self.eat(TokenKind::Semicolon) {
                 continue;
             }
             let before = self.cur.span.lo;
             if let Some(member) = self.parse_class_member(is_abstract) {
+                if self.ts
+                    && let ClassMember::Method(m) = member
+                    && m.kind == MethodKind::Constructor
+                    && m.value.body.is_some()
+                    && std::mem::replace(&mut constructor, true)
+                {
+                    self.error(m.span, "重复构造函数实现");
+                }
                 body.push(member);
             }
             if self.cur.span.lo == before && !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof)
@@ -1853,6 +1879,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.ctx.env = super::early::Environment::initializer(true);
             self.ctx.in_generator = false;
             self.ctx.in_async = false;
+            let var_mark = self.hoisted.len();
             self.enter_function_jumps();
             self.ctx.top_level = false;
             let mut body = self.new_vec::<Statement>();
@@ -1864,6 +1891,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 }
             }
             self.check_declarations(&body, &[], false);
+            self.hoisted.truncate(var_mark);
             self.ctx = saved;
             self.expect(TokenKind::RBrace);
             self.source_end(self.prev_end);
@@ -3334,23 +3362,27 @@ pub(super) fn collect_pattern_bindings(
     pattern: &Pattern<'_>,
     bindings: &mut Vec<wake_common::Atom>,
 ) {
+    each_binding(pattern, &mut |name| bindings.push(name));
+}
+
+pub(super) fn each_binding(pattern: &Pattern<'_>, bindings: &mut impl FnMut(wake_common::Atom)) {
     match pattern {
-        Pattern::Ident(identifier) => bindings.push(identifier.name),
+        Pattern::Ident(identifier) => bindings(identifier.name),
         Pattern::Array(array) => {
             for element in array.elements.iter().flatten() {
-                collect_pattern_bindings(element, bindings);
+                each_binding(element, bindings);
             }
         }
         Pattern::Object(object) => {
             for property in object.properties.iter() {
-                collect_pattern_bindings(&property.value, bindings);
+                each_binding(&property.value, bindings);
             }
             if let Some(rest) = object.rest {
-                collect_pattern_bindings(&rest.argument, bindings);
+                each_binding(&rest.argument, bindings);
             }
         }
-        Pattern::Assignment(assignment) => collect_pattern_bindings(&assignment.left, bindings),
-        Pattern::Rest(rest) => collect_pattern_bindings(&rest.argument, bindings),
+        Pattern::Assignment(assignment) => each_binding(&assignment.left, bindings),
+        Pattern::Rest(rest) => each_binding(&rest.argument, bindings),
     }
 }
 

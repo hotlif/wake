@@ -165,7 +165,7 @@ impl<'a, 's, const LOWER: bool> Parser<'a, 's, LOWER> {
             }
         }
         let mut stack;
-        let mut heap = vec![];
+        let mut heap = std::mem::take(&mut self.binding_scratch);
         let names = if simple
             && params.len() <= 4
             && let Pattern::Ident(first) = params[0]
@@ -213,6 +213,8 @@ impl<'a, 's, const LOWER: bool> Parser<'a, 's, LOWER> {
         if let Some(b) = body {
             self.check_declarations(&b.statements, names, false);
         }
+        heap.clear();
+        self.binding_scratch = heap;
     }
     pub(super) fn check_declarations(
         &mut self,
@@ -312,11 +314,7 @@ impl<'a, 's, const LOWER: bool> Parser<'a, 's, LOWER> {
                         if let Pattern::Ident(id) = v.id {
                             add(id.name, id.span, lex)
                         } else {
-                            let mut names = vec![];
-                            super::stmt::collect_pattern_bindings(&v.id, &mut names);
-                            for n in names {
-                                add(n, v.span, lex);
-                            }
+                            super::stmt::each_binding(&v.id, &mut |n| add(n, v.span, lex));
                         }
                     }
                 }
@@ -370,17 +368,21 @@ impl<'a, 's, const LOWER: bool> Parser<'a, 's, LOWER> {
                 _ => {}
             }
         }
-        // Files without var declarations cannot have hoisting conflicts.
-        if self.saw_var && nested && (!lexical.is_empty() || !locals.is_empty()) {
-            let mut hoisted = Hoisted::default();
-            for stmt in stmts {
-                hoisted.visit_statement(stmt);
-            }
-            for &name in &hoisted.0 {
-                vars.insert(name);
-            }
-            if hoisted.0.iter().any(|n| lexical.contains(n)) {
-                self.error(stmts[0].span(), "var 与词法声明冲突");
+        if nested && !self.hoisted.is_empty() && (!lexical.is_empty() || !locals.is_empty()) {
+            let start = stmts[0].span().lo;
+            for id in self
+                .hoisted
+                .iter()
+                .rev()
+                .take_while(|id| id.span.lo >= start)
+            {
+                if lexical.contains(&id.name) {
+                    self.error(id.span, "var 与词法声明冲突");
+                    break;
+                }
+                if !locals.is_empty() {
+                    vars.insert(id.name);
+                }
             }
         }
         for (name, span) in locals {
@@ -522,51 +524,6 @@ impl<'a> Visit<'a> for ParamExpressions {
     fn visit_function(&mut self, _: &Function<'a>) {}
 }
 
-#[derive(Default)]
-struct Hoisted(Vec<Atom>);
-impl<'a> Visit<'a> for Hoisted {
-    fn visit_expression(&mut self, _: &Expression<'a>) {}
-    fn visit_function(&mut self, _: &Function<'a>) {}
-    fn visit_class(&mut self, _: &Class<'a>) {}
-    fn visit_statement(&mut self, s: &Statement<'a>) {
-        let d = match s {
-            Statement::VariableDeclaration(d) => Some(*d),
-            Statement::For(f) => {
-                if let Some(ForInit::Variable(d)) = f.init {
-                    Some(d)
-                } else {
-                    None
-                }
-            }
-            Statement::ForIn(f) => {
-                if let ForLeft::Variable(d) = f.left {
-                    Some(d)
-                } else {
-                    None
-                }
-            }
-            Statement::ForOf(f) => {
-                if let ForLeft::Variable(d) = f.left {
-                    Some(d)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(d) = d
-            && d.kind == VarKind::Var
-        {
-            for v in &d.declarations {
-                super::stmt::collect_pattern_bindings(&v.id, &mut self.0);
-            }
-        }
-        if !matches!(s, Statement::VariableDeclaration(_)) {
-            walk_statement(self, s);
-        }
-    }
-}
-
 impl<'a, 's, const LOWER: bool> Parser<'a, 's, LOWER> {
     pub(super) fn check_number(&mut self, span: Span, bigint: bool) {
         let s = self.slice(span).as_bytes();
@@ -590,17 +547,25 @@ impl<'a, 's, const LOWER: bool> Parser<'a, 's, LOWER> {
             self.error(span, "数字字面量包含非法前导零");
         }
     }
-    pub(super) fn check_hoisted(&mut self, body: &[Statement], names: &[Atom]) {
-        let mut h = Hoisted::default();
-        for s in body {
-            h.visit_statement(s);
-        }
-        if h.0.iter().any(|n| names.contains(n)) {
-            self.error(body[0].span(), "var 与绑定冲突");
+    pub(super) fn check_hoisted(&mut self, span: Span, names: &[Atom]) {
+        if let Some(id) = self
+            .hoisted
+            .iter()
+            .rev()
+            .take_while(|id| id.span.lo >= span.lo)
+            .find(|id| names.contains(&id.name))
+        {
+            self.error(id.span, "var 与绑定冲突");
         }
     }
     pub(super) fn check_loop_names(&mut self, d: &VariableDeclaration, body: Statement) {
         if d.kind == VarKind::Var || self.ts {
+            return;
+        }
+        if let [v] = &d.declarations[..]
+            && let Pattern::Ident(id) = v.id
+        {
+            self.check_hoisted(body.span(), &[id.name]);
             return;
         }
         let mut names = vec![];
@@ -614,7 +579,7 @@ impl<'a, 's, const LOWER: bool> Parser<'a, 's, LOWER> {
         {
             self.error(d.span, "循环绑定重复");
         }
-        self.check_hoisted(&[body], &names);
+        self.check_hoisted(body.span(), &names);
     }
 }
 

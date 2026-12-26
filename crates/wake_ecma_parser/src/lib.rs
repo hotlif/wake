@@ -426,7 +426,7 @@ struct ParserCheckpoint {
     prev_end: u32,
     lex: LexerCheckpoint,
     /// 回溯时丢弃试探期间累积的 parser 诊断（如类型实参试探失败）。
-    early_lengths: [usize; 4],
+    early_lengths: [usize; 5],
     diag_len: usize,
     annotation_len: usize,
     /// Optional declaration fact sink state. Speculative grammar must not leak facts on rewind.
@@ -548,7 +548,9 @@ pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
     abstract_class: Option<u32>,
     erased_names: Vec<Atom>,
     has_namespace: bool,
-    saw_var: bool,
+    // Source-ordered var names in the active function, shared by nested blocks.
+    hoisted: Vec<Ident>,
+    binding_scratch: Vec<Atom>,
     grouped_targets: Vec<Span>,
     cover_errors: Vec<(Span, &'static str)>,
     conditional_colons: std::collections::BTreeSet<u32>,
@@ -661,7 +663,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             abstract_class: None,
             erased_names: vec![],
             has_namespace: false,
-            saw_var: false,
+            hoisted: Vec::new(),
+            binding_scratch: Vec::new(),
             grouped_targets: vec![],
             cover_errors: vec![],
             conditional_colons: Default::default(),
@@ -960,6 +963,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 self.cover_errors.len(),
                 self.grouped_targets.len(),
                 self.erased_names.len(),
+                self.hoisted.len(),
             ],
             diag_len: self.diagnostics.len(),
             annotation_len: self.annotations.len(),
@@ -978,7 +982,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.prev_end = cp.prev_end;
         self.lexer.rewind(cp.lex);
         self.diagnostics.truncate(cp.diag_len);
-        let [private, cover, groups, types] = cp.early_lengths;
+        let [private, cover, groups, types, vars] = cp.early_lengths;
+        self.hoisted.truncate(vars);
         self.private_uses.truncate(private);
         self.cover_errors.truncate(cover);
         self.grouped_targets.truncate(groups);
@@ -1054,12 +1059,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
     #[inline]
     fn intern_plain_ident(&self, s: &'src str) -> Atom {
-        if let Some(&atom) = self.ident_cache.borrow().get(s) {
-            return atom;
-        }
-        let atom = self.interner.intern(s);
-        self.ident_cache.borrow_mut().insert(s, atom);
-        atom
+        *self
+            .ident_cache
+            .borrow_mut()
+            .entry(s)
+            .or_insert_with(|| self.interner.intern(s))
     }
 
     // Reuse the lexer's escape classification for ordinary identifier tokens.
@@ -1142,9 +1146,28 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             program.strict = true;
         }
 
+        let mut default_export = false;
+        let mut runtime_module = false;
+        let mut with_span = None;
         while !self.at(TokenKind::Eof) {
             let before = self.cur.span.lo;
             let stmt = self.parse_statement_item(self.source_type.is_module());
+            if self.ts {
+                match stmt {
+                    Statement::ExportDefault(e) => {
+                        if default_export {
+                            self.error(e.span, "重复默认导出");
+                        }
+                        default_export = true;
+                        runtime_module = true;
+                    }
+                    Statement::ExportNamed(_) | Statement::ExportAll(_) | Statement::Import(_) => {
+                        runtime_module = true
+                    }
+                    Statement::With(w) => with_span = Some(w.span),
+                    _ => {}
+                }
+            }
             if self.source_type == SourceType::Script
                 && matches!(stmt,Statement::VariableDeclaration(d) if d.kind.is_using())
             {
@@ -1207,6 +1230,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 || matches!(s, Statement::Import(_))
         }) {
             self.finish_type_exports(&mut program.body);
+        }
+        if runtime_module && let Some(span) = with_span {
+            self.error(span, "严格模式禁止 with");
         }
         self.check_declarations(&program.body, &[], false);
         if self.saw_resource

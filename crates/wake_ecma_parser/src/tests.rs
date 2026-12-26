@@ -2516,13 +2516,31 @@ fn strict_namespace_exports_are_allowed_in_ambient_declarations() {
 #[test]
 fn typed_early_errors_precede_erasure() {
     for (bad, good) in [
-        ("export default class A {} export default class B {}", "export default class A {} export class B {}"),
-        ("class C { constructor() {} constructor(x: number) {} }", "class C { constructor(); constructor(x?: number) {} }"),
-        ("try {} catch ({x}) { if (ok) var x; }", "try {} catch ({x}) { function inner() { var x; } }"),
-        ("with (obj) {} export {obj};", "const obj = {}; export {obj};"),
-        ("class C { f(x: any) { return x.#a } }", "class C { #a = 0; f() {return this.#a} }"),
+        (
+            "export default class A {} export default class B {}",
+            "export default class A {} export class B {}",
+        ),
+        (
+            "class C { constructor() {} constructor(x: number) {} }",
+            "class C { constructor(); constructor(x?: number) {} }",
+        ),
+        (
+            "try {} catch ({x}) { if (ok) var x; }",
+            "try {} catch ({x}) { function inner() { var x; } }",
+        ),
+        (
+            "with (obj) {} export {obj};",
+            "const obj = {}; export {obj};",
+        ),
+        (
+            "class C { f(x: any) { return x.#a } }",
+            "class C { #a = 0; f() {return this.#a} }",
+        ),
     ] {
-        assert!(parse(bad, &Interner::new(), SourceType::TypeScript).has_errors(), "{bad}");
+        assert!(
+            parse(bad, &Interner::new(), SourceType::TypeScript).has_errors(),
+            "{bad}"
+        );
         parse_ok(good, SourceType::TypeScript);
     }
 }
@@ -2530,13 +2548,47 @@ fn typed_early_errors_precede_erasure() {
 #[test]
 fn hoisting_follows_function_boundaries_and_loop_heads() {
     for (bad, good) in [
-        ("let x; if (a) { for (var {x} of b) {} }", "let x; if (a) { (()=>{var x})() }"),
-        ("for (let x of a) { if (ok) var x; }", "for (let x of a) { function f() {var x;} }"),
+        (
+            "let x; if (a) { for (var {x} of b) {} }",
+            "let x; if (a) { (()=>{var x})() }",
+        ),
+        (
+            "for (let x of a) { if (ok) var x; }",
+            "for (let x of a) { function f() {var x;} }",
+        ),
         ("let x; {var x;}", "let x; class C {static {var x}}"),
         ("try{}catch({x}) {var x;}", "try{}catch(x) {var x;}"),
         ("let x; {var x;}", "{var x;} {let x;}"),
     ] {
-        assert!(parse(bad, &Interner::new(), SourceType::Script).has_errors(), "{bad}");
+        assert!(
+            parse(bad, &Interner::new(), SourceType::Script).has_errors(),
+            "{bad}"
+        );
         parse_ok(good, SourceType::Script);
+    }
+}
+
+#[test]
+fn cover_targets_survive_nested_literals_without_lowering() {
+    for bad in [
+        "[{key: (a = 1)}] = src",
+        "for ([{key: (a = 1)}] of src) {}",
+        "const o = { nested: { a = 1 } };",
+        "const o = { nested: { __proto__: 1, __proto__: 2 } };",
+        "const f = ([{key: (a)}]) => a;",
+        r"consume(\u0069f);",
+    ] {
+        assert!(
+            parse(bad, &Interner::new(), SourceType::Module).has_errors(),
+            "{bad}"
+        );
+    }
+    for good in [
+        "[{key: a = 1, ...rest}] = src;",
+        "for ([{key: a, ...rest}] of src) {}",
+        "const f = ([{key: a = 1}]) => a;",
+        r"consume(\u0061, a);",
+    ] {
+        parse_ok(good, SourceType::Module);
     }
 }
