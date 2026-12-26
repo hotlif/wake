@@ -332,7 +332,23 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 let keep = |spec: &ExportSpecifier| !matches!(spec.local,ModuleExportName::Ident(id) if erased.contains(&id.name)&&!values.contains(&id.name));
                 if !d.specifiers.iter().all(keep) {
                     let mut specifiers = self.new_vec();
-                    specifiers.extend(d.specifiers.iter().copied().filter(keep));
+                    for &spec in &d.specifiers {
+                        if keep(&spec) {
+                            specifiers.push(spec);
+                        } else if self.script.is_some_and(|s| !s.no_check)
+                            && let ModuleExportName::Ident(local) = spec.local
+                        {
+                            self.annotations.push(TypeFact::TypeExport {
+                                implicit: Some(spec.span),
+                                request: None,
+                                local: local.name,
+                                exported: match spec.exported {
+                                    ModuleExportName::Ident(id) => id.name,
+                                    ModuleExportName::String(name) => name,
+                                },
+                            });
+                        }
+                    }
                     *stmt = Statement::ExportNamed(self.alloc(ExportNamedDeclaration {
                         span: d.span,
                         specifiers,

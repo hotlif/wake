@@ -190,6 +190,8 @@ pub enum TypeFact {
     },
     /// An erased named type export. No request means a local type binding.
     TypeExport {
+        /// Original specifier if a value-form export was erased during lowering.
+        implicit: Option<wake_common::Span>,
         request: Option<wake_common::Span>,
         local: wake_common::Atom,
         exported: wake_common::Atom,
