@@ -77,6 +77,17 @@ fn prepared_input_hashes_once_and_commits_only_changed_values() {
             move || PreparedInput::new(input)
         })
         .collect();
+    // Exercise the same concurrent preparation under Stacked Borrows without
+    // involving Crossbeam's global collector in this input fingerprint test.
+    #[cfg(miri)]
+    let inputs = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs.into_iter().map(|job| scope.spawn(job)).collect();
+        handles
+            .into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    #[cfg(not(miri))]
     let inputs = Executor::new(2).parallel(jobs);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert_eq!(engine.revision(), revision);
