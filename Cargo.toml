@@ -14,18 +14,27 @@ rust-version = "1.100.1"
 # ---------------------------------------------------------------------------
 # 外部依赖白名单。编译核心（lexer/parser/transform/codegen）
 # 只允许：bumpalo / rustc-hash / memchr / simdutf8 / xxhash-rust。
+# wake_common 的共享存储使用 once_cell::race、boxcar 与 arc-swap，线程调度由 wake_dataflow_engine 持有。
 # 其余（dashmap/crossbeam/tokio/…）仅限引擎、缓存、dev server、CLI 使用。
 # 版本在此集中管理，新增依赖需 review。
 # ---------------------------------------------------------------------------
 [workspace.dependencies]
+rustix = { version = "1.1.6", features = ["time"] }
 # —— 编译核心白名单 ——
 bumpalo = { version = "3.20.4", features = ["collections"] }
 rustc-hash = "2.1.4"
 memchr = "2.8.4"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 cssparser = "0.38.0"
+lightningcss = { version = "=1.0.0-alpha.72", default-features = false }
+aho-corasick = "1.1"
 
 # —— 引擎 / 并发 ——
+once_cell = "1.21.4"
+atomic-wait = "1.1.0"
+boxcar = "0.2.14"
+arc-swap = "1.9.5"
+crossbeam-queue = "0.3.14"
 crossbeam-deque = "0.8.8"
 crossbeam-utils = "0.8.23"
 # 并发正确性模型检查（仅 cfg(loom) 下的测试用）。
@@ -101,20 +110,30 @@ unicode-id-start = "=1.5.0"
 unicode-width = "=0.2.3"
 
 # —— 内部 crate（路径依赖）——
-wake_aot_dom = { path = "crates/wake_aot_dom" }
+wake_transform_typescript = { path = "crates/wake_transform_typescript" }
+wake_transform_jsx = { path = "crates/wake_transform_jsx" }
+wake_browserslist = { path = "crates/wake_browserslist", default-features = false }
+wake_transform_ecma_polyfill = { path = "crates/wake_transform_ecma_polyfill" }
+wake_transform_ecma_env = { path = "crates/wake_transform_ecma_env" }
+wake_transform_css_env = { path = "crates/wake_transform_css_env" }
+wake_transform_css_polyfill = { path = "crates/wake_transform_css_polyfill" }
+wake_typescript_checker = { path = "crates/wake_typescript_checker" }
+wake_transform = { path = "crates/wake_transform" }
+wake_transform_auto_import_style = { path = "crates/wake_transform_auto_import_style" }
+wake_transform_css_in_js = { path = "crates/wake_transform_css_in_js" }
+wake_transform_aot_dom = { path = "crates/wake_transform_aot_dom" }
 wake_common = { path = "crates/wake_common" }
 wake_compiler_core = { path = "crates/wake_compiler_core" }
 wake_config = { path = "crates/wake_config" }
 wake_scan = { path = "crates/wake_scan" }
 wake_html = { path = "crates/wake_html" }
 wake_lint_core = { path = "crates/wake_lint_core" }
-wake_turbo = { path = "crates/wake_turbo" }
+wake_dataflow_engine = { path = "crates/wake_dataflow_engine" }
 wake_turbo_macros = { path = "crates/wake_turbo_macros" }
 wake_ecma_ast = { path = "crates/wake_ecma_ast" }
 wake_ecma_lexer = { path = "crates/wake_ecma_lexer" }
 wake_ecma_semantic = { path = "crates/wake_ecma_semantic" }
 wake_ecma_parser = { path = "crates/wake_ecma_parser" }
-wake_ecma_transform = { path = "crates/wake_ecma_transform" }
 wake_ecma_codegen = { path = "crates/wake_ecma_codegen" }
 wake_ecma_minify = { path = "crates/wake_ecma_minify" }
 wake_ecma_vm = { path = "crates/wake_ecma_vm" }
@@ -142,7 +161,7 @@ insta = "1.49.0"
 criterion = "0.8.2"
 
 [workspace.lints.rust]
-# `loom` 是 wake_turbo 并发验证用的自定义 cfg（仅 `--cfg loom` 下编译 loom 测试）。
+# `loom` 是 wake_dataflow_engine 并发验证用的自定义 cfg（仅 `--cfg loom` 下编译 loom 测试）。
 # 向 check-cfg 声明，避免 Rust 1.80+ 的 unexpected_cfgs lint 在 `-D warnings` 下报错。
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 

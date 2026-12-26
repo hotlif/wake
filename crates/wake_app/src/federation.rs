@@ -984,15 +984,15 @@ fn shared_build_variant(prepared: &PreparedBuild, development: bool) -> Result<S
         "resolutionConditions": shared_resolution_conditions(development),
         "defines": super::build_defines(&prepared.config, development),
         "typescript": {
-            "enabled": prepared.config.typescript.enabled,
-            "onlyRemoveTypeImports": prepared.config.typescript.only_remove_type_imports,
+            "scriptKey": prepared.config.typescript.script.cache_key(),
         },
         "jsx": {
             "enabled": prepared.config.aot_dom.enabled,
-            "importSource": prepared.config.aot_dom.jsx_import_source,
+            "importSource": prepared.config.typescript.jsx_import_source,
             "developmentRuntime": development,
         },
         "transforms": {
+            "autoImportStyle": prepared.config.transform.auto_import_style,
             "include": transform_include,
             "exclude": transform_exclude,
         },

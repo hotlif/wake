@@ -2,7 +2,7 @@ use super::{DevServerOptions, PreparedBuild, PreparedBuildProbe, PreparedDocsPro
 use std::path::{Path, PathBuf};
 use wake_config::FederationOptions;
 use wake_docs::DocsPresentation;
-use wake_ecma_transform::TargetEnv;
+use wake_transform_ecma_env::TargetEnv;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ScanTopology {

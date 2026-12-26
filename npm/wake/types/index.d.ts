@@ -768,7 +768,7 @@ export interface LintResult {
   exitCode: 0 | 1
 }
 
-export type LintRuleLevel = 'off' | 'warn' | 'error'
+export type LintRuleLevel = 'off' | 'info' | 'warn' | 'error'
 export type LintGlobalMode = 'readonly' | 'writable' | 'off'
 export interface LintRuleCatalog {
   schema: 'wake.lint.rules.v1'

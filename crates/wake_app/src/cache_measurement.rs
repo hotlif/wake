@@ -135,7 +135,7 @@ fn p6_worker() {
         let app = prepare_application_output(
             &prepared,
             &options,
-            out,
+            Arc::new(out),
             0.,
             Default::default(),
             source.as_ref(),

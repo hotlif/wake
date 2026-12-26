@@ -158,6 +158,7 @@ pub fn build_library_modules(
         );
     }
     let mut compiler = LibraryModules::default();
+    compiler.jsx = library_jsx(&root, None)?;
     let mut outputs = Vec::new();
     let mut module_count = 0;
     for (source, relative, layout) in plans {

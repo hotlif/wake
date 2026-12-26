@@ -1507,3 +1507,50 @@ fn application_public_assets_publish_and_rollback_with_generation() {
         previous
     );
 }
+
+#[test]
+fn cancellation_request_closes_admission_inside_commit() {
+    let token = CancellationToken::default();
+    token
+        .commit(|| {
+            token.request_cancel();
+            assert!(token.is_cancelled());
+            assert!(token.commit(|| Ok(())).is_err());
+            Ok(())
+        })
+        .unwrap();
+    token.cancel();
+}
+
+#[test]
+fn context_accepts_worker_submission_without_waiting_for_a_worker() {
+    let fixture = Fixture::new("submit");
+    let context = BuildContext::create(BuildOptions {
+        project: fixture.project(),
+        ..BuildOptions::default()
+    })
+    .unwrap();
+    let client = context.clone();
+    let pool = wake_dataflow_engine::global_executor();
+    let edge = pool
+        .start(move || {
+            client.submit_rebuild(
+                WatchInvalidation::Rescan,
+                CancellationToken::default(),
+                None,
+            )
+        })
+        .finish()
+        .unwrap();
+    assert!(edge.then(pool, |result| result.unwrap().success).finish());
+    context.close();
+    assert!(
+        context
+            .submit_rebuild(
+                WatchInvalidation::Rescan,
+                CancellationToken::default(),
+                None
+            )
+            .is_err()
+    );
+}

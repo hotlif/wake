@@ -29,6 +29,10 @@ options 在创建时冻结。`TestContext` 提供无参 `run()`、
 `testCaseResult`、`suiteResult`、`runComplete`、`diagnostic`、`closed` 事件。watcher 与事件顺序由
 长期 test-host session 统一拥有；Node 层不创建文件 watcher，也不从最终结果伪造事件。
 
+`startWatch()` 会安排首轮运行，之后再根据文件变化重跑。需要获取首轮结果时，请先订阅
+`runStart` 和 `runComplete`，再调用 `startWatch()`。用 `runId` 配对事件，在收到首轮
+`runComplete` 后调用 `stopWatch()`，可以避免立即停止时与首轮运行发生竞争。
+
 结果对象使用稳定的 `wake.test.v1` schema，可序列化，包含 environment、suite/case 状态、结构化
 failure、计数、seed、snapshot、coverage、leaks、artifacts、diagnostics 和 `terminationReason`。
 CLI 与 Node API 通过 `wake_app` 和同一 test host 返回该模型，不存在第二个兼容结果格式。

@@ -28,12 +28,14 @@ Wake 从命令目标向上寻找 `wake.config.toml`。配置使用静态 TOML，
 | `dev_server` | 开发服务器配置，见[开发服务器配置](/reference/configuration/dev-server) |
 | `html` | HTML 模板与应用入口 |
 | `hooks` | 声明式启动文件路径调整 |
-| `typescript` | TypeScript 转换选项 |
 | `aot_dom` | AOT DOM JSX 转换选项 |
 | `federation` | [浏览器模块联邦配置](/reference/configuration/federation) |
 | `docs` | Wake Docs 配置，见[Wake Docs 配置](/reference/configuration/docs) |
 | `test` | 原生测试配置，见[测试配置](/reference/configuration/test) |
 | `lint` | 原生规则、文件选择与覆盖配置，见[Lint 配置与规则](/reference/configuration/lint) |
+| `env` | 通过 `polyfill` 配置浏览器 API 兼容补丁 |
+| `transform` | 配置组件样式等源码转换 |
+| `transform.auto_import_style` | 组件包的样式自动引入规则 |
 | `transforms` | 显式启用或禁用语法转换 |
 
 ## 最小应用配置
@@ -44,12 +46,103 @@ entry = "src/entry.tsx"
 
 [aot_dom]
 enabled = true
-jsx_import_source = "@crab-dev/aot-dom"
-
-[typescript]
-enabled = true
-only_remove_type_imports = false
 ```
+
+## TypeScript 与 JSX
+
+在项目配置目录的 `tsconfig.json` 中设置语言选项。旧的 `[typescript]` 段与
+`[aot_dom].jsx_import_source` 需要从 TOML 删除。运行时来源改用 `jsxImportSource`。
+
+Wake 解析 `extends` 时会在内部字段 `inherited_configs` 中记录继承的配置文件路径。项目无需在 TOML 中声明该字段。
+
+Wake 默认将 TypeScript 独立转译成 ESNext 和 ESM。使用 AOT DOM 的项目可以从这份
+`tsconfig.json` 开始。
+
+```json
+{
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "jsxImportSource": "@crab-dev/aot-dom",
+    "strict": true
+  },
+  "include": ["src"]
+}
+```
+
+在 `App.tsx` 中直接使用 JavaScript 的运行时扩展名。
+
+```tsx
+import { Button } from "./Button.js";
+import type { User } from "./user.js";
+
+export function App(user: User) {
+  return <Button label={user.name} />;
+}
+```
+
+独立转译保留请求中的 `.js` 和 `.mjs`。打包时先匹配实际文件，找不到 `Button.js` 时依次查找
+`Button.ts`、`Button.tsx`、`Button.jsx`，找不到 `.mjs` 时尝试 `.mts`。库构建根据产物路径生成最终请求。
+Wake 不改写 TypeScript 源码中的导入后缀。类字段、可选链和空值合并等现代语法由
+TypeScript 转换保留。应用构建根据 Browserslist 选择 ECMA 兼容性转换，最终模块格式由构建命令决定。
+
+### 类型导入与模块副作用
+
+Wake 固定按模块独立转译，保留未显式标记为类型的导入和导出。仅引用类型时，把
+`type` 写在整条声明上，尤其是目标只有声明文件时。
+
+```ts
+import type { User } from "./types.js";    // 不产生运行时请求
+import { type Settings } from "./init.js"; // 执行 init.js
+export type { User } from "./types.js";    // 不产生运行时请求
+export { type Theme } from "./theme.js";   // 执行 theme.js
+```
+
+`export type * from "./model.js"` 只转发具名类型。`wake check` 和应用构建都会沿这条依赖检查类型，
+不会因此执行 `model.js`。通过多个文件转发同一份声明时只保留一份。
+如果两个模块分别声明了同名类型，汇总文件会收到 `TS2308`。可以用显式导出选择来源。
+
+```ts
+export type * from "./orders.js";
+export type * from "./accounts.js";
+export type { User } from "./accounts.js";
+```
+
+开启类型检查时，Wake 对能识别的纯类型值导入和转导分别报告 TS1484 和 TS1205。
+`noCheck` 只关闭诊断，不会改变上述模块请求。
+
+若同时使用编辑器或 TypeScript 7.1.2，可在 `compilerOptions` 里补充
+`target: "ESNext"`、`module: "ESNext"`、`moduleResolution: "Bundler"`、
+`verbatimModuleSyntax: true`、`isolatedModules: true` 和 `noEmit: true`。
+这些选项供 TypeScript 工具使用，修改它们不会改变 Wake 的转换策略。
+Wake 尚未覆盖 TypeScript 的所有独立模块诊断。
+
+### 项目范围
+
+- 支持 JSONC、本地 `extends`、常规 `node_modules` 下的 JSON 配置和多基配置数组。后面的配置覆盖前面的同名选项，子项目优先。未实现完整的包导出条件解析或项目引用。
+- `paths` 支持单目标的前缀映射，例如 `"@ui/*": ["./packages/ui/*"]`。目标相对声明该映射的配置文件解析。显式 Wake 别名优先。暂不支持多目标回退、中间通配符和 `baseUrl`。
+- 应用构建和开发服务默认检查从入口可达的模块。显式 `files` 和 `include` 可以额外选择 TS、TSX、MTS 和 CTS 文件。支持目录、`*`、`**` 和 `?`，扫描跳过隐藏目录、依赖目录和声明文件。`exclude` 只过滤 `include`，不会移除显式文件和被导入的依赖。额外文件不进入运行时模块图。
+
+### 转换与检查
+
+| 选项 | Wake 的行为 |
+|---|---|
+| `erasableSyntaxOnly` | 对枚举、含运行时代码的命名空间、构造函数参数属性、尖括号类型断言、`import =` 和 `export =` 报告 TS1294。 |
+| `strict` | 为 `strictNullChecks` 和 `noImplicitAny` 提供默认值。可分别覆盖。其余严格模式选项尚未接入。 |
+| `noImplicitAny` | 检查顶层函数声明和部分箭头函数中无类型注解、无默认值的简单参数，报告 TS7006。 |
+| `noCheck` | 默认关闭。设为 `true` 时跳过类型检查和额外文件扫描，仍报告语法错误。 |
+
+默认检查基础类型赋值、实参、返回值、接口必填和可选属性、简单泛型调用与约束。
+在 `if` 分支和提前返回后，检查器可根据 `typeof` 和空值判断缩小基础联合类型。
+应用打包会沿静态导入、转导和具名 `import type` 传递类型。独立转译只检查给定模块。
+检查器对无法推导的类型会跳过比较。复杂条件类型、映射类型、重载选择、循环控制流和
+完整的声明文件解析仍需通过 `tsc --noEmit` 验证。
+
+`react` 使用经典工厂，`react-jsx` 和 `react-jsxdev` 分别选择生产和开发自动运行时。
+`preserve` 和 `react-native` 在独立转译时保留 JSX。生成可执行应用包时，Wake 会继续将 JSX
+编译到自动运行时。未配置 JSX 时保留 Wake 的 AOT DOM 默认值。
+
+Rust API 通过 Config 的 `typescript` 字段提供解析结果，其中 `script` 保存语言选项，
+`jsx_import_source` 保存运行时来源。这些字段均不能写入 `wake.config.toml`。
 
 ## Module Federation
 
@@ -66,9 +159,6 @@ only_remove_type_imports = false
 | `html` | `template` | HTML 外壳路径，相对项目根目录解析；未设置时只读取根目录 `index.html`，不存在则使用内置外壳 |
 | `html` | `entry` | 应用入口；默认 `src/entry.tsx` |
 | `aot_dom` | `enabled` | 默认开启。仅接受 true，关闭会导致配置错误。可省略该字段 |
-| `aot_dom` | `jsx_import_source` | JSX runtime 的包来源 |
-| `typescript` | `enabled` | 是否转换 `.ts` 和 `.tsx` |
-| `typescript` | `only_remove_type_imports` | 只删除显式类型导入，避免猜测值导入 |
 | `browserslist_options` | `mobile_to_desktop` | 移动浏览器缺少数据时复用桌面数据 |
 | `transforms` | `include` | 强制启用的转换名称 |
 | `transforms` | `exclude` | 强制禁用的转换名称 |
@@ -137,6 +227,34 @@ const module = await loadPage();
 所有相对路径以配置文件所在目录为基准，再应用 `root_dir`。找不到 `wake.config.toml` 时使用默认配置；文件存在但无法读取、TOML 无效或 Browserslist 查询失败时，Wake 终止并报告对应文件，不会静默回退。
 
 `import.meta.hot` 是 Wake 保留的能力标记并始终编译为 `false`。它不能出现在 `[define]` 中；
-Wake 当前提供整页 [Live Reload](/app/live-reload)，不提供模块替换 API。
+独立应用默认尝试模块热替换，无法安全替换时回退到[整页刷新](/app/live-reload)。
 
 开发服务器字段见[开发服务器配置](/reference/configuration/dev-server)，文档字段见[Wake Docs 配置](/reference/configuration/docs)。
+
+## 组件样式自动引入
+
+Wake 默认启用 AOT DOM。无需配置，导入 `@crab-dev/rc-*` 组件入口时，Wake 会将同包的
+`css/index.css` 追加到已有依赖之后。子组件样式先于父组件样式加载。样式文件不存在时跳过。
+
+显式配置会替换默认规则。以下配置保留原规则，同时支持另一套组件库。
+
+```toml
+[[transform.auto_import_style]]
+package = "@crab-dev/rc-*"
+style = "css/index.css"
+
+[[transform.auto_import_style]]
+package = "@example/ui-*"
+style = "dist/theme.css"
+```
+
+按顺序使用首条匹配规则。`package` 匹配 `package.json` 的包名，可以是完整名称，也可以在末尾使用
+`*` 匹配一个或多个字母、数字、连字符或下划线。`style` 为包内相对路径，不能包含 `..` 路径段。
+仅处理包根、`esm/`、`cjs/` 下的 `index.js`、`index.mjs`、`index.cjs`。
+
+如需自行管理样式，单独使用以下配置。AOT DOM 仍然开启。
+
+```toml
+[transform]
+auto_import_style = []
+```

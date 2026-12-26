@@ -35,29 +35,28 @@ thread_local! {
 
 type Opened = Vec<(std::ffi::OsString, Handle)>;
 
+// Each partition owns one continuation, not a parked receiver. The
+// preopen handle budget bounds outstanding runs across all partitions.
 struct PinWorker {
-    send: std::sync::mpsc::Sender<Vec<PathBuf>>,
-    job: std::thread::JoinHandle<Opened>,
+    root: Arc<Path>,
+    tail: Option<wake_dataflow_engine::worker::flow::Flow<Opened>>,
 }
-
 impl PinWorker {
-    fn start(root: PathBuf) -> std::io::Result<Self> {
-        let (send, paths) = std::sync::mpsc::channel::<Vec<PathBuf>>();
-        let job = std::thread::Builder::new()
-            .name("wake-input-pins".into())
-            .spawn(move || {
-                paths
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|path| open_pin(&root, path))
-                    .collect()
-            })?;
-        Ok(Self { send, job })
+    fn push(&mut self, paths: Vec<PathBuf>) {
+        let io = wake_dataflow_engine::worker::flow::readers();
+        let root = self.root.clone();
+        let open = move |mut files: Opened| {
+            files.extend(paths.into_iter().filter_map(|path| open_pin(&root, path)));
+            files
+        };
+        self.tail = Some(match self.tail.take() {
+            Some(previous) => previous.then(io, open),
+            None => io.start(move || open(Vec::new())),
+        });
     }
 
     fn finish(self) -> std::thread::Result<Opened> {
-        drop(self.send);
-        self.job.join()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.tail.unwrap().finish()))
     }
 }
 
@@ -161,21 +160,17 @@ impl Preopen {
                 Vec::new()
             };
             let index = if self.workers.len() < self.limit {
-                let Ok(worker) = PinWorker::start(self.root.clone()) else {
-                    self.limit = 0;
-                    return;
-                };
-                self.workers.push(worker);
+                self.workers.push(PinWorker {
+                    root: Arc::from(self.root.as_path()),
+                    tail: None,
+                });
                 self.workers.len() - 1
             } else {
                 (self.scheduled / PREOPEN_RUN) % self.workers.len()
             };
             // The overall handle budget above bounds queued paths as well.
             let count = paths.len();
-            if self.workers[index].send.send(paths).is_err() {
-                self.limit = 0;
-                return;
-            }
+            self.workers[index].push(paths);
             self.scheduled += count;
             paths = tail;
         }
@@ -241,10 +236,10 @@ fn preopen_distributes_medium_graphs_without_raising_the_handle_limit() {
 }
 
 pub(super) fn identify_grouped(
-    paths: &[ProtectedInput<'_>],
+    paths: &[ProtectedInput],
     mut lookup: Option<&mut InputBatch>,
 ) -> Result<Vec<PathIdentity>, WakeError> {
-    fn parent<'a>(input: &ProtectedInput<'a>) -> Option<&'a std::ffi::OsStr> {
+    fn parent(input: &ProtectedInput) -> Option<&std::ffi::OsStr> {
         input.path.parent().map(Path::as_os_str)
     }
     let mut result = Vec::with_capacity(paths.len());
@@ -392,7 +387,7 @@ impl<'a> Directory<'a> {
         })
     }
 
-    fn verify(&self, input: &ProtectedInput<'_>) -> Option<PathIdentity> {
+    fn verify(&self, input: &ProtectedInput) -> Option<PathIdentity> {
         let (path, lexical) = input.absolute()?;
         if path.parent()?.as_os_str() != self.path.as_os_str() {
             return None;
