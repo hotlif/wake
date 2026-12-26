@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -9,6 +10,12 @@ pub struct CssFacts {
     pub source_revision: String,
     pub properties: Vec<PropertyFact>,
     pub at_rules: Vec<String>,
+    pub restrictions: HashMap<String, Vec<String>>,
+    pub browsers: HashMap<String, String>,
+    pub colors: Vec<String>,
+    pub color_functions: HashMap<String, String>,
+    pub units: HashMap<String, Vec<String>>,
+    pub keywords: HashMap<String, Vec<String>>,
     pub pseudos: Vec<String>,
 }
 

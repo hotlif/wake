@@ -15,20 +15,21 @@ test('manifest exposes the stable Crab CSS contract', async () => {
   assert.equal(changelog.split('\n').find(line => line.startsWith('## '))?.trim(), `## ${manifest.version}`)
   assert.equal(manifest.engines.vscode, '^1.96.0')
   assert.deepEqual(manifest.extensionKind, ['workspace'])
-  assert.deepEqual(manifest.contributes.semanticTokenTypes, [
-    {
-      id: 'crabCssValue',
-      description: 'A CSS identifier used as a value inside an @crab-dev/css template.',
-    },
-  ])
-  assert.deepEqual(manifest.contributes.semanticTokenScopes, [
-    {
-      scopes: {
-        crabCssValue: ['support.constant.property-value.css'],
-      },
-    },
-  ])
-  assert.equal(manifest.contributes.semanticTokenTypes[0].superType, undefined)
+  const scopes = {
+    crabCssProperty: ['support.type.property-name.css'],
+    crabCssAtRule: ['keyword.control.at-rule.css'],
+    crabCssNumber: ['constant.numeric.css'],
+    crabCssString: ['string.quoted.double.css'],
+    crabCssFunction: ['support.function.misc.css'],
+    crabCssValue: ['support.constant.property-value.css'],
+    crabCssSelector: ['entity.name.tag.css'],
+    crabCssPseudo: ['entity.other.attribute-name.pseudo-class.css'],
+    crabCssVariable: ['variable.css'],
+    crabCssColor: ['constant.other.color.rgb-value.hex.css'],
+  }
+  assert.deepEqual(manifest.contributes.semanticTokenTypes.map(token => token.id), Object.keys(scopes))
+  assert.deepEqual(manifest.contributes.semanticTokenScopes, [{ scopes }])
+  assert.ok(manifest.contributes.semanticTokenTypes.every(token => token.superType === undefined))
   assert.equal(manifest.contributes.configuration.properties['crabCss.validation.mode'].default, 'onType')
   assert.equal(manifest.contributes.configuration.properties['crabCss.format.enable'].default, true)
 })
@@ -39,19 +40,25 @@ test('manifest delegates highlighting exclusively to semantic analysis', async (
   assert.ok(!manifest.files.includes('syntaxes/**'))
 })
 
-test('editor activates and synchronizes only JavaScript and TypeScript language modes', async () => {
+test('editor activates and synchronizes JavaScript, TypeScript, JSX and TSX language modes', async () => {
   const manifest = await readJson('package.json')
   assert.deepEqual(manifest.activationEvents.filter(event => event.startsWith('onLanguage:')), [
     'onLanguage:javascript',
     'onLanguage:typescript',
+    'onLanguage:javascriptreact',
+    'onLanguage:typescriptreact',
   ])
   const source = await readFile(new URL('src/extension.ts', root), 'utf8')
   assert.deepEqual([...source.matchAll(/\{ language: '([^']+)', scheme: '([^']+)' \}/g)]
     .map(([, language, scheme]) => [language, scheme]), [
     ['javascript', 'file'],
     ['typescript', 'file'],
+    ['javascriptreact', 'file'],
+    ['typescriptreact', 'file'],
     ['javascript', 'untitled'],
     ['typescript', 'untitled'],
+    ['javascriptreact', 'untitled'],
+    ['typescriptreact', 'untitled'],
   ])
 })
 
@@ -83,8 +90,19 @@ test('language highlighting has no spelling or byte-scanner fallback', async () 
   assert.ok(!nesting.includes('as_bytes()'))
 })
 
+test('CSS facts retain completion types, browser labels and snippets', async () => {
+  const facts = await readJson('../../crates/wake_css_language/data/css-facts.json')
+  assert.ok(facts.restrictions.width.includes('length'))
+  assert.ok(facts.units.length.includes('px'))
+  assert.ok(facts.browsers.display.includes('Chrome '))
+  assert.ok(facts.colorFunctions['rgb()'].includes('${1:'))
+})
+
 test('CSS syntax consumers contain no regular-expression fallback', async () => {
   const paths = [
+    '../../crates/wake_css_language/src/completion.rs',
+    '../../crates/wake_css_language/src/completion/context.rs',
+    '../../crates/wake_css_language/src/completion/values.rs',
     '../../crates/wake_css/src/lib.rs',
     '../../crates/wake_css/src/syntax.rs',
     '../../crates/wake_css_in_js/src/lib.rs',

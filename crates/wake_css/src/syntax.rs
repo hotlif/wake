@@ -200,7 +200,8 @@ impl CssSyntaxTree {
 
 fn parse_nodes(parser: &mut Parser<'_>, source: &str, base: u32) -> Vec<CssSyntaxNode> {
     let mut nodes = Vec::new();
-    while !parser.is_exhausted() {
+    // is_exhausted skips trailing comments, including unfinished editor input.
+    loop {
         let start = parser.position().byte_index();
         let Ok(token) = parser.next_including_whitespace_and_comments() else {
             break;

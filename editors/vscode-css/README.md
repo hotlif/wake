@@ -14,32 +14,44 @@ reused by highlighting, diagnostics, hover, colors, folding and formatting.
 ## Compatibility
 
 - VS Code 1.96 or newer
-- `@crab-dev/css >=0.1.0 <0.2.0`
-- JavaScript and TypeScript language modes
+- `@crab-dev/css 0.1.x or 0.4.x`
+- JavaScript, JSX, TypeScript and TSX language modes
 
 The extension never executes project JavaScript. TypeScript definition, reference and rename
 features remain owned by VS Code's built-in TypeScript service.
 
 Property suggestions open automatically from the first typed property letter inside a recognized
-Crab CSS template. `:`, `@` and `-` continue to trigger value, at-rule and prefixed-property
-suggestions. Manual completion (`Ctrl+Space` / `Cmd+Space`) remains available. The extension does
+Crab CSS template. `:`, `@`, `-`, `(` and `,` also trigger suggestions. Try `bgc` for
+`background-color`, `width: 10p` for `10px` or `&:ho` for `:hover`. Supported functions
+such as `clamp()` include parameter hints. Property ranking uses open documents.
+Browser versions in property documentation are MDN reference data and do not use project targets.
+
+Inside values, completion can insert interpolations for statically resolved `createVar` bindings,
+theme members, keyframes and helper functions from local imports. CSS custom properties are
+suggested inside `var()`. Manual completion (`Ctrl+Space` / `Cmd+Space`) remains available. The extension does
 not enable string suggestions globally, so ordinary JavaScript and TypeScript strings are
 unaffected.
 
 ## Theming
 
-CSS identifier values use the custom semantic token `crabCssValue` instead of the host language's
-`keyword` token. Themes without an explicit semantic rule fall back to the standard
-`support.constant.property-value.css` TextMate scope. This keeps values such as `inline-flex`,
-`center` and `unset` visually distinct from TypeScript keywords without hard-coding a color.
+Crab CSS follows the active theme's CSS scopes. Selectors, pseudo-classes, properties,
+values, variables, functions, numbers, strings, at-rules and hex colors can be styled
+independently. Comments use the standard comment token. JavaScript expressions inside
+`${…}`, including `cx` and imported helpers, keep their host language highlighting.
 
-Users can override the value style independently:
+The color picker covers literal hex, RGB and HSL values in declarations and in
+`createVar('#1677ff')` defaults. Editing a default preserves the surrounding quotes.
+An ID selector such as `#abc` does not produce a color swatch.
+
+To override selected colors, use VS Code settings.
 
 ```json
 {
   "editor.semanticTokenColorCustomizations": {
     "rules": {
-      "crabCssValue": "#D19A66"
+      "crabCssProperty": "#9CDCFE",
+      "crabCssValue": "#CE9178",
+      "crabCssVariable": "#C586C0"
     }
   }
 }

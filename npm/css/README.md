@@ -53,51 +53,41 @@ globalStyle`
 `
 ```
 
-## Branded CSS variables
+## Variables and plain ESM helpers
 
-`createVar` returns a branded `var(--custom-property)` reference.
-Names are deterministic for call order and unique within one JavaScript realm;
-ESM and CommonJS loads share the same counter. Interpolate the reference
-directly in CSS and pass the direct variable/value map to `assignVars`; it
-emits the raw `--...` keys required by inline styles:
+`createVar(fallback?)` returns a branded custom-property key. Use it as a
+computed style key. Wake turns direct CSS interpolations into `var(--…, fallback)`
+without adding global declarations. The fallback can be a static string, a
+finite number or another variable. A string argument used to be a debug
+label. Replace old labels with CSS values or omit them.
 
 ```ts
-import { assignVars, createVar, css } from '@crab-dev/css'
+// theme.ts
+import { createVar } from '@crab-dev/css'
 
-const accent = createVar('accent')
-const gap = createVar('gap')
-
-const panel = css`
-  color: ${accent};
-  gap: ${gap};
-`
-
-const style = assignVars({
-  [accent]: 'rebeccapurple',
-  [gap]: 12,
-})
+const unit = 4
+export const space = (n = 2) => `${unit * n}px`
+export const theme = { accent: createVar('tomato') } as const
 ```
 
-## Immutable design tokens
-
-Use `defineTokens` for nested token structures that are interpolated from another module. Wake
-recognizes only a direct top-level `const` initialized through this imported helper; the argument
-must contain statically evaluable plain objects, arrays, and primitive values.
-
 ```ts
-import { css, defineTokens } from '@crab-dev/css'
-
-export const tokens = defineTokens({
-  color: { accent: 'rebeccapurple' },
-})
+// button.ts
+import { css } from '@crab-dev/css'
+import { space, theme } from './theme.js'
 
 export const button = css`
-  color: ${tokens.color.accent};
+  color: ${theme.accent};
+  padding: ${space(3)};
 `
+export const style = { [theme.accent]: 'purple' }
 ```
 
-The return type is deeply readonly and the runtime value is deeply frozen. Ordinary mutable
-objects do not acquire this cross-module compiler guarantee.
+Keep variables in top-level constants. Outside Wake, `createVar` allocates
+a realm-local key only. Replace `assignVars(map)` with the map itself and
+`defineTokens(data)` with plain immutable data. `as const` provides TypeScript
+readonly types without freezing JavaScript objects at runtime. Wake rejects
+unproven shared reads and interprets only single-expression helpers. It never
+executes imported modules to compute styles.
 
 ## Compile-time contract
 

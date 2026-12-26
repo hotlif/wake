@@ -12,17 +12,15 @@
 
 - 静态样式在构建期抽取；生产业务运行时不解析、排序或注入这些规则；
 - 编译器只解释可证明无副作用的纯数据表达式，不执行项目模块，也不回退到 JavaScript VM；
-- 真正的动态值通过 CSS 自定义属性显式进入，边界由 `createVar` / `assignVars` 表达；
+- 真正的动态值通过 CSS 自定义属性显式进入，边界由 `createVar` 与 `style` 表达；
 - 类名、动画名和变量名由版本化输入生成，可以用黑盒测试验证稳定性；
 - 无法安全求值时失败并定位源码，不以猜测、静默运行时降级或执行用户代码换取兼容性。
 
-这里的“零运行时”特指生产环境中静态 CSS 的生成与挂载。`cx` 和 `assignVars` 是刻意保留的微型数据
-转换函数；使用它们不会在浏览器中解析 CSS 或创建样式表。
+这里的“零运行时”特指生产环境中静态 CSS 的生成与挂载。`cx` 负责运行时类名组合，使用它不会在浏览器中解析 CSS 或创建样式表。
 
 ## 2. v0.1 范围与非目标
 
-v0.1 聚焦七个框架无关 API：`css`、`cx`、`keyframes`、`globalStyle`、`createVar`、
-`assignVars` 和 `defineTokens`。它们足以覆盖局部规则、类名组合、动画、全局规则、由组件状态
+v0.1 聚焦五个框架无关 API：`css`、`cx`、`keyframes`、`globalStyle`、`createVar`。它们足以覆盖局部规则、类名组合、动画、全局规则、由组件状态
 驱动的值，以及显式不可变的跨模块 design token。
 
 下列能力不是 v0.1 已实现功能：
@@ -46,7 +44,7 @@ v0.1 聚焦七个框架无关 API：`css`、`cx`、`keyframes`、`globalStyle`�
 
 | 层 | 当前职责 | 禁止承担的职责 |
 | --- | --- | --- |
-| `npm/css` | ESM/CJS 入口、TypeScript 品牌类型、未经编译保护、`cx`、`createVar` 的保守运行时后备、`assignVars`、`defineTokens` 的深冻结 | 解析 CSS、生成 `<style>`、调用组件运行时 |
+| `npm/css` | ESM/CJS 入口、TypeScript 品牌类型、未经编译保护、`cx`、`createVar` 的保守运行时后备 | 解析 CSS、生成 `<style>`、调用组件运行时 |
 | `wake_css` | 共享 CSS CST、节点/声明/错误与源码 span；普通 CSS 的 import、URL、压缩和 Modules 变换 | CSS-in-JS 静态求值、编辑器协议、产品编排 |
 | `wake_css_in_js` | 按 import 来源和语义符号识别 API，安全静态求值；消费共享 CST 展开嵌套并产出 JS 替换、CSS 和诊断 | 启动 Node/VM、读取网络、执行被编译模块、维护另一套 CSS 扫描器 |
 | `wake_bundler` | 扫描依赖、传播静态导出、按模块调用转换、删除已完全消解的 marker import、聚合 CSS；按 parser dependency node 为旧组件选择内部解析目标 | 重复实现 API 语义、改写 loader 源码 |
@@ -54,7 +52,7 @@ v0.1 聚焦七个框架无关 API：`css`、`cx`、`keyframes`、`globalStyle`�
 | `wake_css_language` / `wake_css_lsp` | 编辑器模板发现、虚拟 CSS、消费共享 CST 提供提示和诊断协议 | 复制静态求值规则、维护私有 CSS 解析器、执行用户模块、接管 TypeScript 符号导航 |
 
 编译器以 import 绑定的语义身份识别 marker，而不是搜索字符串 `css`。因此 import alias 可用，
-局部参数或块变量对同名 API 的遮蔽不得被误编译。只有来自 `@crab-dev/css` 的七个名字具有
+局部参数或块变量对同名 API 的遮蔽不得被误编译。只有来自 `@crab-dev/css` 的五个名字具有
 完整 v0.1 语义；仓库中的 JavaScript、TypeScript、示例、fixture 与发布依赖不得使用其他
 CSS-in-JS 入口。
 
@@ -80,7 +78,7 @@ alias，但不能跳过 PnP issuer 声明。详见
 6. `css` 产出作用域类规则，`keyframes` 产出命名动画，`globalStyle` 产出完整全局规则；
    相应表达式替换成字符串或 `void 0`。
 7. 只有某条 import 的全部绑定都被安全消解时，codegen 才能删除该 import。`cx`、动态位置的
-   `createVar` 或 `assignVars` 仍需要 npm 运行时。
+   `createVar` 仍需要 npm 运行时。
 8. 生产构建把各模块 CSS 按稳定模块/声明顺序聚合为 CSS asset；开发构建当前随重建产物提供
    样式，并由现有 live-reload 路径刷新页面。
 
@@ -166,37 +164,13 @@ function globalStyle(
 ### 4.5 `createVar`
 
 ```ts
-function createVar(debugName?: string): CSSVar
+function createVar(fallback?: string | number): CSSVar
 ```
 
-`createVar` 返回形如 `var(--crab-...)` 的品牌字符串，可以直接插入 CSS；调用者不能再外包一层
-`var()`。模块顶层 `const` 是规范用法，Wake 会把它静态替换成由模块身份与 binding 派生的
-确定字符串。运行时后备只保证当前 JavaScript realm 内唯一，供未满足静态形态时保持语义；不得在组件 render、
-循环或请求处理函数中反复创建变量。
-
-### 4.6 `assignVars`
-
-```ts
-function assignVars(
-  variables: Readonly<Record<CSSVar, string | number>>,
-): Record<string, string | number>
-```
-
-`assignVars({ [accent]: value })` 校验 key 是 `var(--...)` 引用，剥掉外层 `var()`，返回
-`{ "--crab-...": value }`，可以传给 AOT DOM 元素的 `style` 属性。组件使用动态值时，
-在对应的绑定中读取变量并重新生成样式对象。`assignVars` 只转换数据，不触碰 DOM，不注入规则，
-也不持有全局主题状态。
-
-### 4.7 `defineTokens`
-
-```ts
-function defineTokens<const T extends TokenValue>(value: T): DeepReadonlyToken<T>
-```
-
-`defineTokens` 为跨模块结构化 token 建立显式不可变身份。只有从 `@crab-dev/css` 语义导入、
-直接初始化模块顶层 `const` 的调用会被编译器识别；参数必须能由 allowlist 静态求值。TypeScript
-返回深只读类型，npm 运行时在不访问 getter、不执行用户函数的前提下深冻结同一个对象图。
-普通对象/数组不获得该身份，跨 ESM 插值仍按不安全共享值拒绝。
+顶层绑定及对象、数组中的静态路径决定变量身份。JS 使用原始 `--…` 属性名，
+元素直接接收 `{ [accent]: color }`。CSS 直接插值输出 `var(--…, fallback)`，
+默认值支持字符串、有限数字和已有变量。无默认值时省略逗号。不会注入全局声明。
+未经编译的调用只分配当前 realm 唯一的属性名。
 
 ## 5. 安全静态求值
 
@@ -211,14 +185,15 @@ function defineTokens<const T extends TokenValue>(value: T): DeepReadonlyToken<T
 - 数字的一元正负、算术表达式，以及至少一侧为字符串时的 `+` 拼接；
 - 前面已求值的顶层简单绑定；
 - 通过静态 import/export 传播的上述值；
-- 编译器明确登记的内建 marker，例如规范形态的顶层 `createVar()` 和 `defineTokens()`。
+- 编译器明确登记的内建 marker，例如规范形态的顶层 `createVar()`；
+- 单返回表达式函数、箭头函数、参数默认值与布尔条件分支。
 
 对象属性到 CSS 声明的兼容转换属于迁移能力，不扩大 JavaScript 求值范围。所有输出保持输入
 属性顺序；哈希表迭代顺序不得泄漏进 CSS。
 
 ### 5.2 拒绝集合
 
-函数/方法调用、构造器、getter、Proxy、条件与短路控制流、动态 import、环境变量、时间、随机
+未知函数或方法调用、构造器、getter、Proxy、动态控制流、动态 import、环境变量、时间、随机
 数、网络、文件读取和模块副作用均不执行。遇到不在 allowlist 的 AST 形态时：
 
 1. 返回“未知”，而不是构造近似值；
@@ -227,10 +202,9 @@ function defineTokens<const T extends TokenValue>(value: T): DeepReadonlyToken<T
 4. 任何非 `@crab-dev/css` 入口都不属于产品契约；不得通过 warning、静默丢弃声明或运行时
    降级把不受支持的入口伪装成成功构建。
 
-普通对象/数组只有在模块内直接成员读取且未逃逸时才可静态使用；别名、函数参数、return、
-spread、写入以及消费模块中的修改都会使对应值变为未知。跨 ESM 边界只传播 primitive、
-class、keyframes、CSS variable 名，以及由规范 `defineTokens()` 建立的深冻结结构；这避免兄弟
-importer mutation 造成静默旧值。模板内相对 `url()` 也 fail closed，因为当前独立 CSS
+普通对象和数组可以通过 ESM 传播。打包器在已解析的图中检查导入方的写入和逃逸，
+并沿依赖反向追溯来源。无法证明安全时拒绝结构化值。旧版 `defineTokens` 标记
+仍供既有依赖使用。新包不再导出它，普通对象也不自动冻结。模板内相对 `url()` 也 fail closed，因为当前独立 CSS
 聚合尚未把 URL 依赖交给 asset loader；应暂时移入普通 `.css` 文件。
 
 此模型的安全结论是“构建 CSS 时不执行项目 JavaScript”，不是“任意恶意仓库都可以无限资源
@@ -271,8 +245,7 @@ v0.1 codegen 已为每个模块分配确定的 style ID；浏览器以 bundle ru
 WeakMap owner，再在 owner 内按 style ID upsert/remove。这样相同输入的生成代码逐字节一致，独立
 bundle 不会覆盖彼此，同一 runtime 的动态 chunk 则共享样式槽。重复执行模块不会累积匿名
 `<style>`，复用节点时保持 cascade slot。模块 codegen 对成功结果保留显式的
-`Absent / Remove / Upsert` 三态：没有成功样式模板的模块（包括仅使用 `cx`、`createVar` 或
-`assignVars`）不触碰 registry，非空样式变为空样式时发布删除 tombstone，含 error 的候选不携带
+`Absent / Remove / Upsert` 三态：没有成功样式模板的模块（包括仅使用 `cx`、`createVar`）不触碰 registry，非空样式变为空样式时发布删除 tombstone，含 error 的候选不携带
 样式更新。dev server 对外仍以重建/live reload 为兼容基线；
 后续细粒度 HMR 还需覆盖模块删除 prune、错误恢复保留最后成功样式以及跨 chunk 更新顺序。
 
@@ -280,7 +253,7 @@ bundle 不会覆盖彼此，同一 runtime 的动态 chunk 则共享样式槽。
 
 生产 CSS 已是独立 asset，服务端执行 JS 不应访问 `document`。完整 SSR 仍需 entry/chunk 到 CSS
 asset 的 manifest、去重与稳定 link 顺序；在这套协议交付前，框架/应用壳负责把 Wake 输出的 CSS
-资源链接进 HTML。`assignVars` 的结果是可序列化 style 数据，服务端与客户端必须复用同一个静态
+资源链接进 HTML。使用计算属性名的对象是可序列化 style 数据，服务端与客户端必须复用同一个静态
 变量名，禁止 render 内 `createVar()`。
 
 ### 7.4 Source map 与诊断
@@ -302,7 +275,7 @@ Linaria，而以下差异可以通过仓库测试复现：
 | 构建期执行面 | hybrid 可回退模块 evaluator；样式依赖模块需避免副作用 | 永不执行项目模块，只解释 allowlist AST | fixture 导入含 `throw`、文件写入或无限循环的值模块；构建应安全报错且 sentinel 不变化 |
 | 不确定插值 | 可交给 evaluator，行为依赖模块结构与配置 | 新入口 fail closed，错误指向准确插值 span | diagnostic snapshot + 构建退出码 |
 | Wake 集成 | 需要选择并配置对应 bundler adapter，重复处理可能出错 | Scan/Link/Emit 同一管线，无 Babel/loader 双重配置 | 干净 fixture 只安装 Wake 与本包即可 dev/build |
-| 动态值 | 主要由 `styled` 通过 CSS 变量桥接 | 核心包用 `createVar` / `assignVars` 显式桥接，框架无关 | Node 中的 `assignVars` 校验与 AOT DOM 自定义属性写入、移除用例 |
+| 动态值 | 主要由 `styled` 通过 CSS 变量桥接 | 核心包用 `createVar` 与 `style` 显式桥接，框架无关 | Node 中的 属性名校验与 AOT DOM 自定义属性写入、移除用例 |
 | 名称稳定性 | 不作为这里的否定比较 | 发布版本明确 schema 和输入集合，内容修改不改身份 | 重复构建、只改 CSS 值、并行调度和 Windows/Linux fixture 对拍 |
 | API 误配置 | 取决于所用集成 | 三个编译期 tag 到达运行时立即抛 `ERR_WAKE_CSS_NOT_COMPILED` | 直接 ESM/CJS 调用测试 |
 
@@ -315,19 +288,19 @@ Linaria，而以下差异可以通过仓库测试复现：
 
 ### M0 — npm 契约（v0.1）
 
-- ESM、CJS 与声明文件导出完全相同的七个 API；
+- ESM、CJS 与声明文件导出完全相同的五个 API；
 - `cx` 对字符串、falsy、对象和至少 32 层嵌套数组保持顺序，ESM/CJS 结果一致；
-- `createVar` 返回合法 `var(--...)`，`assignVars` 正确剥壳并拒绝非法 key/非有限数字；
+- `createVar` 返回合法 `--…` 属性名并拒绝非有限数字；
 - 直接调用 `css`、`keyframes`、`globalStyle` 都抛同一错误码和 Wake 配置指引；
 - typecheck、Node runtime test、`npm pack --dry-run` 与 tarball 文件白名单通过。
 
 ### M1 — 安全编译核心（v0.1）
 
-- 七个 API 的 import alias、局部遮蔽、ESM 导入删除/保留各有单元测试；
+- 五个 API 的 import alias、局部遮蔽、ESM 导入删除/保留各有单元测试；
 - `css`、`keyframes`、`globalStyle` 在 dev 与 prod fixture 中得到预期 CSS 和 JS 替换；
-- 顶层 `createVar` 在 CSS 插值、跨模块导出和 `assignVars` 中得到同一个引用；
+- 顶层 `createVar` 在 CSS 插值、跨模块导出和内联样式中得到同一个引用；
 - 至少覆盖字面量、对象/数组、成员访问、算术、模板与三层静态 import 传播；
-- 函数调用、环境访问、构造器和动态控制流全部以 error 失败，测试确认用户模块未执行；
+- 未知函数调用、环境访问、构造器和动态控制流全部以 error 失败，测试确认用户模块未执行；
 - 生产 CSS、开发样式与运行 JS 的端到端测试通过，任一错误不得只生成半套产物。
 
 ### M2 — 确定性与回归门禁（v0.1 发布门禁）
