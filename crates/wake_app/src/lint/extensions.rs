@@ -325,7 +325,9 @@ impl Catalog {
                 ));
             }
             let mut diagnostic = Diagnostic::new(
-                if matches!(level, LintRuleLevel::Error) {
+                if matches!(level, LintRuleLevel::Info) {
+                    Severity::Note
+                } else if matches!(level, LintRuleLevel::Error) {
                     Severity::Error
                 } else {
                     Severity::Warning

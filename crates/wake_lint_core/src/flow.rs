@@ -31,7 +31,15 @@ pub(crate) fn check(
         }
     };
     for span in &facts.unreachable {
-        report("js/no-unreachable", *span, "Statement cannot be reached.");
+        if levels["js/no-unreachable"] == RuleLevel::Off {
+            report(
+                "compiler/unreachable",
+                *span,
+                "Wake may remove this unreachable statement.",
+            );
+        } else {
+            report("js/no-unreachable", *span, "Statement cannot be reached.");
+        }
     }
     for span in &facts.finally_exits {
         report(

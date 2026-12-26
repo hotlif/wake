@@ -5,7 +5,11 @@ use wake_lint_core::{
 
 #[test]
 fn baseline_follows_unique_unicode_context_but_not_changed_or_duplicate_lines() {
-    let options = LintOptions::default();
+    let options = LintOptions {
+        recommended: false,
+        presets: vec!["recommended@1".into()],
+        ..Default::default()
+    };
     let source = "const 名 = '😀'; debugger;\r\n";
     let original = lint_text(source, SourceType::Module, &options).unwrap();
     let baseline = baseline_candidates(source, &original.diagnostics).unwrap();

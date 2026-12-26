@@ -284,7 +284,7 @@ mod tests {
         let default = LintOptions::default();
         let explicit = LintOptions {
             recommended: false,
-            presets: vec!["recommended@1".into()],
+            presets: vec!["wake@1".into()],
             ..Default::default()
         };
         let key = content_key("a.js", "x == null;", SourceType::Module, &default).unwrap();

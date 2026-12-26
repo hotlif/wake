@@ -29,6 +29,21 @@ pub(super) fn check(
             diagnostics,
         };
         match name {
+            "compiler/unused-export" | "compiler/discarded-call" => {
+                let hints = &graph
+                    .hints
+                    .get_or_init(|| super::compiler::analyze(&graph.files))[id.0];
+                if name == "compiler/unused-export" {
+                    for &span in &hints.exports {
+                        rule.report(span,"unusedExport","No consumer in this module graph observes this export. Wake may remove the export, while retaining local uses and side effects.");
+                    }
+                } else {
+                    for &span in &hints.calls {
+                        rule.report(span,"discarded","Wake may remove this pure call because its result is unused. Module initialization is independent.");
+                    }
+                }
+            }
+
             "import/no-unresolved" => unresolved(file, &mut rule),
             "import/no-cycle" => cycles(graph, id, file, &mut rule)?,
             "import/no-duplicates" => duplicates(graph, file, &mut rule),

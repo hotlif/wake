@@ -67,10 +67,13 @@ impl<'a> Contexts<'a> {
     }
 
     fn entry(&self, diagnostic: &LintDiagnostic) -> Result<Option<BaselineEntry>, LintError> {
-        if !RULES.iter().any(|rule| {
-            rule.id == diagnostic.rule_id
-                && rule.message_ids.contains(&diagnostic.message_id.as_str())
-        }) {
+        // Advisory notes are not CI debt. Keep them visible even with a baseline.
+        if diagnostic.level == crate::RuleLevel::Info
+            || !RULES.iter().any(|rule| {
+                rule.id == diagnostic.rule_id
+                    && rule.message_ids.contains(&diagnostic.message_id.as_str())
+            })
+        {
             return Ok(None);
         }
         let start = diagnostic.start as usize;
