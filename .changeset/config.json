@@ -16,7 +16,8 @@
     "@crab-dev/wake-linux-arm64-gnu",
     "@crab-dev/wake-linux-x64-gnu",
     "@crab-dev/wake-lint-sdk",
-    "@crab-dev/wake-win32-x64-msvc"
+    "@crab-dev/wake-win32-x64-msvc",
+    "wake-polyfill"
   ]],
   "linked": [],
   "access": "public",

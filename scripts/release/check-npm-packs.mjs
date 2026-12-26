@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import assert from 'node:assert/strict'
@@ -27,6 +27,7 @@ const allPackageDirs = [
   domPackageDir,
   wakePackageDir,
   sdkPackageDir,
+  'npm/wake-polyfill',
   ...platformDirectories,
   'npm/wake-core',
   ...platformDirectories.map(dir => dir.replace('/wake-', '/wake-core-')),
@@ -96,10 +97,11 @@ for (const { directory, value: packageManifest } of manifests) {
   const isWake = directory === wakePackageDir
   const isDom = directory === domPackageDir
   const isCss = directory === cssPackageDir
+  const isPolyfill = directory === 'npm/wake-polyfill'
   const isSdk = directory === sdkPackageDir
   const core = directory === 'npm/wake-core'
   const addon = directory.startsWith('npm/wake-core-')
-  const isJavaScript = isWake || isCss || isSdk || isDom || core
+  const isJavaScript = isWake || isCss || isPolyfill || isSdk || isDom || core
   const nativeVerification = isJavaScript || addon
     ? undefined
     : verifyNativePackage(resolve(root, directory))
@@ -173,6 +175,11 @@ for (const { directory, value: packageManifest } of manifests) {
       throw new Error(`${directory} must contain exactly: ${expected.join(', ')}`)
     }
   }
+  if (isPolyfill) {
+    const modules = readdirSync(resolve(root, directory, 'modules')).map(file => 'modules/' + file)
+    assert.ok(modules.length > 0)
+    assert.deepEqual(files.toSorted(), ['LICENSE', 'README.md', 'package.json', ...modules].toSorted())
+  }
   if (isSdk) {
     const expected = [
       'LICENSE',
@@ -232,7 +239,7 @@ for (const { directory, value: packageManifest } of manifests) {
       throw new Error(`${directory} test host must be executable`)
     }
   }
-  const limit = isCss || isSdk || isDom
+  const limit = isCss || isPolyfill || isSdk || isDom
     ? 128 * 1024
     : isWake
       ? 4 * 1024 * 1024
