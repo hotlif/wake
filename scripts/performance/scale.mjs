@@ -13,15 +13,35 @@ export function scalePlan(weekly) {
   }))
 }
 
-export function measureScale(binary, plan) {
+export function assertScaleRows(rows, modules, edits, bulk = false) {
+  const expected = { cold: modules, unchanged: 0, batch: 0, entry: 1, leaf: 1, shared: 1 }
+  if (bulk) expected.bulk = Math.floor(modules / 4)
+  const seen = new Set()
+  for (const row of rows) {
+    const key = [row.case, row.iteration].join('/')
+    assert.ok(Object.hasOwn(expected, row.case), key)
+    assert.ok(Number.isInteger(row.iteration) && row.iteration >= 1 &&
+      row.iteration <= (row.case === 'cold' ? 1 : edits), key)
+    assert.ok(!seen.has(key), key)
+    seen.add(key)
+    assert.equal(row.modules, modules, key)
+    if (row.case === 'bulk') assert.equal(row.loads, expected.bulk, key)
+    assert.equal(row.updated, expected[row.case], key)
+    assert.equal(row.cached + row.updated, modules, key)
+  }
+  assert.equal(seen.size, edits * (Object.keys(expected).length - 1) + 1)
+}
+
+export function measureScale(binary, plan, hot = false) {
   const results = []
   for (const { modules, rounds, edits } of plan) {
     const run = (count, allocation) => {
-      const args = [String(modules), String(count)]
+      const args = [String(modules), String(count), '--bulk']
+      if (hot) args.push('--hot')
       if (allocation) args.push('--allocations')
       const output = execFileSync(binary, args, { encoding: 'utf8', timeout: 600000, windowsHide: true })
       const rows = output.trim().split(/\r?\n/).map(line => JSON.parse(line))
-      assert.equal(rows.length, count * 4 + 1)
+      assertScaleRows(rows, modules, count, true)
       return rows
     }
     const timings = Array.from({ length: rounds }, () => run(edits, false)).flat()
@@ -39,8 +59,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const out = resolve(process.argv[2] ?? '.wake-scale')
   const exe = join(resolve(process.env.CARGO_TARGET_DIR ?? 'target'), 'release/examples',
     process.platform === 'win32' ? 'performance_scale.exe' : 'performance_scale')
-  const results = measureScale(exe, scalePlan(process.argv.includes('--weekly')))
-  const lines = ['## Synthetic module graphs', '',
+  const hot = process.argv.includes('--hot')
+  const results = measureScale(exe, scalePlan(process.argv.includes('--weekly')), hot)
+  const lines = [hot ? '## Synthetic module graphs with HMR' : '## Synthetic module graphs', '',
     '| Modules | Scenario | Samples | P50 | P95 | P99 | Requested bytes | Updated | Cache hits | Loads |',
     '| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
   for (const { modules, name, estimate, requestedBytes, samples } of results) {
