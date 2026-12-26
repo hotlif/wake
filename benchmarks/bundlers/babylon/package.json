@@ -1,0 +1,10 @@
+{
+    "private": true,
+    "type": "module",
+    "dependencies": {
+        "@babylonjs/core": "7.54.3",
+        "@rspack/core": "2.3.7",
+        "vite": "8.4.6",
+        "webpack": "5.114.4"
+    }
+}

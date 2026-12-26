@@ -140,5 +140,57 @@ fn bench_n(c: &mut Criterion, name: &str, n: usize) {
     }
 }
 
-criterion_group!(benches, bench_bundle);
+// Keep graph shape and generated JavaScript identical across checker modes.
+// A changed numeric literal preserves the exported type of the shared module.
+fn bench_type_check(c: &mut Criterion) {
+    let mut files = vec![(
+        "model.ts".to_owned(),
+        "export function id<T>(x:T):T{return x} export const seed=1;".to_owned(),
+    )];
+    let mut entry = String::new();
+    for i in 0..128 {
+        files.push((format!("item{i}.ts"), format!(
+            "import {{id, seed}} from './model'; interface Item {{value:number}} const item:Item={{value:seed}}; export const v{i}:number=id(item.value);"
+        )));
+        entry.push_str(&format!("export {{v{i}}} from './item{i}';\n"));
+    }
+    files.push(("index.ts".to_owned(), entry));
+    let request = BuildRequest::new("index.ts");
+    let mut group = c.benchmark_group("typescript_130");
+    group.sample_size(15);
+    for (name, no_check) in [("checked", false), ("unchecked", true)] {
+        let fs = Arc::new(MemoryFileSystem::from_files(files.clone()));
+        let mut options = BuildOptions::default();
+        options.jsx.script.no_check = no_check;
+        group.bench_function(format!("{name}_cold"), |b| {
+            b.iter(|| {
+                let mut session = BuildSession::new(fs.clone(), options.clone());
+                let out = session.build_current_ref(request.clone());
+                assert!(!out.has_errors(), "{:?}", out.diagnostics);
+                assert_eq!(out.module_count, files.len());
+            });
+        });
+        let mut session = BuildSession::new(fs.clone(), options);
+        let first = session.build_current_ref(request.clone());
+        assert!(!first.has_errors(), "{:?}", first.diagnostics);
+        let mut edit = false;
+        group.bench_function(format!("{name}_edit"), |b| {
+            b.iter(|| {
+                edit = !edit;
+                let seed = if edit { 2 } else { 1 };
+                fs.insert(
+                    "model.ts",
+                    format!("export function id<T>(x:T):T{{return x}} export const seed={seed};"),
+                );
+                session.invalidate_paths(&[PathBuf::from("model.ts")], false);
+                let out = session.build_current_ref(request.clone());
+                assert!(!out.has_errors(), "{:?}", out.diagnostics);
+                assert_eq!(out.module_count, files.len());
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_bundle, bench_type_check);
 criterion_main!(benches);
