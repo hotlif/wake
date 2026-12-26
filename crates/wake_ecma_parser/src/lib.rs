@@ -14,9 +14,10 @@
 //! These are parser-owned source facts, not a stable plugin AST or a full JS/TS source tree.
 
 /// Stable parser implementation identity for caller-owned cache keys.
-pub const PIPELINE_VERSION: &str = "wake-ecma-parser-v61";
+pub const PIPELINE_VERSION: &str = "wake-ecma-parser-v67";
 
 mod declaration;
+mod early;
 mod expr;
 mod jsx;
 mod private_names;
@@ -47,12 +48,14 @@ use wake_ecma_ast::{
     AVec, Dependency, Ident, ModuleAst, Pattern, Program, Statement, VarKind, VariableDeclaration,
     VariableDeclarator,
 };
-use wake_ecma_lexer::{Keyword, Lexer, LexerCheckpoint, Token, TokenKind, regex_allowed_after};
-use wake_ecma_transform::AutomaticJsxUsage;
+use wake_ecma_lexer::{Keyword, Lexer, LexerCheckpoint, Token, TokenKind};
+use wake_transform_ecma_env::RuntimeHelper;
+use wake_transform_jsx::AutomaticJsxUsage;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
 /// 解析结果。
 pub struct ParseOutput {
+    pub annotations: Vec<wake_ecma_ast::TypeFact>,
     /// 自引用持有者（arena + AST）。
     pub module: Arc<ModuleAst>,
     /// 解析时同步提取的依赖（DESIGN §4.4）。
@@ -80,14 +83,15 @@ pub fn parse_with_comments(
     options: ParseOptions<'_>,
 ) -> CommentedParseOutput {
     let mut capture = source::SourceCapture::new(false);
-    let parsed = if options.transform_features.is_empty() {
+    let parsed = if !options.transform_features.needs_scope_lowering() {
         parse_with_mode::<false>(
             source,
             interner,
             source_type,
             options,
             Some(&mut capture),
-            false,
+            Default::default(),
+            None,
         )
     } else {
         parse_with_mode::<true>(
@@ -96,7 +100,8 @@ pub fn parse_with_comments(
             source_type,
             options,
             Some(&mut capture),
-            false,
+            Default::default(),
+            None,
         )
     };
     CommentedParseOutput {
@@ -124,7 +129,7 @@ pub struct ParseOptions<'o> {
     /// dev runtime 的 `fileName`（源文件路径）。
     pub file_name: &'o str,
     /// 由 Browserslist 目标计算出的实际 lowering pass。
-    pub transform_features: wake_ecma_transform::FeatureSet,
+    pub transform_features: wake_transform_ecma_env::FeatureSet,
 }
 
 impl Default for ParseOptions<'_> {
@@ -133,7 +138,7 @@ impl Default for ParseOptions<'_> {
             jsx_import_source: "@crab-dev/aot-dom",
             jsx_dev: false,
             file_name: "",
-            transform_features: wake_ecma_transform::FeatureSet::default(),
+            transform_features: wake_transform_ecma_env::FeatureSet::default(),
         }
     }
 }
@@ -162,11 +167,83 @@ pub fn parse_for_output(
     options: ParseOptions<'_>,
     bundled: bool,
 ) -> ParseOutput {
-    if options.transform_features.is_empty() {
-        parse_with_mode::<false>(source, interner, source_type, options, None, bundled)
+    parse_configured(source, interner, source_type, options, bundled, None)
+}
+pub fn parse_configured(
+    source: &str,
+    interner: &Interner,
+    source_type: SourceType,
+    options: ParseOptions<'_>,
+    bundled: bool,
+    script: Option<&wake_common::ScriptOptions>,
+) -> ParseOutput {
+    if !options.transform_features.needs_scope_lowering() {
+        parse_with_mode::<false>(
+            source,
+            interner,
+            source_type,
+            options,
+            None,
+            ParseMode {
+                bundled,
+                ..Default::default()
+            },
+            script,
+        )
     } else {
-        parse_with_mode::<true>(source, interner, source_type, options, None, bundled)
+        parse_with_mode::<true>(
+            source,
+            interner,
+            source_type,
+            options,
+            None,
+            ParseMode {
+                bundled,
+                ..Default::default()
+            },
+            script,
+        )
     }
+}
+
+/// Lexical grammar overrides for standalone parsing. The normal compiler
+/// derives the lexical goal from SourceType and enables decorators.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyntaxOptions {
+    pub script_comments: bool,
+    pub allow_await_identifier: bool,
+    pub disable_decorators: bool,
+    /// Require a script goal even for a typed file (e.g. embedded scripts).
+    pub script_goal: bool,
+    /// Require namespace declarations and inline exports (Babel TS grammar).
+    pub strict_namespaces: bool,
+    /// Restrict dynamic import to a single argument without a trailing comma.
+    pub legacy_import_call: bool,
+}
+#[derive(Default)]
+struct ParseMode {
+    bundled: bool,
+    syntax: SyntaxOptions,
+}
+
+pub fn parse_with_syntax(
+    source: &str,
+    interner: &Interner,
+    source_type: SourceType,
+    syntax: SyntaxOptions,
+) -> ParseOutput {
+    parse_with_mode::<false>(
+        source,
+        interner,
+        source_type,
+        ParseOptions::default(),
+        None,
+        ParseMode {
+            bundled: false,
+            syntax,
+        },
+        None,
+    )
 }
 
 /// `LOWER=false` 是现代目标的整条专用路径；编译器会移除所有 lowering 分支。
@@ -176,16 +253,25 @@ fn parse_with_mode<const LOWER: bool>(
     source_type: SourceType,
     options: ParseOptions<'_>,
     capture: Option<&mut source::SourceCapture>,
-    bundled: bool,
+    mode: ParseMode,
+    script: Option<&wake_common::ScriptOptions>,
 ) -> ParseOutput {
+    let annotations = RefCell::new(Vec::new());
     let deps = RefCell::new(Vec::new());
     let diags = RefCell::new(Vec::new());
     let tla = Cell::new(false);
 
     // 源码指纹比构建后重新遍历 AST 更便宜；seed 覆盖所有会改变解析结果的配置输入。
     let bundled_dev =
-        bundled && options.jsx_dev && options.jsx_import_source == "@crab-dev/aot-dom";
+        mode.bundled && options.jsx_dev && options.jsx_import_source == "@crab-dev/aot-dom";
     let source_hash = parse_fingerprint(source, source_type, options)
+        ^ (u64::from(mode.syntax.allow_await_identifier) << 2)
+        ^ u64::from(mode.syntax.script_comments)
+        ^ (u64::from(mode.syntax.disable_decorators) << 1)
+        ^ (u64::from(mode.syntax.script_goal) << 3)
+        ^ (u64::from(mode.syntax.strict_namespaces) << 4)
+        ^ (u64::from(mode.syntax.legacy_import_call) << 5)
+        ^ script.map_or(0, |s| s.cache_key())
         ^ if bundled_dev {
             xxh3_64(b"wake:bundled-dev-jsx")
         } else {
@@ -210,8 +296,15 @@ fn parse_with_mode<const LOWER: bool>(
                 source_type,
                 options,
                 lexer,
+                mode.syntax,
             );
             parser.bundled_dev = bundled_dev;
+            parser.script = script;
+            if parser.ts
+                && let Some(script) = script
+            {
+                parser.ts_transform = wake_transform_typescript::TransformOptions::resolve(script);
+            }
             if capture
                 .as_ref()
                 .is_some_and(|capture| capture.collect_syntax)
@@ -249,6 +342,7 @@ fn parse_with_mode<const LOWER: bool>(
                     capture.members = collector.members;
                 }
             }
+            *annotations.borrow_mut() = parser.annotations;
             *deps.borrow_mut() = std::mem::take(&mut parser.dependencies);
             *diags.borrow_mut() = std::mem::take(&mut parser.diagnostics);
             tla.set(parser.has_top_level_await);
@@ -259,6 +353,7 @@ fn parse_with_mode<const LOWER: bool>(
     let module = Arc::new(module);
 
     ParseOutput {
+        annotations: annotations.into_inner(),
         module,
         dependencies: deps.into_inner(),
         diagnostics: diags.into_inner(),
@@ -277,6 +372,7 @@ fn parse_fingerprint(source: &str, source_type: SourceType, options: ParseOption
     };
     let mut seed = source_type_seed
         ^ options.transform_features.bits().rotate_left(7)
+        ^ options.transform_features.polyfills().fingerprint()
         ^ xxh3_64(options.jsx_import_source.as_bytes()).rotate_left(23);
     if options.jsx_dev {
         seed ^= 0x9e37_79b9_7f4a_7c15;
@@ -288,6 +384,7 @@ fn parse_fingerprint(source: &str, source_type: SourceType, options: ParseOption
 /// 上下文标志，随递归传递并在特定语法位保存/恢复（DESIGN §4.4）。
 #[derive(Clone, Copy)]
 struct Context {
+    jumps: early::Jumps,
     /// 处于 async 函数体（`await` 是运算符）。模块顶层同样为真——顶层 await（ES2022）。
     in_async: bool,
     /// 处于 generator 函数体（`yield` 是运算符）。
@@ -299,16 +396,25 @@ struct Context {
     allow_in: bool,
     /// 严格模式。
     strict: bool,
+    ambient: bool,
+    global: bool,
+    env: early::Environment,
+    derived: bool,
 }
 
 impl Default for Context {
     fn default() -> Context {
         Context {
+            jumps: Default::default(),
             in_async: false,
             in_generator: false,
             top_level: true,
             allow_in: true,
             strict: false,
+            ambient: false,
+            global: false,
+            env: Default::default(),
+            derived: false,
         }
     }
 }
@@ -320,7 +426,9 @@ struct ParserCheckpoint {
     prev_end: u32,
     lex: LexerCheckpoint,
     /// 回溯时丢弃试探期间累积的 parser 诊断（如类型实参试探失败）。
+    early_lengths: [usize; 4],
     diag_len: usize,
+    annotation_len: usize,
     /// Optional declaration fact sink state. Speculative grammar must not leak facts on rewind.
     declaration_mark: Option<declaration::DeclarationCollectorMark>,
     source_mark: Option<source::SourceMark>,
@@ -367,6 +475,7 @@ pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
     jsx_template_vars: Vec<Atom>,
     jsx_source_helper: Option<Atom>,
     bundled_dev: bool,
+    ts_transform: wake_transform_typescript::TransformOptions,
     jsx_full_attributes: bool,
     jsx_keyed_component: bool,
     /// 解析选项（JSX 运行时口径）。
@@ -377,8 +486,11 @@ pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
     has_top_level_await: bool,
     /// Conservative trigger for private-brand lexical validation. Speculation may leave this
     /// true after rewind; that only adds a harmless validation pass over the final AST.
-    saw_private_in: bool,
+    labels: Vec<(Atom, bool)>,
+    private_uses: Vec<Ident>,
     diagnostics: Vec<Diagnostic>,
+    script: Option<&'src wake_common::ScriptOptions>,
+    annotations: Vec<wake_ecma_ast::TypeFact>,
     dependencies: Vec<Dependency>,
     /// Installed only by `parse_declaration_facts`/`validate_declaration_module`; ordinary builds
     /// pay no declaration collection or secondary parse cost.
@@ -388,28 +500,24 @@ pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
     /// 标识符驻留缓存：源码切片 → Atom。真实代码里标识符高频重复，命中即跳过全局
     /// interner 的锁 + 二次哈希，大幅提升单核解析吞吐。`RefCell` 保持 `&self` 接口。
     ident_cache: RefCell<FxHashMap<&'src str, Atom>>,
-    /// 预驻留的 `"require"` Atom：`require(...)` 依赖检测用 `id.name == require_atom`（u32 比较）
-    /// 取代每次调用 `with_resolved` 锁分片 + 字符串比较。
-    require_atom: Atom,
     /// JSX props/source key 与基础 runtime alias 的惰性预驻留：非 JSX 模块永不触发，
     /// JSX 模块首个元素按固定顺序驻留一次后复用，保持 Atom 分配稳定。
     jsx_atoms: Cell<Option<JsxAtoms>>,
     /// 只在 AOT DOM 展开属性出现时计算别名，普通 JSX 无需扫描该名字。
     jsx_merge_props_alias: OnceCell<Atom>,
-    /// 含 Unicode escape 的源码需要按 lexer 解码后的标识符检查 synthetic import 冲突。
+    /// 含 Unicode escape 的源码需要按 lexer 解码后的标识符检查 synthetic binding 冲突。
     /// 使用字符串集合避免预扫描改变 Interner 的 Atom 分配顺序。
-    jsx_source_identifiers: OnceCell<FxHashSet<String>>,
+    source_identifiers: OnceCell<FxHashSet<String>>,
     /// 为 lowering IIFE 生成与源码标识符不冲突的局部参数名。
     transform_temp: u32,
+    has_transform_prefix: OnceCell<bool>,
     /// 正在解析的可注入 `var` 的词法作用域。`None` 是参数/class 等保守区，禁止把
     /// 临时绑定泄漏到外层；`Some` 收集该 Program/函数/同步箭头自身使用的名字。
     transform_temp_scopes: Vec<Option<Vec<Atom>>>,
-    /// 首次 spread lowering 时分配；最终写入 Program 供 codegen 注入 iterator helper。
-    spread_helper: Option<Atom>,
-    object_spread_helper: Option<Atom>,
-    /// Synchronous for-of lowering 的 collision-free per-module 状态 helper。
-    for_of_helper: Option<Atom>,
-    /// cover grammar 内的数组/对象可能稍后重解释为箭头参数，暂缓 spread lowering。
+    saw_resource: bool,
+    last_class: Option<u32>,
+    env_helpers: Vec<(RuntimeHelper, Atom)>,
+    /// cover grammar 尚未确定参数作用域，禁止向外层插入临时变量。
     in_cover_paren: bool,
     /// 单项 cover 括号里因没有安全 temp scope 而保留了 optional chain。外层 lhs tail
     /// 只消费一次此标记，避免离开 cover 后又把同一条链错误地注入到父作用域。
@@ -420,6 +528,30 @@ pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
     /// 正在解析 `for (...)` 的非声明初始化项。数组/对象后紧跟顶层 `in` / `of` 时，
     /// spread 形态是赋值 rest，而不是表达式 spread。
     in_for_head_init: bool,
+    allow_await_identifier: bool,
+    script_goal: bool,
+    strict_namespaces: bool,
+    legacy_import_call: bool,
+    script_comments: bool,
+    disable_decorators: bool,
+    global_aliases: wake_common::FxHashSet<Atom>,
+    allow_conditional_type: bool,
+    arrow_colon: Option<u32>,
+    invalid_arrow_cover: bool,
+    grouped_binding: Option<u32>,
+    type_imports: Vec<Atom>,
+    closed_imports: Vec<Atom>,
+    namespace_exports: Vec<Atom>,
+    import_aliases: Vec<(u32, Atom)>,
+    empty_namespaces: Vec<(u32, Atom)>,
+    ts_bindings: wake_common::FxHashMap<u32, (Atom, early::TsBinding)>,
+    abstract_class: Option<u32>,
+    erased_names: Vec<Atom>,
+    has_namespace: bool,
+    saw_var: bool,
+    grouped_targets: Vec<Span>,
+    cover_errors: Vec<(Span, &'static str)>,
+    conditional_colons: std::collections::BTreeSet<u32>,
 }
 
 impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
@@ -437,6 +569,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             source_type,
             options,
             Lexer::new(source),
+            SyntaxOptions::default(),
         )
     }
 
@@ -447,8 +580,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         source_type: SourceType,
         options: ParseOptions<'src>,
         mut lexer: Lexer<'src>,
+        syntax: SyntaxOptions,
     ) -> Parser<'a, 'src, LOWER> {
         // 表达式起始位置：首 token 允许正则。
+        lexer.set_source_options(
+            source_type == SourceType::Script || syntax.script_comments,
+            source_type.is_typescript(),
+        );
         let cur = lexer.next(true);
         // 模块顶层即 async 上下文：`await` 是运算符（ES2022 顶层 await）。Script 保持旧语义。
         let ctx = Context {
@@ -477,34 +615,185 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             jsx_template_vars: Vec::new(),
             jsx_source_helper: None,
             bundled_dev: false,
+            ts_transform: Default::default(),
             jsx_full_attributes: false,
             jsx_keyed_component: false,
             has_top_level_await: false,
-            saw_private_in: false,
+            labels: vec![],
+            private_uses: vec![],
             diagnostics: Vec::new(),
+            script: None,
+            annotations: Vec::new(),
             dependencies: Vec::new(),
             declaration: None,
             source_syntax: None,
             ident_cache: RefCell::new(FxHashMap::default()),
-            require_atom: interner.intern("require"),
             jsx_atoms: Cell::new(None),
             jsx_merge_props_alias: OnceCell::new(),
-            jsx_source_identifiers: OnceCell::new(),
+            source_identifiers: OnceCell::new(),
             transform_temp: 0,
+            has_transform_prefix: OnceCell::new(),
             transform_temp_scopes: Vec::new(),
-            spread_helper: None,
-            object_spread_helper: None,
-            for_of_helper: None,
+            saw_resource: false,
+            last_class: None,
+            env_helpers: Vec::new(),
             in_cover_paren: false,
             preserve_optional_chain_tail: false,
             suppress_optional_chain_in_delete_cover: false,
             in_for_head_init: false,
+            allow_await_identifier: syntax.allow_await_identifier,
+            script_goal: syntax.script_goal,
+            strict_namespaces: syntax.strict_namespaces,
+            legacy_import_call: syntax.legacy_import_call,
+            script_comments: syntax.script_comments,
+            disable_decorators: syntax.disable_decorators,
+            global_aliases: Default::default(),
+            allow_conditional_type: true,
+            arrow_colon: None,
+            invalid_arrow_cover: false,
+            grouped_binding: None,
+            type_imports: vec![],
+            closed_imports: vec![],
+            namespace_exports: vec![],
+            import_aliases: vec![],
+            empty_namespaces: vec![],
+            ts_bindings: Default::default(),
+            abstract_class: None,
+            erased_names: vec![],
+            has_namespace: false,
+            saw_var: false,
+            grouped_targets: vec![],
+            cover_errors: vec![],
+            conditional_colons: Default::default(),
         }
     }
 
     #[inline(always)]
-    fn lowers(&self, feature: wake_ecma_transform::EcmaFeature) -> bool {
+    fn lowers(&self, feature: wake_transform_ecma_env::EcmaFeature) -> bool {
         LOWER && self.options.transform_features.contains(feature)
+    }
+
+    fn source_alias_taken(&self, candidate: &str) -> bool {
+        if self.source.contains(candidate) {
+            return true;
+        }
+        if !self.source.contains('\\') {
+            return false;
+        }
+        self.source_identifiers
+            .get_or_init(|| {
+                let mut identifiers = wake_common::FxHashSet::default();
+                let mut lexer = Lexer::new(self.source);
+                loop {
+                    let token = lexer.next(false);
+                    match token.kind {
+                        TokenKind::Ident => {
+                            identifiers.insert(lexer.identifier_text(token.span).into_owned());
+                        }
+                        TokenKind::Eof => break,
+                        _ => {}
+                    }
+                }
+                identifiers
+            })
+            .contains(candidate)
+    }
+
+    fn with_class_transform<T>(
+        &mut self,
+        f: impl FnOnce(&mut wake_transform_ecma_env::ClassTransform<'a, '_>) -> T,
+    ) -> T {
+        let arena = self.arena;
+        let interner = self.interner;
+        let features = self.options.transform_features;
+        f(&mut wake_transform_ecma_env::ClassTransform::new(
+            arena,
+            interner,
+            features,
+            &mut |helper| match helper {
+                Some(h) => self.env_helper(h),
+                None => self.fresh_transform_atom(),
+            },
+        ))
+    }
+
+    fn lower_class_scope(&mut self, body: &mut AVec<'a, Statement<'a>>, span: Span, block: bool) {
+        use wake_transform_ecma_env::EcmaFeature as F;
+        if !LOWER || body.is_empty() {
+            return;
+        }
+        let classes = self.last_class.is_some_and(|lo| lo >= span.lo)
+            && (self.lowers(F::PrivateFields)
+                || self.lowers(F::PrivateIn)
+                || self.lowers(F::ClassFields));
+        if classes {
+            self.with_class_transform(|pass| pass.lower_classes(body, block));
+        }
+    }
+
+    fn env_helper(&mut self, kind: RuntimeHelper) -> Atom {
+        if let Some(&(_, name)) = self.env_helpers.iter().find(|(k, _)| *k == kind) {
+            return name;
+        }
+        let name = self.fresh_transform_atom();
+        self.env_helpers.push((kind, name));
+        name
+    }
+
+    fn insert_env_helpers(&self, program: &mut Program<'a>) {
+        // Parse the small, fixed output helpers only on demand. User source is
+        // never reparsed; multiple sites share a single binding per module.
+        for &(kind, name) in &self.env_helpers {
+            let source = kind.source();
+            let mut helper = Parser::<false>::new(
+                source,
+                self.interner,
+                self.arena,
+                SourceType::Module,
+                ParseOptions::default(),
+            );
+            let wake_ecma_ast::Expression::Function(f) = helper.parse_expression() else {
+                unreachable!()
+            };
+            debug_assert!(helper.diagnostics.is_empty(), "{:?}", helper.diagnostics);
+            let span = Span::DUMMY;
+            let function = self.alloc(wake_ecma_ast::Function {
+                span,
+                id: Some(Ident::new(span, name)),
+                params: {
+                    let mut params = self.new_vec();
+                    params.extend_from_slice(&f.params);
+                    params
+                },
+                body: f.body,
+                is_async: false,
+                is_generator: false,
+            });
+            let index=program.body.iter().take_while(|stmt|{
+                matches!(stmt,Statement::Expression(e) if matches!(e.expression,wake_ecma_ast::Expression::StringLiteral(_)))
+            }).count();
+            program
+                .body
+                .insert(index, Statement::FunctionDeclaration(function));
+        }
+    }
+
+    fn finish_resource_scope(&mut self, body: &mut AVec<'a, Statement<'a>>, span: Span) {
+        if !self.saw_resource || !wake_transform_ecma_env::has_resources(body) {
+            return;
+        }
+        let factory = self.env_helper(RuntimeHelper::Disposal);
+        let context = self.fresh_transform_atom();
+        let caught = self.fresh_transform_atom();
+        wake_transform_ecma_env::lower_resources(
+            self.arena,
+            self.interner,
+            body,
+            span,
+            factory,
+            context,
+            caught,
+        );
     }
 
     fn fresh_transform_atom(&mut self) -> Atom {
@@ -512,7 +801,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             let candidate = format!("__wake_t{}", self.transform_temp);
             self.transform_temp += 1;
             // 标识符文本完全不出现在源码中，必然不会捕获用户绑定或自由引用。
-            if !self.source.contains(&candidate) {
+            if !*self
+                .has_transform_prefix
+                .get_or_init(|| self.source.contains("__wake_t") || self.source.contains("\\u"))
+                || !self.source_alias_taken(&candidate)
+            {
                 return self.interner.intern(&candidate);
             }
         }
@@ -596,34 +889,6 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         statements
     }
 
-    fn spread_helper_atom(&mut self) -> Atom {
-        if let Some(atom) = self.spread_helper {
-            return atom;
-        }
-        let atom = self.fresh_transform_atom();
-        self.spread_helper = Some(atom);
-        atom
-    }
-
-    fn object_spread_helper_atom(&mut self) -> Atom {
-        if let Some(atom) = self.object_spread_helper {
-            return atom;
-        }
-        let atom = self.fresh_transform_atom();
-        self.object_spread_helper = Some(atom);
-        atom
-    }
-
-    /// Allocate the synchronous for-of state helper lazily.
-    fn for_of_helper_atom(&mut self) -> Atom {
-        if let Some(atom) = self.for_of_helper {
-            return atom;
-        }
-        let atom = self.fresh_transform_atom();
-        self.for_of_helper = Some(atom);
-        atom
-    }
-
     // ==================================================================
     // token 管理
     // ==================================================================
@@ -652,14 +917,14 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.cur.newline_before
     }
 
-    /// 前进一个 token，返回被消费的（旧 cur）。regex/div 上下文用启发式（见 lexer）。
+    /// 前进一个 token，返回被消费的（旧 cur）。斜杠默认按除号读取，仅在主表达式起点重读正则。
     fn bump(&mut self) -> Token {
         let prev = self.cur;
         self.source_token(prev, SourceTokenContext::JavaScript);
         self.prev_end = prev.span.hi;
         self.cur = match self.lookahead.take() {
             Some(t) => t,
-            None => self.lexer.next(regex_allowed_after(Some(prev.kind))),
+            None => self.lexer.next(false),
         };
         prev
     }
@@ -667,20 +932,37 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// 前瞻下一个 token（不消费）。
     fn peek(&mut self) -> Token {
         if self.lookahead.is_none() {
-            let allowed = regex_allowed_after(Some(self.cur.kind));
-            self.lookahead = Some(self.lexer.next(allowed));
+            self.lookahead = Some(self.lexer.next(false));
         }
         self.lookahead.unwrap()
     }
 
     /// 记录 parser + lexer 的完整位置，供试探解析（如 TS 调用类型实参 `f<T>()`）失败后回溯。
+    fn record_annotation(&mut self, target: Span, annotation: Option<Span>) {
+        if let Some(span) = annotation
+            && self.script.is_some_and(|s| !s.no_check)
+        {
+            self.annotations.push(wake_ecma_ast::TypeFact::Annotation {
+                binding: target,
+                ty: span,
+            });
+        }
+    }
+
     fn checkpoint(&self) -> ParserCheckpoint {
         ParserCheckpoint {
             cur: self.cur,
             lookahead: self.lookahead,
             prev_end: self.prev_end,
             lex: self.lexer.checkpoint(),
+            early_lengths: [
+                self.private_uses.len(),
+                self.cover_errors.len(),
+                self.grouped_targets.len(),
+                self.erased_names.len(),
+            ],
             diag_len: self.diagnostics.len(),
+            annotation_len: self.annotations.len(),
             declaration_mark: self.declaration.as_ref().map(|collector| collector.mark()),
             source_mark: self
                 .source_syntax
@@ -696,6 +978,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.prev_end = cp.prev_end;
         self.lexer.rewind(cp.lex);
         self.diagnostics.truncate(cp.diag_len);
+        let [private, cover, groups, types] = cp.early_lengths;
+        self.private_uses.truncate(private);
+        self.cover_errors.truncate(cover);
+        self.grouped_targets.truncate(groups);
+        self.erased_names.truncate(types);
+        self.annotations.truncate(cp.annotation_len);
         if let (Some(collector), Some(mark)) = (&mut self.declaration, cp.declaration_mark) {
             collector.rewind(mark);
         }
@@ -759,15 +1047,39 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// 驻留指定 span 的标识符文本（含 `\u` 转义解码）。无转义时经本地缓存跳过全局 interner。
     fn intern_ident(&self, span: Span) -> Atom {
         match self.lexer.identifier_text(span) {
-            Cow::Borrowed(s) => {
-                if let Some(&atom) = self.ident_cache.borrow().get(s) {
-                    return atom;
-                }
-                let atom = self.interner.intern(s);
-                self.ident_cache.borrow_mut().insert(s, atom);
-                atom
-            }
+            Cow::Borrowed(s) => self.intern_plain_ident(s),
             Cow::Owned(s) => self.interner.intern(&s),
+        }
+    }
+
+    #[inline]
+    fn intern_plain_ident(&self, s: &'src str) -> Atom {
+        if let Some(&atom) = self.ident_cache.borrow().get(s) {
+            return atom;
+        }
+        let atom = self.interner.intern(s);
+        self.ident_cache.borrow_mut().insert(s, atom);
+        atom
+    }
+
+    // Reuse the lexer's escape classification for ordinary identifier tokens.
+    #[inline]
+    fn checked_ident(&mut self, span: Span, binding: bool) -> Atom {
+        match self.lexer.identifier_text(span) {
+            Cow::Borrowed(s) => {
+                let name = self.intern_plain_ident(s);
+                if (self.ctx.env.initializer || binding && self.ctx.strict)
+                    && matches!(s, "eval" | "arguments")
+                {
+                    self.check_name(Ident::new(span, name), binding);
+                }
+                name
+            }
+            Cow::Owned(s) => {
+                let name = self.interner.intern(&s);
+                self.check_name(Ident::new(span, name), binding);
+                name
+            }
         }
     }
 
@@ -832,14 +1144,88 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
         while !self.at(TokenKind::Eof) {
             let before = self.cur.span.lo;
-            let stmt = self.parse_statement();
-            program.body.push(stmt);
+            let stmt = self.parse_statement_item(self.source_type.is_module());
+            if self.source_type == SourceType::Script
+                && matches!(stmt,Statement::VariableDeclaration(d) if d.kind.is_using())
+            {
+                self.error(stmt.span(), "脚本顶层不能声明 using");
+            }
+            if let Statement::ExportAll(export) = stmt
+                && let Some(exported) = export.exported
+                && self
+                    .options
+                    .transform_features
+                    .contains(wake_transform_ecma_env::EcmaFeature::ExportNamespaceFrom)
+            {
+                let name = self.fresh_transform_atom();
+                program
+                    .body
+                    .extend(wake_transform_ecma_env::lower_namespace_export(
+                        self.arena, export, exported, name,
+                    ));
+            } else {
+                program.body.push(stmt);
+            }
             // 错误恢复：若一轮没有推进，强制吃一个 token 防死循环。
             if self.cur.span.lo == before && !self.at(TokenKind::Eof) {
                 self.bump();
             }
         }
 
+        for (span, message) in std::mem::take(&mut self.cover_errors) {
+            self.error(span, message);
+        }
+        if self.has_namespace || !self.import_aliases.is_empty() {
+            if !self.empty_namespaces.is_empty() || !self.import_aliases.is_empty() {
+                let classes: wake_common::FxHashSet<_> = program
+                    .body
+                    .iter()
+                    .filter_map(|s| {
+                        if let Statement::ClassDeclaration(c) = s {
+                            c.id.map(|id| id.name)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let merged: wake_common::FxHashSet<_> = self
+                    .empty_namespaces
+                    .iter()
+                    .chain(self.import_aliases.iter())
+                    .filter_map(|(lo, name)| classes.contains(name).then_some(*lo))
+                    .collect();
+                for stmt in &mut program.body {
+                    if merged.contains(&stmt.span().lo) {
+                        *stmt = Statement::Empty(stmt.span());
+                    }
+                }
+            }
+            self.typescript().merge_namespaces(&mut program.body);
+        }
+        if self.ts && program.body.iter().any(|s| {
+            matches!(s,Statement::ExportNamed(e) if e.source.is_none()&&!e.specifiers.is_empty())
+                || matches!(s, Statement::Import(_))
+        }) {
+            self.finish_type_exports(&mut program.body);
+        }
+        self.check_declarations(&program.body, &[], false);
+        if self.saw_resource
+            && self.source_type.is_module()
+            && !program.body.iter().any(|s| {
+                matches!(
+                    s,
+                    Statement::ExportNamed(_)
+                        | Statement::ExportDefault(_)
+                        | Statement::ExportAll(_)
+                )
+            })
+        {
+            self.finish_resource_scope(&mut program.body, self.span_to(lo));
+        }
+        self.lower_class_scope(&mut program.body, self.span_to(lo), false);
+        if !self.env_helpers.is_empty() {
+            self.insert_env_helpers(&mut program);
+        }
         let mut transform_temps = self.pop_transform_temp_scope();
         transform_temps.append(&mut self.jsx_template_vars);
         program.body = self.inject_transform_temp_declaration(program.body, &transform_temps);
@@ -877,14 +1263,21 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.dependencies.push(dependency);
         }
 
-        program.spread_helper = self.spread_helper;
-        program.object_spread_helper = self.object_spread_helper;
-        program.for_of_helper = self.for_of_helper;
         program.span = self.span_to(lo);
+        let missing = self.options.transform_features.polyfills();
+        if self.source_type.is_module() && !missing.is_empty() {
+            wake_transform_ecma_polyfill::inject(
+                self.arena,
+                self.interner,
+                &mut program,
+                &mut self.dependencies,
+                missing,
+            );
+        }
         let lex_diags = self.lexer.take_diagnostics();
         self.diagnostics.extend(lex_diags);
-        if self.saw_private_in {
-            private_names::validate(&program, &mut self.diagnostics);
+        for id in std::mem::take(&mut self.private_uses) {
+            self.error(id.span, "私有名未在可见类作用域中声明");
         }
         program
     }
@@ -892,15 +1285,26 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// 解析开头的字符串指令序言，返回是否含 `"use strict"`。
     fn parse_directive_prologue(&mut self, body: &mut AVec<'a, Statement<'a>>) -> bool {
         let mut has_use_strict = false;
+        let mut legacy = None;
         while self.at(TokenKind::Str) {
             // 指令的原始文本（含引号）。
             let raw = self.slice(self.cur.span);
-            let inner = &raw[1..raw.len().saturating_sub(1)];
-            if inner == "use strict" {
-                has_use_strict = true;
-            }
+            let span = self.cur.span;
             let stmt = self.parse_statement();
             body.push(stmt);
+            if !matches!(stmt,Statement::Expression(e) if matches!(e.expression,wake_ecma_ast::Expression::StringLiteral(_)))
+            {
+                break;
+            }
+            if matches!(raw, "'use strict'" | "\"use strict\"") {
+                has_use_strict = true;
+            }
+            if !self.ctx.strict && early::legacy_escape(raw) {
+                legacy = Some(span);
+            }
+        }
+        if has_use_strict && let Some(span) = legacy {
+            self.error(span, "严格模式指令序言中禁止数字转义");
         }
         has_use_strict
     }

@@ -15,4 +15,4 @@ wake_ecma_ast.workspace = true
 
 [dev-dependencies]
 wake_ecma_parser.workspace = true
-wake_ecma_transform.workspace = true
+wake_transform_ecma_env.workspace = true

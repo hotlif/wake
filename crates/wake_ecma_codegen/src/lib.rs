@@ -11,7 +11,7 @@
 //! 入口：[`codegen`]（默认 dev 可读风格）。往返 `parse → codegen → parse` 语义等价（见测试）。
 
 /// Stable emitter implementation identity for caller-owned cache keys.
-pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v6";
+pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v7";
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -44,11 +44,27 @@ use typed::{codegen_typed, codegen_typed_with_map};
 /// 把一个 Program 生成为 JS 源码字符串（保留 ESM，不链接）。
 pub fn codegen(program: &Program, interner: &Interner) -> String {
     let mut cg = Codegen {
-        out: String::new(),
+        // Bound the initial reserve for type-heavy sources whose output can be tiny.
+        out: String::with_capacity(if program.body.is_empty() {
+            0
+        } else {
+            (program.span.len() as usize).min(8192)
+        }),
         interner,
         indent: 0,
         smap: None,
-        needs_decorator_helpers: std::cell::Cell::new(false),
+        // ES modules inherit strictness. A redundant directive is an early
+        // error in a function with defaults, rest or destructuring.
+        esm: program.body.iter().any(|s| {
+            matches!(
+                s,
+                Statement::Import(_)
+                    | Statement::ExportNamed(_)
+                    | Statement::ExportDefault(_)
+                    | Statement::ExportAll(_)
+            )
+        }),
+        needs_decorator_helpers: false,
     };
     cg.emit_program(program);
     cg.out
@@ -59,6 +75,13 @@ pub fn codegen(program: &Program, interner: &Interner) -> String {
 /// 用于 [`codegen_optimized`]：把 ESM import/export 与 `import()`/`require()` 改写为 CJS，
 /// 供 webpack 式函数包装打包（DESIGN §6.1）。
 pub trait ModuleLinker {
+    /// Optional proof for a discarded static import. Return an ID only for
+    /// synchronous internal modules without runtime overrides or URL rewrites.
+    /// Other linkers continue through the complete finalization path.
+    fn synchronous_effect_target(&self, _specifier: &str) -> Option<u32> {
+        None
+    }
+
     /// Parser-owned resource literal spans and their original/replacement URL values.
     fn resource_urls(&self) -> Vec<(Span, String, String)> {
         Vec::new()
@@ -443,8 +466,7 @@ fn emit_bundled_with_requests<T: std::borrow::Borrow<OptimizedProgram>>(
 ) {
     let optimized = input.borrow();
     assert_bundled_module_mode(optimized);
-    let facts = bundled_module_facts(optimized, linker, no_esmodule);
-    if optimized.can_emit_sealed_without_finalization(facts.no_esmodule) {
+    if optimized.can_emit_sealed_without_finalization(no_esmodule) {
         let (code, mappings) = if want_map {
             codegen_sealed_trivial_typed_with_map(optimized.typed_program(), optimized.minify())
         } else {
@@ -458,6 +480,37 @@ fn emit_bundled_with_requests<T: std::borrow::Borrow<OptimizedProgram>>(
             optimized.typed_module_plan(),
         );
         return (code, mappings, Vec::new(), runtime_names);
+    }
+    // Resolve short effect-only lists into a stack buffer before creating
+    // owned facts. Do not emit any bytes until every site is proven safe.
+    if let Some(sites) = optimized.sealed_effect_sites()
+        && !sites.is_empty()
+        && sites.len() <= 8
+    {
+        let requests = optimized.typed_module_plan().requests();
+        let mut targets = [0; 8];
+        if requests.len() == sites.len()
+            && requests.iter().zip(&mut targets).all(|(request, slot)| {
+                if request.kind == ModuleRequestKind::StaticImport
+                    && let Some(id) = linker.synchronous_effect_target(&request.specifier)
+                {
+                    *slot = id;
+                    true
+                } else {
+                    false
+                }
+            })
+            && let Some(output) =
+                typed::render_effects(optimized, sites, no_esmodule, want_map, |i| {
+                    Some(targets[i])
+                })
+        {
+            return output;
+        }
+    }
+    let facts = bundled_module_facts(optimized, linker, no_esmodule);
+    if let Some(output) = typed::emit_effects(optimized, &facts, want_map) {
+        return output;
     }
     let minify = optimized.minify();
     if let Some(batch) = batch
@@ -548,9 +601,17 @@ fn bundled_module_facts(
     no_esmodule: bool,
 ) -> TypedFinalModuleFacts {
     let mut seen = FxHashSet::default();
-    let mut modules = Vec::new();
-    for request in optimized.typed_module_plan().requests() {
-        if !seen.insert((request.specifier.clone(), request.kind)) {
+    let requests = optimized.typed_module_plan().requests();
+    let mut modules = Vec::with_capacity(requests.len().min(16));
+    for request in requests {
+        let duplicate = if requests.len() <= 8 {
+            modules.iter().any(|m: &TypedResolvedModule| {
+                m.specifier == request.specifier && m.request_kind == request.kind
+            })
+        } else {
+            !seen.insert((request.specifier.as_str(), request.kind))
+        };
+        if duplicate {
             continue;
         }
         let runtime_request = (request.kind == TypedModuleRequestKind::DynamicImport)
@@ -602,7 +663,7 @@ fn preserved_module_facts(
     let mut seen = FxHashSet::default();
     let mut request_rewrites = Vec::new();
     for request in optimized.typed_module_plan().requests() {
-        if !seen.insert((request.specifier.clone(), request.kind)) {
+        if !seen.insert((request.specifier.as_str(), request.kind)) {
             continue;
         }
         let kind = match request.kind {
@@ -631,7 +692,8 @@ struct Codegen<'i> {
     interner: &'i Interner,
     indent: usize,
     /// 本模块是否发射了装饰器降级 → 需在模块顶部注入 `__esDecorate`/`__runInitializers`。
-    needs_decorator_helpers: std::cell::Cell<bool>,
+    esm: bool,
+    needs_decorator_helpers: bool,
     /// SourceMap 采集（`None` = 不产 map，零开销）。WAKE-COMPATIBILITY §M4d。
     smap: Option<SmapState>,
 }
@@ -864,11 +926,10 @@ impl<'i> Codegen<'i> {
                 )
             })
             .count();
-        let needs_decorator_helpers = program_has_decorated_class(stmts);
+
         let has_runtime_helpers = program.spread_helper.is_some()
             || program.object_spread_helper.is_some()
-            || program.for_of_helper.is_some()
-            || needs_decorator_helpers;
+            || program.for_of_helper.is_some();
 
         for (index, statement) in stmts[..directive_count].iter().enumerate() {
             if index > 0 {
@@ -877,6 +938,9 @@ impl<'i> Codegen<'i> {
             let Statement::Expression(directive) = statement else {
                 unreachable!("directive prefix contains only string expression statements")
             };
+            if !program.strict && !directive.span.is_dummy() && self.escaped_strict(directive) {
+                continue;
+            }
             self.emit_directive(directive);
         }
         if directive_count > 0 && has_runtime_helpers {
@@ -1113,14 +1177,8 @@ impl<'i> Codegen<'i> {
             self.newline();
         }
 
-        // 装饰器运行时辅助：先探测本模块是否含需降级的类，若有则在模块顶部注入
-        // `__esDecorate` / `__runInitializers`（对齐 tsc 的 per-file helper）。
-        if needs_decorator_helpers {
-            self.push(crate::decorators::RUN_INITIALIZERS);
-            self.push(crate::decorators::ES_DECORATE);
-            self.newline();
-        }
-
+        // Emission discovers nested decorated classes without another AST walk.
+        let helper_offset = self.out.len();
         let mut i = directive_count;
         while i < stmts.len() {
             if i > directive_count
@@ -1131,8 +1189,32 @@ impl<'i> Codegen<'i> {
             self.emit_statement(&stmts[i]);
             i += 1;
         }
+        if self.needs_decorator_helpers {
+            let prefix = if directive_count > 0 && !has_runtime_helpers {
+                "\n"
+            } else {
+                ""
+            };
+            let suffix = if prefix.is_empty() { "\n" } else { "" };
+            let helpers = [
+                prefix,
+                crate::decorators::RUN_INITIALIZERS,
+                crate::decorators::ES_DECORATE,
+                suffix,
+            ]
+            .concat();
+            self.out.insert_str(helper_offset, &helpers);
+        }
     }
 
+    fn escaped_strict(&mut self, stmt: &ExpressionStatement) -> bool {
+        if matches!(stmt.expression,Expression::StringLiteral(l) if self.interner.resolve_js(l.value)=="use strict")
+        {
+            self.push("\"use\\x20strict\";");
+            return true;
+        }
+        false
+    }
     fn emit_directive(&mut self, directive: &ExpressionStatement) {
         self.mark(directive.span);
         self.emit_expr(&directive.expression, P_SEQUENCE);
@@ -1219,7 +1301,16 @@ impl<'i> Codegen<'i> {
             }
             Statement::ForOf(s) => {
                 self.push(if s.is_await { "for await (" } else { "for (" });
-                self.emit_for_left(&s.left);
+                // The unescaped spelling would be parsed as an async arrow head.
+                if let ForLeft::Target(Expression::Identifier(id)) = &s.left
+                    && self.interner.with_resolved(id.name, |name| name == "async")
+                {
+                    self.push("(");
+                    self.push_ident(id);
+                    self.push(")");
+                } else {
+                    self.emit_for_left(&s.left);
+                }
                 self.push(" of ");
                 self.emit_expr(&s.right, P_ASSIGN);
                 self.punct(") ");
@@ -1330,6 +1421,9 @@ impl<'i> Codegen<'i> {
     }
 
     fn emit_block(&mut self, body: &AVec<Statement>) {
+        self.emit_block_with_directives(body, false)
+    }
+    fn emit_block_with_directives(&mut self, body: &AVec<Statement>, mut directives: bool) {
         self.push("{");
         if body.is_empty() {
             self.push("}");
@@ -1338,6 +1432,17 @@ impl<'i> Codegen<'i> {
         self.indent += 1;
         for statement in body.iter() {
             self.newline();
+            if directives {
+                if let Statement::Expression(e) = statement
+                    && matches!(e.expression, Expression::StringLiteral(_))
+                {
+                    if self.escaped_strict(e) {
+                        continue;
+                    }
+                } else {
+                    directives = false;
+                }
+            }
             self.emit_statement(statement);
         }
         self.indent -= 1;
@@ -1356,7 +1461,15 @@ impl<'i> Codegen<'i> {
             if i > 0 {
                 self.punct(", ");
             }
-            self.emit_pattern(&decl.id);
+            if d.kind.is_using()
+                && let Pattern::Ident(id) = &decl.id
+                && self.interner.with_resolved(id.name, |name| name == "of")
+                && decl.init.is_none()
+            {
+                self.push("\\u006ff");
+            } else {
+                self.emit_pattern(&decl.id);
+            }
             if let Some(init) = &decl.init {
                 self.punct(" = ");
                 if no_in {
@@ -1524,7 +1637,15 @@ impl<'i> Codegen<'i> {
             }
             ExportDefaultKind::Expression(e) => {
                 self.push("export default ");
+                let group = needs_leading_group(&e, ExpressionPosition::Statement)
+                    && !matches!(e, Expression::Object(_));
+                if group {
+                    self.push("(");
+                }
                 self.emit_expr(&e, P_ASSIGN);
+                if group {
+                    self.push(")");
+                }
                 self.push(";");
             }
         }
@@ -1583,7 +1704,11 @@ impl<'i> Codegen<'i> {
         self.emit_params(&f.params);
         self.sp();
         match f.body {
-            Some(body) => self.emit_block(&body.statements),
+            Some(body) => self.emit_block_with_directives(
+                &body.statements,
+                !body.strict
+                    || self.esm && f.params.iter().any(|p| !matches!(p, Pattern::Ident(_))),
+            ),
             None => self.push("{}"),
         }
     }
@@ -1638,7 +1763,7 @@ impl<'i> Codegen<'i> {
     /// 发射装饰器降级后的类（TC39 Stage-3，对齐 tsc emit）。见 [`crate::decorators`]。
     fn emit_decorated_class(&mut self, c: &Class) {
         use crate::decorators::{DecoratedKind, sanitize};
-        self.needs_decorator_helpers.set(true);
+        self.needs_decorator_helpers = true;
 
         // 收集被装饰成员：(内部变量前缀, 属性名, kind, 是否静态)
         struct Decorated<'x, 'a> {
@@ -1692,6 +1817,20 @@ impl<'i> Codegen<'i> {
             }
         }
 
+        // Accessors and names with the same sanitized spelling need separate arrays.
+        let mut allocated = wake_common::FxHashSet::default();
+        for item in &mut items {
+            if !allocated.insert(item.var.clone()) {
+                let base = &item.var;
+                for suffix in 2.. {
+                    let name = format!("{base}_{suffix}");
+                    if allocated.insert(name.clone()) {
+                        item.var = name;
+                        break;
+                    }
+                }
+            }
+        }
         let has_class_dec = !c.decorators.is_empty();
         // 非字段成员才产生 `_instance/_staticExtraInitializers`（字段走各自的 `_X_extraInitializers`）。
         let has_instance_nonfield = items
@@ -1709,7 +1848,24 @@ impl<'i> Codegen<'i> {
         let static_target = if has_class_dec { "_classThis" } else { "this" };
 
         // —— IIFE 头：声明全部内部变量 ——
-        self.push("(()=>{");
+        // yield/await must execute in the enclosing generator/async function.
+        // Pass all decorators in source order when one needs the enclosing
+        // context. This keeps adjacent side effects on the right side of yield.
+        let decorators = || {
+            c.decorators
+                .iter()
+                .chain(items.iter().flat_map(|it| it.decorators.iter()))
+        };
+        let lift = decorators().any(|e| decorator_suspends(e, self.interner));
+        let count = if lift { decorators().count() } else { 0 };
+        self.push("((");
+        for i in 0..count {
+            if i > 0 {
+                self.push(",");
+            }
+            self.push(&format!("_outerDecorator{i}"));
+        }
+        self.push(")=>{");
         if has_instance_nonfield {
             self.push("let _instanceExtraInitializers=[];");
         }
@@ -1742,13 +1898,19 @@ impl<'i> Codegen<'i> {
 
         // static 块 #1：填装饰器数组 → 逐元素 __esDecorate → 类装饰。
         self.push("static{");
+        let mut member_index = c.decorators.len();
         for it in &items {
             self.push(&format!("{}_decorators=[", it.var));
             for (i, d) in it.decorators.iter().enumerate() {
                 if i > 0 {
                     self.push(",");
                 }
-                self.emit_expr(d, P_ASSIGN);
+                if lift {
+                    self.push(&format!("_outerDecorator{member_index}"));
+                    member_index += 1;
+                } else {
+                    self.emit_expr(d, P_ASSIGN);
+                }
             }
             self.push("];");
         }
@@ -1758,7 +1920,11 @@ impl<'i> Codegen<'i> {
                 if i > 0 {
                     self.push(",");
                 }
-                self.emit_expr(d, P_ASSIGN);
+                if lift {
+                    self.push(&format!("_outerDecorator{i}"));
+                } else {
+                    self.emit_expr(d, P_ASSIGN);
+                }
             }
             self.push("];");
         }
@@ -1893,7 +2059,14 @@ impl<'i> Codegen<'i> {
         } else {
             self.push(&format!("return {class_name};"));
         }
-        self.push("})()");
+        self.push("})(");
+        for (i, d) in decorators().take(count).enumerate() {
+            if i > 0 {
+                self.push(",");
+            }
+            self.emit_expr(d, P_ASSIGN);
+        }
+        self.push(")");
     }
 
     /// 发射一次 `__esDecorate(...)` 调用。
@@ -2118,6 +2291,18 @@ impl<'i> Codegen<'i> {
         }
     }
 
+    fn emit_jsx_tag(&mut self, tag: &Expression) {
+        match tag {
+            Expression::NullLiteral(_) => {}
+            Expression::StringLiteral(literal) => self.push(
+                self.interner
+                    .resolve_js(literal.value)
+                    .as_str()
+                    .expect("parsed JSX name"),
+            ),
+            _ => self.emit_expr(tag, P_CALL_MEMBER),
+        }
+    }
     fn emit_expr_inner(&mut self, expr: &Expression) {
         match expr {
             Expression::NumberLiteral(n) => {
@@ -2172,7 +2357,10 @@ impl<'i> Codegen<'i> {
             Expression::Unary(u) => {
                 let op = u.operator.as_str();
                 self.push(op);
-                if op.len() > 1 {
+                if op.len() > 1
+                    || matches!(u.argument,Expression::Unary(inner) if inner.operator==u.operator && matches!(op,"+"|"-"))
+                    || matches!(u.argument,Expression::Update(inner) if inner.prefix && inner.operator.as_str().starts_with(op))
+                {
                     self.push(" "); // typeof/void/delete
                 }
                 self.emit_expr(&u.argument, P_UNARY);
@@ -2190,7 +2378,7 @@ impl<'i> Codegen<'i> {
                 let prec = binary_prec(b.operator);
                 // `**` 右结合：左操作数同级需括号；其余左结合：右操作数同级需括号。
                 let (left_min, right_min) = if b.operator == BinaryOperator::Exp {
-                    (prec + 1, prec)
+                    (P_POSTFIX, prec)
                 } else {
                     (prec, prec + 1)
                 };
@@ -2245,9 +2433,42 @@ impl<'i> Codegen<'i> {
                 }
                 self.emit_arguments(&c.arguments);
             }
+            Expression::Jsx(e) => {
+                self.push("<");
+                self.emit_jsx_tag(&e.tag);
+                if !matches!(e.props, Expression::NullLiteral(_)) {
+                    self.push(" {...");
+                    self.emit_expr(&e.props, P_ASSIGN);
+                    self.push("}");
+                }
+                self.push(">");
+                for child in &e.children {
+                    if matches!(child, Expression::Jsx(_)) {
+                        self.emit_expr(child, P_ASSIGN);
+                    } else {
+                        self.push("{");
+                        self.emit_expr(child, P_ASSIGN);
+                        self.push("}");
+                    }
+                }
+                self.push("</");
+                self.emit_jsx_tag(&e.tag);
+                self.push(">");
+            }
             Expression::New(n) => {
                 self.push("new ");
+                let mut root = n.callee;
+                while let Expression::Member(m) = root {
+                    root = m.object;
+                }
+                let wrap = matches!(root, Expression::Import(_) | Expression::Call(_));
+                if wrap {
+                    self.push("(");
+                }
                 self.emit_expr(&n.callee, P_CALL_MEMBER);
+                if wrap {
+                    self.push(")");
+                }
                 self.emit_arguments(&n.arguments);
             }
             Expression::Member(m) => self.emit_member(m),
@@ -2554,6 +2775,31 @@ fn same_name(a: &ModuleExportName, b: &ModuleExportName) -> bool {
     }
 }
 
+fn decorator_suspends(expr: &Expression, interner: &Interner) -> bool {
+    struct Detector<'i>(bool, &'i Interner);
+    impl<'a> Visit<'a> for Detector<'_> {
+        fn visit_expression(&mut self, e: &Expression<'a>) {
+            match e {
+                Expression::Identifier(id)
+                    if self
+                        .1
+                        .with_resolved(id.name, |name| matches!(name, "await" | "yield")) =>
+                {
+                    self.0 = true
+                }
+                Expression::Await(_) | Expression::Yield(_) => self.0 = true,
+                Expression::Arrow(_) | Expression::Function(_) => {}
+                _ if !self.0 => walk_expression(self, e),
+                _ => {}
+            }
+        }
+        fn visit_function(&mut self, _: &Function<'a>) {}
+    }
+    let mut detector = Detector(false, interner);
+    detector.visit_expression(expr);
+    detector.0
+}
+
 /// 该类是否需要装饰器降级。
 ///
 /// plain/experimental AST emitter 尚不降级 `accessor` auto-accessor 字段，因此只保留
@@ -2571,35 +2817,6 @@ fn class_needs_decorator_lowering(c: &Class) -> bool {
             ClassMember::Property(p) => !p.decorators.is_empty(),
             ClassMember::StaticBlock(_) => false,
         })
-}
-
-/// 模块顶层是否存在需要装饰器降级的类（决定是否注入运行时辅助）。
-///
-/// 只扫顶层的类声明 / `export [default] class` / 顶层 `const X = class`——覆盖装饰器的
-/// 合法出现位置（装饰器只能修饰类声明与类表达式的绑定形式）。
-fn program_has_decorated_class(stmts: &[Statement]) -> bool {
-    // 与实际降级判定同源：含未支持的 `accessor` 装饰时不降级，也就不该注入辅助。
-    let class_decorated = class_needs_decorator_lowering;
-    stmts.iter().any(|s| match s {
-        Statement::ClassDeclaration(c) => class_decorated(c),
-        Statement::ExportDefault(d) => match &d.declaration {
-            ExportDefaultKind::Class(c) => class_decorated(c),
-            _ => false,
-        },
-        Statement::ExportNamed(e) => match &e.declaration {
-            Some(Statement::ClassDeclaration(c)) => class_decorated(c),
-            Some(Statement::VariableDeclaration(d)) => d
-                .declarations
-                .iter()
-                .any(|x| matches!(&x.init, Some(Expression::Class(c)) if class_decorated(c))),
-            _ => false,
-        },
-        Statement::VariableDeclaration(d) => d
-            .declarations
-            .iter()
-            .any(|x| matches!(&x.init, Some(Expression::Class(c)) if class_decorated(c))),
-        _ => false,
-    })
 }
 
 fn expr_precedence(expr: &Expression) -> u8 {

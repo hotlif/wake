@@ -180,3 +180,39 @@ pub fn build_sample<'a>(
 /// 结构指纹（不含指针地址，DESIGN §10.4）。见 [`hash::structure_hash`]。
 pub use hash::structure_hash;
 pub use owned_clone::{clone_program_owned, clone_program_owned_with_source};
+
+/// Type syntax ranges on the original source. Collected only for checked TS modules.
+#[derive(Clone, Copy, Debug)]
+pub enum TypeFact {
+    /// Erased `export type * from`. Namespace exports do not flatten names.
+    TypeExportAll {
+        request: wake_common::Span,
+    },
+    /// An erased named type export. No request means a local type binding.
+    TypeExport {
+        request: Option<wake_common::Span>,
+        local: wake_common::Atom,
+        exported: wake_common::Atom,
+    },
+    Import {
+        request: wake_common::Span,
+        imported: Ident,
+        local: Ident,
+    },
+    Export {
+        declaration: wake_common::Span,
+    },
+    Annotation {
+        binding: wake_common::Span,
+        ty: wake_common::Span,
+    },
+    Assertion {
+        expression: wake_common::Span,
+        ty: wake_common::Span,
+    },
+    Satisfies {
+        keyword: wake_common::Span,
+        expression: wake_common::Span,
+        ty: wake_common::Span,
+    },
+}

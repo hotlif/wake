@@ -464,6 +464,12 @@ impl<'dst> ProgramCloner<'dst> {
                     alternate: self.expression(expression.alternate),
                 }))
             }
+            Expression::Jsx(e) => Expression::Jsx(self.arena.alloc(JsxElement {
+                span: e.span,
+                tag: self.expression(e.tag),
+                props: self.expression(e.props),
+                children: self.expressions(&e.children),
+            })),
             Expression::Call(expression) => Expression::Call(self.arena.alloc(CallExpression {
                 span: expression.span,
                 callee: self.expression(expression.callee),

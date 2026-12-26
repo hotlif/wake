@@ -100,14 +100,15 @@ pub fn parse_source(
     options: ParseOptions<'_>,
 ) -> SourceParseOutput {
     let mut capture = SourceCapture::new(true);
-    let parsed = if options.transform_features.is_empty() {
+    let parsed = if !options.transform_features.needs_scope_lowering() {
         parse_with_mode::<false>(
             source,
             interner,
             source_type,
             options,
             Some(&mut capture),
-            false,
+            Default::default(),
+            None,
         )
     } else {
         parse_with_mode::<true>(
@@ -116,7 +117,8 @@ pub fn parse_source(
             source_type,
             options,
             Some(&mut capture),
-            false,
+            Default::default(),
+            None,
         )
     };
     SourceParseOutput {
@@ -1141,8 +1143,7 @@ impl<const LOWER: bool> crate::Parser<'_, '_, LOWER> {
             collector.imports[index].equals_target = Some(expression.span());
         }
         if let Expression::Call(call) = expression
-            && matches!(call.callee, Expression::Identifier(id) if id.name == self.require_atom)
-            && let [Expression::StringLiteral(literal)] = call.arguments.as_slice()
+            && let Some(literal) = self.require_argument(call)
         {
             self.source_import_module(literal.span, None);
         }
@@ -1167,6 +1168,14 @@ impl<const LOWER: bool> crate::Parser<'_, '_, LOWER> {
     }
 
     pub(crate) fn source_import_binding(&mut self, local: wake_ecma_ast::Ident, type_only: bool) {
+        if self.ctx.ambient {
+            self.closed_imports.push(local.name);
+        } else if type_only {
+            self.type_imports.push(local.name);
+        }
+        if type_only {
+            self.erased_names.push(local.name);
+        }
         let role = if type_only {
             SourceIdentifierRole::TypeBinding
         } else {

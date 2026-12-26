@@ -3,6 +3,7 @@
 use wake_common::Span;
 use wake_ecma_ast::*;
 use wake_ecma_lexer::{Keyword, TokenKind};
+use wake_transform_typescript::param_prop_name;
 
 use crate::{DeclarationItemKind, DeclarationRequestRole, Parser, ts::TsTypeParameterContext};
 
@@ -12,6 +13,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     // ==================================================================
 
     pub(crate) fn parse_statement(&mut self) -> Statement<'a> {
+        self.parse_statement_item(false)
+    }
+    pub(super) fn parse_statement_item(&mut self, module_item: bool) -> Statement<'a> {
         let lo = self.start();
         let kind = self.cur.kind;
         match kind {
@@ -68,12 +72,20 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 Statement::Debugger(self.span_to(lo))
             }
             TokenKind::Keyword(Keyword::Import) if !self.import_is_expression() => {
+                if self.script_goal && module_item || !module_item && !self.ts {
+                    self.error(self.cur.span, "import 声明必须在模块顶层");
+                }
                 self.parse_import_declaration(lo)
             }
-            TokenKind::Keyword(Keyword::Export) => self.parse_export(lo),
+            TokenKind::Keyword(Keyword::Export) => {
+                if self.script_goal && module_item || !module_item && !self.ts {
+                    self.error(self.cur.span, "export 声明必须在模块顶层");
+                }
+                self.parse_export(lo)
+            }
             // 装饰器 `@dec class C {}` / `@dec export class C {}`（TC39 Stage-3）：解析后
             // 显式转交给被装饰的类，不能在越过 `export` 时丢失。
-            TokenKind::At if self.ts => {
+            TokenKind::At => {
                 let decs = self.parse_decorators();
                 if self.at_keyword(Keyword::Class) {
                     let clo = self.start();
@@ -98,7 +110,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 }
                 if self.ts {
                     // `type X = ..;` 类型别名擦除（`type` 后接绑定名，区别于 `type` 作变量）。
-                    if self.at_contextual("type") && self.peek_is_binding_name() {
+                    if self.at_contextual("type")
+                        && !self.peek().newline_before
+                        && self.peek_is_binding_name()
+                    {
                         return self.skip_type_alias(lo);
                     }
                     // `declare ...` 环境声明 → 整体擦除。
@@ -108,8 +123,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     // `abstract class ..` → 消费 abstract 后按 class 解析。
                     if self.at_contextual("abstract")
                         && self.peek().kind == TokenKind::Keyword(Keyword::Class)
+                        && !self.peek().newline_before
                     {
-                        self.bump(); // abstract
+                        self.bump();
+                        self.abstract_class = Some(self.start()); // abstract
                         return Statement::ClassDeclaration(self.parse_class(self.start(), false));
                     }
                     // `namespace N { .. }` / `module N { .. }` → 值转换（IIFE）。
@@ -128,27 +145,43 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
     }
 
-    /// Parse a complete contiguous label chain in one step. If it directly targets a `for`
-    /// statement, pass the labels into `parse_for`: synchronous for-of lowering must relocate
-    /// them onto its generated inner loop so `continue label` stays valid. Other statements keep
-    /// the ordinary outer wrappers.
+    /// Parse labels together so a labeled continue still targets its loop.
     fn parse_labeled_statement(&mut self, lo: u32) -> Statement<'a> {
         let mut labels = Vec::new();
         loop {
-            labels.push(self.parse_ident_name());
+            let label = self.parse_ident_name();
+            if !self.interner_eq(label.name, "arguments") {
+                self.check_name(label, false);
+            }
+            labels.push(label);
             self.expect(TokenKind::Colon);
             if !(self.at_ident_name() && self.peek().kind == TokenKind::Colon) {
                 break;
             }
         }
 
-        if self.at_keyword(Keyword::For) {
-            let for_lo = self.start();
-            return self.parse_for(for_lo, &labels);
+        let base = self.labels.len();
+        let iteration = matches!(
+            self.cur.kind,
+            TokenKind::Keyword(Keyword::For | Keyword::While | Keyword::Do)
+        );
+        for id in &labels {
+            if self.labels[self.ctx.jumps.base..]
+                .iter()
+                .any(|l| l.0 == id.name)
+            {
+                self.error(id.span, "标签重复");
+            }
+            self.labels.push((id.name, iteration));
         }
-
-        let body = self.parse_statement_body(true, true);
-        self.wrap_statement_labels(body, &labels, lo)
+        let result = if self.at_keyword(Keyword::For) {
+            self.parse_for(self.start(), &labels)
+        } else {
+            let body = self.parse_statement_body(true, true);
+            self.wrap_statement_labels(body, &labels, lo)
+        };
+        self.labels.truncate(base);
+        result
     }
 
     fn wrap_statement_labels(
@@ -240,15 +273,30 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }))
     }
 
+    // Check the call shape before resolving its decoded name. Ordinary ESM
+    // files never need to allocate a directory just for the require atom.
+    pub(super) fn require_argument<'b>(
+        &self,
+        call: &CallExpression<'b>,
+    ) -> Option<&'b StringLiteral> {
+        if let Expression::Identifier(id) = call.callee
+            && let [Expression::StringLiteral(s)] = call.arguments.as_slice()
+            && self
+                .interner
+                .with_resolved(id.name, |name| name == "require")
+        {
+            Some(*s)
+        } else {
+            None
+        }
+    }
     /// `require("x")` 依赖提取——在每处 CallExpression 构建后调用（覆盖任意位置）。
     pub(crate) fn maybe_record_require(&mut self, call: &CallExpression<'a>) {
-        if let Expression::Identifier(id) = &call.callee
-            && id.name == self.require_atom
-            && call.arguments.len() == 1
-            && let Expression::StringLiteral(s) = &call.arguments[0]
+        if let Some(s) = self.require_argument(call)
             && let Some(specifier) = self.interner.resolve_js(s.value).as_str()
         {
             self.record_dependency(Dependency {
+                injected_polyfill: false,
                 specifier: specifier.into(),
                 kind: DependencyKind::Require,
                 span: call.span,
@@ -275,6 +323,19 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
         self.expect(TokenKind::RBrace);
         self.source_end(self.prev_end);
+        self.check_declarations(&body, &[], true);
+        if self.ts && !self.ts_bindings.is_empty() {
+            let mut enums = wake_common::FxHashSet::default();
+            for stmt in &mut body {
+                if let Some(&(name, super::early::TsBinding::Enum(_))) =
+                    self.ts_bindings.get(&stmt.span().lo)
+                {
+                    *stmt = self.typescript().block_enum(*stmt, enums.insert(name));
+                }
+            }
+        }
+        self.finish_resource_scope(&mut body, self.span_to(lo));
+        self.lower_class_scope(&mut body, self.span_to(lo), true);
         self.alloc(BlockStatement {
             span: self.span_to(lo),
             body,
@@ -287,6 +348,15 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         need_semi: bool,
     ) -> &'a VariableDeclaration<'a> {
         let lo = self.start();
+        self.saw_var |= kind == VarKind::Var;
+        if kind.is_using()
+            && self
+                .options
+                .transform_features
+                .contains(wake_transform_ecma_env::EcmaFeature::ExplicitResourceManagement)
+        {
+            self.saw_resource = true;
+        }
         self.bump(); // var / let / const / using / await
         if kind == VarKind::AwaitUsing {
             self.bump(); // using（`await` 已在上一行消费）
@@ -294,7 +364,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let mut declarations = self.new_vec::<VariableDeclarator>();
         loop {
             let dlo = self.start();
-            let id = self.parse_binding_pattern();
+            let id = self.with_allow_in(true, |p| p.parse_binding_pattern());
             let source_kind = match kind {
                 VarKind::Var => wake_ecma_ast::SourceValueBindingKind::Var,
                 VarKind::Let => wake_ecma_ast::SourceValueBindingKind::Let,
@@ -304,12 +374,25 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 }
             };
             self.mark_source_pattern_bindings(id, source_kind);
+            let mut definite = false;
             let annotation = if self.ts {
-                self.eat(TokenKind::Bang); // 明确赋值断言 `let x!: T`
+                if !self.newline_before() {
+                    definite = self.eat(TokenKind::Bang);
+                } // 明确赋值断言 `let x!: T`
+                if self.at(TokenKind::Colon) {
+                    let cp = self.checkpoint();
+                    self.bump();
+                    let predicate = self.at_ident_name() && self.peek_contextual("is");
+                    self.rewind(cp);
+                    if predicate {
+                        self.error(self.cur.span, "类型谓词只能用于返回类型");
+                    }
+                }
                 self.ts_type_annotation() // `: T`
             } else {
                 None
             };
+            self.record_annotation(id.span(), annotation);
             let mut init_span = None;
             let init = if self.eat(TokenKind::Eq) {
                 let init_lo = self.start();
@@ -319,6 +402,46 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             } else {
                 None
             };
+            if definite
+                && (self.ctx.ambient
+                    || kind == VarKind::Const
+                    || kind.is_using()
+                    || annotation.is_none()
+                    || init.is_some()
+                    || !matches!(id, Pattern::Ident(_)))
+            {
+                self.error(id.span(), "确定赋值断言仅允许用于带类型且未初始化的变量");
+            }
+            if self.ts && self.ctx.ambient && init.is_some() && kind != VarKind::Const {
+                self.error(id.span(), "环境变量声明不允许此绑定或初始化器");
+            }
+            if self.ts && kind == VarKind::Const && !self.ctx.ambient && need_semi && init.is_none()
+            {
+                self.error(id.span(), "const 声明需要初始化器");
+            }
+            if !self.ts {
+                let iteration =
+                    !need_semi && (self.at_keyword(Keyword::Of) || self.at_keyword(Keyword::In));
+                if !iteration
+                    && init.is_none()
+                    && (kind == VarKind::Const
+                        || kind.is_using()
+                        || !matches!(id, Pattern::Ident(_)))
+                {
+                    self.error(id.span(), "声明缺少初始化表达式");
+                }
+                if kind.is_using()
+                    && (!matches!(id, Pattern::Ident(_))
+                        || iteration && self.at_keyword(Keyword::In))
+                {
+                    self.error(id.span(), "using 声明的绑定无效");
+                }
+                if kind != VarKind::Var
+                    && matches!(id,Pattern::Ident(i) if self.interner_eq(i.name,"let"))
+                {
+                    self.error(id.span(), "词法声明不能绑定 let");
+                }
+            }
             let declarator = VariableDeclarator {
                 span: self.span_to(dlo),
                 id,
@@ -357,37 +480,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 _ => (None, None),
             };
             self.declaration_record_variable(declarator.span, name_span, name, annotation);
-            if LOWER
-                && wake_ecma_transform::binding_pattern_needs_lowering(
-                    self.options.transform_features,
-                    id,
-                )
-                && init.is_some()
-            {
-                let iterator_helper = self.spread_helper_atom();
-                let object_helper = if wake_ecma_transform::pattern_has_object_rest(id) {
-                    self.object_spread_helper_atom()
-                } else {
-                    iterator_helper
-                };
-                let temporary_count =
-                    wake_ecma_transform::destructuring_temporary_count(declarator.id);
-                let temporaries = (0..temporary_count)
-                    .map(|_| self.fresh_transform_atom())
-                    .collect::<Vec<_>>();
-                declarations.extend(wake_ecma_transform::lower_variable_destructuring(
-                    self.arena,
-                    self.interner,
-                    iterator_helper,
-                    object_helper,
-                    self.options.transform_features,
-                    kind,
-                    declarator,
-                    &temporaries,
-                ));
-            } else {
-                declarations.push(declarator);
-            }
+            declarations.push(declarator);
             if !self.eat(TokenKind::Comma) {
                 break;
             }
@@ -437,9 +530,17 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// `interface X<..> extends A, B { .. }` → 整体擦除为空语句（语法结构化消费）。
     fn skip_interface(&mut self, lo: u32) -> Statement<'a> {
         self.source_begin(SourceNodeKind::TsInterface, lo);
-        self.bump(); // interface
+        self.bump();
+        if self.newline_before() && (self.ctx.ambient || self.ctx.strict && !self.script_comments) {
+            self.error(self.cur.span, "interface 后不能换行");
+        } // interface
         let name_span = if self.at_ident_name() {
             let span = self.cur.span;
+            self.ts_bindings.insert(
+                lo,
+                (self.intern_ident(span), super::early::TsBinding::Interface),
+            );
+            self.erased_names.push(self.intern_ident(span));
             self.source_type_declaration_name(span, self.intern_ident(span), false);
             self.bump(); // 名字
             Some(span)
@@ -448,7 +549,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             None
         };
         let type_scope = self.declaration_type_scope_mark();
-        self.ts_type_parameters(TsTypeParameterContext::TypeDeclaration); // <T ..>
+        self.ts_type_parameters(TsTypeParameterContext::Interface); // <T ..>
         if self.eat_keyword(Keyword::Extends) {
             loop {
                 self.source_begin(SourceNodeKind::TsHeritageType, self.start());
@@ -476,9 +577,17 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// `type X<..> = Type;` → 整体擦除为空语句（RHS 用完整类型文法消费）。
     fn skip_type_alias(&mut self, lo: u32) -> Statement<'a> {
         self.source_begin(SourceNodeKind::TsTypeAlias, lo);
-        self.bump(); // type
+        self.bump();
+        if self.newline_before() {
+            self.error(self.cur.span, "type 后不能换行");
+        } // type
         let name_span = if self.at_ident_name() {
             let span = self.cur.span;
+            self.ts_bindings.insert(
+                lo,
+                (self.intern_ident(span), super::early::TsBinding::Alias),
+            );
+            self.erased_names.push(self.intern_ident(span));
             self.source_type_declaration_name(span, self.intern_ident(span), false);
             self.bump(); // 别名名
             Some(span)
@@ -516,14 +625,42 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     // 控制流
     // ==================================================================
 
+    fn parse_loop_body(&mut self) -> Statement<'a> {
+        self.ctx.jumps.loops += 1;
+        let body = self.parse_statement_body(false, false);
+        self.ctx.jumps.loops -= 1;
+        body
+    }
+
     fn parse_statement_body(
         &mut self,
         function_allowed: bool,
         labelled_function_allowed: bool,
     ) -> Statement<'a> {
+        if self.ts
+            && (self.at_keyword(Keyword::Interface)
+                || self.at_contextual("type") && self.peek_is_binding_name())
+        {
+            self.error(self.cur.span, "类型声明需要语句列表");
+        }
         let function_start = self.at_keyword(Keyword::Function)
             || (self.at_keyword(Keyword::Async)
                 && self.peek().kind == TokenKind::Keyword(Keyword::Function));
+        if self.at_keyword(Keyword::Let)
+            && self.peek().newline_before
+            && self.peek().kind != TokenKind::LBracket
+            && !self.ctx.strict
+        {
+            return self.parse_expression_statement(self.start());
+        }
+        if !self.ts
+            && (self.at_keyword(Keyword::Class)
+                || self.at_keyword(Keyword::Const)
+                || self.at_keyword(Keyword::Let) && self.let_is_declaration()
+                || self.using_decl_here().is_some())
+        {
+            self.error(self.cur.span, "词法声明必须在语句列表中");
+        }
         let statement = self.parse_statement();
         let mut terminal = statement;
         let mut labelled = false;
@@ -578,7 +715,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.expect(TokenKind::LParen);
         let test = self.with_allow_in(true, |p| p.parse_expression());
         self.expect(TokenKind::RParen);
-        let body = self.parse_statement_body(false, false);
+        let body = self.parse_loop_body();
         let statement = Statement::While(self.alloc(WhileStatement {
             span: self.span_to(lo),
             test,
@@ -594,7 +731,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
     fn parse_do_while(&mut self, lo: u32) -> Statement<'a> {
         self.bump(); // do
-        let body = self.parse_statement_body(false, false);
+        let body = self.parse_loop_body();
         self.expect(TokenKind::Keyword(Keyword::While));
         self.expect(TokenKind::LParen);
         let test = self.with_allow_in(true, |p| p.parse_expression());
@@ -616,6 +753,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     fn parse_for(&mut self, lo: u32, labels: &[Ident]) -> Statement<'a> {
         self.bump(); // for
         let is_await = self.eat_keyword(Keyword::Await);
+        if is_await && !self.ctx.in_async && !self.ts {
+            self.error(self.span_to(lo), "for await 需要异步上下文");
+        }
         if is_await && self.ctx.top_level {
             self.has_top_level_await = true;
         }
@@ -629,20 +769,55 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             let decl = self.with_allow_in(false, |p| p.parse_var_declaration_no_semi(kind));
             Some(ForInit::Variable(decl))
         } else {
+            let bare_async = !is_await && self.at_keyword(Keyword::Async);
+            let bare_let = self.at_keyword(Keyword::Let);
+            if self.ctx.strict && self.at_keyword(Keyword::Let) {
+                self.error(self.cur.span, "严格模式不能用 let 作循环变量");
+            }
             let previous_for_head = self.in_for_head_init;
             self.in_for_head_init = true;
             let expr = self.with_allow_in(false, |p| p.parse_expression());
             self.in_for_head_init = previous_for_head;
+            if bare_let && self.at_keyword(Keyword::Of) {
+                self.error(expr.span(), "for-of 的目标不能以 let 开头");
+            }
+            if bare_async
+                && self.at_keyword(Keyword::Of)
+                && matches!(expr, Expression::Identifier(_))
+            {
+                self.error(expr.span(), "for-of 的 async 目标需要括号");
+            }
             Some(ForInit::Expression(expr))
         };
 
+        if is_await && !self.at_keyword(Keyword::Of) {
+            self.error(self.cur.span, "for await 需要 of");
+        }
         // for-in / for-of。
         if self.at_keyword(Keyword::In) || self.at_keyword(Keyword::Of) {
             let is_of = self.at_keyword(Keyword::Of);
             self.bump();
             let left = match init {
-                Some(ForInit::Variable(d)) => ForLeft::Variable(d),
-                Some(ForInit::Expression(e)) => ForLeft::Target(e),
+                Some(ForInit::Variable(d)) => {
+                    if d.declarations.len() != 1
+                        || is_of && d.declarations.iter().any(|v| v.init.is_some())
+                    {
+                        self.error(d.span, "for-in/of 只允许单个无初始化的绑定");
+                    }
+                    if !is_of
+                        && d.declarations.iter().any(|decl| decl.init.is_some())
+                        && (self.ctx.strict
+                            || d.kind != VarKind::Var
+                            || !matches!(d.declarations[0].id, Pattern::Ident(_)))
+                    {
+                        self.error(d.span, "for-in 仅允许非严格模式的 var 标识符初始化");
+                    }
+                    ForLeft::Variable(d)
+                }
+                Some(ForInit::Expression(e)) => {
+                    self.check_target(e, true);
+                    ForLeft::Target(e)
+                }
                 None => {
                     self.error(self.cur.span, "for-in/of 缺少左侧");
                     ForLeft::Target(Expression::NullLiteral(self.cur.span))
@@ -654,18 +829,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 self.with_allow_in(true, |p| p.parse_expression())
             };
             self.expect(TokenKind::RParen);
-            let body = self.parse_statement_body(false, false);
-            let tdz_pattern = match left {
-                ForLeft::Variable(declaration)
-                    if matches!(declaration.kind, VarKind::Let | VarKind::Const)
-                        && declaration.declarations.len() == 1
-                        && declaration.declarations[0].init.is_none() =>
-                {
-                    Some(declaration.declarations[0].id)
-                }
-                _ => None,
-            };
-            let (left, body) = self.lower_for_destructuring(left, body);
+            let body = self.parse_loop_body();
+            if let ForLeft::Variable(d) = left {
+                self.check_loop_names(d, body);
+            }
             return if is_of {
                 let statement = self.alloc(ForOfStatement {
                     span: self.span_to(lo),
@@ -674,31 +841,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     body,
                     is_await,
                 });
-                if LOWER
-                    && wake_ecma_transform::for_of_needs_lowering(
-                        self.options.transform_features,
-                        statement,
-                    )
-                {
-                    let helper = self.for_of_helper_atom();
-                    let state = self.fresh_transform_atom();
-                    let error = self.fresh_transform_atom();
-                    let tdz_label = self.fresh_transform_atom();
-                    wake_ecma_transform::lower_for_of(
-                        self.arena,
-                        self.interner,
-                        helper,
-                        state,
-                        error,
-                        tdz_label,
-                        self.options.transform_features,
-                        labels,
-                        tdz_pattern,
-                        statement,
-                    )
-                } else {
-                    self.wrap_statement_labels(Statement::ForOf(statement), labels, lo)
-                }
+                self.wrap_statement_labels(Statement::ForOf(statement), labels, lo)
             } else {
                 let statement = Statement::ForIn(self.alloc(ForInStatement {
                     span: self.span_to(lo),
@@ -724,7 +867,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             Some(self.with_allow_in(true, |p| p.parse_expression()))
         };
         self.expect(TokenKind::RParen);
-        let body = self.parse_statement_body(false, false);
+        let body = self.parse_loop_body();
+        if let Some(ForInit::Variable(d)) = init {
+            self.check_loop_names(d, body);
+        }
         let statement = Statement::For(self.alloc(ForStatement {
             span: self.span_to(lo),
             init,
@@ -742,11 +888,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.wrap_statement_labels(statement, labels, lo)
     }
 
-    fn var_kind_here(&self) -> Option<VarKind> {
+    fn var_kind_here(&mut self) -> Option<VarKind> {
         match self.cur.kind {
             TokenKind::Keyword(Keyword::Var) => Some(VarKind::Var),
             TokenKind::Keyword(Keyword::Const) => Some(VarKind::Const),
-            TokenKind::Keyword(Keyword::Let) => Some(VarKind::Let),
+            TokenKind::Keyword(Keyword::Let) => self.let_is_declaration().then_some(VarKind::Let),
             _ => None,
         }
     }
@@ -762,6 +908,14 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let kind = self.using_decl_here()?;
         // `of` 词法上是 `Keyword::Of`（非 `Ident`），故不能用 `peek_contextual`。
         if kind == VarKind::Using && self.peek().kind == TokenKind::Keyword(Keyword::Of) {
+            let cp = self.checkpoint();
+            self.bump();
+            let binding = matches!(self.peek().kind, TokenKind::Eq | TokenKind::Comma)
+                || (self.ts && self.peek().kind == TokenKind::Colon);
+            self.rewind(cp);
+            if binding {
+                return Some(kind);
+            }
             return None;
         }
         Some(kind)
@@ -771,175 +925,6 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.parse_var_declaration(kind, false)
     }
 
-    /// Lower declaration and assignment-pattern `for-in` / `for-of` heads to a collision-free
-    /// value binding, then initialize the original bindings/targets at the start of each iteration.
-    ///
-    /// Keep an existing block body as a nested block. The loop-head pattern is initialized before
-    /// the body's lexical environment exists; flattening the generated declaration into that body
-    /// would make defaults incorrectly observe body-local `let` / `const` bindings in their TDZ.
-    fn lower_for_destructuring(
-        &mut self,
-        left: ForLeft<'a>,
-        body: Statement<'a>,
-    ) -> (ForLeft<'a>, Statement<'a>) {
-        if !LOWER {
-            return (left, body);
-        }
-        match left {
-            ForLeft::Variable(declaration) => {
-                self.lower_for_declaration_destructuring(declaration, body)
-            }
-            ForLeft::Target(target) => self.lower_for_target_destructuring(target, body),
-        }
-    }
-
-    fn lower_for_declaration_destructuring(
-        &mut self,
-        declaration: &'a VariableDeclaration<'a>,
-        body: Statement<'a>,
-    ) -> (ForLeft<'a>, Statement<'a>) {
-        let original_left = ForLeft::Variable(declaration);
-        if declaration.kind.is_using() || declaration.declarations.len() != 1 {
-            return (original_left, body);
-        }
-        let declarator = &declaration.declarations[0];
-        if !wake_ecma_transform::binding_pattern_needs_lowering(
-            self.options.transform_features,
-            declarator.id,
-        ) || declarator.init.is_some()
-        {
-            return (original_left, body);
-        }
-
-        let value_atom = self.fresh_transform_atom();
-        let value_ident = self.alloc(Ident::new(declarator.id.span(), value_atom));
-        let head_declarator = VariableDeclarator {
-            span: declarator.span,
-            id: Pattern::Ident(value_ident),
-            init: None,
-        };
-        let mut head_declarations = self.new_vec::<VariableDeclarator>();
-        head_declarations.push(head_declarator);
-        let head = self.alloc(VariableDeclaration {
-            span: declaration.span,
-            kind: declaration.kind,
-            declarations: head_declarations,
-        });
-
-        let initialization = self.lower_destructuring_binding_declaration(
-            declaration.kind,
-            declarator.id,
-            Expression::Identifier(value_ident),
-        );
-        let mut statements = self.new_vec::<Statement>();
-        statements.push(Statement::VariableDeclaration(initialization));
-        statements.push(body);
-        let body = Statement::Block(self.alloc(BlockStatement {
-            span: body.span(),
-            body: statements,
-        }));
-        (ForLeft::Variable(head), body)
-    }
-
-    /// Lower an assignment-pattern loop head (`for ([a, ...rest] of values)`) through the same
-    /// assignment transform used outside loops. A fresh `var` receives each iteration value; the
-    /// generated assignment runs before the untouched source body in a separate outer block.
-    ///
-    /// If assignment lowering conservatively declines (for example an `await` default moved into
-    /// a synchronous IIFE), keep the original head and body together.
-    fn lower_for_target_destructuring(
-        &mut self,
-        target: Expression<'a>,
-        body: Statement<'a>,
-    ) -> (ForLeft<'a>, Statement<'a>) {
-        let original_left = ForLeft::Target(target);
-        if !wake_ecma_transform::destructuring_assignment_needs_lowering(
-            self.options.transform_features,
-            target,
-        ) {
-            return (original_left, body);
-        }
-
-        let value_atom = self.fresh_transform_atom();
-        let value_ident = self.alloc(Ident::new(target.span(), value_atom));
-        let initialization = self.lower_destructuring_assignment_expression(
-            target.span(),
-            target,
-            Expression::Identifier(value_ident),
-        );
-        if matches!(
-            initialization,
-            Expression::Assignment(assignment)
-                if assignment.operator == AssignmentOperator::Assign
-                    && wake_ecma_transform::is_destructuring_assignment_target(assignment.left)
-        ) {
-            return (original_left, body);
-        }
-
-        let mut head_declarations = self.new_vec::<VariableDeclarator>();
-        head_declarations.push(VariableDeclarator {
-            span: target.span(),
-            id: Pattern::Ident(value_ident),
-            init: None,
-        });
-        let head = self.alloc(VariableDeclaration {
-            span: target.span(),
-            kind: VarKind::Var,
-            declarations: head_declarations,
-        });
-
-        let initialization = Statement::Expression(self.alloc(ExpressionStatement {
-            span: target.span(),
-            expression: initialization,
-        }));
-        let mut statements = self.new_vec::<Statement>();
-        statements.push(initialization);
-        statements.push(body);
-        let body = Statement::Block(self.alloc(BlockStatement {
-            span: body.span(),
-            body: statements,
-        }));
-        (ForLeft::Variable(head), body)
-    }
-
-    fn lower_destructuring_binding_declaration(
-        &mut self,
-        kind: VarKind,
-        pattern: Pattern<'a>,
-        value: Expression<'a>,
-    ) -> &'a VariableDeclaration<'a> {
-        let iterator_helper = self.spread_helper_atom();
-        let object_helper = if wake_ecma_transform::pattern_has_object_rest(pattern) {
-            self.object_spread_helper_atom()
-        } else {
-            iterator_helper
-        };
-        let temporary_count = wake_ecma_transform::destructuring_temporary_count(pattern);
-        let temporaries = (0..temporary_count)
-            .map(|_| self.fresh_transform_atom())
-            .collect::<Vec<_>>();
-        let declarator = VariableDeclarator {
-            span: pattern.span(),
-            id: pattern,
-            init: Some(value),
-        };
-        let declarations = wake_ecma_transform::lower_variable_destructuring(
-            self.arena,
-            self.interner,
-            iterator_helper,
-            object_helper,
-            self.options.transform_features,
-            kind,
-            declarator,
-            &temporaries,
-        );
-        self.alloc(VariableDeclaration {
-            span: pattern.span(),
-            kind,
-            declarations,
-        })
-    }
-
     fn parse_switch(&mut self, lo: u32) -> Statement<'a> {
         self.bump(); // switch
         self.expect(TokenKind::LParen);
@@ -947,6 +932,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.expect(TokenKind::RParen);
         self.source_begin(SourceNodeKind::JsSwitchBody, self.cur.span.lo);
         self.expect(TokenKind::LBrace);
+        self.ctx.jumps.switches += 1;
         let mut cases = self.new_vec::<SwitchCase>();
         let mut source_cases = Vec::new();
         let mut source_case_spans = Vec::new();
@@ -969,7 +955,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 && !self.at_keyword(Keyword::Default)
                 && !self.at(TokenKind::Eof)
             {
-                consequent.push(self.parse_statement());
+                let stmt = self.parse_statement();
+                if matches!(stmt,Statement::VariableDeclaration(d) if d.kind.is_using()) {
+                    self.error(stmt.span(), "switch 分支中 using 需要显式块");
+                }
+                consequent.push(stmt);
             }
             if test.is_some() {
                 source_case_clause_spans.push(self.span_to(clo));
@@ -982,7 +972,19 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
         self.expect(TokenKind::RBrace);
         self.source_end(self.prev_end);
-        let has_default = cases.iter().any(|case| case.test.is_none());
+        self.ctx.jumps.switches -= 1;
+        let defaults = cases.iter().filter(|case| case.test.is_none()).count();
+        let has_default = defaults != 0;
+        if defaults > 1 {
+            self.error(self.span_to(lo), "switch 有多个 default");
+        }
+        if !self.ts {
+            let statements: Vec<_> = cases
+                .iter()
+                .flat_map(|c| c.consequent.iter().copied())
+                .collect();
+            self.check_declarations(&statements, &[], true);
+        }
         let statement = Statement::Switch(self.alloc(SwitchStatement {
             span: self.span_to(lo),
             discriminant,
@@ -1000,6 +1002,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     }
 
     fn parse_return(&mut self, lo: u32) -> Statement<'a> {
+        if (self.ctx.top_level || self.ctx.env.static_block) && !self.ts {
+            self.error(self.cur.span, "return 必须在函数中");
+        }
         self.bump(); // return
         let argument = if self.newline_before() || self.at_statement_end() {
             None
@@ -1025,6 +1030,16 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         };
         self.semicolon();
         let span = self.span_to(lo);
+        let jumps = self.ctx.jumps;
+        let valid = match label {
+            Some(id) => self.labels[jumps.base..]
+                .iter()
+                .any(|(name, iteration)| *name == id.name && (is_break || *iteration)),
+            None => jumps.loops != 0 || is_break && jumps.switches != 0,
+        };
+        if !valid {
+            self.error(span, "找不到合法跳转目标");
+        }
         if is_break {
             Statement::Break(self.alloc(BreakStatement { span, label }))
         } else {
@@ -1052,39 +1067,30 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             let clo = self.span_to(lo).lo;
             let param = if self.eat(TokenKind::LParen) {
                 let p = self.parse_binding_pattern();
+                self.ts_type_annotation();
                 self.expect(TokenKind::RParen);
                 Some(p)
             } else {
                 None
             };
-            let param = if param.is_none()
-                && self.lowers(wake_ecma_transform::EcmaFeature::OptionalCatchBinding)
-            {
-                let temp = self.fresh_transform_atom();
-                wake_ecma_transform::lower_optional_catch_binding(
-                    self.arena,
-                    temp,
-                    self.options.transform_features,
-                    param,
-                    self.span_to(clo),
-                )
-            } else {
-                param
-            };
             let body = self.parse_block();
-            let (param, body) = match param {
-                Some(pattern)
-                    if LOWER
-                        && wake_ecma_transform::binding_pattern_needs_lowering(
-                            self.options.transform_features,
-                            pattern,
-                        ) =>
+            if let Some(pattern) = param
+                && !self.ts
+            {
+                let mut names = vec![];
+                collect_pattern_bindings(&pattern, &mut names);
+                if names
+                    .iter()
+                    .enumerate()
+                    .any(|(i, n)| names[..i].contains(n))
                 {
-                    let (pattern, body) = self.lower_catch_destructuring(pattern, body);
-                    (Some(pattern), body)
+                    self.error(pattern.span(), "catch 参数重复");
                 }
-                _ => (param, body),
-            };
+                self.check_declarations(&body.body, &names, true);
+                if !matches!(pattern, Pattern::Ident(_)) {
+                    self.check_hoisted(&body.body, &names);
+                }
+            }
             Some(self.alloc(CatchClause {
                 span: self.span_to(clo),
                 param,
@@ -1109,31 +1115,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }))
     }
 
-    /// Catch-pattern bindings live outside the catch body lexical environment. Preserve that
-    /// separation by keeping the original body as a nested block after the generated initializer.
-    fn lower_catch_destructuring(
-        &mut self,
-        pattern: Pattern<'a>,
-        body: &'a BlockStatement<'a>,
-    ) -> (Pattern<'a>, &'a BlockStatement<'a>) {
-        let value_atom = self.fresh_transform_atom();
-        let value_ident = self.alloc(Ident::new(pattern.span(), value_atom));
-        let initialization = self.lower_destructuring_binding_declaration(
-            VarKind::Let,
-            pattern,
-            Expression::Identifier(value_ident),
-        );
-        let mut statements = self.new_vec::<Statement>();
-        statements.push(Statement::VariableDeclaration(initialization));
-        statements.push(Statement::Block(body));
-        let lowered_body = self.alloc(BlockStatement {
-            span: body.span,
-            body: statements,
-        });
-        (Pattern::Ident(value_ident), lowered_body)
-    }
-
     fn parse_with(&mut self, lo: u32) -> Statement<'a> {
+        if self.ctx.strict && !self.ts {
+            self.error(self.cur.span, "严格模式禁止 with");
+        }
         self.bump(); // with
         self.expect(TokenKind::LParen);
         let object = self.with_allow_in(true, |p| p.parse_expression());
@@ -1151,15 +1136,34 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     // ==================================================================
 
     pub(crate) fn parse_function_expression(&mut self, lo: u32, is_async: bool) -> Expression<'a> {
-        Expression::Function(self.parse_function(lo, is_async))
+        let saved = self.ctx;
+        self.ctx.in_async = is_async;
+        self.ctx.in_generator = self.peek().kind == TokenKind::Star;
+        self.ctx.env = Default::default();
+        let function = self.parse_function(lo, is_async);
+        self.ctx = saved;
+        Expression::Function(function)
     }
 
     /// 函数声明允许 TypeScript 重载签名以 `;` 结束；签名是纯类型声明，擦除为空语句。
     fn parse_function_declaration_statement(&mut self, lo: u32, is_async: bool) -> Statement<'a> {
         let function = self.parse_function_with_overload(lo, is_async, true);
+        if self.ctx.ambient
+            && function.body.is_some()
+            && !self.declaration_is_collecting()
+            && self.source_syntax.is_none()
+        {
+            self.error(function.span, "环境函数不能包含实现");
+        }
+        if function.id.is_none() && self.ts && function.body.is_none() {
+            self.error(function.span, "函数签名需要名称");
+        }
         if function.body.is_some() {
             Statement::FunctionDeclaration(function)
         } else {
+            if let Some(name) = function.id {
+                self.erased_names.push(name.name);
+            }
             self.declaration_record_function_overload(function.span, function.params.as_slice());
             Statement::Empty(function.span)
         }
@@ -1188,9 +1192,14 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let type_scope = self.declaration_type_scope_mark();
         self.ts_type_parameters(TsTypeParameterContext::FunctionLike); // `function foo<T>(...)`
 
-        let saved = (self.ctx.in_async, self.ctx.in_generator, self.ctx.top_level);
+        let saved = self.ctx;
+        self.ctx.env = super::early::Environment {
+            new_target: true,
+            ..Default::default()
+        };
         self.ctx.in_async = is_async;
         self.ctx.in_generator = is_generator;
+        self.enter_function_jumps();
         self.ctx.top_level = false;
         self.push_transform_temp_scope(false);
         let value_scope = self.declaration_value_scope_mark();
@@ -1206,9 +1215,23 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         } else {
             Some(self.parse_function_body())
         };
-        self.ctx.in_async = saved.0;
-        self.ctx.in_generator = saved.1;
-        self.ctx.top_level = saved.2;
+        if !self.ts
+            && body.is_some_and(|b| b.strict)
+            && let Some(name) = id
+        {
+            self.ctx.strict = true;
+            self.check_name(name, true);
+        }
+
+        self.check_params(
+            self.span_to(lo),
+            &params,
+            body,
+            is_async || is_generator,
+            is_async,
+            is_generator,
+        );
+        self.ctx = saved;
 
         let function = self.alloc(Function {
             span: self.span_to(lo),
@@ -1218,6 +1241,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             is_async,
             is_generator,
         });
+        self.record_annotation(function.span, return_type);
         self.source_function(
             function.span,
             keyword_span.lo,
@@ -1241,7 +1265,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         );
         self.declaration_restore_value_scope(value_scope);
         self.declaration_restore_type_scope(type_scope);
-        self.lower_parsed_function_parameters(function)
+        function
     }
 
     pub(crate) fn parse_method_function(
@@ -1255,9 +1279,16 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let scope_lo = self.cur.span.lo;
         let type_scope = self.declaration_type_scope_mark();
         self.ts_type_parameters(TsTypeParameterContext::FunctionLike); // 方法泛型 `m<T>()`
-        let saved = (self.ctx.in_async, self.ctx.in_generator, self.ctx.top_level);
+        let saved = self.ctx;
+        self.ctx.env = super::early::Environment {
+            super_property: true,
+            super_call: allow_parameter_properties && self.ctx.derived,
+            new_target: true,
+            ..Default::default()
+        };
         self.ctx.in_async = is_async;
         self.ctx.in_generator = is_generator;
+        self.enter_function_jumps();
         self.ctx.top_level = false;
         self.push_transform_temp_scope(false);
         let value_scope = self.declaration_value_scope_mark();
@@ -1277,15 +1308,24 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             if param_props.is_empty() {
                 Some(b)
             } else {
-                Some(self.inject_param_props(b, &param_props))
+                Some(self.typescript().inject_param_props(b, &param_props))
             }
         } else {
+            if !self.ts || !param_props.is_empty() && !self.ctx.ambient {
+                self.error(self.cur.span, "此方法需要实现");
+            }
             self.semicolon();
             None
         };
-        self.ctx.in_async = saved.0;
-        self.ctx.in_generator = saved.1;
-        self.ctx.top_level = saved.2;
+        self.check_params(
+            self.span_to(lo),
+            &params,
+            body,
+            true,
+            is_async,
+            is_generator,
+        );
+        self.ctx = saved;
         let function = self.alloc(Function {
             span: self.span_to(lo),
             id: None,
@@ -1296,139 +1336,14 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         });
         self.declaration_restore_value_scope(value_scope);
         self.declaration_restore_type_scope(type_scope);
+        self.record_annotation(function.span, return_type);
         self.source_function(
             function.span,
             scope_lo,
             function.body.map(|body| body.span),
             false,
         );
-        (self.lower_parsed_function_parameters(function), return_type)
-    }
-
-    fn lower_parsed_function_parameters(&mut self, function: &'a Function<'a>) -> &'a Function<'a> {
-        if !LOWER {
-            return function;
-        }
-
-        let temporary_count = wake_ecma_transform::complex_parameter_temporary_count_for_features(
-            self.options.transform_features,
-            &function.params,
-        );
-        let needs_binding_lowering = function.params.iter().copied().any(|param| {
-            wake_ecma_transform::binding_pattern_needs_lowering(
-                self.options.transform_features,
-                param,
-            )
-        });
-        let needs_parameter_lowering = self
-            .lowers(wake_ecma_transform::EcmaFeature::FunctionParameters)
-            || needs_binding_lowering;
-        if !needs_parameter_lowering {
-            return function;
-        }
-        if function.body.is_some_and(|body| {
-            wake_ecma_transform::parameter_lowering_has_body_binding_conflict(
-                self.options.transform_features,
-                &function.params,
-                body,
-            )
-        }) {
-            // Source parameter expressions execute outside the body lexical/variable
-            // environments. Preserve the whole list when moving one would capture a body
-            // declaration; importantly, do this before allocating any lowering helper/temp.
-            return function;
-        }
-        let iterator_helper = if wake_ecma_transform::complex_parameters_need_iterator_helper(
-            self.options.transform_features,
-            &function.params,
-        ) {
-            self.spread_helper_atom()
-        } else {
-            self.interner.intern("__wake_unused_iterator_helper")
-        };
-        let object_helper = if function
-            .params
-            .iter()
-            .copied()
-            .any(wake_ecma_transform::pattern_has_object_rest)
-        {
-            self.object_spread_helper_atom()
-        } else {
-            iterator_helper
-        };
-        let temporaries = (0..temporary_count)
-            .map(|_| self.fresh_transform_atom())
-            .collect::<Vec<_>>();
-        wake_ecma_transform::lower_complex_parameters(
-            self.arena,
-            self.interner,
-            iterator_helper,
-            object_helper,
-            self.options.transform_features,
-            function,
-            &temporaries,
-        )
-    }
-
-    /// 在函数体的 `super(...)` 之后（无则体首）注入参数属性赋值 `this.name = name`。
-    fn inject_param_props(
-        &self,
-        body: &'a FunctionBody<'a>,
-        props: &[(wake_common::Atom, Span)],
-    ) -> &'a FunctionBody<'a> {
-        // 找到 super 调用语句的位置（其后插入）。
-        let insert_at = body
-            .statements
-            .iter()
-            .position(|s| is_super_call_stmt(s))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let mut stmts = self.new_vec::<Statement>();
-        for (i, s) in body.statements.iter().enumerate() {
-            if i == insert_at {
-                for &(name, span) in props {
-                    stmts.push(self.this_assign_stmt(name, span));
-                }
-            }
-            stmts.push(*s);
-        }
-        // super 在末尾或空体：补在最后。
-        if insert_at >= body.statements.len() {
-            for &(name, span) in props {
-                stmts.push(self.this_assign_stmt(name, span));
-            }
-        }
-        self.alloc(FunctionBody {
-            span: body.span,
-            statements: stmts,
-            strict: body.strict,
-        })
-    }
-
-    /// 构造 `this.name = name;` 语句。
-    ///
-    /// 属性名与右值标识符复用参数在源码中的真实 span（`name_span`），让 lowering 为两个独立
-    /// `NodeId` 保留同一源码来源，并让右值按初始语义模型绑定到参数的 `SymbolId`。Span 只表示
-    /// 来源，不再是优化或改名键。外层 Member/Assign/Statement 使用 DUMMY，进入 typed IR 后作为
-    /// 明确的 synthetic origin 发射。
-    fn this_assign_stmt(&self, name: wake_common::Atom, name_span: Span) -> Statement<'a> {
-        let member = Expression::Member(self.alloc(MemberExpression {
-            span: Span::DUMMY,
-            object: Expression::This(Span::DUMMY),
-            property: MemberProperty::Ident(Ident::new(name_span, name)),
-            optional: false,
-        }));
-        let rhs = Expression::Identifier(self.alloc(Ident::new(name_span, name)));
-        let assign = Expression::Assignment(self.alloc(AssignmentExpression {
-            span: Span::DUMMY,
-            operator: AssignmentOperator::Assign,
-            left: member,
-            right: rhs,
-        }));
-        Statement::Expression(self.alloc(ExpressionStatement {
-            span: Span::DUMMY,
-            expression: assign,
-        }))
+        (function, return_type)
     }
 
     fn parse_params(&mut self) -> AVec<'a, Pattern<'a>> {
@@ -1464,7 +1379,14 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 self.skip_decorators();
             }
             // TS：`this` 参数（`function f(this: T, ..)`）—— 纯类型，擦除。
-            if self.ts && self.at_keyword(Keyword::This) && self.peek().kind == TokenKind::Colon {
+            if self.ts
+                && params.is_empty()
+                && self.at_keyword(Keyword::This)
+                && matches!(
+                    self.peek().kind,
+                    TokenKind::Colon | TokenKind::RParen | TokenKind::Comma
+                )
+            {
                 self.bump(); // this
                 self.ts_type_annotation(); // : T
                 if !self.eat(TokenKind::Comma) {
@@ -1475,9 +1397,24 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             // TS：参数属性/修饰符（public/private/protected/readonly/override）。
             let parameter_modifier_span = self.cur.span;
             let is_param_prop = self.ts && self.ts_skip_param_modifiers();
+            if self.ts
+                && self.ctx.strict
+                && !is_param_prop
+                && matches!(
+                    self.cur.kind,
+                    TokenKind::Keyword(
+                        Keyword::Private | Keyword::Public | Keyword::Protected | Keyword::Static
+                    )
+                )
+            {
+                self.error(self.cur.span, "保留字不能作为参数名");
+            }
+            if is_param_prop && allow_parameter_properties {
+                self.check_erasable(parameter_modifier_span);
+            }
             if is_param_prop
-                && !allow_parameter_properties
-                && self.declaration_requires_strict_type_syntax()
+                && (!allow_parameter_properties
+                    || matches!(self.cur.kind, TokenKind::LBrace | TokenKind::LBracket))
             {
                 self.error(
                     parameter_modifier_span,
@@ -1500,6 +1437,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     span: self.span_to(rlo),
                     argument,
                 })));
+                if self.ts && self.ctx.ambient {
+                    self.eat(TokenKind::Comma);
+                }
                 break;
             }
             let param = self.parse_parameter_binding_element();
@@ -1524,9 +1464,16 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let lo = self.start();
         let pattern = self.parse_binding_pattern();
         if self.ts {
-            self.eat(TokenKind::Question);
+            if self.eat(TokenKind::Question)
+                && !self.ctx.ambient
+                && !matches!(pattern, Pattern::Ident(_))
+                && self.at(TokenKind::Comma)
+            {
+                self.error(pattern.span(), "绑定模式参数不能是可选的");
+            }
         }
         let annotation = self.ts_type_annotation();
+        self.record_annotation(pattern.span(), annotation);
         if annotation.is_none() && self.declaration_requires_strict_type_syntax() {
             self.declaration_record_implicit_any(pattern.span());
         }
@@ -1550,7 +1497,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.source_begin(SourceNodeKind::TsDeclare, lo);
         let dependency_mark = self.dependencies.len();
         let top_level_await = self.has_top_level_await;
+        let check = self.ts_transform.erasable_only;
+        self.ts_transform.erasable_only = false;
+        let ambient = self.ctx.ambient;
+        self.ctx.ambient = true;
         let statement = self.parse_declare_inner(lo);
+        self.ctx.ambient = ambient;
+        self.ts_transform.erasable_only = check;
         self.source_end(self.prev_end);
         if !self.declaration_is_collecting() {
             // Source collection must not turn an erased ambient import into a runtime edge.
@@ -1562,20 +1515,59 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
     fn parse_declare_inner(&mut self, lo: u32) -> Statement<'a> {
         self.bump(); // declare
+        if (self.at_contextual("abstract")
+            || self.at_contextual("type")
+            || self.at_contextual("namespace")
+            || self.at_contextual("module"))
+            && self.peek().newline_before
+        {
+            self.error(self.cur.span, "声明中的关键字和名称不能换行");
+        }
+        self.parse_ambient_item(lo, &mut Default::default())
+    }
+    pub(super) fn parse_ambient_item(
+        &mut self,
+        lo: u32,
+        lexical: &mut wake_common::FxHashSet<wake_common::Atom>,
+    ) -> Statement<'a> {
         let item_mark = self.declaration_item_mark();
         if self.at_contextual("global") {
             self.source_begin(SourceNodeKind::TsGlobalAugmentation, self.cur.span.lo);
             self.bump(); // global
+            let previous = self.ctx.global;
+            self.ctx.global = true;
             self.expect(TokenKind::LBrace);
             while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
                 let before = self.cur.span.lo;
                 let declaration = self.parse_statement();
+                if let Statement::ExportNamed(e) = declaration
+                    && let Some(Statement::VariableDeclaration(d)) = e.declaration
+                {
+                    for v in &d.declarations {
+                        if let Pattern::Ident(id) = v.id {
+                            self.erased_names.push(id.name);
+                        }
+                    }
+                }
+                if let Statement::ExportNamed(e) = declaration
+                    && let Some(Statement::VariableDeclaration(d)) = e.declaration
+                {
+                    for v in &d.declarations {
+                        if let Pattern::Ident(id) = v.id
+                            && self.namespace_exports.contains(&id.name)
+                        {
+                            self.error(id.span, "全局名称与命名空间导出冲突");
+                        }
+                    }
+                }
+                self.check_ambient_lexical(declaration, lexical);
                 self.declaration_record_declared_statement(declaration);
                 if self.cur.span.lo == before && !self.at(TokenKind::RBrace) {
                     self.bump();
                 }
             }
             self.expect(TokenKind::RBrace);
+            self.ctx.global = previous;
             self.source_end(self.prev_end);
             let span = self.span_to(lo);
             self.declaration_discard_items_since(item_mark);
@@ -1624,6 +1616,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.ctx.strict = saved_strict;
         let transform_temps = self.pop_transform_temp_scope();
         self.in_cover_paren = previous_cover;
+        self.finish_resource_scope(&mut statements, self.span_to(lo));
+        self.lower_class_scope(&mut statements, self.span_to(lo), false);
         let statements = self.inject_transform_temp_declaration(statements, &transform_temps);
         self.source_end(self.prev_end);
         self.alloc(FunctionBody {
@@ -1645,23 +1639,41 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         class_decorators: wake_ecma_ast::AVec<'a, Expression<'a>>,
         is_expression: bool,
     ) -> &'a Class<'a> {
+        let is_abstract = self.abstract_class.take() == Some(self.start());
+        self.last_class = Some(lo);
         let keyword_span = self.cur.span;
         self.source_begin(SourceNodeKind::JsClass, keyword_span.lo);
         self.expect(TokenKind::Keyword(Keyword::Class));
-        let id = if self.at_ident_name() && !self.at_keyword(Keyword::Extends) {
+        let class_strict = self.ctx.strict;
+        self.ctx.strict = true;
+        let id = if self.at_ident_name()
+            && !self.at_keyword(Keyword::Extends)
+            && !(self.ts && self.at_keyword(Keyword::Implements))
+        {
             Some(self.parse_binding_ident())
         } else {
             None
         };
         let type_scope = self.declaration_type_scope_mark();
         if let Some(id) = id {
+            if self.ts
+                && self
+                    .interner
+                    .with_resolved(id.name, |s| matches!(s, "eval" | "arguments"))
+            {
+                self.error(id.span, "非法的类名");
+            }
             self.source_type_declaration_name(id.span, id.name, is_expression);
         }
         self.ts_type_parameters(TsTypeParameterContext::Class); // class C<T>
         let super_class = if self.eat_keyword(Keyword::Extends) {
+            let start = self.start();
             let sc = self.parse_lhs_expression();
+            if matches!(sc,Expression::Arrow(a) if a.span.lo==start) {
+                self.error(sc.span(), "extends 后的箭头表达式必须分组");
+            }
             // TS：`extends Base<T>` 的超类类型实参擦除。
-            if self.ts && self.at(TokenKind::Lt) {
+            if self.ts && self.at_type_lt() {
                 self.ts_type_arguments();
             }
             Some(sc)
@@ -1682,16 +1694,18 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
         let body_open = self.cur.span;
         self.expect(TokenKind::LBrace);
-        let saved_strict = self.ctx.strict;
-        self.ctx.strict = true; // 类体恒严格。
+        let derived = self.ctx.derived;
+        self.ctx.derived = super_class.is_some();
+        let saved_strict = class_strict;
         self.push_transform_temp_scope(false);
+        let private_mark = self.private_uses.len();
         let mut body = self.new_vec::<ClassMember>();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             if self.eat(TokenKind::Semicolon) {
                 continue;
             }
             let before = self.cur.span.lo;
-            if let Some(member) = self.parse_class_member() {
+            if let Some(member) = self.parse_class_member(is_abstract) {
                 body.push(member);
             }
             if self.cur.span.lo == before && !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof)
@@ -1702,7 +1716,23 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let _ = self.pop_transform_temp_scope();
         let body_close = self.cur.span;
         self.expect(TokenKind::RBrace);
+        super::private_names::resolve(&mut self.private_uses, private_mark, &body);
+        if !self.ts {
+            self.check_class_members(&body);
+        }
+        self.ctx.derived = derived;
         self.ctx.strict = saved_strict;
+        if self.lowers(wake_transform_ecma_env::EcmaFeature::ClassFields)
+            && class_decorators.is_empty()
+        {
+            wake_transform_ecma_env::lower_instance_fields(
+                self.arena,
+                self.interner,
+                &mut body,
+                super_class.is_some(),
+                self.span_to(lo),
+            );
+        }
         let class = self.alloc(Class {
             decorators: class_decorators,
             span: self.span_to(lo),
@@ -1722,7 +1752,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         class
     }
 
-    fn parse_class_member(&mut self) -> Option<ClassMember<'a>> {
+    fn parse_class_member(&mut self, is_abstract: bool) -> Option<ClassMember<'a>> {
         let lo = self.start();
 
         // 成员装饰器 `@dec method() {}` / `@dec prop = 1`（TC39 Stage-3）。
@@ -1735,11 +1765,19 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         // —— 成员修饰符（含 TS：public/private/protected/readonly/abstract/override/declare/accessor）——
         // 某词仅在其后不是「成员终止符」时才算修饰符，否则它本身是成员名（如 `private() {}`）。
         let mut is_static = false;
+        let mut declare = false;
+        let mut modifiers = 0u8;
         let mut erase_member = false; // abstract / declare 成员 → 擦除
         // `accessor x = 1`（auto-accessor，TC39）：需单独记录以便降级为私有存储 + get/set 对。
         let mut is_accessor = false;
         loop {
             if self.at_keyword(Keyword::Static) && !self.peek_is_member_terminator() {
+                if is_static && self.newline_before() {
+                    break;
+                }
+                if is_static || modifiers & 2 != 0 {
+                    self.error(self.cur.span, "static 修饰符重复或顺序错误");
+                }
                 self.bump();
                 is_static = true;
                 continue;
@@ -1751,12 +1789,19 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     | TokenKind::Keyword(Keyword::Protected)
             ) && !self.peek_is_member_terminator()
             {
+                if modifiers != 0 || is_static {
+                    self.error(self.cur.span, "可见性修饰符重复或顺序错误");
+                }
+                modifiers |= 1;
                 self.bump();
                 continue;
             }
             // `accessor` 不是 TS-only：TC39 auto-accessor 在纯 JS 中同样合法。
             if self.at_contextual("accessor") && !self.peek_is_member_terminator() {
                 self.bump();
+                if self.disable_decorators {
+                    self.error(self.span_to(lo), "自动访问器语法未启用");
+                }
                 is_accessor = true;
                 continue;
             }
@@ -1764,6 +1809,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 && (self.at_contextual("readonly") || self.at_contextual("override"))
                 && !self.peek_is_member_terminator()
             {
+                let flag = if self.at_contextual("readonly") { 2 } else { 4 };
+                if modifiers & flag != 0 {
+                    self.error(self.cur.span, "修饰符重复");
+                }
+                modifiers |= flag;
                 self.bump();
                 continue;
             }
@@ -1771,6 +1821,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 && (self.at_contextual("abstract") || self.at_contextual("declare"))
                 && !self.peek_is_member_terminator()
             {
+                declare = self.at_contextual("declare");
+                if !declare && !is_abstract {
+                    self.error(self.cur.span, "抽象成员只能声明在抽象类中");
+                }
+                if erase_member {
+                    self.error(self.cur.span, "重复或冲突的声明修饰符");
+                }
                 self.bump();
                 erase_member = true;
                 continue;
@@ -1778,16 +1835,25 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             break;
         }
 
+        if erase_member && (declare && modifiers & 4 != 0 || !declare && is_static) {
+            self.error(self.span_to(lo), "类修饰符不兼容");
+        }
         // static 块。
         if is_static && self.at(TokenKind::LBrace) {
+            if modifiers != 0 || erase_member || is_accessor {
+                self.error(self.span_to(lo), "静态块不允许其他修饰符");
+            }
             // Keep the source container aligned with the StaticBlock AST span. The semantic
             // resolver enters the class static-block scope with that full span; starting at the
             // opening brace would make erased declarations inside it unreachable to source facts.
             self.source_begin(SourceNodeKind::JsBlock, lo);
             self.bump(); // {
             // static 块不是 async 上下文，也不再是模块顶层（规范禁止其中出现 `await`）。
-            let saved = (self.ctx.in_async, self.ctx.top_level);
+            let saved = self.ctx;
+            self.ctx.env = super::early::Environment::initializer(true);
+            self.ctx.in_generator = false;
             self.ctx.in_async = false;
+            self.enter_function_jumps();
             self.ctx.top_level = false;
             let mut body = self.new_vec::<Statement>();
             while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
@@ -1797,20 +1863,30 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     self.bump();
                 }
             }
-            self.ctx.in_async = saved.0;
-            self.ctx.top_level = saved.1;
+            self.check_declarations(&body, &[], false);
+            self.ctx = saved;
             self.expect(TokenKind::RBrace);
             self.source_end(self.prev_end);
-            let block = self.alloc(StaticBlock {
-                span: self.span_to(lo),
-                body,
-            });
-            self.declaration_record_class_static_block(block.span, signature_lo);
+            let span = self.span_to(lo);
+            self.declaration_record_class_static_block(span, signature_lo);
+            self.finish_resource_scope(&mut body, span);
+            if LOWER
+                && wake_transform_ecma_env::can_lower_static_block(self.options.transform_features)
+            {
+                let name = self.fresh_transform_atom();
+                return Some(wake_transform_ecma_env::lower_static_block(
+                    self.arena, span, body, name,
+                ));
+            }
+            let block = self.alloc(StaticBlock { span, body });
             return Some(ClassMember::StaticBlock(block));
         }
 
         // TS 索引签名 `[k: T]: U;` → 擦除。
         if self.ts && self.at(TokenKind::LBracket) && self.is_index_signature() {
+            if erase_member || modifiers & 5 != 0 {
+                self.error(self.span_to(lo), "索引签名修饰符无效");
+            }
             self.ts_class_index_signature(); // [ ... ]
             self.ts_type_annotation(); // : U
             self.semicolon();
@@ -1848,8 +1924,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
         // TS：成员名后的可选 `?` / 明确赋值 `!`。
         if self.ts {
-            self.eat(TokenKind::Question);
-            self.eat(TokenKind::Bang);
+            let optional = self.eat(TokenKind::Question);
+            if self.eat(TokenKind::Bang) && optional {
+                self.error(self.span_to(lo), "字段不能同时可选和确定赋值");
+            }
+            if matches!(key, PropertyKey::Private(_)) && modifiers & 1 != 0 {
+                self.error(self.span_to(lo), "私有名称不能有此修饰符");
+            }
         }
 
         // 方法（含泛型方法 `m<T>()`）。
@@ -1863,6 +1944,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 && !computed
                 && matches!(kind, MethodKind::Method)
                 && self.key_is_named(&key, "constructor");
+            if modifiers & 2 != 0 || declare || is_ctor && modifiers & 4 != 0 {
+                self.error(self.span_to(lo), "方法修饰符无效");
+            }
+            if is_ctor && self.at(TokenKind::Lt) {
+                self.error(self.cur.span, "构造函数不能有类型参数");
+            }
             let mkind = if is_ctor {
                 MethodKind::Constructor
             } else {
@@ -1875,6 +1962,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 is_ctor,
                 !matches!(mkind, MethodKind::Constructor | MethodKind::Set),
             );
+            if mkind == MethodKind::Get && !value.params.is_empty()
+                || mkind == MethodKind::Set
+                    && (value.params.len() != 1
+                        || matches!(value.params.first(), Some(Pattern::Rest(_))))
+            {
+                self.error(value.span, "访问器形参数量错误");
+            }
             self.declaration_record_class_method(
                 value.span,
                 lo,
@@ -1886,6 +1980,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 value.params.as_slice(),
             );
             // 无函数体（重载签名 / abstract / declare 方法）→ 擦除。
+            if value.body.is_some() && (erase_member || self.ctx.ambient) {
+                self.error(value.span, "声明方法不能有实现");
+            }
             value.body?;
             return Some(ClassMember::Method(self.alloc(MethodDefinition {
                 span: self.span_to(lo),
@@ -1902,7 +1999,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let annotation = self.ts_type_annotation();
         let initializer_eq = self.at(TokenKind::Eq).then_some(self.cur.span);
         let value = if self.eat(TokenKind::Eq) {
-            Some(self.parse_assignment_expression())
+            let saved = self.ctx;
+            self.ctx.env = super::early::Environment::initializer(false);
+            self.ctx.in_async = false;
+            self.ctx.in_generator = false;
+            let init = self.parse_assignment_expression();
+            self.ctx = saved;
+            Some(init)
         } else {
             None
         };
@@ -1931,6 +2034,18 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             initializer_eq,
         );
         // abstract / declare 字段 → 擦除（无运行时）。
+        if (erase_member || self.ctx.ambient)
+            && value.is_some()
+            && (modifiers & 2 == 0 || annotation.is_some() || !declare)
+        {
+            self.error(self.span_to(lo), "声明字段不能有初始化器");
+        }
+        if erase_member && !declare && matches!(key, PropertyKey::Private(_)) {
+            self.error(self.span_to(lo), "抽象字段不能是私有名称");
+        }
+        if self.ts && !is_static && self.key_is_named(&key, "constructor") {
+            self.error(self.span_to(lo), "类字段不能名为 constructor");
+        }
         if erase_member {
             return None;
         }
@@ -1965,6 +2080,31 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     }
 
     fn peek_is_member_terminator(&mut self) -> bool {
+        if self.ts
+            && self.peek().newline_before
+            && (self.at_contextual("readonly")
+                || self.at_contextual("override")
+                || matches!(
+                    self.cur.kind,
+                    TokenKind::Keyword(Keyword::Private | Keyword::Public | Keyword::Protected)
+                ))
+        {
+            return true;
+        }
+        if self.ts
+            && matches!(
+                self.peek().kind,
+                TokenKind::Lt | TokenKind::Question | TokenKind::Bang
+            )
+        {
+            return true;
+        }
+        if self.peek().newline_before
+            && self.peek().kind == TokenKind::Star
+            && (self.at_keyword(Keyword::Get) || self.at_keyword(Keyword::Set))
+        {
+            return true;
+        }
         matches!(
             self.peek().kind,
             TokenKind::LParen
@@ -1982,7 +2122,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     pub(crate) fn parse_binding_ident(&mut self) -> Ident {
         let span = self.cur.span;
         if self.at_ident_name() {
-            let name = self.intern_ident(span);
+            let name = if self.at(TokenKind::Ident) {
+                self.checked_ident(span, true)
+            } else {
+                let name = self.intern_ident(span);
+                self.check_name(Ident::new(span, name), true);
+                name
+            };
             self.source_identifier(span, name, SourceIdentifierRole::ValueBinding);
             self.bump();
             Ident::new(span, name)
@@ -2022,10 +2168,6 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     fn parse_binding_element(&mut self) -> Pattern<'a> {
         let lo = self.start();
         let pat = self.parse_binding_pattern();
-        if self.ts {
-            self.eat(TokenKind::Question); // 可选参数 `x?`
-            self.ts_type_annotation(); // `: T`
-        }
         if self.eat(TokenKind::Eq) {
             let right = self.parse_assignment_expression();
             Pattern::Assignment(self.alloc(AssignmentPattern {
@@ -2086,6 +2228,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 let rlo = self.start();
                 self.bump();
                 let argument = self.parse_binding_pattern();
+                if !matches!(argument, Pattern::Ident(_)) {
+                    self.error(argument.span(), "对象剩余绑定必须是标识符");
+                }
                 rest = Some(self.alloc(RestElement {
                     span: self.span_to(rlo),
                     argument,
@@ -2094,6 +2239,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             }
             let plo = self.start();
             let (key, computed) = self.parse_property_key();
+            if matches!(key, PropertyKey::Private(_)) {
+                self.error(self.span_to(plo), "对象模式不允许私有名");
+            }
             let has_colon = self.eat(TokenKind::Colon);
             let value = if has_colon {
                 self.parse_binding_element()
@@ -2106,6 +2254,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                         Ident::new(self.span_to(plo), self.interner.intern("__error__"))
                     }
                 };
+                self.check_name(id, true);
                 self.source_identifier(id.span, id.name, SourceIdentifierRole::ValueBinding);
                 if self.eat(TokenKind::Eq) {
                     let right = self.parse_assignment_expression();
@@ -2150,7 +2299,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     }
 
     fn parse_import_declaration_body(&mut self, lo: u32) -> Statement<'a> {
+        let mut named_types = Vec::new();
+        let checking = self.script.is_some_and(|s| !s.no_check);
         self.bump(); // import
+        if self.at_contextual("defer") && self.peek().kind == TokenKind::Star {
+            self.bump();
+        }
 
         // TS：`import type ...`（类型-only 导入）→ 整体擦除，不产生运行时依赖。
         // 区分 `import type from '...'`（`type` 是默认绑定名，非类型导入）。
@@ -2180,6 +2334,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     self.bump(); // =
                     let dep_mark = self.dependencies.len();
                     let init = self.with_allow_in(true, |p| p.parse_assignment_expression());
+                    if !matches!(init,Expression::Call(c) if self.require_argument(c).is_some()) {
+                        self.error(init.span(), "纯类型导入别名需要 require");
+                    }
                     self.source_import_equals_target(init);
                     self.declaration_record_import_equals_request(
                         init,
@@ -2205,7 +2362,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                         true,
                     );
                     bindings.push(local.name);
-                    self.eat(TokenKind::Comma);
+                    if self.eat(TokenKind::Comma) {
+                        self.error(self.span_to(lo), "纯类型导入不能组合默认与命名导入");
+                    }
                 }
                 // `import type { A, B as C } from 'm'` / `import type * as N from 'm'`.
                 if self.at(TokenKind::Star) {
@@ -2245,6 +2404,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                             Some(imported),
                             true,
                         );
+                        if checking && let ModuleExportName::Ident(imported) = imported {
+                            named_types.push((imported, local));
+                        }
                         bindings.push(local.name);
                         if !self.eat(TokenKind::Comma) {
                             break;
@@ -2267,6 +2429,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 };
                 let attributes = self.parse_import_attributes();
                 if let Some(request_span) = request {
+                    for (imported, local) in named_types {
+                        self.annotations.push(wake_ecma_ast::TypeFact::Import {
+                            request: request_span,
+                            imported,
+                            local,
+                        });
+                    }
                     self.source_import_module(request_span, attributes);
                 }
                 self.semicolon();
@@ -2280,6 +2449,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         // TS：`import x = require('m')` / `import A = N.B.C`（import-equals）。
         // 放在 default 导入分支之前——两者都以标识符起始，靠其后的 `=` 区分。
         if self.ts && self.at_ident_name() && self.peek().kind == TokenKind::Eq {
+            self.check_erasable(wake_common::Span::new(lo, self.cur.span.hi));
             return self.parse_import_equals(lo);
         }
 
@@ -2297,6 +2467,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.source_import_module(sp, attributes);
             self.semicolon();
             self.record_dependency(Dependency {
+                injected_polyfill: false,
                 specifier: self.interner.resolve_js(source),
                 kind: DependencyKind::Import,
                 span: sp,
@@ -2321,7 +2492,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 span: self.span_to(slo),
                 local,
             });
-            self.eat(TokenKind::Comma);
+            let comma = self.eat(TokenKind::Comma);
+            if comma != matches!(self.cur.kind, TokenKind::Star | TokenKind::LBrace) {
+                self.error(self.cur.span, "默认导入与其他导入间需要逗号");
+            }
         }
 
         // namespace 或 named。
@@ -2350,12 +2524,18 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 if self.ts && self.at_contextual("type") && self.ts_inline_type_specifier_ahead() {
                     saw_inline_type_specifier = true;
                     self.bump(); // type
+                    let binding_allowed = self.at_ident_name();
                     let imported = self.parse_module_export_name();
                     let local = if self.eat_keyword(Keyword::As) {
                         self.parse_binding_ident()
                     } else {
                         match imported {
-                            ModuleExportName::Ident(id) => id,
+                            ModuleExportName::Ident(id) => {
+                                if !binding_allowed {
+                                    self.error(id.span, "导入保留字需要本地别名");
+                                }
+                                id
+                            }
                             ModuleExportName::String(_) => {
                                 self.error(self.span_to(slo), "字符串导入名需 `as` 本地绑定");
                                 Ident::new(self.span_to(slo), self.interner.intern("__error__"))
@@ -2369,6 +2549,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                         Some(imported),
                         true,
                     );
+                    if checking && let ModuleExportName::Ident(imported) = imported {
+                        named_types.push((imported, local));
+                    }
                     inline_type_bindings.push(local.name);
                     if !self.eat(TokenKind::Comma) {
                         break;
@@ -2380,7 +2563,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     self.parse_binding_ident()
                 } else {
                     match imported {
-                        ModuleExportName::Ident(id) => id,
+                        ModuleExportName::Ident(id) => {
+                            self.check_name(id, true);
+                            id
+                        }
                         ModuleExportName::String(_) => {
                             self.error(self.span_to(slo), "字符串导入名需 `as` 本地绑定");
                             Ident::new(self.span_to(slo), self.interner.intern("__error__"))
@@ -2412,6 +2598,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let request_span = self.at(TokenKind::Str).then_some(self.cur.span);
         let source = self.expect_string_specifier();
         if let Some(request_span) = request_span {
+            for (imported, local) in named_types {
+                self.annotations.push(wake_ecma_ast::TypeFact::Import {
+                    request: request_span,
+                    imported,
+                    local,
+                });
+            }
             let role = if saw_inline_type_specifier && specifiers.is_empty() {
                 DeclarationRequestRole::ImportType
             } else {
@@ -2424,14 +2617,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.source_import_module(request_span, attributes);
         }
         self.semicolon();
-        if saw_inline_type_specifier && specifiers.is_empty() {
-            let span = self.span_to(lo);
-            self.declaration_record_import(span, inline_type_bindings, false, true);
-            self.declaration_record_source_item(DeclarationItemKind::Import, span, None);
-            return Statement::Empty(span);
-        }
+        // Inline type specifiers erase bindings only. The empty request still runs.
         if request_span.is_some() {
             self.record_dependency(Dependency {
+                injected_polyfill: false,
                 specifier: self.interner.resolve_js(source),
                 kind: DependencyKind::Import,
                 span: self.span_to(lo),
@@ -2445,7 +2634,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 .map(import_specifier_local_binding)
                 .chain(inline_type_bindings),
             false,
-            false,
+            saw_inline_type_specifier && specifiers.is_empty(),
         );
         self.declaration_record_source_item(DeclarationItemKind::Import, span, None);
         Statement::Import(self.alloc(ImportDeclaration {
@@ -2477,29 +2666,27 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             false,
         );
         self.expect(TokenKind::Eq);
+        if self.at_keyword(Keyword::This)
+            || self.at_contextual("module") && self.peek().kind == TokenKind::LParen
+        {
+            self.error(self.cur.span, "import 别名需要实体名或 require 调用");
+        }
         let init = self.with_allow_in(true, |p| p.parse_assignment_expression());
+        if !matches!(init, Expression::Identifier(_) | Expression::Member(_))
+            && !matches!(init,Expression::Call(c) if self.require_argument(c).is_some())
+        {
+            self.error(init.span(), "非法的 import 别名目标");
+        }
         self.source_import_equals_target(init);
         self.declaration_record_import_equals_request(init, DeclarationRequestRole::ImportValue);
         self.semicolon();
         let span = self.span_to(lo);
         self.declaration_record_import(span, [name.name], false, false);
         self.declaration_record_source_item(DeclarationItemKind::Import, span, Some(name.span));
-        let kind = if matches!(init, Expression::Call(_)) {
-            VarKind::Const
-        } else {
-            VarKind::Var
-        };
-        let mut declarations = self.new_vec::<VariableDeclarator>();
-        declarations.push(VariableDeclarator {
-            span,
-            id: Pattern::Ident(self.alloc(name)),
-            init: Some(init),
-        });
-        Statement::VariableDeclaration(self.alloc(VariableDeclaration {
-            span,
-            kind,
-            declarations,
-        }))
+        if !self.ctx.ambient && matches!(init, Expression::Identifier(_) | Expression::Member(_)) {
+            self.import_aliases.push((span.lo, name.name));
+        }
+        self.typescript().import_equals(span, name, init)
     }
 
     fn declaration_record_import_equals_request(
@@ -2507,29 +2694,20 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         expression: Expression<'a>,
         role: DeclarationRequestRole,
     ) {
-        let request_span = match expression {
-            Expression::Call(call)
-                if matches!(call.callee, Expression::Identifier(identifier) if identifier.name == self.require_atom)
-                    && call.arguments.len() == 1 =>
-            {
-                match call.arguments[0] {
-                    Expression::StringLiteral(literal) => Some(literal.span),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        if let Some(request_span) = request_span {
-            self.declaration_record_request(request_span, role);
+        if let Expression::Call(call) = expression
+            && let Some(literal) = self.require_argument(call)
+        {
+            self.declaration_record_request(literal.span, role);
         }
     }
 
     /// 模块说明符之后的引入属性子句 `with { type: "json" }`（或已废弃的 `assert { .. }`）。
     ///
-    /// 关键字前**不允许换行**（规范的 `[no LineTerminator here]`）——否则
-    /// `import x from 'm'` 换行后的 `with (o) {}` 会被误吞成属性子句而非 with 语句。
+    /// `with {` 允许跨行，旧式 `assert` 仍受换行限制。
     fn parse_import_attributes(&mut self) -> Option<&'a ImportAttributes<'a>> {
-        if self.newline_before() {
+        if self.newline_before()
+            && !(self.at_keyword(Keyword::With) && self.peek().kind == TokenKind::LBrace)
+        {
             return None;
         }
         let keyword = if self.at_keyword(Keyword::With) {
@@ -2594,6 +2772,34 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }))
     }
 
+    fn record_type_exports(
+        &mut self,
+        names: Vec<(ModuleExportName, ModuleExportName)>,
+        request: Option<Span>,
+    ) {
+        if request.is_none()
+            && names
+                .iter()
+                .any(|(name, _)| matches!(name, ModuleExportName::String(_)))
+        {
+            self.error(self.cur.span, "字符串类型导出需要 from");
+        }
+        if !self.script.is_some_and(|s| !s.no_check) {
+            return;
+        }
+        let name = |n| match n {
+            ModuleExportName::Ident(i) => i.name,
+            ModuleExportName::String(s) => s,
+        };
+        for (local, exported) in names {
+            self.annotations.push(TypeFact::TypeExport {
+                request,
+                local: name(local),
+                exported: name(exported),
+            });
+        }
+    }
+
     fn parse_export(&mut self, lo: u32) -> Statement<'a> {
         self.parse_export_with_decorators(lo, None)
     }
@@ -2614,6 +2820,20 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         lo: u32,
         mut class_decorators: Option<wake_ecma_ast::AVec<'a, Expression<'a>>>,
     ) -> Statement<'a> {
+        // Only exported aliases escape a global augmentation block.
+        if self.ctx.global && self.peek().kind == TokenKind::Keyword(Keyword::Import) {
+            let cp = self.checkpoint();
+            self.bump();
+            self.bump();
+            let alias = (self.at_ident_name() && self.peek().kind == TokenKind::Eq)
+                .then_some(self.cur.span);
+            self.rewind(cp);
+            if let Some(span) = alias
+                && !self.global_aliases.insert(self.intern_ident(span))
+            {
+                self.error(span, "全局导入别名重复");
+            }
+        }
         self.bump(); // export
 
         // Decorators before `export` may target only the exported class. Diagnose other export
@@ -2639,11 +2859,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         if self.ts && self.at(TokenKind::Eq) {
             self.bump(); // =
             let value = self.with_allow_in(true, |p| p.parse_assignment_expression());
+            self.check_erasable(self.span_to(lo));
             self.source_export_form(SourceExportKind::Assignment, false, Some(value.span()));
             self.semicolon();
             let span = self.span_to(lo);
             self.declaration_record_export_assignment(span, value);
-            return self.module_exports_assign(span, value);
+            return self.typescript().module_exports_assign(span, value);
         }
 
         // TS：`export as namespace X;`（UMD 全局声明）→ 纯类型，擦除。
@@ -2653,6 +2874,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.bump(); // namespace
             if self.at_ident_name() {
                 let name = self.parse_ident_name();
+                self.namespace_exports.push(name.name);
                 self.source_export_name(ModuleExportName::Ident(name), name.span);
             }
             self.semicolon();
@@ -2668,8 +2890,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         {
             self.bump(); // type
             self.source_export_form(SourceExportKind::Named, true, None);
+            let mut type_exports = Vec::new();
             let mut local_bindings = Vec::new();
             let mut requires_source = false;
+            let mut export_all_types = false;
             if self.at(TokenKind::LBrace) {
                 let source_list = self.source_list_start(SourceListKind::Exports);
                 self.bump();
@@ -2686,6 +2910,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     } else {
                         (local, local_span)
                     };
+                    if matches!(local, ModuleExportName::String(_))
+                        || self.script.is_some_and(|s| !s.no_check)
+                    {
+                        type_exports.push((local, exported));
+                    }
                     self.source_export_specifier(
                         slo,
                         local,
@@ -2707,6 +2936,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     let span = self.cur.span;
                     let name = self.parse_module_export_name();
                     self.source_export_name(name, span);
+                } else {
+                    export_all_types = true;
                 }
             }
             let has_source = self.eat_keyword(Keyword::From);
@@ -2714,6 +2945,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             if has_source && self.at(TokenKind::Str) {
                 let request_span = self.cur.span;
                 source = Some(request_span);
+                if export_all_types && self.script.is_some_and(|s| !s.no_check) {
+                    self.annotations.push(TypeFact::TypeExportAll {
+                        request: request_span,
+                    });
+                }
                 self.declaration_record_request(request_span, DeclarationRequestRole::ExportType);
                 self.bump(); // 类型-only：不记录运行时依赖
             } else if requires_source || has_source {
@@ -2723,6 +2959,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 let attributes = self.parse_import_attributes();
                 self.source_export_module(span, attributes);
             }
+            self.record_type_exports(type_exports, source);
             if !has_source {
                 for binding in local_bindings {
                     self.declaration_record_type_reference(binding);
@@ -2737,8 +2974,32 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         // export default ...
         if self.eat_keyword(Keyword::Default) {
             let target_lo = self.start();
+            if self.ts && self.at_keyword(Keyword::Interface) {
+                let item = self.skip_interface(target_lo);
+                self.source_export_form(
+                    SourceExportKind::Default,
+                    true,
+                    Some(self.span_to(target_lo)),
+                );
+                self.declaration_wrap_last_item(self.span_to(lo));
+
+                return item;
+            }
+            if self.ts
+                && self.at_contextual("abstract")
+                && self.peek().kind == TokenKind::Keyword(Keyword::Class)
+            {
+                self.bump();
+                self.abstract_class = Some(self.start());
+            }
             let declaration = if self.at_keyword(Keyword::Function) {
-                ExportDefaultKind::Function(self.parse_function(self.start(), false))
+                let f = self.parse_function_with_overload(self.start(), false, true);
+                if f.body.is_none() {
+                    self.source_export_form(SourceExportKind::Default, true, Some(f.span));
+                    self.declaration_record_function_overload(f.span, f.params.as_slice());
+                    return Statement::Empty(self.span_to(lo));
+                }
+                ExportDefaultKind::Function(f)
             } else if self.at_keyword(Keyword::Async)
                 && self.peek().kind == TokenKind::Keyword(Keyword::Function)
             {
@@ -2793,6 +3054,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.semicolon();
             if request_span.is_some() {
                 self.record_dependency(Dependency {
+                    injected_polyfill: false,
                     specifier: self.interner.resolve_js(source),
                     kind: DependencyKind::ExportFrom,
                     span: self.span_to(lo),
@@ -2811,6 +3073,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         if self.at(TokenKind::LBrace) {
             let source_list = self.source_list_start(SourceListKind::Exports);
             self.bump();
+            let mut type_exports = Vec::new();
             let mut specifiers = self.new_vec::<ExportSpecifier>();
             let mut saw_inline_type_specifier = false;
             while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
@@ -2830,6 +3093,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     } else {
                         (local, local_span)
                     };
+                    if matches!(local, ModuleExportName::String(_))
+                        || self.script.is_some_and(|s| !s.no_check)
+                    {
+                        type_exports.push((local, exported));
+                    }
                     self.source_export_specifier(
                         slo,
                         local,
@@ -2891,16 +3159,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             } else {
                 None
             };
+            self.record_type_exports(type_exports, request_span);
             self.semicolon();
-            if saw_inline_type_specifier && specifiers.is_empty() {
-                let span = self.span_to(lo);
-                self.declaration_record_export_item(DeclarationItemKind::ReExport, span);
-                return Statement::Empty(span);
-            }
             if let Some(source) = source
                 && request_span.is_some()
             {
                 self.record_dependency(Dependency {
+                    injected_polyfill: false,
                     specifier: self.interner.resolve_js(source),
                     kind: DependencyKind::ExportFrom,
                     span: self.span_to(lo),
@@ -2923,7 +3188,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 && self.at_contextual("abstract")
                 && self.peek().kind == TokenKind::Keyword(Keyword::Class)
             {
-                self.bump(); // abstract
+                self.bump();
+                self.abstract_class = Some(self.start()); // abstract
             }
             let class_lo = self.start();
             Statement::ClassDeclaration(
@@ -2932,12 +3198,27 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         } else {
             self.parse_statement()
         };
+        if !self.ts
+            && !match declaration {
+                Statement::VariableDeclaration(d) => !d.kind.is_using(),
+                Statement::ClassDeclaration(c) => c.id.is_some(),
+                Statement::FunctionDeclaration(f) => f.id.is_some(),
+                _ => false,
+            }
+        {
+            self.error(declaration.span(), "export 必须跟声明");
+        }
         self.source_export_form(
             SourceExportKind::Declaration,
             false,
             Some(self.span_to(target_lo)),
         );
         if self.ts && matches!(declaration, Statement::Empty(_)) {
+            if self.script.is_some_and(|s| !s.no_check) {
+                self.annotations.push(wake_ecma_ast::TypeFact::Export {
+                    declaration: declaration.span(),
+                });
+            }
             self.declaration_wrap_last_item(self.span_to(lo));
             return declaration;
         }
@@ -3049,17 +3330,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     }
 }
 
-/// 参数属性名：简单标识符参数（含带默认值 `private x = 1`）的名字；解构参数不作参数属性。
-/// 参数属性的名字 + 其在源码中的真实 span（用于为注入的 `this.x = x` 保留来源与绑定）。
-fn param_prop_name(pat: &Pattern) -> Option<(wake_common::Atom, Span)> {
-    match pat {
-        Pattern::Ident(id) => Some((id.name, id.span)),
-        Pattern::Assignment(a) => param_prop_name(&a.left),
-        _ => None,
-    }
-}
-
-fn collect_pattern_bindings(pattern: &Pattern<'_>, bindings: &mut Vec<wake_common::Atom>) {
+pub(super) fn collect_pattern_bindings(
+    pattern: &Pattern<'_>,
+    bindings: &mut Vec<wake_common::Atom>,
+) {
     match pattern {
         Pattern::Ident(identifier) => bindings.push(identifier.name),
         Pattern::Array(array) => {
@@ -3094,20 +3368,10 @@ fn property_key_atom(
     }
 }
 
-fn import_specifier_local_binding(specifier: &ImportSpecifier) -> wake_common::Atom {
+pub(super) fn import_specifier_local_binding(specifier: &ImportSpecifier) -> wake_common::Atom {
     match specifier {
         ImportSpecifier::Named { local, .. }
         | ImportSpecifier::Default { local, .. }
         | ImportSpecifier::Namespace { local, .. } => local.name,
     }
-}
-
-/// 语句是否为 `super(...)` 调用（参数属性注入的锚点）。
-fn is_super_call_stmt(s: &Statement) -> bool {
-    if let Statement::Expression(es) = s
-        && let Expression::Call(c) = &es.expression
-    {
-        return matches!(c.callee, Expression::Super(_));
-    }
-    false
 }

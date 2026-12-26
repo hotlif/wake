@@ -39,10 +39,11 @@ use wake_ecma_ast::{
     ObjectMember, ObjectProperty, PropertyKey, PropertyKind, SpreadElement, Statement,
     StringLiteral, Visit, walk_expression,
 };
-use wake_ecma_lexer::{Lexer, Token, TokenKind};
-use wake_ecma_transform::{
-    AutomaticJsxBinding, AutomaticJsxCall, AutomaticJsxCallKind, AutomaticJsxRuntime,
-    lower_automatic_jsx_call,
+use wake_ecma_lexer::{Token, TokenKind};
+use wake_transform::SyntaxTransform;
+use wake_transform_jsx::{
+    Automatic, AutomaticJsxBinding, AutomaticJsxCall, AutomaticJsxCallKind, AutomaticJsxRuntime,
+    Jsx,
 };
 
 use crate::{Parser, SourceNodeKind, SourceTokenContext};
@@ -288,6 +289,13 @@ impl<'a> Visit<'a> for BasicMount<'_> {
 }
 
 impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
+    fn num_lit(&self, value: f64) -> Expression<'a> {
+        Expression::NumberLiteral(self.alloc(wake_ecma_ast::NumberLiteral {
+            span: Span::DUMMY,
+            value,
+        }))
+    }
+
     /// 驻留任意字符串为 Atom。
     fn intern_str(&self, s: &str) -> Atom {
         self.interner.intern(s)
@@ -320,6 +328,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         Expression::Identifier(self.alloc(Ident::new(span, name)))
     }
 
+    fn automatic_jsx(&self) -> bool {
+        self.script
+            .is_none_or(|s| s.jsx == wake_common::JsxMode::Automatic)
+    }
+
     fn automatic_jsx_runtime(&self) -> AutomaticJsxRuntime {
         if self.options.jsx_dev {
             AutomaticJsxRuntime::Development
@@ -333,7 +346,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// unresolved references which would otherwise become captured by the synthetic import.
     fn automatic_jsx_alias(&self, binding: AutomaticJsxBinding) -> Atom {
         let preferred = binding.preferred_local();
-        if !self.automatic_jsx_alias_taken(preferred) {
+        if !self.source_alias_taken(preferred) {
             return self.interner.intern(preferred);
         }
 
@@ -354,37 +367,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             } else {
                 format!("{fallback}{suffix}")
             };
-            if !self.automatic_jsx_alias_taken(&candidate) {
+            if !self.source_alias_taken(&candidate) {
                 return self.interner.intern(&candidate);
             }
         }
         unreachable!("the finite source cannot contain every generated JSX alias")
-    }
-
-    fn automatic_jsx_alias_taken(&self, candidate: &str) -> bool {
-        if self.source.contains(candidate) {
-            return true;
-        }
-        if !self.source.contains('\\') {
-            return false;
-        }
-        self.jsx_source_identifiers
-            .get_or_init(|| {
-                let mut identifiers = wake_common::FxHashSet::default();
-                let mut lexer = Lexer::new(self.source);
-                loop {
-                    let token = lexer.next(false);
-                    match token.kind {
-                        TokenKind::Ident => {
-                            identifiers.insert(lexer.identifier_text(token.span).into_owned());
-                        }
-                        TokenKind::Eof => break,
-                        _ => {}
-                    }
-                }
-                identifiers
-            })
-            .contains(candidate)
     }
 
     /// JSX 常量名的惰性预驻留：首次调用按固定顺序驻留 props/source key 与基础 alias，
@@ -434,13 +421,19 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
         // 片段 `<> ... </>`。
         if self.at(TokenKind::Gt) {
-            self.jsx_runtime_usage.insert(AutomaticJsxBinding::Fragment);
+            if self.automatic_jsx() {
+                self.jsx_runtime_usage.insert(AutomaticJsxBinding::Fragment);
+            }
             self.source_token(self.cur, SourceTokenContext::JsxTag);
             self.prev_end = self.cur.span.hi;
             self.source_end(self.prev_end);
             let children = self.parse_jsx_children();
             self.parse_jsx_closing("");
-            let frag = self.ident_expr_atom(Span::new(lo, lo), self.jsx_atoms().fragment);
+            let frag = if self.automatic_jsx() {
+                self.ident_expr_atom(Span::new(lo, lo), self.jsx_atoms().fragment)
+            } else {
+                Expression::NullLiteral(Span::DUMMY)
+            };
             self.source_end(self.prev_end);
             return self.build_jsx_call(lo, frag, None, self.new_vec(), children);
         }
@@ -449,7 +442,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let name = self.parse_jsx_element_name();
         self.source_leaf(SourceNodeKind::JsxName, name.span());
         // TSX JSX 类型实参只参与类型检查，运行时直接擦除：`<Form<T> ... />`。
-        if self.ts && self.at(TokenKind::Lt) {
+        if self.ts && self.at_type_lt() {
             self.ts_type_arguments();
         }
         // 属性 → 对象成员 + key。
@@ -493,6 +486,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             while self.at(TokenKind::Dot) {
                 let after_dot = self.cur.span.hi;
                 self.jsx_relex(after_dot);
+                if self.at(TokenKind::PrivateIdent) {
+                    self.error(self.cur.span, "JSX 不能使用私有名");
+                }
                 let seg = self.jsx_read_name_raw();
                 let prop = Ident::new(seg, self.intern_slice(seg));
                 expr = Expression::Member(self.alloc(MemberExpression {
@@ -501,6 +497,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     property: MemberProperty::Ident(prop),
                     optional: false,
                 }));
+            }
+            if self.at(TokenKind::Colon) {
+                self.error(self.cur.span, "JSX 成员名不能与命名空间混用");
             }
             return expr;
         }
@@ -511,6 +510,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             let after_colon = self.cur.span.hi;
             self.jsx_relex(after_colon);
             let second = self.jsx_read_name_raw();
+            if self.at(TokenKind::Dot) {
+                self.error(self.cur.span, "JSX 命名空间不能访问成员");
+            }
             let full = Span::new(first.lo, second.hi);
             return Expression::StringLiteral(self.alloc(StringLiteral {
                 span: full,
@@ -554,6 +556,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             }
         }
         // Commit the complete grammar-owned JSX name, including hyphens.
+        if self.slice(Span::new(lo, end as u32)).contains('\\') {
+            self.error(self.cur.span, "JSX 名称不允许转义");
+        }
         self.cur.span.hi = end as u32;
         self.jsx_relex(end as u32);
         Span::new(lo, end as u32)
@@ -648,7 +653,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     );
                     self.source_end(self.prev_end);
 
-                    if name_raw == "key" {
+                    if name_raw == "key" && self.automatic_jsx() {
                         key = Some(value);
                     } else {
                         let key_node = self.jsx_prop_key(name_span, name_raw);
@@ -716,6 +721,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 TokenKind::JsxText => {
                     self.source_token(self.cur, SourceTokenContext::JsxText);
                     self.source_begin(SourceNodeKind::JsxText, self.cur.span.lo);
+                    if self.slice(self.cur.span).contains(['}', '>']) {
+                        self.error(self.cur.span, "JSX 文本中的 } 或 > 需要转义");
+                    }
                     let text = clean_jsx_text(self.slice(self.cur.span));
                     self.source_jsx_text(text.as_deref());
                     self.source_end(self.cur.span.hi);
@@ -829,33 +837,38 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         children: wake_ecma_ast::AVec<'a, Expression<'a>>,
     ) -> Expression<'a> {
         let span = self.span_to(lo);
-        let use_jsxs = children.len() >= 2;
-
-        if !children.is_empty() {
-            let children_value = if children.len() == 1 {
-                children[0]
-            } else {
-                let mut elems = self.new_vec::<Option<Expression>>();
-                for c in children.iter() {
-                    elems.push(Some(*c));
-                }
-                Expression::Array(self.alloc(ArrayExpression {
+        if let Some(options) = self.script
+            && !self.automatic_jsx()
+        {
+            let props = if members.is_empty() {
+                Expression::NullLiteral(Span::DUMMY)
+            } else if options.jsx == wake_common::JsxMode::Preserve {
+                Expression::Object(self.alloc(ObjectExpression {
                     span,
-                    elements: elems,
+                    properties: members,
                 }))
+            } else {
+                self.jsx_props(span, members)
             };
-            let prop = self.alloc(ObjectProperty {
+            return Jsx {
+                arena: self.arena,
+                interner: self.interner,
+                options,
+            }
+            .lower(wake_ecma_ast::JsxElement {
                 span,
-                key: PropertyKey::Ident(Ident::new(span, self.jsx_atoms().children)),
-                value: children_value,
-                kind: PropertyKind::Init,
-                method: false,
-                shorthand: false,
-                computed: false,
-                prototype_setter: false,
+                tag: type_expr,
+                props,
+                children,
             });
-            members.push(ObjectMember::Property(prop));
         }
+        let use_jsxs = wake_transform_jsx::append_children(
+            self.arena,
+            span,
+            self.jsx_atoms().children,
+            &mut members,
+            children,
+        );
 
         if !self.jsx_full_attributes
             && !self.options.jsx_dev
@@ -917,7 +930,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 jsxs: atoms.jsxs,
             }
         };
-        let (expression, binding) = lower_automatic_jsx_call(self.arena, self.interner, kind, call);
+        let (expression, binding) = Automatic {
+            arena: self.arena,
+            interner: self.interner,
+            kind,
+        }
+        .lower(call);
         self.jsx_runtime_usage.insert(binding);
         expression
     }
@@ -951,7 +969,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         // One lazy module var per site. A cyclic importer can call the component
         // before module evaluation, so avoid an eager initializer or a TDZ.
         let mut name = format!("_host{}", self.jsx_template_vars.len());
-        while self.automatic_jsx_alias_taken(&name) {
+        while self.source_alias_taken(&name) {
             name.push('_');
         }
         let atom = self.interner.intern(&name);
@@ -1209,7 +1227,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         members: wake_ecma_ast::AVec<'a, ObjectMember<'a>>,
     ) -> Expression<'a> {
         let has_spread = members.iter().any(|m| matches!(m, ObjectMember::Spread(_)));
-        if has_spread && self.options.jsx_import_source == "@crab-dev/aot-dom" {
+        if has_spread
+            && self.automatic_jsx()
+            && self.options.jsx_import_source == "@crab-dev/aot-dom"
+        {
             self.jsx_runtime_usage
                 .insert(AutomaticJsxBinding::MergeProps);
             let mut arguments = self.new_vec();
@@ -1242,18 +1263,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             span,
             properties: members,
         });
-        if has_spread && self.lowers(wake_ecma_transform::EcmaFeature::ObjectRestSpread) {
-            let helper = self.object_spread_helper_atom();
-            wake_ecma_transform::lower_object_spread(
-                self.arena,
-                self.interner,
-                helper,
-                self.options.transform_features,
-                object,
-            )
-        } else {
-            Expression::Object(object)
-        }
+        Expression::Object(object)
     }
 
     /// dev runtime 的第 5 参：`{ fileName, lineNumber, columnNumber }`（行列均 1 基，
@@ -1271,7 +1281,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         {
             let mut name = "__wake_src".to_owned();
             let mut i = 0;
-            while self.automatic_jsx_alias_taken(&name) {
+            while self.source_alias_taken(&name) {
                 i += 1;
                 name = format!("__wake_src{i}");
             }
@@ -1762,7 +1772,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     // which calls and projections actually need them.
     pub(crate) fn aot_candidates(&mut self, body: &[Statement<'a>]) -> (bool, bool) {
         let jsx = !self.jsx_runtime_usage.is_empty();
-        if self.options.jsx_import_source != "@crab-dev/aot-dom"
+        if !self.automatic_jsx()
+            || self.options.jsx_import_source != "@crab-dev/aot-dom"
             || (!jsx
                 && !self.jsx_derivation_candidate
                 && !self.jsx_hook_declaration
@@ -1894,6 +1905,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             attributes: None,
         }));
         let dependency = Dependency {
+            injected_polyfill: false,
             specifier: specifier.into(),
             kind: DependencyKind::Import,
             span: Span::DUMMY,
