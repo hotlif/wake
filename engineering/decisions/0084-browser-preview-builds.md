@@ -44,13 +44,13 @@
 
 - `crates/wake_bundler/src/session.rs`、`generation.rs`：统一构建与候选会话。
 - `crates/wake_common/src/fs.rs`：虚拟文件输入能力。
-- `crates/wake_turbo/src/executor.rs`：当前原生线程依赖。
+- `crates/wake_dataflow_engine/src/worker/executor.rs`：当前原生线程依赖。
 - `crates/wake_app/src/federation.rs`、`assets/federation-runtime.mjs`：现有容器与更新协议。
 - `crates/wake_browser/tests/project.rs`：10 项快照、诊断恢复、依赖身份、路径和产物身份测试。
 - `crates/wake_browser/tests/browser.rs`：真实浏览器中的原生/WASM 逐字节对照、12 次 runtime 更新、
   Worker 取消/恢复、本地 CSS/图片/旧延迟分块、失败回滚，以及真实 React Hooks/TSX 共享。
 - `npm/wake/browser*.mjs`、`browser.d.ts`：Worker API、原子视图交接和按 client/session 隔离的资源存储。
-- `crates/wake_turbo/src/executor_wasm.rs`、`wake_bundler/src/timer.rs`：串行 WASM 执行和平台计时。
+- `crates/wake_dataflow_engine/src/worker/executor_wasm.rs`、`wake_bundler/src/timer.rs`：串行 WASM 执行和平台计时。
 - 原生 Federation 的 21 个测试与现有 npm Federation 的 61 个测试保持通过。
 
 ## Consequences

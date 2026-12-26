@@ -15,7 +15,7 @@ Wake 将 `wake_app` 记为 CLI 和 Node 构建行为的共同所有者，但可�
 ## Decision
 
 使编译器依赖图可执行。`wake_common` 是工作区基础；`wake_ecma_ast` 和 `wake_ecma_lexer`
-只能使用该基础；`wake_ecma_semantic` 和 `wake_ecma_transform` 只能使用公共 AST 模型；
+只能使用该基础；`wake_ecma_semantic` 和 `wake_transform_ecma_env` 只能使用公共 AST 模型；
 `wake_ecma_parser` 可以使用词法分析器及 transform 的降级转换原语，但不能依赖 Semantic。
 
 删除 `wake_ecma_parser` 对 Semantic 的重新导出。执行分析的调用方应直接依赖

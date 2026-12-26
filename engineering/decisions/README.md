@@ -56,6 +56,9 @@
 - [ADR 0100: AOT DOM 组件值语义与安全重构](0100-aot-dom-authoring.md) — `proposed`
 - [ADR 0116: AOT DOM 列表的可中断提交](0116-aot-dom-progressive-list.md) — `proposed`
 - [ADR 0117: AOT DOM 可编辑记录的宿主模板](0117-aot-dom-record-templates.md) — `proposed`
+- [ADR 0118: Rust 单模块转换与借用边界](0118-rust-transforms.md) — `proposed`
+- [ADR 0119: 共享浏览器目标和 ECMAScript 能力数据](0119-browser-targets.md) — `proposed`
+- [ADR 0120: 按模块使用情况加载 ECMAScript 补丁](0120-usage-polyfills.md) — `proposed`
 
 ### build
 
@@ -87,6 +90,9 @@
 - [ADR 0101: 按构建阶段限制模块缓存记录数](0101-module-cache-stage-budgets.md) — `accepted`
 - [ADR 0105: 可选的入口样式热替换](0105-entry-style-update.md) — `accepted`
 - [ADR 0113: 大构建缓存的有界增量提交](0113-bounded-cache-deltas.md) — `proposed`
+- [ADR 0121: 单一所有者的并行构建运行时](0121-actor-runtime.md) — `proposed`
+- [ADR 0122: 递归车间与事件驱动的时间预算](0122-recursive-pipeline.md) — `proposed`
+- [ADR 0123: 统一数据流执行器与独立读写任务](0123-unified-dataflow-engine.md) — `proposed`
 
 ### css-editor
 
