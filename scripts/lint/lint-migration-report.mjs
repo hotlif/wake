@@ -24,6 +24,8 @@ const nativeRules = new Set([
   'a11y/anchor-has-content', 'a11y/anchor-is-valid', 'a11y/label-has-associated-control',
   'style/indent', 'style/comma-dangle', 'style/semi', 'style/no-trailing-spaces',
   'style/quotes', 'style/eol-last',
+  'compiler/dead-branch', 'compiler/discarded-call', 'compiler/dynamic-namespace-access',
+  'compiler/unreachable', 'compiler/unused-binding', 'compiler/unused-export',
 ])
 
 const aliasCandidates = new Map()

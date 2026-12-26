@@ -160,7 +160,7 @@
     "shells": ["wake_cli", "wake_launcher", "wake_node"],
     "nonShells": [
       "wake_transform", "wake_transform_typescript", "wake_transform_jsx", "wake_transform_ecma_polyfill", "wake_typescript_checker", "wake_transform_aot_dom", "wake_transform_css_env", "wake_transform_css_polyfill", "wake_transform_auto_import_style", "wake_transform_css_in_js",
-      "wake_app", "wake_browser", "wake_browserslist", "wake_federation_build", "wake_bundler", "wake_cache", "wake_common", "wake_compiler", "wake_compiler_core", "wake_config",
+      "wake_app", "wake_browser", "wake_browserslist", "wake_federation_build", "wake_bundler", "wake_cache", "wake_common", "wake_compiler", "wake_compiler_core", "wake_config", "wake_conformance",
       "wake_css", "wake_css_in_js", "wake_css_language", "wake_css_lsp", "wake_dev_server", "wake_docs", "wake_ecma_ast",
       "wake_ecma_codegen", "wake_ecma_lexer", "wake_ecma_minify", "wake_ecma_parser",
       "wake_ecma_semantic", "wake_transform_ecma_env", "wake_ecma_vm", "wake_federation_contract", "wake_graph", "wake_html",
