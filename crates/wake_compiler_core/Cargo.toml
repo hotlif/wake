@@ -11,9 +11,11 @@ description = "Pure parser, optimizer, finalizer, and emitter backend for Wake"
 workspace = true
 
 [dependencies]
+wake_typescript_checker.workspace = true
+wake_transform.workspace = true
 wake_common.workspace = true
 wake_ecma_ast.workspace = true
 wake_ecma_codegen.workspace = true
 wake_ecma_minify.workspace = true
 wake_ecma_parser.workspace = true
-wake_ecma_transform.workspace = true
+wake_transform_ecma_env.workspace = true
