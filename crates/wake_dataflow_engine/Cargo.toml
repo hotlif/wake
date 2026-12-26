@@ -12,7 +12,7 @@ workspace = true
 [features]
 default = ["parallel"]
 stage-profile = ["parallel", "wake_common/stage-profile"]
-parallel = ["dep:once_cell", "dep:crossbeam-deque", "dep:crossbeam-queue", "dep:atomic-wait", "dep:wake_common"]
+parallel = ["dep:once_cell", "dep:crossbeam-deque", "dep:crossbeam-queue", "dep:atomic-wait", "dep:libc", "dep:wake_common"]
 incremental = ["parallel", "dep:wake_turbo_macros", "dep:xxhash-rust", "dep:crossbeam-utils", "dep:boxcar", "dep:arc-swap"]
 io = ["parallel", "dep:tempfile"]
 full = ["io", "incremental"]
@@ -31,7 +31,10 @@ arc-swap = { workspace = true, optional = true }
 crossbeam-deque = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
-[target.'cfg(any(target_os="linux", target_os="android", target_os="macos", target_os="ios", target_os="watchos", target_os="freebsd", windows))'.dependencies]
+[target.'cfg(any(target_os="linux", target_os="android"))'.dependencies]
+libc = { version = "0.2.191", optional = true }
+
+[target.'cfg(any(target_os="macos", target_os="ios", target_os="watchos", target_os="freebsd", windows))'.dependencies]
 atomic-wait = { workspace = true, optional = true }
 
 # loom 并发模型检查：仅在 `--cfg loom` 下编译，验证 single-flight 协议（tests/loom_single_flight.rs）。

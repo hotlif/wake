@@ -3,9 +3,38 @@
 //! each other. No queue or task ownership is held while parked.
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
+// Use typed futex arguments. Passing &AtomicU32 through a variadic
+// syscall (atomic-wait 1.1) violates the Linux ABI checked by Miri.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod platform {
+    use super::*;
+
+    fn futex(epoch: &AtomicU32, operation: libc::c_int, value: u32) {
+        // SAFETY: The aligned atomic lives throughout the syscall. WAIT and
+        // WAKE take a u32 pointer, never retain it, and need no second address.
+        // A changed epoch or interrupted wait returns to the caller's check.
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                epoch.as_ptr(),
+                operation | libc::FUTEX_PRIVATE_FLAG,
+                value,
+                std::ptr::null::<libc::timespec>(),
+            );
+        }
+    }
+    pub fn wait(epoch: &AtomicU32, observed: u32) {
+        futex(epoch, libc::FUTEX_WAIT, observed);
+    }
+    pub fn wake_one(epoch: &AtomicU32) {
+        futex(epoch, libc::FUTEX_WAKE, 1);
+    }
+    pub fn wake_all(epoch: &AtomicU32) {
+        futex(epoch, libc::FUTEX_WAKE, i32::MAX as u32);
+    }
+}
+
 #[cfg(any(
-    target_os = "linux",
-    target_os = "android",
     target_os = "macos",
     target_os = "ios",
     target_os = "watchos",

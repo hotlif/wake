@@ -4704,6 +4704,7 @@ dependencies = [
  "crossbeam-deque",
  "crossbeam-queue",
  "crossbeam-utils",
+ "libc",
  "loom",
  "once_cell",
  "tempfile",
