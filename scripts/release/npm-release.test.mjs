@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { parseSyml } from '@yarnpkg/parsers'
 import { PLATFORM_CONTRACTS, assertLauncherSize, hostPlatform } from '../shared/native-platforms.mjs'
 import { addonMetadata, stageAddon } from '../build/stage-core.mjs'
-import { isVersionPullRequest, matchesVerifiedPush, publicationOrder, registryHasArchive, waitForArchive } from './npm-release.mjs'
+import { archiveName, isVersionPullRequest, matchesVerifiedPush, publicationOrder, registryHasArchive, waitForArchive } from './npm-release.mjs'
 import { test } from 'node:test'
 
 const workspace = new URL('../../', import.meta.url)
@@ -427,6 +427,8 @@ test('Changesets and the publisher cover exactly the public Wake npm packages', 
   const main = JSON.parse(read('npm/wake/package.json'))
   const order = publicationOrder(main)
   assert.deepEqual(order.toSorted(), names)
+  assert.equal(archiveName('wake-polyfill', '1.2.3'), 'wake-polyfill-1.2.3.tgz')
+  assert.equal(archiveName(main.name, '1.2.3'), 'crab-dev-wake-1.2.3.tgz')
   assert.deepEqual(order.slice(-4), ['@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name])
 })
 

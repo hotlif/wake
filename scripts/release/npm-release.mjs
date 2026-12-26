@@ -74,7 +74,11 @@ export async function waitForArchive(name, version, integrity, pause = delay) {
 export function publicationOrder(main) {
   const native = Object.keys(main.optionalDependencies)
   const addons = native.map(name => name.replace('/wake-', '/wake-core-'))
-  return [...native, ...addons, '@crab-dev/wake-core', '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name]
+  return [...native, ...addons, '@crab-dev/wake-core', 'wake-polyfill', '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name]
+}
+
+export function archiveName(name, version) {
+  return name.replace(/^@/, '').replace('/', '-') + '-' + version + '.tgz'
 }
 
 async function publish() {
@@ -82,7 +86,7 @@ async function publish() {
   const main = manifest()
   const { repository } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))
   for (const name of publicationOrder(main)) {
-    const file = `./artifacts/${name.slice(1).replace('/', '-')}-${main.version}.tgz`
+    const file = `./artifacts/${archiveName(name, main.version)}`
     const integrity = 'sha512-' + createHash('sha512').update(readFileSync(file)).digest('base64')
     if (await registryHasArchive(name, main.version, integrity)) {
       console.log(`Verified already published ${name}@${main.version}`)

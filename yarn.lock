@@ -2696,6 +2696,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"core-js@npm:3.52.0":
+  version: 3.52.0
+  resolution: "core-js@npm:3.52.0"
+  checksum: 10c0/d430a98fac4f794daab7dd9be4cc6b499d6ac2ede1db28b6097276a0c1e1f651e73012b88237406da546719eb665850ebc65d4dfbaf646b5c7a0842a44157e87
+  languageName: node
+  linkType: hard
+
 "core-util-is@npm:~1.0.0":
   version: 1.0.3
   resolution: "core-util-is@npm:1.0.3"
@@ -4438,6 +4445,12 @@ __metadata:
   languageName: node
   linkType: hard
 
+"wake-css-polyfill@workspace:npm/wake-css-polyfill":
+  version: 0.0.0-use.local
+  resolution: "wake-css-polyfill@workspace:npm/wake-css-polyfill"
+  languageName: unknown
+  linkType: soft
+
 "wake-lint@workspace:editors/vscode-lint":
   version: 0.0.0-use.local
   resolution: "wake-lint@workspace:editors/vscode-lint"
@@ -4447,6 +4460,14 @@ __metadata:
     "@yarnpkg/pnpify": "npm:4.1.8"
     typescript: "npm:6.0.3"
     vscode-languageclient: "npm:12.0.0"
+  languageName: unknown
+  linkType: soft
+
+"wake-polyfill@workspace:*, wake-polyfill@workspace:npm/wake-polyfill":
+  version: 0.0.0-use.local
+  resolution: "wake-polyfill@workspace:npm/wake-polyfill"
+  dependencies:
+    core-js: "npm:3.52.0"
   languageName: unknown
   linkType: soft
 
@@ -4469,6 +4490,7 @@ __metadata:
     entities: "npm:7.0.1"
     happy-dom: "npm:21.0.4"
     typescript: "npm:6.0.3"
+    wake-polyfill: "workspace:*"
     whatwg-mimetype: "npm:3.0.0"
     ws: "npm:8.23.2"
   dependenciesMeta:
