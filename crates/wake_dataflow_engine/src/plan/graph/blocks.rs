@@ -467,7 +467,8 @@ mod adjacency_tests {
 
     #[test]
     fn chain_needs_no_target_array() {
-        let nodes = (0..4096u32)
+        let len = if cfg!(miri) { 32 } else { 4096u32 };
+        let nodes = (0..len)
             .map(|i| Vertex {
                 inputs: [i.wrapping_sub(1), NONE],
                 kernel: 0,
