@@ -14,7 +14,7 @@ fn unknown_top_level_sections_are_ignored_when_loading() {
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
     let config = config.unwrap();
-    assert_eq!(config.aot_dom.jsx_import_source, "@crab-dev/aot-dom");
+    assert_eq!(config.typescript.jsx_import_source, "@crab-dev/aot-dom");
     assert_eq!(config.alias["view"], "./view");
 }
 
@@ -583,17 +583,13 @@ fn parses_full_shape() {
             [browserslist_options]
             mobile_to_desktop = true
 
-            [typescript]
-            enabled = true
-            only_remove_type_imports = true
-
             [aot_dom]
             enabled = true
-            jsx_import_source = "@example/jsx"
+
 
             [transforms]
-            include = ["transform-arrow-functions"]
-            exclude = ["transform-template-literals"]
+            include = ["transform-optional-chaining"]
+            exclude = ["transform-logical-assignment-operators"]
 
             [alias]
             "@" = "app"
@@ -628,16 +624,14 @@ fn parses_full_shape() {
     assert_eq!(c.public_path(), "/app/");
     assert_eq!(c.browserslist, ["chrome 80", "firefox 74"]);
     assert!(c.browserslist_options.mobile_to_desktop);
-    assert!(c.typescript.enabled);
-    assert!(c.typescript.only_remove_type_imports);
-    assert_eq!(c.aot_dom.jsx_import_source, "@example/jsx");
+    assert!(!c.typescript.script.no_check);
     assert_eq!(
         c.transforms.include,
-        ["transform-arrow-functions".to_string()]
+        ["transform-optional-chaining".to_string()]
     );
     assert_eq!(
         c.transforms.exclude,
-        ["transform-template-literals".to_string()]
+        ["transform-logical-assignment-operators".to_string()]
     );
     assert_eq!(c.alias.get("@").map(String::as_str), Some("app"));
     assert_eq!(c.component_scan.len(), 1);
@@ -867,4 +861,128 @@ fn default_alias_when_no_config() {
     assert_eq!(aliases.len(), 2);
     assert_eq!(aliases[0], ("@".to_string(), PathBuf::from("/x/src")));
     assert_eq!(aliases[1], ("@@".to_string(), PathBuf::from("/x")));
+}
+
+#[test]
+fn language_options_are_loaded_only_from_tsconfig() {
+    let root = std::env::temp_dir().join(format!("wake-ts-config-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"noCheck":true,"jsx":"react","jsxFactory":"h","erasableSyntaxOnly":true}} "#,
+    )
+    .unwrap();
+    let options = load(&root).unwrap().typescript.script;
+    assert!(options.no_check);
+    assert!(options.erasable_syntax_only);
+    assert_eq!(options.jsx, wake_common::JsxMode::Classic);
+    assert_eq!(options.factory.as_deref(), Some("h"));
+    for invalid in [
+        "[typescript]\nnoCheck=true",
+        "[aot_dom]\njsx_import_source='pkg'",
+    ] {
+        std::fs::write(root.join(CONFIG_FILE), invalid).unwrap();
+        assert!(load(&root).is_err());
+    }
+    std::fs::remove_file(root.join(CONFIG_FILE)).unwrap();
+    std::fs::remove_file(root.join("tsconfig.json")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn esm_inherits_language_options_and_source_paths() {
+    let root = std::env::temp_dir().join(format!("wake-esm-config-{}", std::process::id()));
+    let app = root.join("web");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        root.join("base.json"),
+        r#"{
+        // Paths belong to the declaring config.
+        "compilerOptions":{"jsx":"react-jsx","jsxImportSource":"@crab-dev/aot-dom",
+        "strict":true,"noCheck":true,"paths":{"@ui/*":["./packages/ui/*"]},}
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("tsconfig.json"),
+        r#"{"extends":"../base","compilerOptions":{
+        "module":"ESNext","moduleResolution":"Bundler","noCheck":false
+    }}"#,
+    )
+    .unwrap();
+    let config = load(&app).unwrap();
+    assert!(config.typescript.script.strict_null_checks);
+    assert!(!config.typescript.script.no_check);
+    assert_eq!(config.typescript.script.development, Some(false));
+    assert_eq!(config.typescript.jsx_import_source, "@crab-dev/aot-dom");
+    assert!(
+        config
+            .resolver_aliases(&app)
+            .contains(&("@ui".into(), root.join("packages/ui")))
+    );
+    std::fs::write(
+        root.join("base.json"),
+        r#"{"extends":"./web/tsconfig.json"}"#,
+    )
+    .unwrap();
+    assert!(load(&app).is_err());
+    std::fs::remove_file(root.join("base.json")).unwrap();
+    assert!(load(&app).is_err());
+    std::fs::remove_file(app.join("tsconfig.json")).unwrap();
+    std::fs::remove_dir(app).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn usage_is_the_only_enabled_polyfill_mode() {
+    assert!(!Config::default().env.polyfill);
+    assert!(
+        !toml::from_str::<Config>("[env]\npolyfill=false")
+            .unwrap()
+            .env
+            .polyfill
+    );
+    assert!(
+        toml::from_str::<Config>("[env]\npolyfill='usage'")
+            .unwrap()
+            .env
+            .polyfill
+    );
+    for value in ["true", "'entry'", "'all'"] {
+        assert!(toml::from_str::<Config>(&format!("[env]\npolyfill={value}")).is_err());
+    }
+}
+
+#[test]
+fn auto_import_style_is_independent_of_aot_dom() {
+    let default = Config::default();
+    let disabled: Config = toml::from_str("[transform]\nauto_import_style = []").unwrap();
+    assert!(default.aot_dom.enabled && disabled.aot_dom.enabled);
+    assert_eq!(disabled.typescript.jsx_import_source, "@crab-dev/aot-dom");
+    assert_ne!(
+        default.transform.auto_import_style,
+        disabled.transform.auto_import_style
+    );
+    let custom: Config = toml::from_str(
+        r#"
+        [[transform.auto_import_style]]
+        package = "@example/ui-*"
+        style = "dist/theme.css"
+    "#,
+    )
+    .unwrap();
+    assert_ne!(
+        custom.transform.auto_import_style,
+        default.transform.auto_import_style
+    );
+    assert!(
+        toml::from_str::<Config>(
+            r#"
+        [[transform.auto_import_style]]
+        package = "example"
+        style = "../outside.css"
+    "#
+        )
+        .is_err()
+    );
 }

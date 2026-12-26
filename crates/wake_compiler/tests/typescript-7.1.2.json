@@ -1,0 +1,98 @@
+[
+  {
+    "source": "const n: number = 'wrong';",
+    "diagnostics": [
+      {
+        "start": 6,
+        "code": "TS2322",
+        "message": "Type 'string' is not assignable to type 'number'."
+      }
+    ]
+  },
+  {
+    "source": "function f(x: string): number {return x}",
+    "diagnostics": [
+      {
+        "start": 31,
+        "code": "TS2322",
+        "message": "Type 'string' is not assignable to type 'number'."
+      }
+    ]
+  },
+  {
+    "source": "function f(x: number) {} f(false)",
+    "diagnostics": [
+      {
+        "start": 27,
+        "code": "TS2345",
+        "message": "Argument of type 'boolean' is not assignable to parameter of type 'number'."
+      }
+    ]
+  },
+  {
+    "source": "const x = true; const s: string = x;",
+    "diagnostics": [
+      {
+        "start": 22,
+        "code": "TS2322",
+        "message": "Type 'boolean' is not assignable to type 'string'."
+      }
+    ]
+  },
+  {
+    "source": "let x: number = 1; x = 'bad';",
+    "diagnostics": [
+      {
+        "start": 19,
+        "code": "TS2322",
+        "message": "Type 'string' is not assignable to type 'number'."
+      }
+    ]
+  },
+  {
+    "source": "const x: number = 'ok' as any;",
+    "diagnostics": []
+  },
+  {
+    "source": "const a = 22 satisfies string;",
+    "diagnostics": [
+      {
+        "start": 13,
+        "code": "TS1360",
+        "message": "Type 'number' does not satisfy the expected type 'string'."
+      }
+    ]
+  },
+  {
+    "source": "const a: string | number = 22;",
+    "diagnostics": []
+  },
+  {
+    "source": "const a: boolean = null;",
+    "diagnostics": [
+      {
+        "start": 6,
+        "code": "TS2322",
+        "message": "Type 'null' is not assignable to type 'boolean'."
+      }
+    ]
+  },
+  {
+    "source": "const f = (x: number): string => x;",
+    "diagnostics": [
+      {
+        "start": 33,
+        "code": "TS2322",
+        "message": "Type 'number' is not assignable to type 'string'."
+      }
+    ]
+  },
+  {
+    "source": "let x: any = 1; x = 'hi';",
+    "diagnostics": []
+  },
+  {
+    "source": "function g(x:string) { const y: string=x; } const x = 1;",
+    "diagnostics": []
+  }
+]

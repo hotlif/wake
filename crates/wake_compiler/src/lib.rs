@@ -8,6 +8,7 @@ use wake_compiler_core::{
     LifetimeMode, MapMode, ModuleFinalizeFacts, OptimizeLinkFacts, OptimizeOptions, ParseInput,
     ParsedDependencyKind, SourceType, TargetEnv, TransformEdits,
 };
+pub use wake_compiler_core::{JsxMode, ScriptOptions};
 
 /// Borrowed input for one module compilation. All returned artifacts are owned.
 #[derive(Clone, Copy, Debug)]
@@ -124,6 +125,7 @@ impl AutomaticJsxOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranspileOptions {
+    script: ScriptOptions,
     language: Language,
     target: Target,
     jsx: Option<AutomaticJsxOptions>,
@@ -134,14 +136,27 @@ pub struct TranspileOptions {
 impl TranspileOptions {
     pub fn new(language: Language) -> Self {
         Self {
+            script: ScriptOptions::default(),
             language,
-            target: Target::default(),
+            // TypeScript emits modern ESM. Browser lowering is an explicit host choice.
+            target: match language {
+                Language::TypeScript => Target::EsNext,
+                Language::JavaScript => Target::default(),
+            },
             jsx: None,
             module_output: ModuleOutput::default(),
             source_map: SourceMapMode::default(),
         }
     }
 
+    pub fn with_script(mut self, script: ScriptOptions) -> Self {
+        self.script = script;
+        self
+    }
+    pub fn with_no_check(mut self, no_check: bool) -> Self {
+        self.script.no_check = no_check;
+        self
+    }
     pub fn with_target(mut self, target: Target) -> Self {
         self.target = target;
         self
@@ -349,6 +364,7 @@ pub enum TranspileErrorKind {
     InvalidOptions,
     SourceTooLarge,
     Syntax,
+    TypeCheck,
     UnsupportedTransform,
     Internal,
 }
@@ -396,8 +412,9 @@ pub fn transpile_module(
         (Language::TypeScript, false) => SourceType::TypeScript,
         (Language::TypeScript, true) => SourceType::Tsx,
     };
-    let mut parse_input =
-        ParseInput::new(source.code, source_type).with_target(core_target(&options.target));
+    let mut parse_input = ParseInput::new(source.code, source_type)
+        .with_script(options.script.clone())
+        .with_target(core_target(&options.target));
     if let Some(jsx) = &options.jsx {
         parse_input = parse_input.with_jsx(jsx.import_source(), jsx.development, source.name);
     }
@@ -411,8 +428,15 @@ pub fn transpile_module(
         .collect::<Vec<_>>();
     if parsed.has_errors() {
         return Err(TranspileError {
-            kind: TranspileErrorKind::Syntax,
-            message: format!("{} could not be parsed", source.name),
+            kind: if diagnostics
+                .iter()
+                .any(|d| d.code().is_some_and(|code| code.starts_with("TS")))
+            {
+                TranspileErrorKind::TypeCheck
+            } else {
+                TranspileErrorKind::Syntax
+            },
+            message: format!("{} failed compilation", source.name),
             diagnostics,
         });
     }
