@@ -1,2 +1,3 @@
 [alias]
+xtask = "run --locked --offline -p wake_browserslist --example xtask --"
 syntax = "run --locked --offline -p wake_conformance --"
