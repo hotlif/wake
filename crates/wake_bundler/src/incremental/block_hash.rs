@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn fragmented_hash_matches_original_at_stripe_and_block_boundaries() {
         let mut hash = BlockHash::default();
-        let mut pages = vec![
+        let mut pages = [
             "🦀".repeat(4096),
             String::new(),
             "x".repeat(3500),

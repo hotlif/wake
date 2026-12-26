@@ -138,12 +138,13 @@ fn external_global_ambient_projection_resolves_reads_and_type_queries() {
 #[test]
 fn chrome_69_preserves_async_function_scope() {
     let interner = Interner::new();
-    let mut options = ParseOptions::default();
-    options.transform_features =
-        wake_transform_ecma_env::TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(
-            "chrome", "69",
-        )])
-        .required_features();
+    let options = ParseOptions {
+        transform_features: wake_transform_ecma_env::TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+        ])
+        .required_features(),
+        ..ParseOptions::default()
+    };
     let parsed = parse_source(
         "async function outer(){let local=1;type A=typeof local;await wait;return local}",
         &interner,
