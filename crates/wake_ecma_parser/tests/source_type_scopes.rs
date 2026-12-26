@@ -166,9 +166,11 @@ fn cooked_type_bindings_and_speculation_survive_tsx_and_lowering() {
         .collect();
     assert_eq!(names, ["T", "K", "V", "X", "A", "M"]);
     let mut options = ParseOptions::default();
-    options
-        .transform_features
-        .insert(wake_ecma_transform::EcmaFeature::ArrowFunction);
+    options.transform_features =
+        wake_transform_ecma_env::TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(
+            "chrome", "69",
+        )])
+        .required_features();
     let lowered = parse_source(source, &interner, SourceType::Tsx, options);
     assert!(
         !lowered.parsed.has_errors(),

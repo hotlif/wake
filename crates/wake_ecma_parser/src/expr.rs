@@ -3,12 +3,16 @@
 use wake_common::{Atom, JsString, Span};
 use wake_ecma_ast::*;
 use wake_ecma_lexer::{Keyword, TokenKind, decode_template_value};
-use wake_ecma_transform::AutomaticJsxUsage;
+use wake_transform_jsx::AutomaticJsxUsage;
 
 use crate::{Context, Parser, ParserCheckpoint, ts::TsTypeParameterContext};
 
 /// cover 括号：可能是箭头参数，也可能是括号/序列表达式。
 struct CoverParen<'a> {
+    generic: bool,
+    typed: bool,
+    parenthesized: bool,
+    trailing_comma: bool,
     items: AVec<'a, Expression<'a>>,
     rest: Option<&'a RestElement<'a>>,
     value_reference_mark: Option<usize>,
@@ -28,17 +32,17 @@ struct GenericArrowCheckpoint {
     has_top_level_await: bool,
     transform_temp: u32,
     transform_temp_scopes: Vec<Option<Vec<Atom>>>,
-    spread_helper: Option<Atom>,
-    object_spread_helper: Option<Atom>,
-    for_of_helper: Option<Atom>,
     in_cover_paren: bool,
     preserve_optional_chain_tail: bool,
     suppress_optional_chain_in_delete_cover: bool,
     in_for_head_init: bool,
+    grouped_binding: Option<u32>,
+    arrow_colon: Option<u32>,
+    invalid_arrow_cover: bool,
 }
 
 #[inline]
-fn has_optional_chain(expression: Expression<'_>) -> bool {
+pub(super) fn has_optional_chain(expression: Expression<'_>) -> bool {
     match expression {
         Expression::Member(member) => member.optional || has_optional_chain(member.object),
         Expression::Call(call) => call.optional || has_optional_chain(call.callee),
@@ -89,7 +93,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 TokenKind::LParen => {
                     let checkpoint = self.generic_arrow_checkpoint();
                     self.bump(); // async
+                    let top = self.ctx.top_level;
+                    self.ctx.top_level = false;
                     let cover = self.parse_cover_paren();
+                    self.ctx.top_level = top;
                     let return_type = self.skip_arrow_return_type_if_arrow();
                     if self.at(TokenKind::Arrow) && !self.newline_before() {
                         return self.finish_arrow(lo, cover, true, return_type);
@@ -103,9 +110,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     }
                 }
                 _ if is_ident_name_kind(p.kind) => {
-                    self.bump(); // async
-                    let id = self.parse_binding_ident();
-                    return self.finish_single_arrow(lo, id, true);
+                    let cp = self.checkpoint();
+                    self.bump();
+                    if self.peek().kind == TokenKind::Arrow && !self.peek().newline_before {
+                        let id = self.parse_binding_ident();
+                        return self.finish_single_arrow(lo, id, true);
+                    }
+                    self.rewind(cp);
                 }
                 _ => {}
             }
@@ -130,7 +141,23 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
         let left = self.parse_conditional_expression();
 
+        if self.at(TokenKind::SlashEq)
+            && self.newline_before()
+            && (matches!(left,Expression::Arrow(a) if a.span.lo == lo)
+                || matches!(left,Expression::Conditional(c) if c.span.lo==lo))
+        {
+            return left;
+        }
         if let Some(op) = assignment_op(self.cur.kind) {
+            if matches!(left, Expression::Call(_))
+                && matches!(
+                    op,
+                    AssignmentOperator::And | AssignmentOperator::Or | AssignmentOperator::Coalesce
+                )
+            {
+                self.error(left.span(), "逻辑赋值目标不能是调用");
+            }
+            self.check_target(left, op == AssignmentOperator::Assign);
             self.bump();
             // In cover grammar only the left side may later become an arrow binding pattern. The
             // initializer/RHS is an ordinary expression and can safely run its own transforms.
@@ -138,7 +165,6 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.in_cover_paren = false;
             let right = self.parse_assignment_expression();
             self.in_cover_paren = previous_cover;
-            let features = self.options.transform_features;
             let span = self.span_to(lo);
             self.source_assignment(
                 wake_ecma_ast::SourceAssignmentKind::Expression,
@@ -154,40 +180,49 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     right,
                 }));
             }
-            if op == AssignmentOperator::Assign
-                && wake_ecma_transform::destructuring_assignment_needs_lowering(features, left)
-                && !self.in_cover_paren
-            {
-                return self.lower_destructuring_assignment_expression(span, left, right);
-            }
-            let temps = wake_ecma_transform::assignment_needs_temporaries(features, op, left)
-                .then_some(())
-                .and_then(|()| {
-                    Some([
-                        self.fresh_scoped_transform_atom()?,
-                        self.fresh_scoped_transform_atom()?,
-                        self.fresh_scoped_transform_atom()?,
-                    ])
-                });
-            return wake_ecma_transform::lower_assignment(
-                self.arena,
-                self.interner,
-                temps,
-                features,
-                span,
-                op,
-                left,
-                right,
-            );
+            return self.lower_assignment(span, op, left, right);
         }
         left
     }
 
+    fn lower_assignment(
+        &mut self,
+        span: Span,
+        op: AssignmentOperator,
+        left: Expression<'a>,
+        right: Expression<'a>,
+    ) -> Expression<'a> {
+        let features = self.options.transform_features;
+        let temps = wake_transform_ecma_env::assignment_needs_temporaries(features, op, left)
+            .then_some(())
+            .and_then(|()| {
+                Some([
+                    self.fresh_scoped_transform_atom()?,
+                    self.fresh_scoped_transform_atom()?,
+                    self.fresh_scoped_transform_atom()?,
+                ])
+            });
+        wake_transform_ecma_env::lower_assignment(
+            self.arena,
+            self.interner,
+            temps,
+            features,
+            span,
+            op,
+            left,
+            right,
+        )
+    }
+
     fn parse_yield(&mut self, lo: u32) -> Expression<'a> {
         self.bump(); // yield
-        let delegate = self.eat(TokenKind::Star);
+        let delegate = !self.newline_before() && self.eat(TokenKind::Star);
         // yield 无参数：遇到表达式结束标记或换行。
-        let argument = if self.newline_before() || self.at_expression_end() {
+        let argument = if !delegate
+            && (self.newline_before()
+                || self.at_expression_end()
+                || (!self.ctx.allow_in && self.at_keyword(Keyword::In)))
+        {
             None
         } else {
             Some(self.parse_assignment_expression())
@@ -207,7 +242,27 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             return test;
         }
         // `?:` 的两个分支：consequent 里 `in` 允许，用 assignment 级。
-        let consequent = self.with_allow_in(true, |p| p.parse_assignment_expression());
+        let consequent = if self.ts {
+            // A return annotation may have consumed the separator in a ? (b) : c => d.
+            let cp = self.generic_arrow_checkpoint();
+            let saved = self.arrow_colon.take();
+            let invalid = std::mem::take(&mut self.invalid_arrow_cover);
+            let mut value = self.with_allow_in(true, |p| p.parse_assignment_expression());
+            if (!self.at(TokenKind::Colon) || self.invalid_arrow_cover)
+                && let Some(colon) = self.arrow_colon
+            {
+                self.rewind_generic_arrow(cp);
+                // Remember separators across enclosing retries, otherwise a chain
+                // of nested conditional arrows causes exponential reparsing.
+                self.conditional_colons.insert(colon);
+                value = self.with_allow_in(true, |p| p.parse_assignment_expression());
+            }
+            self.arrow_colon = saved;
+            self.invalid_arrow_cover = invalid;
+            value
+        } else {
+            self.with_allow_in(true, |p| p.parse_assignment_expression())
+        };
         self.expect(TokenKind::Colon);
         let alternate = self.parse_assignment_expression();
         let expression = Expression::Conditional(self.alloc(ConditionalExpression {
@@ -232,7 +287,14 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.parse_unary_expression()
         };
 
+        if matches!(left,Expression::Arrow(a) if a.span.lo==lo) {
+            if min_prec > 1 || self.at(TokenKind::Question) {
+                self.error(left.span(), "箭头表达式需要分组");
+            }
+            return left;
+        }
         let features = self.options.transform_features;
+        let mut left_precedence = u8::MAX;
         loop {
             // TS：`expr as Type` / `expr satisfies Type`（同行）→ 擦除类型，保留表达式。
             if self.ts
@@ -246,12 +308,44 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     SourceAssertionKind::Satisfies
                 };
                 let operand = self.span_to(lo);
+                let keyword = self.cur.span;
                 self.bump(); // as / satisfies
+                if matches!(kind, SourceAssertionKind::Satisfies) && self.at_keyword(Keyword::Const)
+                {
+                    self.error(self.cur.span, "satisfies 需要类型");
+                }
                 let type_lo = self.start();
                 let const_span = self.at_keyword(Keyword::Const).then_some(self.cur.span);
                 // `as const` 也是类型位置；`const` 是保留字，由 ts_primary 显式消费。
                 self.ts_type();
                 let type_span = self.span_to(type_lo);
+                if self
+                    .peek_binary_op()
+                    .is_some_and(|(_, prec, _)| prec > left_precedence)
+                {
+                    self.error(type_span, "擦除类型断言会改变运算优先级，请添加括号");
+                }
+                if self.at(TokenKind::Eq) {
+                    self.error(type_span, "赋值目标的类型断言需要括号");
+                }
+                if self.in_cover_paren {
+                    self.grouped_targets.push(left.span());
+                }
+                if self.script.is_some_and(|s| !s.no_check) && const_span != Some(type_span) {
+                    let expression = left.span();
+                    self.annotations.push(if kind == SourceAssertionKind::As {
+                        wake_ecma_ast::TypeFact::Assertion {
+                            expression,
+                            ty: type_span,
+                        }
+                    } else {
+                        wake_ecma_ast::TypeFact::Satisfies {
+                            keyword,
+                            expression,
+                            ty: type_span,
+                        }
+                    });
+                }
                 self.source_assertion(
                     kind,
                     self.span_to(lo),
@@ -267,11 +361,30 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             if prec < min_prec {
                 break;
             }
+            left_precedence = prec;
             self.bump(); // 运算符
             // 指数右结合；其余左结合。
             let right_assoc = matches!(op, BinOp::Binary(BinaryOperator::Exp));
             let next_min = if right_assoc { prec } else { prec + 1 };
+            let right_lo = self.start();
             let right = self.parse_binary_expression(next_min);
+            if let BinOp::Logical(operator) = op {
+                for (e, start) in [(left, lo), (right, right_lo)] {
+                    if let Expression::Logical(child) = e
+                        && child.span.lo == start
+                        && (operator == LogicalOperator::Coalesce)
+                            != (child.operator == LogicalOperator::Coalesce)
+                    {
+                        self.error(child.span, "?? 与 && 或 || 混用需要括号");
+                    }
+                }
+            }
+            if right_assoc
+                && matches!(left, Expression::Unary(_) | Expression::Await(_))
+                && left.span().lo == lo
+            {
+                self.error(left.span(), "幂运算左侧的一元表达式需要括号");
+            }
             let span = self.span_to(lo);
             if !LOWER {
                 left = match op {
@@ -295,15 +408,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 continue;
             }
             left = match op {
-                BinOp::Binary(b) => wake_ecma_transform::lower_binary(
-                    self.arena,
-                    self.interner,
-                    features,
+                BinOp::Binary(b) => Expression::Binary(self.alloc(BinaryExpression {
                     span,
-                    b,
+                    operator: b,
                     left,
                     right,
-                ),
+                })),
                 BinOp::Logical(l) => {
                     // Source facts must describe the original condition even when this parser
                     // lowers the logical expression for an older target. Keep the original node
@@ -315,11 +425,15 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                         right,
                     }));
                     self.source_condition_expression(original);
+                    // A nested arrow cannot suspend its enclosing async function or generator.
+                    let scoped = self.ctx.in_generator
+                        || (self.ctx.in_async && (!self.ctx.top_level || self.has_top_level_await));
                     let temp = if l == LogicalOperator::Coalesce
-                        && features.contains(wake_ecma_transform::EcmaFeature::NullishCoalescing)
-                        && !wake_ecma_transform::is_repeatable(left)
+                        && features
+                            .contains(wake_transform_ecma_env::EcmaFeature::NullishCoalescing)
+                        && !wake_transform_ecma_env::is_repeatable(left)
                     {
-                        if features.contains(wake_ecma_transform::EcmaFeature::ArrowFunction) {
+                        if scoped {
                             self.fresh_scoped_transform_atom()
                         } else {
                             Some(self.fresh_transform_atom())
@@ -327,8 +441,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     } else {
                         None
                     };
-                    wake_ecma_transform::lower_logical(
-                        self.arena, temp, features, span, l, left, right,
+                    wake_transform_ecma_env::lower_logical(
+                        self.arena, temp, features, scoped, span, l, left, right,
                     )
                 }
             };
@@ -340,12 +454,16 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// `PrivateIdentifier in ShiftExpression` is only a relational-expression production.
     /// Keeping it out of primary/unary parsing rejects bare names and higher-precedence uses.
     fn parse_private_in_expression(&mut self) -> Expression<'a> {
-        self.saw_private_in = true;
         let span = self.cur.span;
         self.bump();
         let name = self.intern_ident(Span::new(span.lo + 1, span.hi));
+        self.private_uses.push(Ident::new(span, name));
         self.expect(TokenKind::Keyword(Keyword::In));
+        let start = self.start();
         let right = self.parse_binary_expression(9);
+        if matches!(right,Expression::Arrow(a) if a.span.lo==start) {
+            self.error(right.span(), "in 右侧的箭头表达式必须分组");
+        }
         Expression::PrivateIn(self.alloc(PrivateInExpression {
             span: self.span_to(span.lo),
             name: Ident::new(span, name),
@@ -400,6 +518,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
         // TS 类型断言 `<Type>expr`（仅 .ts；.tsx 用 `as`，且 `<` 在 .tsx 是 JSX）。
         if self.ts && !self.jsx && self.at(TokenKind::Lt) {
+            self.check_erasable(self.cur.span);
             self.bump(); // <
             let type_lo = self.start();
             let const_span = self.at_keyword(Keyword::Const).then_some(self.cur.span);
@@ -408,6 +527,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.consume_type_gt(); // >
             let operand_lo = self.start();
             let expression = self.parse_unary_expression();
+            if self.at(TokenKind::Eq) {
+                self.error(type_span, "赋值目标的类型断言需要括号");
+            }
+            if self.in_cover_paren {
+                self.grouped_targets.push(expression.span());
+            }
             self.source_assertion(
                 SourceAssertionKind::Angle,
                 self.span_to(lo),
@@ -427,6 +552,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             };
             self.bump();
             let argument = self.parse_unary_expression();
+            self.check_target(argument, false);
             return Expression::Update(self.alloc(UpdateExpression {
                 span: self.span_to(lo),
                 operator,
@@ -447,8 +573,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 let argument_lo = self.start();
                 let (mut argument, mut optional_delete_lowered) = self
                     .parse_lhs_expression_with_optional_mode(
-                        wake_ecma_transform::OptionalChainMode::Delete,
+                        wake_transform_ecma_env::OptionalChainMode::Delete,
                     );
+                if matches!(argument,Expression::Member(m) if matches!(m.property,MemberProperty::Private(_)))
+                    || self.ctx.strict && matches!(argument, Expression::Identifier(_))
+                {
+                    self.error(argument.span(), "不允许删除此引用");
+                }
                 if matches!(self.cur.kind, TokenKind::PlusPlus | TokenKind::MinusMinus)
                     && !self.newline_before()
                 {
@@ -475,7 +606,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     argument,
                 }));
             }
+            let start = self.start();
             let argument = self.parse_unary_expression();
+            if matches!(argument,Expression::Arrow(a) if a.span.lo==start) {
+                self.error(argument.span(), "一元运算符后的箭头表达式需要分组");
+            }
             return Expression::Unary(self.alloc(UnaryExpression {
                 span: self.span_to(lo),
                 operator,
@@ -484,12 +619,21 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
 
         // await（async 内，或模块顶层）。
-        if self.at_keyword(Keyword::Await) && self.ctx.in_async {
+        if self.at_keyword(Keyword::Await)
+            && self.ctx.in_async
+            && !(self.allow_await_identifier
+                && self.ctx.top_level
+                && matches!(self.peek().kind, TokenKind::RParen | TokenKind::RBracket))
+        {
             if self.ctx.top_level {
                 self.has_top_level_await = true;
             }
             self.bump();
+            let start = self.start();
             let argument = self.parse_unary_expression();
+            if matches!(argument,Expression::Arrow(a) if a.span.lo==start) {
+                self.error(argument.span(), "await 后箭头函数需要分组");
+            }
             self.source_await(self.span_to(lo), argument.span());
             return Expression::Await(self.alloc(AwaitExpression {
                 span: self.span_to(lo),
@@ -508,6 +652,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 UpdateOperator::Decrement
             };
             self.bump();
+            self.check_target(expr, false);
             return Expression::Update(self.alloc(UpdateExpression {
                 span: self.span_to(lo),
                 operator,
@@ -523,8 +668,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     // ==================================================================
 
     pub(crate) fn parse_lhs_expression(&mut self) -> Expression<'a> {
-        self.parse_lhs_expression_with_optional_mode(wake_ecma_transform::OptionalChainMode::Value)
-            .0
+        self.parse_lhs_expression_with_optional_mode(
+            wake_transform_ecma_env::OptionalChainMode::Value,
+        )
+        .0
     }
 
     /// Parse the restricted Stage-3 decorator expression grammar.
@@ -543,7 +690,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.parse_call_member_tail(
             lo,
             expr,
-            wake_ecma_transform::OptionalChainMode::Value,
+            wake_transform_ecma_env::OptionalChainMode::Value,
             false,
         )
         .0
@@ -551,11 +698,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
     fn parse_lhs_expression_with_optional_mode(
         &mut self,
-        mode: wake_ecma_transform::OptionalChainMode,
+        mode: wake_transform_ecma_env::OptionalChainMode,
     ) -> (Expression<'a>, bool) {
         let lo = self.start();
-        let delete_cover =
-            mode == wake_ecma_transform::OptionalChainMode::Delete && self.at(TokenKind::LParen);
+        let delete_cover = mode == wake_transform_ecma_env::OptionalChainMode::Delete
+            && self.at(TokenKind::LParen);
         let previous_delete_cover = self.suppress_optional_chain_in_delete_cover;
         if delete_cover {
             self.suppress_optional_chain_in_delete_cover = true;
@@ -566,6 +713,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.parse_primary_expression()
         };
         self.suppress_optional_chain_in_delete_cover = previous_delete_cover;
+        if let Expression::Arrow(a) = expr
+            && a.span.lo == lo
+        {
+            return (expr, false);
+        }
         self.parse_call_member_tail(lo, expr, mode, true)
     }
 
@@ -579,6 +731,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         if self.at(TokenKind::Dot) {
             self.bump();
             let prop = self.parse_ident_name();
+            if self.slice(prop.span) != "target" || !self.ctx.env.new_target {
+                self.error(prop.span, "无效的 new.target");
+            }
             return Expression::MetaProperty(self.alloc(MetaProperty {
                 span: self.span_to(lo),
                 meta: self.interner.intern("new"),
@@ -587,26 +742,40 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
         // callee：member 表达式（不含调用）。
         let callee_lo = self.start();
+        let direct_import = self.at_keyword(Keyword::Import);
         let mut callee_base = if self.at_keyword(Keyword::New) {
             self.parse_new_expression()
         } else {
             self.parse_primary_expression()
         };
+        if direct_import
+            && !matches!(callee_base,Expression::MetaProperty(m) if self.interner.with_resolved(m.property,|s|s=="meta"))
+        {
+            self.error(callee_base.span(), "不能用 new 构造动态 import");
+        }
         if std::mem::take(&mut self.preserve_optional_chain_tail) {
             // `new (obj?.Ctor)()` has the same parenthesized chain boundary as an ordinary
             // call, but constructor invocation does not consume a Reference receiver. Lower the
             // inner value when possible and retain explicit grouping in every target mode.
-            if self.lowers(wake_ecma_transform::EcmaFeature::OptionalChaining) {
+            if self.lowers(wake_transform_ecma_env::EcmaFeature::OptionalChaining) {
                 callee_base = self.lower_optional_chain_expression(
                     callee_base,
-                    wake_ecma_transform::OptionalChainMode::Value,
+                    wake_transform_ecma_env::OptionalChainMode::Value,
                 );
             }
             callee_base = self.parenthesized_expression(callee_base);
         }
+        if matches!(callee_base,Expression::Arrow(a) if a.span.lo==callee_lo)
+            || matches!(callee_base, Expression::Super(_)) && self.at(TokenKind::LParen)
+        {
+            self.error(callee_base.span(), "非法的构造函数表达式");
+        }
         let callee = self.parse_member_tail_no_call(lo, callee_lo, callee_base);
+        if self.at(TokenKind::QuestionDot) {
+            self.error(self.cur.span, "new 后不能直接使用可选链");
+        }
         // Constructors can omit their argument list: `new C<T>` still owns the type arguments.
-        if self.ts && self.at(TokenKind::Lt) {
+        if self.ts && self.at_type_lt() {
             self.try_ts_constructor_type_arguments();
         }
         let arguments = if self.at(TokenKind::LParen) {
@@ -626,23 +795,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             callee,
             arguments,
         });
-        if self.lowers(wake_ecma_transform::EcmaFeature::Spread)
-            && new
-                .arguments
-                .iter()
-                .any(|argument| matches!(argument, Expression::Spread(_)))
-        {
-            let helper = self.spread_helper_atom();
-            wake_ecma_transform::lower_new_spread(
-                self.arena,
-                self.interner,
-                helper,
-                self.options.transform_features,
-                new,
-            )
-        } else {
-            Expression::New(new)
-        }
+        Expression::New(new)
     }
 
     /// Parse a constructor member expression, including tags and erased TS non-null assertions,
@@ -726,7 +879,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         &mut self,
         lo: u32,
         mut expr: Expression<'a>,
-        mode: wake_ecma_transform::OptionalChainMode,
+        mode: wake_transform_ecma_env::OptionalChainMode,
         allow_computed_tail: bool,
     ) -> (Expression<'a>, bool) {
         let mut preserve_optional_chain = std::mem::take(&mut self.preserve_optional_chain_tail);
@@ -735,7 +888,6 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 self.cur.kind,
                 TokenKind::LParen | TokenKind::TemplateNoSub | TokenKind::TemplateHead
             ) || self.ts_parenthesized_optional_invocation_ahead());
-        let mut preserve_native_parenthesized_call = false;
         let has_outer_tail = matches!(
             self.cur.kind,
             TokenKind::Dot
@@ -744,22 +896,28 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 | TokenKind::TemplateNoSub
                 | TokenKind::TemplateHead
         ) || (allow_computed_tail && self.cur.kind == TokenKind::LBracket)
-            || (self.ts && matches!(self.cur.kind, TokenKind::Bang | TokenKind::Lt));
+            || (self.ts
+                && matches!(
+                    self.cur.kind,
+                    TokenKind::Bang | TokenKind::Lt | TokenKind::Shl
+                ));
         if !defer_parenthesized_invocation
             && preserve_optional_chain
             && has_outer_tail
-            && self.lowers(wake_ecma_transform::EcmaFeature::OptionalChaining)
+            && self.lowers(wake_transform_ecma_env::EcmaFeature::OptionalChaining)
         {
             // Parentheses end an optional chain. Lower the inner chain before rebuilding an outer
             // `.x`/`()` tail so codegen cannot accidentally merge the two chain units.
             expr = self.lower_optional_chain_expression(
                 expr,
-                wake_ecma_transform::OptionalChainMode::Value,
+                wake_transform_ecma_env::OptionalChainMode::Value,
             );
-            preserve_optional_chain = wake_ecma_transform::has_optional_chain(expr);
+            preserve_optional_chain = wake_transform_ecma_env::has_optional_chain(expr);
+        } else if preserve_optional_chain && has_outer_tail && !defer_parenthesized_invocation {
+            expr = self.parenthesized_expression(expr);
+            preserve_optional_chain = false;
         } else if preserve_optional_chain
-            && mode == wake_ecma_transform::OptionalChainMode::Delete
-            && !self.lowers(wake_ecma_transform::EcmaFeature::ArrowFunction)
+            && mode == wake_transform_ecma_env::OptionalChainMode::Delete
         {
             // Arrow-capable targets can use a lexical capture after the cover has been resolved.
             // This makes `delete (get()?.x)` delete `x`, rather than deleting a conditional value.
@@ -770,6 +928,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 TokenKind::Dot => {
                     let object = self.span_to(lo);
                     self.bump();
+                    if self.at(TokenKind::LBracket) {
+                        self.error(self.cur.span, "点号后不能跟方括号");
+                    }
                     let property = self.parse_source_member_property(lo, object, false);
                     expr = Expression::Member(self.alloc(MemberExpression {
                         span: self.span_to(lo),
@@ -837,6 +998,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 }
                 // TS：非空断言 `expr!`（同行）→ 擦除，继续 member 链（`a!.b`）。
                 TokenKind::Bang if self.ts && !self.cur.newline_before => {
+                    if self.in_cover_paren {
+                        self.grouped_targets.push(expr.span());
+                    }
                     let operand = self.span_to(lo);
                     self.source_leaf(crate::SourceNodeKind::TsNonNullAssertion, self.cur.span);
                     self.bump();
@@ -850,20 +1014,28 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 }
                 // TS type arguments may form a call/tag or a standalone instantiation.
                 // Failed or comparison-shaped probes rewind before Pratt consumes `<`.
-                TokenKind::Lt if self.ts => {
+                TokenKind::Lt | TokenKind::Shl if self.ts => {
                     // Keep a complete, unambiguous type list; otherwise parse a comparison.
                     if !self.try_ts_type_arguments() {
                         break;
+                    }
+                    if self.at(TokenKind::Eq) {
+                        self.error(self.cur.span, "实例化表达式不能作为赋值目标");
                     }
                     // Continue with a call/tag/optional call, or finish the standalone value.
                 }
                 TokenKind::LParen => {
                     if preserve_optional_chain {
-                        (expr, preserve_native_parenthesized_call) =
-                            self.prepare_parenthesized_optional_callee(expr);
+                        (expr, _) = self.prepare_parenthesized_optional_callee(expr);
                         preserve_optional_chain = false;
                     }
                     let arguments = self.parse_arguments(lo, lo, SourceCallKind::Call, false);
+                    if matches!(expr,Expression::MetaProperty(m) if self.interner.with_resolved(m.property,|s|matches!(s,"source"|"defer")))
+                        && (arguments.len() > 2
+                            || arguments.iter().any(|e| matches!(e, Expression::Spread(_))))
+                    {
+                        self.error(expr.span(), "动态 import 参数无效");
+                    }
                     let call = self.alloc(CallExpression {
                         span: self.span_to(lo),
                         callee: expr,
@@ -871,53 +1043,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                         optional: false,
                     });
                     self.maybe_record_require(call);
-                    if self.lowers(wake_ecma_transform::EcmaFeature::Spread)
-                        && !preserve_native_parenthesized_call
-                        && !wake_ecma_transform::has_optional_chain(call.callee)
-                        && call
-                            .arguments
-                            .iter()
-                            .any(|argument| matches!(argument, Expression::Spread(_)))
-                    {
-                        // All ordinary member calls need receiver/function captures: a getter may
-                        // rebind even a simple identifier receiver before spread arguments run.
-                        // Only execution scopes that can own the corresponding `var` declarations
-                        // may lower; conservative regions retain the complete native call and do
-                        // not allocate an unused iterator helper.
-                        let can_lower = self.has_scoped_transform_temp_scope()
-                            && !matches!(call.callee, Expression::Super(_));
-                        let temps = if can_lower
-                            && matches!(
-                                call.callee,
-                                Expression::Member(member)
-                                    if !matches!(member.object, Expression::Super(_))
-                            ) {
-                            Some([
-                                self.fresh_scoped_transform_atom()
-                                    .expect("enabled spread-call temp scope"),
-                                self.fresh_scoped_transform_atom()
-                                    .expect("enabled spread-call temp scope"),
-                            ])
-                        } else {
-                            None
-                        };
-                        if can_lower {
-                            let helper = self.spread_helper_atom();
-                            expr = wake_ecma_transform::lower_call_spread(
-                                self.arena,
-                                self.interner,
-                                helper,
-                                temps,
-                                self.options.transform_features,
-                                call,
-                            );
-                        } else {
-                            expr = Expression::Call(call);
-                        }
-                    } else {
-                        expr = Expression::Call(call);
-                    }
-                    preserve_native_parenthesized_call = false;
+                    expr = Expression::Call(call);
                 }
                 // 标签模板 `` tag`...` ``。
                 TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
@@ -925,6 +1051,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                         let (prepared, _) = self.prepare_parenthesized_optional_callee(expr);
                         expr = prepared;
                         preserve_optional_chain = false;
+                    }
+                    if has_optional_chain(expr) {
+                        self.error(expr.span(), "可选链不能用作模板标签");
                     }
                     let head = self.span_to(lo);
                     let quasi = self.parse_template_literal(true);
@@ -936,18 +1065,17 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                             quasi: q,
                         }));
                     }
-                    preserve_native_parenthesized_call = false;
                 }
                 _ => break,
             }
         }
         if !preserve_optional_chain
-            && self.lowers(wake_ecma_transform::EcmaFeature::OptionalChaining)
-            && wake_ecma_transform::has_optional_chain(expr)
+            && self.lowers(wake_transform_ecma_env::EcmaFeature::OptionalChaining)
+            && wake_transform_ecma_env::has_optional_chain(expr)
         {
             let lowered = self.lower_optional_chain_expression(expr, mode);
-            let delete_lowered = mode == wake_ecma_transform::OptionalChainMode::Delete
-                && !wake_ecma_transform::has_optional_chain(lowered);
+            let delete_lowered = mode == wake_transform_ecma_env::OptionalChainMode::Delete
+                && !wake_transform_ecma_env::has_optional_chain(lowered);
             (lowered, delete_lowered)
         } else {
             (expr, false)
@@ -957,16 +1085,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     fn lower_optional_chain_expression(
         &mut self,
         expression: Expression<'a>,
-        mode: wake_ecma_transform::OptionalChainMode,
+        mode: wake_transform_ecma_env::OptionalChainMode,
     ) -> Expression<'a> {
-        let has_call_spread = wake_ecma_transform::has_call_spread(expression);
-        let needs_spread_helper =
-            self.lowers(wake_ecma_transform::EcmaFeature::Spread) && has_call_spread;
-        // Spread arguments may contain lexical `await`/`yield`/`this`/`arguments`. If this region
-        // cannot own scope temporaries, retain the whole optional call instead of lowering it
-        // through a nested lexical-IIFE path and allocating a helper that cannot be used safely.
-        let force_sequence_capture = has_call_spread && self.has_scoped_transform_temp_scope();
-        let temporaries = if has_call_spread {
+        let needs_scope = self.ctx.in_generator
+            || (self.ctx.in_async && (!self.ctx.top_level || self.has_top_level_await));
+        let force_sequence_capture = needs_scope && self.has_scoped_transform_temp_scope();
+        let temporaries = if needs_scope {
             if force_sequence_capture {
                 Some([
                     self.fresh_scoped_transform_atom()
@@ -980,15 +1104,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         } else {
             self.optional_chain_temporaries()
         };
-        let spread_helper = if needs_spread_helper && temporaries.is_some() {
-            Some(self.spread_helper_atom())
-        } else {
-            None
-        };
-        wake_ecma_transform::lower_optional_chain(
+        wake_transform_ecma_env::lower_optional_chain(
             self.arena,
-            self.interner,
-            spread_helper,
             temporaries,
             force_sequence_capture,
             self.interner.intern("call"),
@@ -1008,17 +1125,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.fresh_scoped_transform_atom()
                 .expect("enabled parenthesized optional-call temp scope"),
         ];
-        let spread_helper = if self.lowers(wake_ecma_transform::EcmaFeature::Spread)
-            && wake_ecma_transform::has_call_spread(expression)
-        {
-            Some(self.spread_helper_atom())
-        } else {
-            None
-        };
-        wake_ecma_transform::lower_parenthesized_optional_callee(
+        wake_transform_ecma_env::lower_parenthesized_optional_callee(
             self.arena,
             self.interner,
-            spread_helper,
             temporaries,
             self.interner.intern("call"),
             self.options.transform_features,
@@ -1030,7 +1139,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         &mut self,
         expression: Expression<'a>,
     ) -> (Expression<'a>, bool) {
-        if self.lowers(wake_ecma_transform::EcmaFeature::OptionalChaining)
+        if self.lowers(wake_transform_ecma_env::EcmaFeature::OptionalChaining)
             && self.has_scoped_transform_temp_scope()
         {
             // Parentheses preserve a Member Reference when it is immediately invoked:
@@ -1050,7 +1159,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     }
 
     fn ts_parenthesized_optional_invocation_ahead(&mut self) -> bool {
-        if !self.ts || !matches!(self.cur.kind, TokenKind::Bang | TokenKind::Lt) {
+        if !self.ts
+            || !matches!(
+                self.cur.kind,
+                TokenKind::Bang | TokenKind::Lt | TokenKind::Shl
+            )
+        {
             return false;
         }
         let checkpoint = self.checkpoint();
@@ -1086,24 +1200,21 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
         if self.in_cover_paren
             && self.at(TokenKind::RParen)
-            && matches!(
+            && (matches!(
                 self.peek().kind,
                 TokenKind::LParen | TokenKind::TemplateNoSub | TokenKind::TemplateHead
-            )
+            ) || (self.ts
+                && matches!(
+                    self.peek().kind,
+                    TokenKind::Bang | TokenKind::Lt | TokenKind::Shl
+                )))
         {
             // Defer `(chain?.member)(...)` until the cover has closed. Lowering the member to a
             // lexical-IIFE value here would discard the Reference receiver before the parser can
             // see that the parenthesized expression is immediately called.
             return None;
         }
-        if self.lowers(wake_ecma_transform::EcmaFeature::ArrowFunction) {
-            Some([
-                self.fresh_scoped_transform_atom()?,
-                self.fresh_scoped_transform_atom()?,
-            ])
-        } else {
-            Some([self.fresh_transform_atom(), self.fresh_transform_atom()])
-        }
+        Some([self.fresh_transform_atom(), self.fresh_transform_atom()])
     }
 
     fn parse_source_member_property(
@@ -1147,6 +1258,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.bump();
             // 名字去掉前导 `#`（`#` 是语法记号，不入名字）。
             let name = self.intern_ident(Span::new(span.lo + 1, span.hi));
+            self.private_uses.push(Ident::new(span, name));
             MemberProperty::Private(Ident::new(span, name))
         } else {
             let id = self.parse_ident_name();
@@ -1238,34 +1350,23 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 Expression::StringLiteral(self.alloc(StringLiteral { span, value }))
             }
             TokenKind::BigInt => {
+                self.check_number(span, true);
                 self.bump();
-                let raw = self.intern_slice(Span::new(span.lo, span.hi.saturating_sub(1)));
+                let digits = self.slice(Span::new(span.lo, span.hi.saturating_sub(1)));
+                let raw = wake_transform_ecma_env::bigint_digits(
+                    self.interner,
+                    self.options.transform_features,
+                    digits,
+                );
                 Expression::BigIntLiteral(self.alloc(BigIntLiteral { span, raw }))
             }
             TokenKind::Regex => {
                 self.bump();
-                let (pattern, flags) = self.split_regex(span);
-                Expression::RegExpLiteral(self.alloc(RegExpLiteral {
-                    span,
-                    pattern,
-                    flags,
-                }))
+                self.regex_expression(span)
             }
             TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
                 let template = self.parse_template_literal(false);
-                if let Expression::TemplateLiteral(template) = template {
-                    if !LOWER {
-                        return Expression::TemplateLiteral(template);
-                    }
-                    wake_ecma_transform::lower_template(
-                        self.arena,
-                        self.interner,
-                        self.options.transform_features,
-                        template,
-                    )
-                } else {
-                    template
-                }
+                template
             }
             TokenKind::Keyword(Keyword::True) => {
                 self.bump();
@@ -1285,12 +1386,35 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             }
             TokenKind::Keyword(Keyword::Super) => {
                 self.bump();
+                if self.at(TokenKind::Dot) && self.peek().kind == TokenKind::PrivateIdent {
+                    self.error(span, "super 不允许访问私有名");
+                }
+                if match self.cur.kind {
+                    TokenKind::LParen => !self.ctx.env.super_call,
+                    TokenKind::LBracket | TokenKind::Dot => !self.ctx.env.super_property,
+                    _ => true,
+                } {
+                    self.error(span, "此处不能使用 super");
+                }
                 Expression::Super(span)
             }
             TokenKind::Keyword(Keyword::Function) => self.parse_function_expression(lo, false),
-            TokenKind::Keyword(Keyword::Class) => {
-                let class = self.parse_class(lo, true);
-                Expression::Class(class)
+            TokenKind::At | TokenKind::Keyword(Keyword::Class) => {
+                let class = if self.at(TokenKind::At) {
+                    let decorators = self.parse_decorators();
+                    self.parse_class_with_decorators(lo, decorators, true)
+                } else {
+                    self.parse_class(lo, true)
+                };
+                if LOWER
+                    && self.options.transform_features
+                        != wake_transform_ecma_env::FeatureSet::default()
+                {
+                    self.with_class_transform(|l| l.lower_class(class))
+                        .unwrap_or(Expression::Class(class))
+                } else {
+                    Expression::Class(class)
+                }
             }
             TokenKind::Keyword(Keyword::Import) => self.parse_import_expression(lo),
             TokenKind::LParen => {
@@ -1305,7 +1429,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             TokenKind::LBrace => self.parse_object_expression(),
             TokenKind::Ident => {
                 self.bump();
-                let name = self.intern_ident(span);
+                let name = self.checked_ident(span, false);
                 self.source_identifier(span, name, SourceIdentifierRole::ValueReference);
                 Expression::Identifier(self.alloc(Ident::new(span, name)))
             }
@@ -1313,6 +1437,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 // 上下文关键字作标识符（async/of/let/...）。
                 self.bump();
                 let name = self.intern_ident(span);
+                self.check_name(Ident::new(span, name), false);
                 self.source_identifier(span, name, SourceIdentifierRole::ValueReference);
                 Expression::Identifier(self.alloc(Ident::new(span, name)))
             }
@@ -1333,6 +1458,15 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         if self.at(TokenKind::Dot) {
             self.bump();
             let prop = self.parse_ident_name();
+            match self.slice(prop.span) {
+                "meta" if self.source_type.is_module() => {}
+                "source" | "defer" if self.at(TokenKind::LParen) => {
+                    if matches!(self.peek().kind, TokenKind::RParen | TokenKind::DotDotDot) {
+                        self.error(prop.span, "import 需要模块说明符");
+                    }
+                }
+                _ => self.error(prop.span, "无效的 import 属性"),
+            }
             return Expression::MetaProperty(self.alloc(MetaProperty {
                 span: self.span_to(lo),
                 meta: self.interner.intern("import"),
@@ -1347,6 +1481,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let source = self.with_allow_in(true, |p| p.parse_assignment_expression());
         if self.source_syntax.is_some() {
             source_arguments.push(self.span_to(source_lo));
+        }
+        if self.legacy_import_call && self.at(TokenKind::Comma) {
+            self.error(
+                self.cur.span,
+                "当前模块目标的动态 import 只允许一个参数且不能有尾逗号",
+            );
         }
         let options = if self.eat(TokenKind::Comma) && !self.at(TokenKind::RParen) {
             let option_lo = self.start();
@@ -1372,6 +1512,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             && let Some(specifier) = self.interner.resolve_js(s.value).as_str()
         {
             self.record_dependency(Dependency {
+                injected_polyfill: false,
                 specifier: specifier.into(),
                 kind: DependencyKind::DynamicImport,
                 span: self.span_to(lo),
@@ -1436,29 +1577,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             elements,
         });
         self.source_array(array);
-        // A spread-shaped element before `=` / a for-head `in` / `of` is rest, not array spread.
-        let destructuring_cover = self.at(TokenKind::Eq)
-            || (self.in_for_head_init
-                && (self.at_keyword(Keyword::In) || self.at_keyword(Keyword::Of)));
-        if self.lowers(wake_ecma_transform::EcmaFeature::Spread)
-            && !self.in_cover_paren
-            && !destructuring_cover
-            && array
-                .elements
-                .iter()
-                .any(|element| matches!(element, Some(Expression::Spread(_))))
-        {
-            let helper = self.spread_helper_atom();
-            wake_ecma_transform::lower_array_spread(
-                self.arena,
-                self.interner,
-                helper,
-                self.options.transform_features,
-                array,
-            )
-        } else {
-            Expression::Array(array)
-        }
+        Expression::Array(array)
     }
 
     fn delimited_expression_needs_cover(&mut self, open: TokenKind, close: TokenKind) -> bool {
@@ -1532,7 +1651,18 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             || (self.in_for_head_init
                 && (self.at_keyword(Keyword::In) || self.at_keyword(Keyword::Of)));
         if !destructuring_cover {
+            let mut prototype = false;
             for member in object.properties.iter() {
+                if let ObjectMember::Property(p) = member {
+                    if p.prototype_setter && std::mem::replace(&mut prototype, true) {
+                        self.cover_errors
+                            .push((object.span, "对象字面量重复设置原型"));
+                    }
+                    if p.shorthand && matches!(p.value, Expression::Assignment(_)) {
+                        self.cover_errors
+                            .push((object.span, "只有解构模式可使用简写默认值"));
+                    }
+                }
                 if let ObjectMember::Property(property) = member {
                     self.source_callback(
                         wake_ecma_ast::SourceCallbackKind::ObjectProperty,
@@ -1542,25 +1672,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 }
             }
         }
-        if self.lowers(wake_ecma_transform::EcmaFeature::ObjectRestSpread)
-            && !self.in_cover_paren
-            && !destructuring_cover
-            && object
-                .properties
-                .iter()
-                .any(|member| matches!(member, ObjectMember::Spread(_)))
-        {
-            let helper = self.object_spread_helper_atom();
-            wake_ecma_transform::lower_object_spread(
-                self.arena,
-                self.interner,
-                helper,
-                self.options.transform_features,
-                object,
-            )
-        } else {
-            Expression::Object(object)
-        }
+        Expression::Object(object)
     }
 
     /// Object methods can start their TypeScript signature with type parameters before `(`.
@@ -1595,6 +1707,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
 
         let (key, computed) = self.parse_property_key();
+        if matches!(key, PropertyKey::Private(_)) {
+            self.error(self.span_to(lo), "对象字面量不允许私有名");
+        }
 
         // 方法（含 get/set/async/generator）。
         if self.at(TokenKind::LParen)
@@ -1610,14 +1725,22 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 false,
                 kind != PropertyKind::Set,
             );
+            if func.body.is_none() {
+                self.error(func.span, "对象方法需要实现");
+            }
+            if kind == PropertyKind::Get && !func.params.is_empty()
+                || kind == PropertyKind::Set
+                    && (func.params.len() != 1
+                        || matches!(func.params.first(), Some(Pattern::Rest(_))))
+            {
+                self.error(func.span, "访问器形参数量错误");
+            }
             return self.alloc(ObjectProperty {
                 span: self.span_to(lo),
                 key,
                 value: Expression::Function(func),
                 kind,
-                method: kind == PropertyKind::Init
-                    && (!self.lowers(wake_ecma_transform::EcmaFeature::ShorthandProperties)
-                        || wake_ecma_transform::object_method_uses_lexical_super(func)),
+                method: kind == PropertyKind::Init,
                 shorthand: false,
                 computed,
                 prototype_setter: false,
@@ -1652,6 +1775,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         // 简写 `{ x }` 或 `{ x = default }`（后者仅解构合法，这里宽松接受）。
         let ident = match key {
             PropertyKey::Ident(id) => {
+                self.check_name(id, false);
                 self.source_identifier(id.span, id.name, SourceIdentifierRole::ValueReference);
                 Expression::Identifier(self.alloc(id))
             }
@@ -1661,7 +1785,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             }
         };
         let value = if self.eat(TokenKind::Eq) {
-            let right = self.parse_assignment_expression();
+            let right = self.with_allow_in(true, |p| p.parse_assignment_expression());
             Expression::Assignment(self.alloc(AssignmentExpression {
                 span: self.span_to(lo),
                 operator: AssignmentOperator::Assign,
@@ -1677,7 +1801,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             value,
             kind: PropertyKind::Init,
             method: false,
-            shorthand: !self.lowers(wake_ecma_transform::EcmaFeature::ShorthandProperties),
+            shorthand: true,
             computed,
             prototype_setter: false,
         })
@@ -1693,6 +1817,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 self.expect(TokenKind::RBracket);
                 (PropertyKey::Computed(e), true)
             }
+            TokenKind::BigInt => (PropertyKey::Computed(self.parse_primary_expression()), true),
             TokenKind::Str => {
                 let value = self.intern_string(span);
                 self.bump();
@@ -1840,8 +1965,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.bump(); // async
         }
         let type_parameters = self.ts_type_parameters(TsTypeParameterContext::FunctionLike);
-        let cover = self.parse_cover_paren();
+        let mut cover = self.parse_cover_paren();
+        cover.generic = true;
         let return_type = self.skip_arrow_return_type_if_arrow();
+        if self.jsx && return_type.is_some() {
+            self.arrow_colon = None;
+        }
         if self.at(TokenKind::Arrow) && !self.newline_before() {
             let arrow = self.finish_arrow(lo, cover, is_async, return_type);
             if self.jsx && type_parameters.comma_disambiguates {
@@ -1865,13 +1994,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             has_top_level_await: self.has_top_level_await,
             transform_temp: self.transform_temp,
             transform_temp_scopes: self.transform_temp_scopes.clone(),
-            spread_helper: self.spread_helper,
-            object_spread_helper: self.object_spread_helper,
-            for_of_helper: self.for_of_helper,
             in_cover_paren: self.in_cover_paren,
             preserve_optional_chain_tail: self.preserve_optional_chain_tail,
             suppress_optional_chain_in_delete_cover: self.suppress_optional_chain_in_delete_cover,
             in_for_head_init: self.in_for_head_init,
+            grouped_binding: self.grouped_binding,
+            arrow_colon: self.arrow_colon,
+            invalid_arrow_cover: self.invalid_arrow_cover,
         }
     }
 
@@ -1885,17 +2014,21 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.has_top_level_await = checkpoint.has_top_level_await;
         self.transform_temp = checkpoint.transform_temp;
         self.transform_temp_scopes = checkpoint.transform_temp_scopes;
-        self.spread_helper = checkpoint.spread_helper;
-        self.object_spread_helper = checkpoint.object_spread_helper;
-        self.for_of_helper = checkpoint.for_of_helper;
         self.in_cover_paren = checkpoint.in_cover_paren;
         self.preserve_optional_chain_tail = checkpoint.preserve_optional_chain_tail;
         self.suppress_optional_chain_in_delete_cover =
             checkpoint.suppress_optional_chain_in_delete_cover;
         self.in_for_head_init = checkpoint.in_for_head_init;
+        self.grouped_binding = checkpoint.grouped_binding;
+        self.arrow_colon = checkpoint.arrow_colon;
+        self.invalid_arrow_cover = checkpoint.invalid_arrow_cover;
     }
 
     fn parse_cover_paren(&mut self) -> CoverParen<'a> {
+        let mut typed = false;
+        let mut parenthesized = false;
+        let mut trailing_comma = false;
+        let open = self.start();
         let value_reference_mark = self.declaration_value_reference_mark();
         let source_list = self.source_list_start(SourceListKind::Parenthesized);
         self.expect(TokenKind::LParen);
@@ -1921,6 +2054,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 break;
             }
             let item_lo = self.start();
+            parenthesized |= self.at(TokenKind::LParen);
             // 可选标识符参数必须在条件表达式之前识别，否则 `x?: T` 会被当作 `x ? ... : ...`。
             let optional_identifier = self.ts_optional_arrow_parameter_ahead();
             let mut item = if optional_identifier {
@@ -1936,7 +2070,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             }
             // TS：箭头参数类型注解 `(x: T)` 擦除。cover grammar 把参数当表达式解析，
             // 表达式在 `:` 处自然停下，此处消费 `: T`（非空断言 `x!` 已在 tail 处理）。
-            self.ts_type_annotation();
+            let annotation = self.ts_type_annotation();
+            typed |= optional_identifier || annotation.is_some();
+            self.record_annotation(item.span(), annotation);
             // 类型注解位于绑定与默认值之间：`(x: T = initial) => ...`。表达式 parser
             // 无法跨过已擦除的类型来构造 Assignment，因此在 cover 中补建该节点。
             if self.ts && self.eat(TokenKind::Eq) {
@@ -1955,12 +2091,17 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             if !self.eat(TokenKind::Comma) {
                 break;
             }
+            trailing_comma = self.at(TokenKind::RParen);
         }
         let source_list = self.source_list_finish(source_list, rest.is_none());
         self.expect(TokenKind::RParen);
         let _ = self.pop_transform_temp_scope();
         self.in_cover_paren = previous_cover;
         CoverParen {
+            generic: false,
+            typed,
+            trailing_comma,
+            parenthesized: parenthesized || self.grouped_binding.is_some_and(|pos| pos > open),
             items,
             rest,
             value_reference_mark,
@@ -1986,7 +2127,8 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// TS：箭头返回类型注解 `(...): R =>` 擦除。仅当 `)` 后为 `: 类型`（或类型谓词）且紧跟 `=>`
     /// 时才消费；用 checkpoint 试探，避免误吃 `cond ? (x) : y` 里条件表达式的 `:`。
     fn skip_arrow_return_type_if_arrow(&mut self) -> Option<Span> {
-        if !self.ts || !self.at(TokenKind::Colon) {
+        if !self.ts || !self.at(TokenKind::Colon) || self.conditional_colons.contains(&self.start())
+        {
             return None;
         }
         let cp = self.checkpoint();
@@ -2000,11 +2142,18 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.rewind(cp);
             None
         } else {
+            self.arrow_colon = Some(lo);
             Some(self.span_to(lo))
         }
     }
 
     fn cover_to_expression(&mut self, lo: u32, cover: CoverParen<'a>) -> Expression<'a> {
+        if cover.trailing_comma {
+            self.error(self.span_to(lo), "括号表达式末尾不能有逗号");
+        }
+        if cover.typed {
+            self.error(self.span_to(lo), "带类型注解的参数需要箭头");
+        }
         if cover.rest.is_some() {
             self.error(self.span_to(lo), "`...` 只能出现在箭头函数参数中");
         }
@@ -2014,140 +2163,53 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             return Expression::NullLiteral(self.span_to(lo));
         }
         if n == 1 {
-            let expression = self.lower_deferred_cover_spread(cover.items[0]);
+            let expression = cover.items[0];
+            if matches!(expression, Expression::Object(_) | Expression::Array(_))
+                && self.at(TokenKind::Eq)
+            {
+                self.error(expression.span(), "解构赋值目标不能带括号");
+            }
+            if self.in_cover_paren && matches!(expression, Expression::Identifier(_))
+                || matches!(
+                    expression,
+                    Expression::Object(_) | Expression::Array(_) | Expression::Assignment(_)
+                )
+            {
+                self.grouped_targets.push(expression.span());
+            }
+            if self.ts
+                && self.in_cover_paren
+                && matches!(
+                    expression,
+                    Expression::Identifier(_) | Expression::Array(_) | Expression::Object(_)
+                )
+            {
+                self.grouped_binding = Some(lo);
+            }
+            // Grouping is now unambiguous. Capture member references in the enclosing
+            // execution scope only after ruling out arrow parameter initializers.
+            if LOWER
+                && let Expression::Assignment(a) = expression
+                && wake_transform_ecma_env::assignment_needs_temporaries(
+                    self.options.transform_features,
+                    a.operator,
+                    a.left,
+                )
+                && self.has_scoped_transform_temp_scope()
+            {
+                return self.lower_assignment(a.span, a.operator, a.left, a.right);
+            }
             if has_optional_chain(expression) {
                 self.preserve_optional_chain_tail = true;
             }
             return expression;
         }
         let mut expressions = self.new_vec::<Expression>();
-        expressions.extend(
-            cover
-                .items
-                .iter()
-                .copied()
-                .map(|expression| self.lower_deferred_cover_spread(expression)),
-        );
+        expressions.extend(cover.items.iter().copied());
         Expression::Sequence(self.alloc(SequenceExpression {
             span: self.span_to(lo),
             expressions,
         }))
-    }
-
-    fn lower_deferred_cover_spread(&mut self, expression: Expression<'a>) -> Expression<'a> {
-        if !LOWER {
-            return expression;
-        }
-        // Parenthesized destructuring (`([a, ...rest] = rhs)` / `({a, ...rest} = rhs)`) passes
-        // through cover grammar. At this point `=` is still unconsumed, so do not reinterpret rest
-        // as expression spread before the assignment pass sees the target.
-        if (self.at(TokenKind::Eq)
-            || (self.in_for_head_init
-                && (self.at_keyword(Keyword::In) || self.at_keyword(Keyword::Of))))
-            && wake_ecma_transform::is_destructuring_assignment_target(expression)
-        {
-            return expression;
-        }
-        match expression {
-            Expression::Assignment(assignment)
-                if assignment.operator == AssignmentOperator::Assign
-                    && wake_ecma_transform::destructuring_assignment_needs_lowering(
-                        self.options.transform_features,
-                        assignment.left,
-                    ) =>
-            {
-                self.lower_destructuring_assignment_expression(
-                    assignment.span,
-                    assignment.left,
-                    assignment.right,
-                )
-            }
-            Expression::Array(array)
-                if self.lowers(wake_ecma_transform::EcmaFeature::Spread)
-                    && array
-                        .elements
-                        .iter()
-                        .any(|element| matches!(element, Some(Expression::Spread(_)))) =>
-            {
-                let helper = self.spread_helper_atom();
-                wake_ecma_transform::lower_array_spread(
-                    self.arena,
-                    self.interner,
-                    helper,
-                    self.options.transform_features,
-                    array,
-                )
-            }
-            Expression::Object(object)
-                if self.lowers(wake_ecma_transform::EcmaFeature::ObjectRestSpread)
-                    && object
-                        .properties
-                        .iter()
-                        .any(|member| matches!(member, ObjectMember::Spread(_))) =>
-            {
-                let helper = self.object_spread_helper_atom();
-                wake_ecma_transform::lower_object_spread(
-                    self.arena,
-                    self.interner,
-                    helper,
-                    self.options.transform_features,
-                    object,
-                )
-            }
-            _ => expression,
-        }
-    }
-
-    pub(crate) fn lower_destructuring_assignment_expression(
-        &mut self,
-        span: Span,
-        left: Expression<'a>,
-        right: Expression<'a>,
-    ) -> Expression<'a> {
-        if !wake_ecma_transform::destructuring_assignment_needs_lowering(
-            self.options.transform_features,
-            left,
-        ) {
-            return Expression::Assignment(self.alloc(AssignmentExpression {
-                span,
-                operator: AssignmentOperator::Assign,
-                left,
-                right,
-            }));
-        }
-
-        let temporary_count = wake_ecma_transform::destructuring_assignment_temporary_count(left);
-        let Some(temporaries) = (0..temporary_count)
-            .map(|_| self.fresh_scoped_transform_atom())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Expression::Assignment(self.alloc(AssignmentExpression {
-                span,
-                operator: AssignmentOperator::Assign,
-                left,
-                right,
-            }));
-        };
-
-        // Helpers are requested only after the entire scope-owned temporary set is available. This
-        // keeps parameter/cover/class/async-arrow conservative paths free of unused runtime code.
-        let iterator_helper = self.spread_helper_atom();
-        let object_helper = if wake_ecma_transform::assignment_target_has_object_rest(left) {
-            self.object_spread_helper_atom()
-        } else {
-            iterator_helper
-        };
-        wake_ecma_transform::lower_destructuring_assignment(
-            self.arena,
-            self.interner,
-            iterator_helper,
-            object_helper,
-            self.options.transform_features,
-            span,
-            left,
-            right,
-            &temporaries,
-        )
     }
 
     fn finish_arrow(
@@ -2158,6 +2220,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         return_type: Option<Span>,
     ) -> Expression<'a> {
         let value_scope = self.declaration_value_scope_mark();
+        let diag_len = self.diagnostics.len();
+        if (!self.ts || return_type.is_some()) && cover.parenthesized {
+            self.error(self.span_to(lo), "箭头参数不能包含额外的括号");
+        }
         self.source_list_parameters(cover.source_list);
         let arrow_span = self.cur.span;
         self.expect(TokenKind::Arrow);
@@ -2169,7 +2235,49 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             params.push(Pattern::Rest(rest));
         }
         self.declaration_activate_parameter_bindings(cover.value_reference_mark, params.as_slice());
+        if return_type.is_some() {
+            self.invalid_arrow_cover = self.diagnostics.len() != diag_len;
+        }
+        let unambiguous = (cover.rest.is_some()
+            || (cover.typed && matches!(cover.items.first(), Some(Expression::Identifier(_)))))
+            && !cover.generic;
+        let before = self.arrow_colon;
         let expression = self.finish_arrow_body(lo, params, is_async);
+        if unambiguous && self.arrow_colon != before && !self.invalid_arrow_cover {
+            self.arrow_colon = before;
+        }
+        if return_type.is_some()
+            && let Expression::Arrow(a) = expression
+        {
+            let mut names = Vec::new();
+            for param in &a.params {
+                super::stmt::collect_pattern_bindings(param, &mut names);
+            }
+            let count = names.len();
+            let mut names: wake_common::FxHashSet<_> = names.into_iter().collect();
+            if names.len() != count {
+                self.error(a.span, "箭头函数不能有重复参数");
+            }
+            if let ArrowBody::Block(block) = &a.body {
+                for statement in &block.statements {
+                    if let Statement::VariableDeclaration(d) = statement
+                        && d.kind != VarKind::Var
+                    {
+                        for decl in &d.declarations {
+                            if let Pattern::Ident(id) = decl.id
+                                && !names.insert(id.name)
+                            {
+                                self.error(id.span, "参数与块级声明重复");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.record_annotation(
+            expression.span(),
+            return_type.map(|s| Span::new(s.lo + 1, s.hi)),
+        );
         self.declaration_record_arrow(
             expression.span(),
             Span::new(lo, return_type.map_or(arrow_span.lo, |span| span.lo)),
@@ -2206,6 +2314,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         is_async: bool,
     ) -> Expression<'a> {
         let body_lo = self.cur.span.lo;
+        let saved_jumps = self.enter_function_jumps();
+        let saved_static = self.ctx.env.static_block;
+        self.ctx.env.static_block = false;
         let saved_async = self.ctx.in_async;
         let saved_gen = self.ctx.in_generator;
         let saved_top = self.ctx.top_level;
@@ -2222,7 +2333,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             // finished and remains conservative through its disabled transactional scope.
             let previous_cover = self.in_cover_paren;
             self.in_cover_paren = false;
-            // Async-arrow lowering is not available yet. Give it a disabled child scope so a
+            // Keep native async arrows isolated so a
             // temporary can neither be injected into nor leak out of the arrow.
             self.push_transform_temp_scope(!is_async);
             let expression = self.parse_assignment_expression();
@@ -2246,6 +2357,19 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             }
         };
 
+        self.check_params(
+            self.span_to(lo),
+            &params,
+            match body {
+                ArrowBody::Block(b) => Some(b),
+                _ => None,
+            },
+            true,
+            is_async,
+            false,
+        );
+        self.ctx.jumps = saved_jumps;
+        self.ctx.env.static_block = saved_static;
         self.ctx.in_async = saved_async;
         self.ctx.in_generator = saved_gen;
         self.ctx.top_level = saved_top;
@@ -2262,80 +2386,17 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             Some(Span::new(body_lo, self.prev_end)),
             true,
         );
-        let features = self.options.transform_features;
-        if !LOWER {
-            return Expression::Arrow(arrow);
-        }
-        let needs_binding_lowering = arrow
-            .params
-            .iter()
-            .copied()
-            .any(|param| wake_ecma_transform::binding_pattern_needs_lowering(features, param));
-        let can_lower_async_binding_parameters = !arrow.is_async
-            || (!features.contains(wake_ecma_transform::EcmaFeature::ArrowFunction)
-                && !features.contains(wake_ecma_transform::EcmaFeature::AsyncAwait)
-                && !features.contains(wake_ecma_transform::EcmaFeature::FunctionParameters));
-        let needs_parameter_lowering = (features
-            .contains(wake_ecma_transform::EcmaFeature::FunctionParameters)
-            || needs_binding_lowering)
-            && can_lower_async_binding_parameters;
-        if needs_parameter_lowering
-            && matches!(
-                arrow.body,
-                ArrowBody::Block(body)
-                    if wake_ecma_transform::parameter_lowering_has_body_binding_conflict(
-                        features,
-                        &arrow.params,
-                        body,
-                    )
-            )
-        {
-            // Lowering the arrow syntax as well would still move its parameter expressions into
-            // the body. Keep the complete arrow before allocating parameter helpers/temps.
-            return Expression::Arrow(arrow);
-        }
-        let temporary_count = if needs_parameter_lowering {
-            wake_ecma_transform::complex_parameter_temporary_count_for_features(
-                features,
-                &arrow.params,
-            )
-        } else {
-            0
-        };
-        let iterator_helper = if needs_parameter_lowering
-            && wake_ecma_transform::complex_parameters_need_iterator_helper(features, &arrow.params)
-        {
-            self.spread_helper_atom()
-        } else {
-            self.interner.intern("__wake_unused_iterator_helper")
-        };
-        let object_helper = if needs_parameter_lowering
-            && arrow
-                .params
-                .iter()
-                .copied()
-                .any(wake_ecma_transform::pattern_has_object_rest)
-        {
-            self.object_spread_helper_atom()
-        } else {
-            iterator_helper
-        };
-        let parameter_temporaries = (0..temporary_count)
-            .map(|_| self.fresh_transform_atom())
-            .collect::<Vec<_>>();
-        wake_ecma_transform::lower_arrow(
-            self.arena,
-            self.interner,
-            iterator_helper,
-            object_helper,
-            &parameter_temporaries,
-            features,
-            arrow,
-        )
+        Expression::Arrow(arrow)
     }
 
     /// 把一个表达式重解释为绑定模式（cover grammar 转换）。
     fn expr_to_pattern(&mut self, expr: Expression<'a>) -> Pattern<'a> {
+        if self.grouped_targets.contains(&expr.span()) {
+            self.error(expr.span(), "绑定目标不能带括号");
+        }
+        if matches!(expr, Expression::Object(_)) {
+            self.accept_object_pattern(expr.span());
+        }
         match expr {
             Expression::Identifier(id) => Pattern::Ident(id),
             Expression::Assignment(a) if a.operator == AssignmentOperator::Assign => {
@@ -2348,7 +2409,17 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             }
             Expression::Array(arr) => {
                 let mut elements = self.new_vec::<Option<Pattern>>();
-                for el in arr.elements.iter() {
+                for (i, el) in arr.elements.iter().enumerate() {
+                    if let Some(Expression::Spread(v)) = el
+                        && (matches!(v.argument, Expression::Assignment(_))
+                            || i + 1 != arr.elements.len()
+                            || self
+                                .slice(Span::new(v.span.hi, arr.span.hi))
+                                .trim_start()
+                                .starts_with(','))
+                    {
+                        self.error(v.span, "剩余元素必须在末尾");
+                    }
                     match el {
                         None => elements.push(None),
                         Some(Expression::Spread(s)) => {
@@ -2381,6 +2452,14 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                             });
                         }
                         ObjectMember::Spread(s) => {
+                            if !matches!(s.argument, Expression::Identifier(_))
+                                || !self
+                                    .slice(Span::new(s.span.hi, obj.span.hi))
+                                    .trim_start()
+                                    .starts_with('}')
+                            {
+                                self.error(s.span, "对象剩余绑定无效");
+                            }
                             let argument = self.expr_to_pattern(s.argument);
                             rest = Some(self.alloc(RestElement {
                                 span: s.span,
@@ -2409,32 +2488,63 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     // 值解码辅助
     // ==================================================================
 
-    fn lexer_number(&self, span: Span) -> f64 {
+    fn lexer_number(&mut self, span: Span) -> f64 {
+        self.check_number(span, false);
         self.lexer.number_value(span)
     }
 
-    fn intern_string(&self, span: Span) -> wake_common::JsAtom {
+    fn intern_string(&mut self, span: Span) -> wake_common::JsAtom {
+        if self.ctx.strict && !self.ts && super::early::legacy_escape(self.slice(span)) {
+            self.error(span, "严格模式不允许旧式数字转义");
+        }
         self.interner.intern_js(self.lexer.string_value(span))
     }
 
-    fn split_regex(&self, span: Span) -> (wake_common::Atom, wake_common::Atom) {
+    fn regex_expression(&mut self, span: Span) -> Expression<'a> {
         let s = self.slice(span);
         // s = /pattern/flags
         let last_slash = s.rfind('/').unwrap_or(0);
+        if last_slash == 0 || s.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            self.error(span, "正则表达式未闭合或包含换行符");
+        }
         let pattern = &s[1..last_slash.max(1)];
         let flags = if last_slash < s.len() {
             &s[last_slash + 1..]
         } else {
             ""
         };
-        (self.interner.intern(pattern), self.interner.intern(flags))
+        if let Err(err) = oxc_regular_expression::LiteralParser::new(
+            &oxc_allocator::Allocator::default(),
+            pattern,
+            Some(flags),
+            Default::default(),
+        )
+        .parse()
+        {
+            self.diagnostics.push(
+                wake_common::Diagnostic::error(err.to_string())
+                    .with_code("WAKE0200")
+                    .with_primary(span, "正则表达式错误"),
+            );
+        }
+        wake_transform_ecma_env::regex_expression(
+            self.arena,
+            self.interner,
+            self.options.transform_features,
+            span,
+            pattern,
+            flags,
+            || self.env_helper(wake_transform_ecma_env::RuntimeHelper::RegexGroups),
+        )
     }
 
     /// 当前 token 是否是「表达式结束」标记（用于 yield/return 无参数判定）。
     fn at_expression_end(&self) -> bool {
         matches!(
             self.cur.kind,
-            TokenKind::Semicolon
+            TokenKind::TemplateMiddle
+                | TokenKind::TemplateTail
+                | TokenKind::Semicolon
                 | TokenKind::RParen
                 | TokenKind::RBracket
                 | TokenKind::RBrace

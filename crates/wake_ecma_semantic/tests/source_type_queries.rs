@@ -136,12 +136,14 @@ fn external_global_ambient_projection_resolves_reads_and_type_queries() {
 }
 
 #[test]
-fn requested_async_feature_does_not_invalidate_an_unlowered_function() {
+fn chrome_69_preserves_async_function_scope() {
     let interner = Interner::new();
     let mut options = ParseOptions::default();
-    options
-        .transform_features
-        .insert(wake_ecma_transform::EcmaFeature::AsyncAwait);
+    options.transform_features =
+        wake_transform_ecma_env::TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(
+            "chrome", "69",
+        )])
+        .required_features();
     let parsed = parse_source(
         "async function outer(){let local=1;type A=typeof local;await wait;return local}",
         &interner,
@@ -178,16 +180,17 @@ fn requested_async_feature_does_not_invalidate_an_unlowered_function() {
 }
 
 #[test]
-fn lowered_arrows_cannot_supply_a_synthetic_arguments_binding_to_source_type_queries() {
+fn native_arrows_resolve_outer_arguments_at_the_floor() {
     let source =
         "function outer(){const arrow=()=>{type A=typeof arguments;return 1};return arrow}";
     for lowered in [false, true] {
         let interner = Interner::new();
         let mut options = ParseOptions::default();
         if lowered {
-            options
-                .transform_features
-                .insert(wake_ecma_transform::EcmaFeature::ArrowFunction);
+            options.transform_features = wake_transform_ecma_env::TargetEnv::new(vec![
+                wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+            ])
+            .required_features();
         }
         let parsed = parse_source(source, &interner, SourceType::TypeScript, options);
         assert!(
@@ -209,9 +212,7 @@ fn lowered_arrows_cannot_supply_a_synthetic_arguments_binding_to_source_type_que
             )
         });
         assert_eq!(facts.type_queries.len(), 1);
-        if lowered {
-            assert_eq!(facts.type_queries[0].resolution, Resolution::Unavailable);
-        } else {
+        {
             assert!(matches!(
                 facts.type_queries[0].resolution,
                 Resolution::Resolved(_)

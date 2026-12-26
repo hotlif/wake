@@ -159,22 +159,171 @@ fn emit_tokens(
     generated_module_requests: &[TypedGeneratedModuleRequest],
     capture: Option<&mut reuse::Capture>,
 ) -> (String, Option<ModuleMappings>, Vec<GeneratedModuleRequest>) {
-    let mut emitter = TypedEmitter {
+    let mut emitter = TypedEmitter::new(
         program,
-        out: String::new(),
         minify,
-        indent: 0,
-        map: want_map.then(MapState::default),
-        generated_module_request_targets: RequestTargets::new(generated_module_requests),
-        generated_module_requests: Vec::with_capacity(generated_module_requests.len()),
+        want_map,
+        generated_module_requests,
         capture,
-    };
+    );
     emitter.emit_node(program.root());
-    let mappings = emitter.map.map(|map| ModuleMappings {
-        mappings: map.mappings,
-        names: map.names,
-    });
-    (emitter.out, mappings, emitter.generated_module_requests)
+    emitter.finish()
+}
+
+impl<'a> TypedEmitter<'a> {
+    fn new(
+        program: &'a TypedProgram,
+        minify: bool,
+        want_map: bool,
+        requests: &'a [TypedGeneratedModuleRequest],
+        capture: Option<&'a mut reuse::Capture>,
+    ) -> Self {
+        Self {
+            program,
+            out: String::new(),
+            minify,
+            indent: 0,
+            map: want_map.then(MapState::default),
+            generated_module_request_targets: RequestTargets::new(requests),
+            generated_module_requests: Vec::with_capacity(requests.len()),
+            capture,
+        }
+    }
+
+    fn finish(self) -> (String, Option<ModuleMappings>, Vec<GeneratedModuleRequest>) {
+        let mappings = self.map.map(|map| ModuleMappings {
+            mappings: map.mappings,
+            names: map.names,
+        });
+        (self.out, mappings, self.generated_module_requests)
+    }
+}
+
+/// The sealed statement sites partition the body into already-final calls
+/// and discarded imports. Resolve only synchronous internal edges here.
+/// Everything else retains the transactional IR finalizer.
+pub(super) fn emit_effects(
+    optimized: &wake_ecma_minify::OptimizedProgram,
+    facts: &crate::TypedFinalModuleFacts,
+    want_map: bool,
+) -> Option<(
+    String,
+    ModuleMappings,
+    Vec<GeneratedModuleRequest>,
+    GeneratedModuleRuntimeNames,
+)> {
+    let sites = optimized.sealed_effect_sites()?;
+    if sites.is_empty() || !facts.resource_urls.is_empty() || !facts.request_rewrites.is_empty() {
+        return None;
+    }
+    let requests = optimized.typed_module_plan().requests();
+    // Facts are deduplicated in first-use order. Fall back on wide graphs
+    // with duplicates instead of performing an unbounded quadratic search.
+    if requests.len() != sites.len()
+        || (requests.len() != facts.modules.len() && facts.modules.len() > 16)
+    {
+        return None;
+    }
+    render_effects(optimized, sites, facts.no_esmodule, want_map, |next| {
+        let request = &requests[next];
+        let fact = if requests.len() == facts.modules.len() {
+            &facts.modules[next]
+        } else {
+            facts
+                .modules
+                .iter()
+                .find(|m| m.specifier == request.specifier)?
+        };
+        if fact.specifier != request.specifier
+            || fact.request_kind != crate::ModuleRequestKind::StaticImport
+        {
+            return None;
+        }
+        let crate::TypedFinalModuleTarget::Internal {
+            module_id,
+            async_dependency: false,
+            dynamic_chunk: None,
+            ..
+        } = fact.target
+        else {
+            return None;
+        };
+        Some(module_id.0)
+    })
+}
+
+pub(super) fn render_effects(
+    optimized: &wake_ecma_minify::OptimizedProgram,
+    sites: &[usize],
+    no_esmodule: bool,
+    want_map: bool,
+    target: impl Fn(usize) -> Option<u32>,
+) -> Option<(
+    String,
+    ModuleMappings,
+    Vec<GeneratedModuleRequest>,
+    GeneratedModuleRuntimeNames,
+)> {
+    let program = optimized.typed_program();
+    let plan = optimized.typed_module_plan();
+    let requests = plan.requests();
+    let IrNodeData::Program { body, .. } = program.node(program.root())?.data() else {
+        return None;
+    };
+    let mut names = generated_module_runtime_names(program, plan);
+    let mut emitter = TypedEmitter::new(program, false, want_map, &[], None);
+    emitter.generated_module_requests.reserve(sites.len());
+    // Each site emits at least require(0); plus a separator. Include the
+    // optional marker and modest headroom for the surrounding statements.
+    emitter
+        .out
+        .reserve((names.require.len() + 5) * sites.len() + if no_esmodule { 32 } else { 96 });
+    if !no_esmodule {
+        names.capabilities.object_define_property = true;
+        emitter.syntax(&names.require);
+        emitter.syntax(".objectDefineProperty(");
+        emitter.syntax(&names.exports);
+        emitter.syntax(", \"__esModule\", { value: true });");
+        emitter.newline();
+    }
+    let mut next = 0;
+    for (position, &statement) in emitter.items(*body).iter().enumerate() {
+        if position != 0 {
+            emitter.newline();
+        }
+        if sites.get(next) != Some(&position) {
+            emitter.emit_node(statement);
+            continue;
+        }
+        let request = &requests[next];
+        let module_id = target(next)?;
+        emitter.syntax(&names.require);
+        emitter.syntax("(");
+        let start = emitter.out.len();
+        // A decimal target always follows '(', so no separator is needed.
+        use std::fmt::Write;
+        emitter.mark_unmapped();
+        write!(emitter.out, "{}", module_id).expect("writing to String");
+        if let Some(map) = &mut emitter.map {
+            map.advance(&emitter.out[start..]);
+        }
+        emitter.record_request(
+            start,
+            module_id,
+            GeneratedModuleRequestRole::DiscardedStatic,
+            &request.specifier,
+            request.kind,
+        );
+        emitter.syntax(");");
+        next += 1;
+    }
+    assert_eq!(
+        next,
+        sites.len(),
+        "sealed statement sites must belong to this program"
+    );
+    let (code, map, requests) = emitter.finish();
+    Some((code, map.unwrap_or_default(), requests, names))
 }
 
 #[derive(Default)]
@@ -503,10 +652,14 @@ impl<'program> TypedEmitter<'program> {
         }
     }
 
+    fn emit_node(&mut self, id: NodeId) {
+        self.emit_node_with_terminator(id, true);
+    }
+
     /// The sole exhaustive syntax dispatch. Adding an IR variant fails compilation here until
     /// codegen assigns it concrete grammar.
     #[allow(clippy::too_many_lines)]
-    fn emit_node(&mut self, id: NodeId) {
+    fn emit_node_with_terminator(&mut self, id: NodeId, terminate: bool) {
         let node = self.node(id);
         assert!(
             !node.is_tombstone(),
@@ -531,7 +684,7 @@ impl<'program> TypedEmitter<'program> {
                 body,
             ),
             IrNodeData::VariableDeclaration { kind, declarations } => {
-                self.emit_variable_declaration(id, kind, declarations, true);
+                self.emit_variable_declaration(id, kind, declarations, terminate);
             }
             IrNodeData::VariableDeclarator {
                 binding,
@@ -573,7 +726,9 @@ impl<'program> TypedEmitter<'program> {
             IrNodeData::EmptyStatement => self.syntax(";"),
             IrNodeData::DebuggerStatement => {
                 self.keyword(id, "debugger");
-                self.syntax(";");
+                if terminate {
+                    self.syntax(";");
+                }
             }
             IrNodeData::ExpressionStatement {
                 expression,
@@ -592,7 +747,9 @@ impl<'program> TypedEmitter<'program> {
                 if wrap {
                     self.syntax(")");
                 }
-                self.syntax(";");
+                if terminate {
+                    self.syntax(";");
+                }
             }
             IrNodeData::IfStatement {
                 test,
@@ -651,7 +808,9 @@ impl<'program> TypedEmitter<'program> {
                     self.required_space();
                     self.emit_expr(argument, P_SEQUENCE);
                 }
-                self.syntax(";");
+                if terminate {
+                    self.syntax(";");
+                }
             }
             IrNodeData::BreakStatement { label } => {
                 self.keyword(id, "break");
@@ -659,7 +818,9 @@ impl<'program> TypedEmitter<'program> {
                     self.required_space();
                     self.emit_node(label);
                 }
-                self.syntax(";");
+                if terminate {
+                    self.syntax(";");
+                }
             }
             IrNodeData::ContinueStatement { label } => {
                 self.keyword(id, "continue");
@@ -667,13 +828,17 @@ impl<'program> TypedEmitter<'program> {
                     self.required_space();
                     self.emit_node(label);
                 }
-                self.syntax(";");
+                if terminate {
+                    self.syntax(";");
+                }
             }
             IrNodeData::ThrowStatement { argument } => {
                 self.keyword(id, "throw");
                 self.required_space();
                 self.emit_expr(argument, P_SEQUENCE);
-                self.syntax(";");
+                if terminate {
+                    self.syntax(";");
+                }
             }
             IrNodeData::TryStatement {
                 block,
@@ -865,6 +1030,7 @@ impl<'program> TypedEmitter<'program> {
                 }
                 self.emit_arguments(arguments);
             }
+            IrNodeData::JsxElement { callee, arguments } => self.emit_jsx(callee, arguments),
             IrNodeData::NewExpression { callee, arguments } => {
                 self.keyword(id, "new");
                 self.required_space();
@@ -1071,20 +1237,38 @@ impl<'program> TypedEmitter<'program> {
         );
         let start = self.out.len();
         self.source_token(id, &target_module_id.to_string());
+        let role = match request.role() {
+            TypedGeneratedModuleRequestRole::Value => GeneratedModuleRequestRole::Value,
+            TypedGeneratedModuleRequestRole::DiscardedStatic => {
+                GeneratedModuleRequestRole::DiscardedStatic
+            }
+        };
+        self.record_request(
+            start,
+            target_module_id,
+            role,
+            request.specifier(),
+            request.kind(),
+        );
+    }
+
+    fn record_request(
+        &mut self,
+        start: usize,
+        target_module_id: u32,
+        role: GeneratedModuleRequestRole,
+        specifier: &str,
+        kind: crate::ModuleRequestKind,
+    ) {
         self.generated_module_requests.push(GeneratedModuleRequest {
             start: u32::try_from(start)
                 .expect("typed module body exceeds generated request range capacity"),
             end: u32::try_from(self.out.len())
                 .expect("typed module body exceeds generated request range capacity"),
             target_module_id,
-            role: match request.role() {
-                TypedGeneratedModuleRequestRole::Value => GeneratedModuleRequestRole::Value,
-                TypedGeneratedModuleRequestRole::DiscardedStatic => {
-                    GeneratedModuleRequestRole::DiscardedStatic
-                }
-            },
-            specifier: request.specifier().to_owned(),
-            kind: request.kind(),
+            role,
+            specifier: specifier.to_owned(),
+            kind,
         });
     }
 
@@ -1204,7 +1388,9 @@ impl<'program> TypedEmitter<'program> {
             for index in 0..len {
                 self.newline();
                 let statement = self.items(statements)[index];
-                self.emit_node(statement);
+                // ASI supplies a terminator before the closing brace. Only the
+                // direct last statement can omit it, never an empty loop body.
+                self.emit_node_with_terminator(statement, !self.minify || index + 1 != len);
             }
             self.indent -= 1;
             self.newline();
@@ -1546,6 +1732,7 @@ impl<'program> TypedEmitter<'program> {
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::TaggedTemplateExpression { .. } => P_CALL_MEMBER,
             IrNodeData::NumberLiteral { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::StringLiteral { .. }
             | IrNodeData::BooleanLiteral { .. }
             | IrNodeData::NullLiteral
@@ -1718,6 +1905,45 @@ impl<'program> TypedEmitter<'program> {
                 ..
             }
         )
+    }
+
+    fn emit_jsx_tag(&mut self, tag: NodeId) {
+        match self.node(tag).data() {
+            IrNodeData::NullLiteral => {}
+            IrNodeData::StringLiteral { value } => {
+                let name = value.as_str().expect("parsed JSX name");
+                self.source_token(tag, name);
+            }
+            _ => self.emit_expr(tag, P_CALL_MEMBER),
+        }
+    }
+
+    fn emit_jsx(&mut self, tag: NodeId, arguments: ListId) {
+        let (props, children) = self.items(arguments).split_first().expect("JSX props");
+        self.syntax("<");
+        self.emit_jsx_tag(tag);
+        if !matches!(self.node(*props).data(), IrNodeData::NullLiteral) {
+            self.syntax(" {...");
+            self.emit_expr(*props, P_ASSIGN);
+            self.syntax("}");
+        }
+        if children.is_empty() && !matches!(self.node(tag).data(), IrNodeData::NullLiteral) {
+            self.syntax(" />");
+            return;
+        }
+        self.syntax(">");
+        for &child in children {
+            if matches!(self.node(child).data(), IrNodeData::JsxElement { .. }) {
+                self.emit_node(child);
+            } else {
+                self.syntax("{");
+                self.emit_expr(child, P_ASSIGN);
+                self.syntax("}");
+            }
+        }
+        self.syntax("</");
+        self.emit_jsx_tag(tag);
+        self.syntax(">");
     }
 
     fn emit_arguments(&mut self, arguments: ListId) {

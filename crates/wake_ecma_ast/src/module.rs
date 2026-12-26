@@ -140,6 +140,8 @@ pub struct ExportAllDeclaration<'a> {
 /// 一条依赖：模块说明符 + 种类 + 位置。解析时收集，供 Scan 扇出（不进 arena）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dependency {
+    /// Only compiler-injected usage imports resolve from the consuming application.
+    pub injected_polyfill: bool,
     pub specifier: JsString,
     pub kind: DependencyKind,
     pub span: Span,

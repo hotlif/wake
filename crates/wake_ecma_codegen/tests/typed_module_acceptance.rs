@@ -95,13 +95,28 @@ fn build_bundled_with_minify(
     no_esmodule: bool,
     minify: bool,
 ) -> (ModuleBuild, wake_ecma_codegen::GeneratedModuleRuntimeNames) {
+    build_with_diagnostic(source, dependencies, no_esmodule, minify, None)
+}
+
+fn build_with_diagnostic(
+    source: &str,
+    dependencies: &[LinkedDependency],
+    no_esmodule: bool,
+    minify: bool,
+    expected: Option<&str>,
+) -> (ModuleBuild, wake_ecma_codegen::GeneratedModuleRuntimeNames) {
     let interner = Interner::new();
     let parsed = parse(source, &interner, SourceType::Module);
-    assert!(
-        !parsed.has_errors(),
-        "module acceptance fixture did not parse:\n{source}\n{:?}",
-        parsed.diagnostics
-    );
+    if let Some(message) = expected {
+        assert_eq!(parsed.diagnostics.len(), 1);
+        assert!(parsed.diagnostics[0].message.contains(message));
+    } else {
+        assert!(
+            !parsed.has_errors(),
+            "module acceptance fixture did not parse:\n{source}\n{:?}",
+            parsed.diagnostics
+        );
+    }
     let mut input = OptimizeInput::new(source);
     input.minify = minify;
     input.set_bundled_commonjs(true);
@@ -696,7 +711,9 @@ function unrelatedScope(descriptiveParameter){return descriptiveParameter+descri
 setVisible(8);
 globalThis.__wake_result=[readEval(),readWith({visible:9}),unrelatedScope(4)];
 "#;
-    let build = build_bundled(source, &[linked("dep", 1, true)], true);
+    // Modules reject with. Exercise the conservative optimizer on the recovered tree.
+    let build =
+        build_with_diagnostic(source, &[linked("dep", 1, true)], true, true, Some("with")).0;
     assert_reparses("dynamic-scope import", &build.code, SourceType::Script);
     assert!(build.code.contains("visible"), "{}", build.code);
     assert!(
@@ -722,7 +739,9 @@ with({visible:9}){inside=visible}
 globalThis.__wake_bump_dependency();
 globalThis.__wake_result=[inside,visible];
 "#;
-    let build = build_bundled(source, &[linked("dep", 1, true)], true);
+    // Modules reject with. Exercise the conservative optimizer on the recovered tree.
+    let build =
+        build_with_diagnostic(source, &[linked("dep", 1, true)], true, true, Some("with")).0;
     assert_reparses("with-scoped live import", &build.code, SourceType::Script);
     assert!(build.code.contains("visible"), "{}", build.code);
 

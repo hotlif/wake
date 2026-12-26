@@ -2,7 +2,7 @@
 //!
 //! ## 要解决的冲突
 //!
-//! wake_turbo 引擎的任务输出要求 `'static`，而 arena AST 带生命周期参数——这是两大自研件的
+//! wake_dataflow_engine 引擎的任务输出要求 `'static`，而 arena AST 带生命周期参数——这是两大自研件的
 //! 正面冲突。解法：把 `Bump` arena 与借它的 `Program<'self>` 封在同一个结构里，二者同生共死，
 //! 对外只暴露安全的 [`ModuleAst::with_ast`] 借用接口。
 //!
@@ -225,7 +225,7 @@ impl ModuleAst {
 unsafe impl Send for ModuleAst {}
 unsafe impl Sync for ModuleAst {}
 
-// 让 `ModuleAst` 可直接作 wake_turbo 任务输出（`TaskOutput` 对 `T: Hash` 有 blanket 实现）。
+// 让 `ModuleAst` 可直接作 wake_dataflow_engine 任务输出（`TaskOutput` 对 `T: Hash` 有 blanket 实现）。
 // 指纹用构建时算好的结构 hash（不含指针地址，跨实例/重启稳定，不变量 4）。
 impl std::hash::Hash for ModuleAst {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {

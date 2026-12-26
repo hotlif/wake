@@ -396,7 +396,10 @@ fn optimized_late_peephole_omits_only_effect_free_undefined_returns() {
         "export function empty(){return void 0}export function effect(){return void sideEffect()}";
     let (generated, _) = optimized_codegen(source, false);
 
-    assert!(generated.contains("return;"), "{generated}");
+    assert!(
+        generated.contains("function empty(){return}"),
+        "{generated}"
+    );
     assert!(
         generated.contains("return void sideEffect()"),
         "an effectful void expression must remain at its evaluation site: {generated}"

@@ -349,11 +349,10 @@ fn arrow_functions() {
 }
 
 #[test]
-fn parenthesized_concise_arrow_owns_transform_temps_but_its_parameters_do_not() {
+fn native_arrows_keep_nullish_captures_local() {
     let interner = Interner::new();
-    let mut transform_features = wake_ecma_transform::FeatureSet::default();
-    transform_features.insert(wake_ecma_transform::EcmaFeature::ArrowFunction);
-    transform_features.insert(wake_ecma_transform::EcmaFeature::NullishCoalescing);
+    let mut transform_features = wake_transform_ecma_env::FeatureSet::default();
+    transform_features.insert(wake_transform_ecma_env::EcmaFeature::NullishCoalescing);
     let out = parse_with(
         "const nested = ((value) => read(value) ?? 'fallback');\
          const parameter = ((value = read(null) ?? 'parameter') => value);",
@@ -369,49 +368,12 @@ fn parenthesized_concise_arrow_owns_transform_temps_but_its_parameters_do_not() 
         let Statement::VariableDeclaration(nested_declaration) = program.body[0] else {
             panic!("expected nested arrow declaration")
         };
-        let Expression::Function(nested_function) = nested_declaration.declarations[0]
-            .init
-            .expect("nested arrow initializer")
-        else {
-            panic!("expected the nested arrow to lower to a function")
-        };
-        let nested_body = nested_function.body.expect("lowered arrow body");
-        assert!(
-            matches!(
-                nested_body.statements[0],
-                Statement::VariableDeclaration(declaration) if declaration.kind == VarKind::Var
-            ),
-            "the nested arrow must own its transform temp: {:?}",
-            nested_body.statements
-        );
-
-        let Statement::VariableDeclaration(parameter_declaration) = program.body[1] else {
-            panic!("expected parameter arrow declaration")
-        };
-        let Expression::Function(parameter_function) = parameter_declaration.declarations[0]
-            .init
-            .expect("parameter arrow initializer")
-        else {
-            panic!("expected the parameter arrow to lower to a function")
-        };
-        let Pattern::Assignment(default) = parameter_function.params[0] else {
-            panic!("expected default parameter")
-        };
-        assert!(
-            matches!(
-                default.right,
-                Expression::Logical(logical)
-                    if logical.operator == LogicalOperator::Coalesce
-            ),
-            "the ambiguous parameter cover must remain conservative: {:?}",
-            default.right
-        );
-        assert!(
-            parameter_function
-                .body
-                .is_some_and(|body| matches!(body.statements[0], Statement::Return(_))),
-            "the parameter cover must not inject a temp declaration into its arrow body"
-        );
+        let Expression::Arrow(nested) = nested_declaration.declarations[0].init.unwrap() else {panic!("native arrow")};
+        assert!(matches!(nested.body,ArrowBody::Expression(Expression::Call(_))));
+        let Statement::VariableDeclaration(parameter) = program.body[1] else { panic!("parameter") };
+        let Expression::Arrow(arrow)=parameter.declarations[0].init.unwrap() else {panic!("native arrow")};
+        assert!(matches!(arrow.params[0],Pattern::Assignment(default) if matches!(default.right,Expression::Call(_))));
+        assert!(matches!(arrow.body,ArrowBody::Expression(Expression::Identifier(_))));
     });
 }
 
@@ -520,8 +482,8 @@ fn parenthesized_optional_call_keeps_a_distinct_callee_boundary() {
     });
 
     let interner = Interner::new();
-    let mut transform_features = wake_ecma_transform::FeatureSet::default();
-    transform_features.insert(wake_ecma_transform::EcmaFeature::OptionalChaining);
+    let mut transform_features = wake_transform_ecma_env::FeatureSet::default();
+    transform_features.insert(wake_transform_ecma_env::EcmaFeature::OptionalChaining);
     let out = parse_with(
         "const value=(obj?.method)();",
         &interner,
@@ -554,7 +516,7 @@ fn parenthesized_optional_call_keeps_a_distinct_callee_boundary() {
             callee.expressions.last(),
             Some(Expression::Function(_))
         ));
-        assert!(!wake_ecma_transform::has_optional_chain(call.callee));
+        assert!(!wake_transform_ecma_env::has_optional_chain(call.callee));
     });
 }
 
@@ -673,9 +635,15 @@ fn dependency_extraction() {
 
 #[test]
 fn asi_works() {
-    with_program("const a = 1\nconst b = 2\nreturn\nx", |p| {
-        // return 在模块顶层非法，但错误恢复应仍产出语句；这里换成不含 return 的断言。
-        let _ = p;
+    let recovered = parse(
+        "const a = 1\nconst b = 2\nreturn\nx",
+        &Interner::new(),
+        SourceType::Module,
+    );
+    assert!(recovered.has_errors());
+    recovered.module.with_ast(|p| {
+        assert!(matches!(p.body[2],Statement::Return(r) if r.argument.is_none()));
+        assert!(matches!(p.body[3], Statement::Expression(_)));
     });
     with_program("let a = 1\nlet b = 2\na++\nb--", |p| {
         assert_eq!(p.body.len(), 4);
@@ -1092,8 +1060,11 @@ fn automatic_jsx_helper_pruning_preserves_call_fragment_and_child_spans() {
 #[test]
 fn automatic_jsx_production_children_key_and_spread_contract() {
     let interner = Interner::new();
-    let mut transform_features = wake_ecma_transform::FeatureSet::default();
-    transform_features.insert(wake_ecma_transform::EcmaFeature::ObjectRestSpread);
+    let transform_features =
+        wake_transform_ecma_env::TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(
+            "chrome", "69",
+        )])
+        .required_features();
     let out = parse_with(
         "const single = <Box key={token}>child</Box>;\n\
          const multiple = <Box {...props}><i /><b /></Box>;",
@@ -1242,17 +1213,18 @@ fn automatic_jsx_spread_preserves_order_groups_and_aliases() {
 }
 
 #[test]
-fn automatic_jsx_spread_custom_source_keeps_native_and_legacy_objects() {
-    for legacy in [false, true] {
+fn automatic_jsx_spread_custom_source_keeps_native_spread_at_floor() {
+    for floor in [false, true] {
         let interner = Interner::new();
         let mut options = ParseOptions {
             jsx_import_source: "custom",
             ..ParseOptions::default()
         };
-        if legacy {
-            options
-                .transform_features
-                .insert(wake_ecma_transform::EcmaFeature::ObjectRestSpread);
+        if floor {
+            options.transform_features = wake_transform_ecma_env::TargetEnv::new(vec![
+                wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+            ])
+            .required_features();
         }
         let out = parse_with(
             "const view = <Box {...attrs} />;",
@@ -1265,10 +1237,8 @@ fn automatic_jsx_spread_custom_source_keeps_native_and_legacy_objects() {
             let import = automatic_runtime_import(program);
             assert_eq!(automatic_runtime_binding_names(import, &interner), ["jsx"]);
             let view = call_expression(variable_initializer(program, &interner, "view"));
-            if legacy {
-                assert!(program.object_spread_helper.is_some());
-                assert!(matches!(view.arguments[1], Expression::Call(_)));
-            } else {
+            {
+                assert!(program.object_spread_helper.is_none());
                 assert!(matches!(view.arguments[1], Expression::Object(obj)
                     if matches!(obj.properties.as_slice(), [ObjectMember::Spread(_)])));
             }
@@ -1717,7 +1687,7 @@ fn typescript_7_compatibility_matrix_parses_without_false_dependencies() {
             0,
         ),
         (
-            "type-only modules",
+            "type declarations and inline type bindings",
             "import type { Row } from './row.js';
              import { type Config } from './config.js';
              export type { Result } from './result.js';
@@ -1725,7 +1695,7 @@ fn typescript_7_compatibility_matrix_parses_without_false_dependencies() {
              type Imported = import('./types.js').Value;
              export const ready = true;",
             SourceType::TypeScript,
-            0,
+            2,
         ),
         (
             "runtime modules",
@@ -1900,7 +1870,13 @@ fn import_attributes_parsed() {
 #[test]
 fn import_attributes_do_not_swallow_with_statement() {
     // 反例：`with` 前有换行时是 with 语句，不是引入属性（规范的 [no LineTerminator here]）。
-    let out = parse_ok("import x from 'm'\nwith (o) { y }", SourceType::Script);
+    let out = parse(
+        "import x from 'm'\nwith (o) { y }",
+        &Interner::new(),
+        SourceType::Module,
+    );
+    assert_eq!(out.diagnostics.len(), 1);
+    assert!(out.diagnostics[0].message.contains("with"));
     out.module.with_ast(|p| {
         assert!(matches!(p.body[0], Statement::Import(d) if d.attributes.is_none()));
         assert!(matches!(p.body[1], Statement::With(_)));
@@ -2109,8 +2085,8 @@ fn parse_fingerprint_isolated_by_parse_configuration() {
         "同一源码的 module/script 解析结果必须使用不同指纹"
     );
 
-    let mut transform_features = wake_ecma_transform::FeatureSet::default();
-    transform_features.insert(wake_ecma_transform::EcmaFeature::OptionalChaining);
+    let mut transform_features = wake_transform_ecma_env::FeatureSet::default();
+    transform_features.insert(wake_transform_ecma_env::EcmaFeature::OptionalChaining);
     let lowered = parse_with(
         source,
         &interner,
@@ -2184,5 +2160,383 @@ fn no_panic_on_garbage() {
     ] {
         let out = parse(src, &interner, SourceType::Module);
         let _ = out.dependencies;
+    }
+}
+
+#[test]
+fn runtime_polyfills_are_module_local_and_scope_aware() {
+    use wake_transform_ecma_env::{BrowserTarget, TargetEnv};
+    let dependencies = |version: &str, enabled: bool, source: &str| {
+        let env =
+            TargetEnv::new(vec![BrowserTarget::new("chrome", version)]).with_polyfills(enabled);
+        let interner = Interner::new();
+        let parsed = parse_with(
+            source,
+            &interner,
+            SourceType::Module,
+            ParseOptions {
+                transform_features: env.required_features(),
+                ..Default::default()
+            },
+        );
+        assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
+        parsed
+            .dependencies
+            .iter()
+            .map(|d| d.specifier.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let source = "const a=[2,1]; a.toSorted();a.toSorted();a.includes(2);Promise.allSettled([])";
+    assert_eq!(
+        dependencies("70", true, source),
+        [
+            "wake-polyfill/es.array.to-sorted",
+            "wake-polyfill/es.promise.all-settled"
+        ]
+    );
+    assert!(dependencies("70", false, source).is_empty());
+    assert!(dependencies("120", true, "Promise.allSettled([]);").is_empty());
+    assert!(
+        dependencies(
+            "70",
+            true,
+            "function f(Promise){Promise.allSettled([])} const obj={toSorted(){}};obj.toSorted();"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        dependencies("70", true, "const {groupBy}=Object; Object['groupBy']([]);"),
+        ["wake-polyfill/es.object.group-by"]
+    );
+}
+
+#[test]
+fn polyfill_usage_above_chrome_69() {
+    use wake_transform_ecma_env::{BrowserTarget, TargetEnv};
+    let target = TargetEnv::new(vec![BrowserTarget::new("unknown", "1")]).with_polyfills(true);
+    let interner = Interner::new();
+    for (source, module) in [
+        ("Promise.allSettled(xs)", "es.promise.all-settled"),
+        ("'abc'.replaceAll('b','')", "es.string.replace-all"),
+        ("Object.hasOwn(a,'x')", "es.object.has-own"),
+        ("[2,1].toSorted()", "es.array.to-sorted"),
+        ("Object.groupBy(xs,f)", "es.object.group-by"),
+        ("RegExp.escape(s)", "es.regexp.escape"),
+        ("Array.fromAsync(xs)", "es.array.from-async"),
+        ("new Set().difference(other)", "es.set.difference.v2"),
+        ("Iterator.from(xs).take(2)", "es.iterator.take"),
+        ("new Uint8Array(2).toHex()", "es.uint8-array.to-hex"),
+        ("new Map().getOrInsert('x',2)", "es.map.get-or-insert"),
+        ("Symbol.dispose", "es.symbol.dispose"),
+        ("[].values().map(f)", "es.iterator.map"),
+        ("new Error(msg, {cause})", "es.error.cause"),
+        (
+            "new AggregateError([], msg, {cause})",
+            "es.aggregate-error.cause",
+        ),
+        (
+            "Uint8Array.fromHex(s).toSorted()",
+            "es.typed-array.to-sorted",
+        ),
+    ] {
+        let parsed = parse_with(
+            source,
+            &interner,
+            SourceType::Module,
+            ParseOptions {
+                transform_features: target.required_features(),
+                ..Default::default()
+            },
+        );
+        assert!(!parsed.has_errors(), "{source} {:?}", parsed.diagnostics);
+        assert!(
+            parsed
+                .dependencies
+                .iter()
+                .any(|d| d.specifier.as_str() == Some(format!("wake-polyfill/{module}").as_str())),
+            "{source} {module} {:?}",
+            parsed.dependencies
+        );
+    }
+}
+
+#[test]
+fn polyfills_skip_unreachable_uses_and_shadowed_loop_names() {
+    use wake_transform_ecma_env::{BrowserTarget, TargetEnv};
+    let env = TargetEnv::new(vec![BrowserTarget::new("chrome", "70")]).with_polyfills(true);
+    let interner = Interner::new();
+    for source in [
+        "if(false) Object.groupBy(a,f);",
+        "false && [2,1].toSorted();",
+        "function read(xs){ return xs.map(f).filter(g).includes(x) }",
+        "new Map().set(key,value);Promise.resolve(1);Object.entries(o);",
+        "true ? 42 : Promise.allSettled([]);",
+        "for (const Object of objects) Object.groupBy(a,f);",
+        "const custom={toSorted(){}};custom.toSorted()",
+        "import {Promise} from 'user'; Promise.allSettled([])",
+        "function f(){if(flag){var Promise=custom} Promise.allSettled([])}",
+        "function f({Object}) {Object.groupBy([])}",
+    ] {
+        let parsed = parse_with(
+            source,
+            &interner,
+            SourceType::Module,
+            ParseOptions {
+                transform_features: env.required_features(),
+                ..Default::default()
+            },
+        );
+        assert!(!parsed.has_errors(), "{source} {:?}", parsed.diagnostics);
+        assert!(
+            !parsed.dependencies.iter().any(|d| d
+                .specifier
+                .as_str()
+                .unwrap()
+                .starts_with("wake-polyfill/")),
+            "{source} {:?}",
+            parsed.dependencies
+        );
+    }
+}
+
+#[test]
+fn every_runtime_entry_has_a_usage_or_prerequisite() {
+    use wake_transform_ecma_env::{BrowserTarget, TargetEnv};
+    let target = TargetEnv::new(vec![BrowserTarget::new("unknown", "1")]).with_polyfills(true);
+    let names = Interner::new();
+    let cases = include_str!("../tests/fixtures/polyfill.tsv");
+    let mut missing = Vec::new();
+    assert!(
+        target
+            .required_polyfills()
+            .iter()
+            .eq(cases.lines().map(|row| row.split_once('\t').unwrap().0))
+    );
+    for row in cases.lines() {
+        let (module, source) = row.split_once('\t').unwrap();
+        let result = parse_with(
+            source,
+            &names,
+            SourceType::Module,
+            ParseOptions {
+                transform_features: target.required_features(),
+                ..Default::default()
+            },
+        );
+        assert!(!result.has_errors(), "{source} {:?}", result.diagnostics);
+        let expected = format!("wake-polyfill/{module}");
+        if !result
+            .dependencies
+            .iter()
+            .any(|dep| dep.specifier.as_str() == Some(&expected))
+        {
+            missing.push(row)
+        }
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+#[test]
+fn script_lexical_goals_and_loop_heads() {
+    for (kind, src, valid) in [
+        (
+            SourceType::Script,
+            "a/*\u{2028}*/b; delete\u{a0}x; /x/g\u{3000};",
+            true,
+        ),
+        (
+            SourceType::Script,
+            "<!-- open\n x = y-->10;\n --> close",
+            true,
+        ),
+        (SourceType::Module, "<!-- open\nx()", false),
+        (
+            SourceType::Script,
+            "for (let in xs) {} for (async of => {}; ; ) {}",
+            true,
+        ),
+        (SourceType::Module, "for (let in xs) {}", false),
+        (SourceType::Script, "for (async of xs) {}", false),
+        (SourceType::Module, "for await (async of xs) {}", true),
+        (
+            SourceType::Module,
+            "for (const [x='a' in obj] of list) {}",
+            true,
+        ),
+        (SourceType::Module, "import 'm'\nwith {type:'json'}", true),
+        (
+            SourceType::Module,
+            "const x = function(){} / 2; if(x) /re/.test(s)",
+            true,
+        ),
+    ] {
+        let parsed = parse(src, &Interner::new(), kind);
+        assert_eq!(
+            !parsed.has_errors(),
+            valid,
+            "{src} {:?}",
+            parsed.diagnostics
+        );
+    }
+}
+
+#[test]
+fn typescript_contexts_keep_nested_conditionals_bounded() {
+    let nested = format!("{}done;", "a ? (b) : c => ".repeat(32));
+    for src in [
+        &nested[..],
+        "type R<F> = F extends (...args: infer A) => infer T ? T : never;",
+        "type T<X> = X extends (infer U extends number ? 1 : 0) ? U : never;",
+        "class C { #x = 0; get<T>(a:C):typeof a.#x {return a.#x} }",
+        "export default interface I { is(): boolean }",
+        "try {} catch (e: unknown) {}",
+        "import {type as, type default as T} from 'm';",
+        "const C = class implements I {}",
+    ] {
+        let parsed = parse(src, &Interner::new(), SourceType::TypeScript);
+        assert!(!parsed.has_errors(), "{src} {:?}", parsed.diagnostics);
+    }
+}
+
+#[test]
+fn require_dependencies_only_intern_used_names() {
+    let interner = Interner::new();
+    let result = parse(
+        "export const x = render('x');",
+        &interner,
+        SourceType::Module,
+    );
+    assert!(!result.has_errors());
+    assert!(interner.lookup("require").is_none());
+    let result = parse(r"re\u0071uire('dep');", &interner, SourceType::Module);
+    assert!(!result.has_errors());
+    assert_eq!(result.dependencies.len(), 1);
+    assert_eq!(result.dependencies[0].specifier, "dep");
+}
+
+#[test]
+fn early_errors_respect_context_and_cover_grammar() {
+    for (bad, good) in [
+        ("'use strict'; with(x){}", r#"'use\x20strict'; with(x){}"#),
+        ("function f(a,a){'use strict'}", "function f(a,a){}"),
+        ("function f(x=1){'use strict'}", "function f(x=1){}"),
+        (
+            "class C {#x;static #x;}",
+            "class C {get #x(){} set #x(v){}}",
+        ),
+        (
+            "class C {m(){super.#x}}",
+            "class C extends B {m(){super.x()}}",
+        ),
+        ("let x; {var x;}", "let x; {let x;}"),
+        (
+            "outer:{continue outer;}",
+            "outer:while(true){continue outer;}",
+        ),
+        (
+            "while(1){function f(){break;}}",
+            "while(1){function f(){}break;}",
+        ),
+        ("async(x=await)=>x", "async(x=1)=>x"),
+        ("(a?.b)++", "(a?.b).c++"),
+        ("({a=1})", "({a=1}=obj)"),
+        ("[...x,]=obj", "[...x]=obj"),
+        (
+            "({__proto__:0,__proto__:1})",
+            "({__proto__:0,['__proto__']:1})",
+        ),
+        ("try{}catch({a}){var a}", "try{}catch(a){var a}"),
+        ("function* g(){(x=yield)=>x}", "function* g(){yield 1}"),
+        ("var x=/a/gg;", "var x=/a/gi;"),
+    ] {
+        let result = parse(bad, &Interner::new(), SourceType::Script);
+        assert!(result.has_errors(), "accepted {bad}");
+        parse_ok(good, SourceType::Script);
+    }
+}
+#[test]
+fn module_declarations_and_exports_have_one_scope() {
+    for bad in [
+        "export {missing}",
+        "export const x=1;export {x};",
+        "export default 1;export default 2;",
+        "import {eval} from 'm';",
+        "var x;function x(){}",
+    ] {
+        assert!(
+            parse(bad, &Interner::new(), SourceType::Module).has_errors(),
+            "{bad}"
+        );
+    }
+    parse_ok(
+        "export {x};const x=1;export {y} from 'm';",
+        SourceType::Module,
+    );
+}
+
+#[test]
+fn standalone_grammar_restrictions_preserve_default_typescript() {
+    let interner = Interner::new();
+    for src in [
+        "module M {}",
+        "declare module M.P {}",
+        "namespace N { const a = 1; export {a}; }",
+        "import('x',)",
+    ] {
+        let normal = parse(src, &interner, SourceType::TypeScript);
+        assert!(!normal.has_errors(), "{src}");
+        let restricted = crate::parse_with_syntax(
+            src,
+            &interner,
+            SourceType::TypeScript,
+            crate::SyntaxOptions {
+                strict_namespaces: true,
+                legacy_import_call: true,
+                ..Default::default()
+            },
+        );
+        assert!(restricted.has_errors(), "{src}");
+    }
+}
+
+#[test]
+fn strict_namespace_exports_are_allowed_in_ambient_declarations() {
+    let out = crate::parse_with_syntax(
+        "var x: number; declare namespace N { export { x }; }",
+        &Interner::new(),
+        SourceType::TypeScript,
+        crate::SyntaxOptions {
+            strict_namespaces: true,
+            ..Default::default()
+        },
+    );
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+}
+
+#[test]
+fn typed_early_errors_precede_erasure() {
+    for (bad, good) in [
+        ("export default class A {} export default class B {}", "export default class A {} export class B {}"),
+        ("class C { constructor() {} constructor(x: number) {} }", "class C { constructor(); constructor(x?: number) {} }"),
+        ("try {} catch ({x}) { if (ok) var x; }", "try {} catch ({x}) { function inner() { var x; } }"),
+        ("with (obj) {} export {obj};", "const obj = {}; export {obj};"),
+        ("class C { f(x: any) { return x.#a } }", "class C { #a = 0; f() {return this.#a} }"),
+    ] {
+        assert!(parse(bad, &Interner::new(), SourceType::TypeScript).has_errors(), "{bad}");
+        parse_ok(good, SourceType::TypeScript);
+    }
+}
+
+#[test]
+fn hoisting_follows_function_boundaries_and_loop_heads() {
+    for (bad, good) in [
+        ("let x; if (a) { for (var {x} of b) {} }", "let x; if (a) { (()=>{var x})() }"),
+        ("for (let x of a) { if (ok) var x; }", "for (let x of a) { function f() {var x;} }"),
+        ("let x; {var x;}", "let x; class C {static {var x}}"),
+        ("try{}catch({x}) {var x;}", "try{}catch(x) {var x;}"),
+        ("let x; {var x;}", "{var x;} {let x;}"),
+    ] {
+        assert!(parse(bad, &Interner::new(), SourceType::Script).has_errors(), "{bad}");
+        parse_ok(good, SourceType::Script);
     }
 }
