@@ -6,7 +6,7 @@
 //! 一批通知按路径同时保留声明和物理身份，路由时在各挂载与监听项之间共享解析结果。
 //! 解析结果不跨批次复用。结构变化仍须重新检查目录、软链接和监听覆盖。
 //!
-//! 普通应用默认使用整页 Live Reload。可选入口 CSS 热替换不提供 `import.meta.hot` 或 JS 模块替换。
+//! 普通应用默认使用整页 Live Reload。可选入口 CSS 热替换与显式自接受的模块热替换独立启用。
 //! Federation 的版本化 types-only / isolated-remount /
 //! full-reload 更新是独立协议，不能作为普通应用 HMR 能力的证据。
 //!
@@ -52,11 +52,11 @@ use wake_bundler::{
     FederationBuildPlan, FederationEntryExport, JsxOptions, ResolveOptions,
 };
 use wake_common::{Diagnostic, FileSystem, OsFileSystem};
-use wake_ecma_transform::TargetEnv;
 pub use wake_federation_contract::{
     DevLeaseMessage, DevLeaseReloadReason, DevUpdate, DevUpdateAction,
     FEDERATION_DEV_LEASE_SCHEMA_VERSION, FEDERATION_DEV_MAX_BUILD_LEASES,
 };
+use wake_transform_ecma_env::TargetEnv;
 
 // —— 终端着色（tty + 非 NO_COLOR 时启用）——
 const RESET: &str = "\x1b[0m";
@@ -154,8 +154,13 @@ struct BuildSummary {
 /// 当前产物状态（跨线程共享）。
 #[derive(Clone, Default)]
 struct BundleState {
-    /// Only set for an opted-in application with exactly one eagerly linked stylesheet.
+    deferred: Option<Arc<wake_bundler::DeferredChunk>>,
+    hot: Option<Arc<wake_bundler::HotSnapshot>>,
+    hot_files: std::collections::BTreeMap<u32, String>,
+    patch: Option<(String, String)>,
+    /// Exactly one eagerly linked stylesheet, or one runtime-loaded sheet.
     entry_style: Option<String>,
+    runtime_style: Option<String>,
     /// 最近一次成功构建的**入口** chunk（服务于 `/bundle.js`）。
     js: String,
     /// 非入口 chunk：`文件名 → 源码`。代码分割后由运行时以
@@ -169,6 +174,35 @@ struct BundleState {
     chunk_maps: std::collections::HashMap<String, String>,
     /// 若最近一次构建失败，格式化后的诊断文本；否则 `None`。
     error: Option<String>,
+}
+
+impl BundleState {
+    fn entry_source(&self) -> &str {
+        self.deferred
+            .as_deref()
+            .filter(|pending| pending.id() == 0)
+            .map_or(self.js.as_str(), |pending| pending.code())
+    }
+
+    fn chunk_source(&self, file: &str) -> Option<&str> {
+        let code = self.chunks.get(file)?;
+        if let Some(pending) = &self.deferred
+            && self
+                .hot_files
+                .get(&pending.id())
+                .is_some_and(|name| name == file)
+        {
+            return Some(pending.code());
+        }
+        Some(code)
+    }
+
+    fn same_chunks(&self, next: &Self) -> bool {
+        self.chunks.len() == next.chunks.len()
+            && self.chunks.keys().all(|name| {
+                next.chunks.contains_key(name) && self.chunk_source(name) == next.chunk_source(name)
+            })
+    }
 }
 
 /// One externally observable mount generation. Bundle bytes and Federation routes must move
@@ -984,7 +1018,10 @@ pub struct MountedServeOptions {
     pub resolve_options: ResolveOptions,
     pub define: Vec<(String, String)>,
     pub target_env: TargetEnv,
+    pub typescript_files: Vec<PathBuf>,
+    pub script: wake_common::ScriptOptions,
     pub jsx_import_source: String,
+    pub auto_import_style: wake_bundler::AutoImportStyle,
     /// Filesystem view for generated compile inputs. Application orchestrators may project an
     /// isolated physical generation onto stable logical module paths.
     pub file_system: Option<Arc<dyn FileSystem>>,
@@ -1027,7 +1064,10 @@ pub struct DevMountPlan {
     pub resolve_options: ResolveOptions,
     pub define: Vec<(String, String)>,
     pub target_env: TargetEnv,
+    pub typescript_files: Vec<PathBuf>,
+    pub script: wake_common::ScriptOptions,
     pub jsx_import_source: String,
+    pub auto_import_style: wake_bundler::AutoImportStyle,
     pub file_system: Arc<dyn FileSystem>,
 }
 
@@ -1248,8 +1288,12 @@ pub struct ServeOptions {
     pub proxy: Vec<ProxyRule>,
     /// 已由配置层解析并规范化的浏览器目标。
     pub target_env: TargetEnv,
-    /// AOT DOM automatic runtime 包名。
+    /// 项目解析后的类型检查与 JSX 选项。
+    pub typescript_files: Vec<PathBuf>,
+    pub script: wake_common::ScriptOptions,
+    /// JSX automatic runtime 包名。
     pub jsx_import_source: String,
+    pub auto_import_style: wake_bundler::AutoImportStyle,
     /// Filesystem view for generated compile inputs. `None` uses the host filesystem directly.
     pub file_system: Option<Arc<dyn FileSystem>>,
     /// Additional mount-owned interests. The default source tree, entry and public tree are always
@@ -1282,6 +1326,9 @@ impl Default for ServeOptions {
             open: false,
             proxy: Vec::new(),
             target_env: TargetEnv::default(),
+            typescript_files: Vec::new(),
+            script: Default::default(),
+            auto_import_style: Default::default(),
             jsx_import_source: "@crab-dev/aot-dom".to_string(),
             file_system: None,
             watch_interests: Vec::new(),
@@ -1396,7 +1443,10 @@ fn run_server(
         open,
         proxy,
         target_env,
+        typescript_files,
+        script,
         jsx_import_source,
+        auto_import_style,
         file_system,
         watch_interests,
         refresh,
@@ -1424,7 +1474,11 @@ fn run_server(
     // Federation entries have separate loading contracts.
     let hot_css = !entry_options.extract_css
         && !federation.enabled
-        && std::env::var("WAKE_DEV_CSS_HOT").as_deref() == Ok("1");
+        && entry_options.tree_shaking
+        && match std::env::var("WAKE_DEV_CSS_HOT").as_deref() {
+            Ok(value) => value == "1",
+            Err(_) => html_template.is_some() || root.join("index.html").is_file(),
+        };
     let mut specs = vec![MountSpec {
         hot_css,
         entry_options: EntryOptions {
@@ -1442,7 +1496,10 @@ fn run_server(
             resolve_options,
             define,
             target_env,
+            typescript_files,
+            script,
             jsx_import_source,
+            auto_import_style,
             file_system: file_system.unwrap_or_else(|| Arc::new(OsFileSystem)),
         }),
         watch_interests,
@@ -1488,6 +1545,9 @@ fn run_server(
                 resolve_options: mount.resolve_options,
                 define: mount.define,
                 target_env: mount.target_env,
+                typescript_files: mount.typescript_files,
+                script: mount.script,
+                auto_import_style: mount.auto_import_style,
                 jsx_import_source: mount.jsx_import_source,
                 file_system: mount.file_system.unwrap_or_else(|| Arc::new(OsFileSystem)),
             }),
@@ -2075,8 +2135,16 @@ fn watch_and_rebuild(
     };
     let mut recovery_rescan = true;
 
+    // A standalone app has nothing to serve until the registration fence.
+    // Build the authoritative plan once, after gathering any startup changes.
+    let single_start = workers.len() == 1
+        && !workers[0].spec.federation.enabled
+        && (!workers[0].spec.entry_options.extract_css || workers[0].spec.hot_css);
     let mut primary_summary = None;
     for index in 0..workers.len() {
+        if single_start {
+            break;
+        }
         if workers[index].spec.loading == DevLoading::Lazy {
             continue;
         }
@@ -2813,12 +2881,10 @@ fn watch_and_rebuild(
                 continue;
             }
             let _progress = mount_progress("dev-rebuild", &workers[index].spec);
-            if initializing_eager {
-                workers[index].session = Some(create_mount_session(&workers[index].spec));
-            }
+            let initial = single_start && completes_startup_fence && initializing_eager;
             let workspace = workers[index].spec.name.clone();
             let mount_base = workers[index].spec.base_path.clone();
-            if let Some(handler) = &event_handler {
+            if !initial && let Some(handler) = &event_handler {
                 handler(ServerEvent::RebuildStart {
                     changed_paths: batch.reported_paths(&mount_changed),
                     workspace: workspace.clone(),
@@ -2833,7 +2899,9 @@ fn watch_and_rebuild(
                     mut generated_paths,
                 }) => {
                     let worker = &mut workers[index];
-                    if mount_rescan {
+                    if initializing_eager {
+                        worker.session = Some(create_mount_session(&worker.spec));
+                    } else if mount_rescan {
                         worker
                             .session
                             .as_mut()
@@ -2860,7 +2928,7 @@ fn watch_and_rebuild(
                         &mounts[index].federation_tx,
                         &backend.lease,
                         None,
-                        false,
+                        initial,
                         sty,
                         event_handler.as_ref(),
                         |commit| match commit {
@@ -3050,7 +3118,7 @@ fn watch_and_rebuild(
                         &mounts[index].federation_tx,
                         &backend.lease,
                         Some(candidate),
-                        false,
+                        initial,
                         sty,
                         event_handler.as_ref(),
                         |commit| match commit {
@@ -3542,6 +3610,7 @@ struct MountBuildSession {
 }
 
 impl MountBuildSession {
+    #[cfg(test)]
     fn build_current_generation(
         &mut self,
         request: BuildRequest,
@@ -3646,10 +3715,19 @@ fn create_candidate_mount_session(
         tree_shaking: spec.entry_options.tree_shaking,
         public_path: spec.base_path.clone(),
         source_map: true,
+        module_hot: spec.name.is_none()
+            && !spec.federation.enabled
+            && spec.entry_options.tree_shaking
+            // Docs owns an explicit extraction profile, even on the primary mount.
+            && (!spec.entry_options.extract_css || spec.hot_css)
+            && module_hot_enabled(),
         css_in_js: true,
+        auto_import_style: plan.auto_import_style.clone(),
         code_splitting: true,
+        typescript_files: plan.typescript_files.clone(),
         jsx: JsxOptions {
             development: true,
+            script: plan.script.clone(),
             import_source: plan.jsx_import_source.clone(),
         },
         federation,
@@ -3782,7 +3860,17 @@ fn bundle_state_from_output(output: &wake_bundler::BuildOutput) -> BundleState {
     // response headers rather than mutating those bytes with sourceMappingURL comments.
     let map = output.chunks[output.entry_chunk].source_map.clone();
     BundleState {
+        deferred: None,
+        hot: output.hot.clone(),
+        hot_files: output
+            .chunks
+            .iter()
+            .filter(|c| output.hot.is_some() && !c.is_entry)
+            .map(|c| (c.chunk_id, c.file_name.clone()))
+            .collect(),
+        patch: None,
         entry_style: None,
+        runtime_style: None,
         js: output.bundle.clone(),
         // Non-entry chunks are keyed by their emitted file name because the runtime requests
         // `publicPath + file` directly.
@@ -3852,7 +3940,10 @@ fn rebuild_mount(
         .as_ref()
         .expect("a mount build requires a materialized plan")
         .entry;
-    let (out, generation_fs) = session.build_current_generation(BuildRequest::new(entry));
+    let generation_fs = session.session.file_system_view();
+    let (out, deferred) = session
+        .session
+        .build_for_dev_server(BuildRequest::new(entry));
     // Cache diagnostics refer to a binary snapshot, so there is no source frame to capture.
     // Publish them at the same commit point as the build that observed the problem.
     let cache_warnings: Vec<_> = out
@@ -4043,10 +4134,20 @@ fn rebuild_mount(
             duration_ms: elapsed.as_secs_f64() * 1000.0,
         };
         let mut bundle = bundle_state_from_output(out);
-        if spec.hot_css
-            && let [style] = styles
-        {
-            bundle.entry_style = Some(style.clone());
+        bundle.deferred = deferred;
+        if spec.hot_css {
+            if let [style] = styles {
+                bundle.entry_style = Some(style.clone());
+            } else if styles.is_empty() {
+                // The CLI virtual entry imports the application asynchronously.
+                // Only a single unambiguous runtime stylesheet is eligible.
+                let mut sheets = out.chunks.iter().flat_map(|chunk| &chunk.styles);
+                if let Some(sheet) = sheets.next()
+                    && sheets.next().is_none()
+                {
+                    bundle.runtime_style = Some(sheet.clone());
+                }
+            }
         }
         let html = html.expect("template errors follow the failed candidate path");
         let mut session = Some(session);
@@ -4055,7 +4156,8 @@ fn rebuild_mount(
         // new development bundle with the previous Federation snapshot (or vice versa).
         match commit_watch_backend_publication(lease, candidate, RefreshOutcome::Committed, || {
             let mut published = mount.published.write().unwrap();
-            let style = style_update(&published, &bundle, &html, &spec.base_path);
+            let update = style_update(&published, &bundle, &html, &spec.base_path)
+                .or_else(|| module_update(&published, &mut bundle, &html, &spec.base_path));
             let federation_update = published.install(PublishedMountCandidate {
                 bundle,
                 html,
@@ -4074,7 +4176,7 @@ fn rebuild_mount(
                 );
             }
             if !first && !spec.federation.enabled {
-                let _ = tx.send(style.unwrap_or_else(|| msg_reload(spec.name.as_deref())));
+                let _ = tx.send(update.unwrap_or_else(|| msg_reload(spec.name.as_deref())));
             }
             if !first && let Some(update) = federation_update {
                 publish_federation_build_update(
@@ -4243,11 +4345,19 @@ async fn serve_default(
         }
 
         let bundle = &published.bundle;
+        if let Some((file, code)) = &bundle.patch
+            && &rel == file
+        {
+            return javascript_response(code.clone(), None);
+        }
         if rel == "bundle.js" {
             let map_url = bundle
                 .map
                 .as_ref()
                 .map(|_| format!("{}bundle.js.map", mount.base_path));
+            if let Some(pending) = bundle.deferred.as_ref().filter(|p| p.id() == 0) {
+                return paged_javascript_response(pending.clone(), map_url.as_deref());
+            }
             return javascript_response(bundle.js.clone(), map_url.as_deref());
         }
         if rel == "bundle.js.map" {
@@ -4268,13 +4378,20 @@ async fn serve_default(
         }
 
         // ② chunk（内存）
-        if let Some(code) = bundle.chunks.get(&rel).cloned() {
+        if let Some(code) = bundle.chunks.get(&rel) {
             let map_file = format!("{rel}.map");
             let map_url = bundle
                 .chunk_maps
                 .contains_key(&map_file)
                 .then(|| format!("{}{map_file}", mount.base_path));
-            return javascript_response(code, map_url.as_deref());
+            if let Some(pending) = bundle
+                .deferred
+                .as_ref()
+                .filter(|p| bundle.hot_files.get(&p.id()) == Some(&rel))
+            {
+                return paged_javascript_response(pending.clone(), map_url.as_deref());
+            }
+            return javascript_response(code.clone(), map_url.as_deref());
         }
         // ③ 资源产物（内存）
         if let Some(bytes) = bundle.assets.get(&rel).cloned() {
@@ -4744,6 +4861,14 @@ enum LiveReloadMessage<'a> {
     Ready,
     #[serde(rename = "reload")]
     Reload { mount: &'a str },
+    #[serde(rename = "module")]
+    Module {
+        mount: &'a str,
+        from: &'a str,
+        to: &'a str,
+        id: u32,
+        url: &'a str,
+    },
     #[serde(rename = "style")]
     Style {
         mount: &'a str,
@@ -4775,6 +4900,46 @@ fn msg_reload(mount: Option<&str>) -> String {
     })
 }
 
+fn module_hot_enabled() -> bool {
+    std::env::var("WAKE_DEV_MODULE_HOT").as_deref() != Ok("0")
+}
+
+// The script and its announcement are published in the same mount transaction.
+// A superseded request misses its versioned URL and the client reloads.
+fn module_update(
+    previous: &PublishedMountGeneration,
+    next: &mut BundleState,
+    html: &str,
+    base: &str,
+) -> Option<String> {
+    let current = next.hot.as_ref()?;
+    let old = previous.bundle.hot.as_ref()?;
+    if previous.html != html
+        || previous.bundle.error.is_some()
+        || next.error.is_some()
+        || previous.bundle.assets != next.assets
+        || !previous.bundle.hot_files.keys().eq(next.hot_files.keys())
+    {
+        return None;
+    }
+    let (id, factory) = current.replacement(old)?;
+    let from = &old.token;
+    let to = &current.token;
+    let file = format!("__wake/patch-{from}-{to}.js");
+    let files = serde_json::to_string(&next.hot_files).ok()?;
+    let code =
+        format!("\"use strict\";\nwindow.__wakeApply({from:?},{to:?},{id},{files},{factory});\n");
+    let message = encode_live_reload(LiveReloadMessage::Module {
+        mount: "",
+        from,
+        to,
+        id,
+        url: &format!("{base}{file}"),
+    });
+    next.patch = Some((file, code));
+    Some(message)
+}
+
 fn style_update(
     previous: &PublishedMountGeneration,
     next: &BundleState,
@@ -4782,12 +4947,13 @@ fn style_update(
     base: &str,
 ) -> Option<String> {
     let old = &previous.bundle;
-    let from = old.entry_style.as_ref()?;
-    let to = next.entry_style.as_ref()?;
+    let runtime = old.runtime_style.is_some();
+    let from = old.entry_style.as_ref().or(old.runtime_style.as_ref())?;
+    let to = next.entry_style.as_ref().or(next.runtime_style.as_ref())?;
     if from == to
         || old.error.is_some()
-        || old.js != next.js
-        || old.chunks != next.chunks
+        || runtime != next.runtime_style.is_some()
+        || !old.same_chunks(next)
         || old.assets.len() != next.assets.len()
         || !old.assets.contains_key(from)
         || !next.assets.contains_key(to)
@@ -4798,17 +4964,37 @@ fn style_update(
     {
         return None;
     }
+    // Compare every byte around one emitted reference. Do not accept a
+    // changed factory or a second reference to a sheet still in use.
+    let single_change = |old: &str, new: &str, before: &str, after: &str| {
+        let (Some((left, right)), Some((head, tail))) =
+            (old.split_once(before), new.split_once(after))
+        else {
+            return false;
+        };
+        left == head && right == tail && !right.contains(before) && !tail.contains(after)
+    };
+    if runtime {
+        if previous.html != html
+            || !single_change(
+                old.entry_source(),
+                next.entry_source(),
+                &serde_json::to_string(from).ok()?,
+                &serde_json::to_string(to).ok()?,
+            )
+        {
+            return None;
+        }
+    } else {
+        let link = |path: &str| format!(r#"<link rel="stylesheet" href="{base}{path}">"#);
+        if old.entry_source() != next.entry_source()
+            || !single_change(&previous.html, html, &link(from), &link(to))
+        {
+            return None;
+        }
+    }
     let from = format!("{base}{from}");
     let to = format!("{base}{to}");
-    let link = |path: &str| format!(r#"<link rel="stylesheet" href="{path}">"#);
-    let before = link(&from);
-    let after = link(&to);
-    if previous.html.matches(&before).count() != 1
-        || html.matches(&after).count() != 1
-        || previous.html.split_once(&before) != html.split_once(&after)
-    {
-        return None;
-    }
     Some(encode_live_reload(LiveReloadMessage::Style {
         mount: "",
         from: &from,
@@ -4816,7 +5002,37 @@ fn style_update(
     }))
 }
 
-fn javascript_response(code: String, source_map_url: Option<&str>) -> HttpResponse {
+// Each Bytes view owns the immutable generation it references. No request
+// holds the publication guard while waiting for the socket to become writable.
+struct JsPart(Arc<wake_bundler::DeferredChunk>, usize);
+impl AsRef<[u8]> for JsPart {
+    fn as_ref(&self) -> &[u8] {
+        self.0.part(self.1).expect("existing JS part").as_bytes()
+    }
+}
+
+fn paged_javascript_response(
+    chunk: Arc<wake_bundler::DeferredChunk>,
+    source_map_url: Option<&str>,
+) -> HttpResponse {
+    let size = chunk.byte_len() as u64;
+    let parts = (0..).map_while(move |i| {
+        chunk.part(i)?;
+        Some(Ok::<_, std::io::Error>(web::Bytes::from_owner(JsPart(
+            chunk.clone(),
+            i,
+        ))))
+    });
+    javascript_response(
+        actix_web::body::SizedStream::new(size, futures_util::stream::iter(parts)),
+        source_map_url,
+    )
+}
+
+fn javascript_response<B: actix_web::body::MessageBody + 'static>(
+    code: B,
+    source_map_url: Option<&str>,
+) -> HttpResponse {
     let mut response = HttpResponse::Ok();
     response
         .content_type("application/javascript; charset=utf-8")
@@ -5081,6 +5297,10 @@ const CLIENT_RUNTIME_TEMPLATE: &str = r#"(function () {
       if (m.type === "reload") discardStyle();
       if (m.schemaVersion === "wake.federation.dev-update.v1") { handleFederationUpdate(m); }
       else if (m.type === "reload") { clearError(); location.reload(); }
+      else if (m.type === "module") {
+        clearError();
+        if (window.__wakeUpdate) window.__wakeUpdate(m); else location.reload();
+      }
       else if (m.type === "style") { clearError(); replaceStyle(m); }
       else if (m.type === "error") { showError(m.message); }
       else if (m.type === "ready") { clearError(); }
@@ -5093,7 +5313,14 @@ const CLIENT_RUNTIME_TEMPLATE: &str = r#"(function () {
 "#;
 
 fn client_runtime() -> String {
-    CLIENT_RUNTIME_TEMPLATE.replace("__WAKE_LIVE_RELOAD_ENDPOINT__", LIVE_RELOAD_ENDPOINT)
+    let mut client = String::new();
+    if module_hot_enabled() {
+        client.push_str(include_str!("module_hot.js"));
+    }
+    client.push_str(
+        &CLIENT_RUNTIME_TEMPLATE.replace("__WAKE_LIVE_RELOAD_ENDPOINT__", LIVE_RELOAD_ENDPOINT),
+    );
+    client
 }
 
 #[cfg(test)]

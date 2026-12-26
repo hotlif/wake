@@ -298,3 +298,32 @@ node npm/aot-dom/bench/lists.mjs /path/to/chrome after/sizes.json before/sizes.j
 使用稳定键和原始订单对象，交给浏览器按文档顺序布局。列表重排不需要逐行写入位置属性。
 当业务有稳定的分组键时，参考[订单页的分组实现](./bench/orders/README.md#浏览器布局与分组)。
 它将节点移动和内容更新限制在相关组内，让浏览器自行决定何时渲染屏外内容。
+
+### 开发时保留组件状态
+
+JSX/TSX 模块中唯一导出的大写命名函数组件会自动注册。
+
+```tsx
+import { useState } from '@crab-dev/aot-dom'
+
+export function Counter() {
+  const [count, setCount] = useState(0)
+  return <button onClick={() => setCount(count + 1)}>{count}</button>
+}
+```
+
+需要显式注册时，可在模块末尾调用 `if (typeof module !== 'undefined' && module.hot) module.hot.acceptComponent(Counter)`。
+
+仅适用开发 JSX 运行时。每个挂载实例按调用顺序恢复自己的状态，更新时重新执行组件并清理旧副作用。
+状态与引用相对顺序改变、数量改变、导出不匹配或依赖图变化会触发整页刷新。交换同类状态槽后请手动刷新。
+同步挂载的已注册子组件按类型和稳定键恢复状态，没有键时按类型和挂载顺序恢复。
+组件外的节点保持不动。
+
+热更新时，同一组件和父节点下的普通 HTML 表单按稳定键、静态 id、字段名或无标识位置匹配。
+兼容的输入框保留原节点、非受控值和选区。受控属性按新绑定写入。
+类型或字段身份改变时创建新节点。组件内的 `useRef` 按调用顺序恢复，同一节点上的同一回调引用不会重复解绑，变更或卸载时仍会清理。
+
+开发服务器默认启用组件热更新，可用 `WAKE_DEV_MODULE_HOT=0` 关闭。动态列表应使用稳定键。
+展开属性按实际生效的属性来源匹配。自定义元素复用时保留实例。
+同一组件内，唯一键或静态 id 可以跨容器匹配，重复标识和跨表单移动不参与跨容器恢复。
+旧浏览器移动节点可能触发失焦或自定义元素重新连接，提交时尽量恢复原焦点和文本选区。
