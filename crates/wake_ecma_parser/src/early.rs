@@ -332,15 +332,14 @@ impl<'a, 's, const LOWER: bool> Parser<'a, 's, LOWER> {
                     _ => {}
                 },
                 Statement::FunctionDeclaration(f) => {
-                    if let Some(id) = f.id {
-                        if !block
+                    if let Some(id) = f.id
+                        && (!block
                             || strict
                             || f.is_async
                             || f.is_generator
-                            || ordinary.insert(id.name)
-                        {
-                            add(id.name, id.span, function_lexical)
-                        }
+                            || ordinary.insert(id.name))
+                    {
+                        add(id.name, id.span, function_lexical)
                     }
                 }
                 Statement::ClassDeclaration(c) => {

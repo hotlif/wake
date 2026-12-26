@@ -1380,8 +1380,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 self.regex_expression(span)
             }
             TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
-                let template = self.parse_template_literal(false);
-                template
+                self.parse_template_literal(false)
             }
             TokenKind::Keyword(Keyword::True) => {
                 self.bump();
