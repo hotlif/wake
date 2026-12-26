@@ -143,6 +143,15 @@ fn check_exports(
                 continue;
             }
             let name = interner.intern(&local.value);
+            // Runtime lowering omits ambient exports. Their source declarations
+            // may still supply a value alongside a type of the same name.
+            if values
+                .model
+                .resolve_in(0, name)
+                .is_some_and(|symbol| values.ambient_value_symbols.contains(&symbol))
+            {
+                continue;
+            }
             let Some(symbol) = types.resolve_in(types.scope_at(local.span), name) else {
                 continue;
             };

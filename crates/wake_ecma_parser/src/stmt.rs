@@ -2827,6 +2827,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         };
         for (local, exported) in names {
             self.annotations.push(TypeFact::TypeExport {
+                implicit: None,
                 request,
                 local: name(local),
                 exported: name(exported),

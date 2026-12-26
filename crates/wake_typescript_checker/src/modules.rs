@@ -86,6 +86,7 @@ impl Checker<'_> {
                 stars.push((request, dep));
             }
             if let TypeFact::TypeExport {
+                implicit,
                 request,
                 local,
                 exported,
@@ -104,6 +105,9 @@ impl Checker<'_> {
                         .or_else(|| self.definitions.imported.get(&name).cloned())
                 };
                 if let Some(template) = template {
+                    if let Some(span) = implicit {
+                        self.check_type_export(span);
+                    }
                     out.aliases
                         .insert(self.interner.resolve(exported), template);
                 }
