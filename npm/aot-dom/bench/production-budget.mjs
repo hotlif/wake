@@ -1,20 +1,24 @@
 // Reviewed ceilings in bytes, in the order JS raw, JS gzip, initial raw,
 // initial gzip. Never derive limits from the build under test.
+// The six direct-text cases include the Chrome 69 Promise fallback (+128
+// raw, +32 gzip). Packed and todo keep their raw cap and reserve 256 gzip
+// bytes for the shared scheduler, own-property fallback and hot state hooks.
+// Static-only pages must still omit all scheduling code.
 const budgets = {
   native:    { explicit: [640, 400, 740, 500], html: [1040, 540, 1160, 660] },
   static:    { explicit: [1500, 820, 1620, 920], html: [1560, 840, 1680, 960] },
   decorated: { explicit: [1820, 980, 1940, 1080], html: [1880, 1000, 2000, 1120] },
-  labeled:   { explicit: [2660, 1320, 2780, 1440], html: [2720, 1340, 2840, 1460] },
-  counter:   { explicit: [2620, 1300, 2740, 1400], html: [2660, 1320, 2800, 1440] },
+  labeled:   { explicit: [2788, 1352, 2908, 1472], html: [2848, 1372, 2968, 1492] },
+  counter:   { explicit: [2748, 1332, 2868, 1432], html: [2788, 1352, 2928, 1472] },
   cell:      { explicit: [20560, 7320, 20680, 7420], html: [20620, 7340, 20740, 7460] },
-  computed:  { explicit: [3300, 1600, 3420, 1700], html: [3340, 1620, 3480, 1740] },
-  data:      { explicit: [3320, 1600, 3440, 1720], html: [3360, 1620, 3500, 1740] },
-  disabled:  { explicit: [3320, 1600, 3440, 1720], html: [3360, 1620, 3500, 1740] },
+  computed:  { explicit: [3428, 1632, 3548, 1732], html: [3468, 1652, 3608, 1772] },
+  data:      { explicit: [3448, 1632, 3568, 1752], html: [3488, 1652, 3628, 1772] },
+  disabled:  { explicit: [3448, 1632, 3568, 1752], html: [3488, 1652, 3628, 1772] },
   input:     { explicit: [23360, 8320, 23460, 8440], html: [23400, 8360, 23520, 8480] },
-  sites:     { explicit: [3460, 1320, 3580, 1440], html: [3520, 1340, 3640, 1460] },
+  sites:     { explicit: [3588, 1352, 3708, 1472], html: [3648, 1372, 3768, 1492] },
   repeated:  { explicit: [27600, 10040, 27720, 10140], html: [27640, 10060, 27780, 10180] },
-  packed:    { explicit: [44260, 15920, 44360, 16020], html: [44300, 15940, 44420, 16060] },
-  todo:      { explicit: [46560, 17040, 49140, 18220], html: [46620, 17060, 49220, 18240] },
+  packed:    { explicit: [44260, 16176, 44360, 16276], html: [44300, 16196, 44420, 16316] },
+  todo:      { explicit: [46560, 17296, 49140, 18476], html: [46620, 17316, 49220, 18496] },
 }
 
 function checkSize(label, value, limit) {

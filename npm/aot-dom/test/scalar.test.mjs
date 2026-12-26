@@ -108,3 +108,21 @@ test('scalar bindings preserve SVG booleans, event aliases and setup rollback', 
   })), /setup failed/)
   assert.equal(root.childNodes.length, 0)
 })
+
+test('direct text batches updates without a native queueMicrotask', async () => {
+  const root = document.createElement('main')
+  const [read, write] = closed.textState(0)
+  const dispose = closed.mountText(root, h('span', { children: read }))
+  const native = globalThis.queueMicrotask
+  try {
+    globalThis.queueMicrotask = undefined
+    write(1)
+    write(2)
+    assert.equal(root.textContent, '0')
+    await Promise.resolve()
+    assert.equal(root.textContent, '2')
+  } finally {
+    globalThis.queueMicrotask = native
+    dispose()
+  }
+})

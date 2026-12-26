@@ -1,4 +1,4 @@
-import { enqueueMicrotask } from './microtask.js'
+import { enqueueMicrotask } from './static.js'
 import type { Root, Job, Observer } from './reactivity.js'
 import type { Cleanup, Ref, Setter } from '../types/index.js'
 import { advancePropagation, cell, createDirectEffect, createEffect, createMemo, createSignal, untrack, writeSignal } from './reactivity.js'

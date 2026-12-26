@@ -1,4 +1,12 @@
-import { enqueueMicrotask } from './microtask.js'
+// Chrome 69 has Promise jobs but no queueMicrotask. Surface errors as uncaught
+// exceptions instead of turning scheduler failures into unhandled rejections.
+export function enqueueMicrotask(task: () => void) {
+  if (typeof queueMicrotask === 'function') return queueMicrotask(task)
+  Promise.resolve().then(() => { task() }).catch(error => {
+    setTimeout(() => { throw error }, 0)
+  })
+}
+
 // Closed trees. Keep both the static and direct text paths independent of
 // general component scopes, subscriptions, keyed reconciliation and effects.
 type Parent = Element | DocumentFragment
@@ -70,8 +78,10 @@ type View = { type: string | (() => View); props: Record<string, unknown> }
 export function textState(value: Scalar) {
   const read: Read = () => value
   // Match the debugger's state.value binding without installing a subscriber.
-  if (typeof globalThis !== 'undefined' && (globalThis as { __WAKE_DEBUG_STATE__?: boolean }).__WAKE_DEBUG_STATE__) {
-    Object.defineProperty(read, 'value', { get: read })
+  if (typeof globalThis !== 'undefined') {
+    if ((globalThis as { __WAKE_DEBUG_STATE__?: boolean }).__WAKE_DEBUG_STATE__) {
+      Object.defineProperty(read, 'value', { get: read })
+    }
   }
   return [read, (next: Scalar | ((previous: Scalar) => Scalar)) => {
     const updated = typeof next === 'function' ? next(value) : next
