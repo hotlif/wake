@@ -1,0 +1,66 @@
+[package]
+name = "wake_dataflow_engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Typed, event-driven pipelines with nested workshops and time budgets"
+
+[lints]
+workspace = true
+
+[features]
+default = ["parallel"]
+stage-profile = ["parallel", "wake_common/stage-profile"]
+parallel = ["dep:once_cell", "dep:crossbeam-deque", "dep:crossbeam-queue", "dep:atomic-wait", "dep:wake_common"]
+incremental = ["parallel", "dep:wake_turbo_macros", "dep:xxhash-rust", "dep:crossbeam-utils", "dep:boxcar", "dep:arc-swap"]
+io = ["parallel", "dep:tempfile"]
+full = ["io", "incremental"]
+
+[dependencies]
+once_cell = { workspace = true, optional = true }
+wake_common = { workspace = true, optional = true }
+crossbeam-queue = { workspace = true, optional = true }
+wake_turbo_macros = { workspace = true, optional = true }
+xxhash-rust = { workspace = true, optional = true }
+crossbeam-utils = { workspace = true, optional = true }
+boxcar = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crossbeam-deque = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os="linux", target_os="android", target_os="macos", target_os="ios", target_os="watchos", target_os="freebsd", windows))'.dependencies]
+atomic-wait = { workspace = true, optional = true }
+
+# loom 并发模型检查：仅在 `--cfg loom` 下编译，验证 single-flight 协议（tests/loom_single_flight.rs）。
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+boxcar = { workspace = true, features = ["loom"] }
+
+# Loom 模型无需基准工具。
+[target.'cfg(not(loom))'.dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "engine"
+harness = false
+required-features = ["incremental"]
+
+[[example]]
+name = "spike_red_green"
+required-features = ["incremental"]
+path = "examples/spike_red_green.rs"
+
+[[example]]
+name = "work_stealing"
+required-features = ["parallel"]
+
+[[example]]
+name = "dataflow"
+required-features = ["parallel"]
+
+[[example]]
+name = "wide_graph"
+required-features = ["parallel"]
