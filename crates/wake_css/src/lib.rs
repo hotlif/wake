@@ -100,13 +100,22 @@ impl<'a> CssMinifier<'a> {
         }
     }
 
+    // An empty token stream and a single whitespace token are different custom
+    // property values in older engines. Preserve the latter even before a final }.
+    fn finish_value(&mut self) {
+        if self.pending_space && self.output.ends_with(':') {
+            self.flush_space();
+        }
+        self.pending_space = false;
+    }
+
     fn write_nodes(&mut self, nodes: &[CssSyntaxNode]) {
         for node in nodes {
             match node.kind {
                 CssSyntaxKind::Comment => {}
                 CssSyntaxKind::Whitespace => self.pending_space = true,
                 CssSyntaxKind::Comma | CssSyntaxKind::Semicolon => {
-                    self.pending_space = false;
+                    self.finish_value();
                     self.push_token(node.span, node.serialization_type);
                     self.suppress_space = true;
                 }
@@ -125,7 +134,14 @@ impl<'a> CssMinifier<'a> {
         self.push_token(node.head_span, node.serialization_type);
         self.suppress_space = true;
         self.write_nodes(&node.children);
-        self.pending_space = false;
+        // cssparser can omit trailing trivia when the nested parser is exhausted.
+        if let Some(last) = node.children.last()
+            && matches!(last.kind, CssSyntaxKind::Colon)
+            && last.span.hi < node.content_span().hi
+        {
+            self.pending_space = true;
+        }
+        self.finish_value();
         if self.output.ends_with(';') {
             self.output.pop();
         }
@@ -192,6 +208,21 @@ struct SourceEdit {
 
 /// 分析一段 CSS：从共享 CST 提取 `@import` 依赖和 `url()` 引用，其余透传到 `code`。
 pub fn analyze(src: &str) -> CssModule {
+    // A dependency needs an at-keyword or a url() token. Escapes may spell a function
+    // name, so leave those to the CST. No selector or value is rewritten by this scan.
+    let bytes = src.as_bytes();
+    let possible_dependency = bytes.iter().enumerate().any(|(i, byte)| match byte {
+        b'@' | b'\\' => true,
+        b'(' if i >= 3 => bytes[i - 3..i].eq_ignore_ascii_case(b"url"),
+        _ => false,
+    });
+    if !possible_dependency {
+        return CssModule {
+            code: src.to_owned(),
+            ..Default::default()
+        };
+    }
+
     let tree = CssSyntaxTree::parse(src, Span::new(0, src.len() as u32));
     let import_records = collect_imports(src, &tree.nodes);
     let removals = import_records

@@ -1,5 +1,6 @@
 //! File-system-independent language intelligence for `@crab-dev/css`.
 
+mod completion;
 mod facts;
 mod virtual_document;
 
@@ -10,7 +11,7 @@ use wake_css::syntax::{
 };
 use wake_css_in_js::value::{Scope, StaticExports, collect_imports};
 use wake_css_in_js::{
-    CssTemplateKind, collect_static_exports_with, discover_css_templates, transform,
+    CssTemplateKind, collect_static_exports_with, discover_css_inputs, transform,
 };
 use wake_ecma_ast::SourceType;
 use wake_ecma_parser::{ParseOutput, parse};
@@ -67,6 +68,9 @@ pub struct Completion {
     pub detail: String,
     pub documentation: String,
     pub insert_text: String,
+    pub replace: Span,
+    pub snippet: Option<String>,
+    pub filter_text: String,
     pub kind: CompletionKind,
 }
 
@@ -81,6 +85,11 @@ pub enum SemanticKind {
     Property,
     Value,
     Keyword,
+    Selector,
+    Pseudo,
+    Variable,
+    Color,
+    Comment,
     Number,
     String,
     Function,
@@ -128,6 +137,9 @@ pub struct LanguageDocument {
     parsed: ParseOutput,
     virtual_documents: Vec<VirtualCssDocument>,
     syntax_trees: Vec<CssSyntaxTree>,
+    variable_defaults: Vec<Span>,
+    index: std::sync::OnceLock<completion::Index>,
+    leaf_exports: std::sync::OnceLock<StaticExports>,
     diagnostics: Vec<LanguageDiagnostic>,
 }
 
@@ -141,9 +153,9 @@ impl LanguageDocument {
         let source = source.into();
         let interner = Interner::new();
         let parsed = parse(&source, &interner, language.source_type());
-        let templates = parsed
+        let (templates, variable_defaults) = parsed
             .module
-            .with_ast(|program| discover_css_templates(program, &interner));
+            .with_ast(|program| discover_css_inputs(program, &interner));
         let virtual_documents = templates
             .iter()
             .map(|template| VirtualCssDocument::from_template(&source, template))
@@ -174,6 +186,9 @@ impl LanguageDocument {
             parsed,
             virtual_documents,
             syntax_trees,
+            variable_defaults,
+            index: Default::default(),
+            leaf_exports: Default::default(),
             diagnostics,
         }
     }
@@ -213,117 +228,23 @@ impl LanguageDocument {
         })
     }
 
-    pub fn static_exports(&self, imported: &Scope) -> StaticExports {
+    pub fn static_reexports(&self) -> Vec<wake_css_in_js::value::StaticReexport> {
         self.parsed.module.with_ast(|program| {
-            collect_static_exports_with(program, &self.interner, self.source.name(), imported)
+            wake_css_in_js::value::collect_static_reexports(program, &self.interner)
         })
     }
 
-    pub fn completions(&self, host_offset: u32) -> Option<Vec<Completion>> {
-        let (index, document) = self
-            .virtual_documents
-            .iter()
-            .enumerate()
-            .find(|(_, document)| document.contains_host_offset(host_offset))?;
-        let virtual_offset = document.host_to_virtual_offset(host_offset)?;
-        let tree = &self.syntax_trees[index];
-        let node = tree.node_at_cursor(virtual_offset);
-        let prefix = node
-            .and_then(|node| {
-                document
-                    .text
-                    .get(node.span.lo as usize..virtual_offset as usize)
+    pub fn static_exports(&self, imported: &Scope) -> StaticExports {
+        let collect = || {
+            self.parsed.module.with_ast(|program| {
+                collect_static_exports_with(program, &self.interner, self.source.name(), imported)
             })
-            .unwrap_or("");
-        if matches!(
-            node.map(|node| &node.kind),
-            Some(CssSyntaxKind::AtKeyword(_))
-        ) {
-            return Some(
-                facts::css_facts()
-                    .at_rules
-                    .iter()
-                    .filter(|value| value.starts_with(prefix))
-                    .map(|value| completion(value, "CSS at-rule", "", CompletionKind::Keyword))
-                    .collect(),
-            );
+        };
+        if imported.is_empty() {
+            self.leaf_exports.get_or_init(collect).clone()
+        } else {
+            collect()
         }
-        let declaration = tree.declaration_at(virtual_offset).or_else(|| {
-            tree.declarations.iter().rev().find(|declaration| {
-                declaration.colon_span.hi <= virtual_offset
-                    && document
-                        .text
-                        .get(declaration.colon_span.hi as usize..virtual_offset as usize)
-                        .is_some_and(|trailing| trailing.chars().all(char::is_whitespace))
-            })
-        });
-        if font_feature_rule_at(&tree.items, Span::new(virtual_offset, virtual_offset)).is_some() {
-            // Feature names are user-defined; their numeric values are not CSS property values.
-            return Some(Vec::new());
-        }
-        if let Some(declaration) = declaration
-            && virtual_offset >= declaration.colon_span.hi
-            && let Some(property) = facts::property(&declaration.name)
-        {
-            let value_prefix = node
-                .filter(|node| {
-                    matches!(node.kind, CssSyntaxKind::Ident(_))
-                        && declaration.colon_span.hi <= node.span.lo
-                })
-                .and_then(|node| {
-                    document
-                        .text
-                        .get(node.span.lo as usize..virtual_offset as usize)
-                })
-                .unwrap_or("");
-            return Some(
-                property
-                    .values
-                    .iter()
-                    .filter(|value| value.starts_with(value_prefix))
-                    .map(|value| {
-                        completion(
-                            value,
-                            &format!("Value for {}", property.name),
-                            &property.description,
-                            CompletionKind::Value,
-                        )
-                    })
-                    .collect(),
-            );
-        }
-        if node.is_some_and(|node| {
-            matches!(node.kind, CssSyntaxKind::Ident(_))
-                && tree
-                    .previous_significant(node.span)
-                    .is_some_and(|previous| matches!(previous.kind, CssSyntaxKind::Colon))
-        }) {
-            let prefix = format!(":{prefix}");
-            return Some(
-                facts::css_facts()
-                    .pseudos
-                    .iter()
-                    .filter(|value| value.starts_with(&prefix))
-                    .map(|value| {
-                        completion(value, "CSS pseudo selector", "", CompletionKind::Keyword)
-                    })
-                    .collect(),
-            );
-        }
-        Some(
-            facts::css_facts()
-                .properties
-                .iter()
-                .filter(|property| property.name.starts_with(prefix))
-                .map(|property| Completion {
-                    label: property.name.clone(),
-                    detail: "CSS property".to_string(),
-                    documentation: property.description.clone(),
-                    insert_text: format!("{}: ", property.name),
-                    kind: CompletionKind::Property,
-                })
-                .collect(),
-        )
     }
 
     pub fn hover(&self, host_offset: u32) -> Option<Hover> {
@@ -385,6 +306,32 @@ impl LanguageDocument {
         for (document, tree) in self.virtual_documents.iter().zip(&self.syntax_trees) {
             colors.extend(document_colors(document, tree));
         }
+        for literal in &self.variable_defaults {
+            let raw = literal.slice(self.source.src());
+            if raw.len() < 3
+                || !matches!(raw.as_bytes()[0], b'\'' | b'"')
+                || raw.as_bytes().first() != raw.as_bytes().last()
+                || raw.contains('\\')
+            {
+                continue;
+            }
+            let value = &raw[1..raw.len() - 1];
+            if !value.starts_with('#') && !value.contains('(') {
+                continue;
+            }
+            let span = Span::new(literal.lo + 1, literal.hi - 1);
+            let tree = CssSyntaxTree::parse_with_context(
+                value,
+                Span::new(0, value.len() as u32),
+                CssSyntaxContext::ComponentValues,
+            );
+            if let [node] = tree.nodes.as_slice()
+                && let Some((r, g, b, a)) = literal_color(node)
+            {
+                colors.push(document_color(span, r, g, b, a));
+            }
+        }
+        colors.sort_unstable_by_key(|color| color.span.lo);
         colors
     }
 
@@ -546,47 +493,46 @@ fn font_feature_rule_at(items: &[CssSyntaxItem], span: Span) -> Option<&str> {
     None
 }
 
-fn completion(label: &str, detail: &str, documentation: &str, kind: CompletionKind) -> Completion {
-    Completion {
-        label: label.to_string(),
-        detail: detail.to_string(),
-        documentation: documentation.to_string(),
-        insert_text: label.to_string(),
-        kind,
-    }
-}
-
 fn semantic_tokens(document: &VirtualCssDocument, tree: &CssSyntaxTree) -> Vec<SemanticToken> {
     let mut result = Vec::new();
+    let mut after_colon = false;
     tree.visit(|node| {
-        let (virtual_span, kind) = match &node.kind {
-            CssSyntaxKind::QuotedString(_) | CssSyntaxKind::Url(_) => {
-                (node.span, SemanticKind::String)
-            }
+        let pseudo = after_colon;
+        after_colon = matches!(node.kind, CssSyntaxKind::Colon);
+        let kind = match &node.kind {
+            CssSyntaxKind::Comment => SemanticKind::Comment,
+            CssSyntaxKind::QuotedString(_) | CssSyntaxKind::Url(_) => SemanticKind::String,
             CssSyntaxKind::Number(_)
             | CssSyntaxKind::Percentage(_)
-            | CssSyntaxKind::Dimension { .. } => (node.span, SemanticKind::Number),
-            CssSyntaxKind::AtKeyword(_) => (node.span, SemanticKind::Keyword),
-            CssSyntaxKind::Function(_) => (
-                Span::new(node.head_span.lo, node.head_span.hi.saturating_sub(1)),
-                SemanticKind::Function,
-            ),
-            CssSyntaxKind::Ident(_) => {
-                let kind = match tree.declaration_at(node.span.lo) {
-                    Some(declaration) if declaration.name_span == node.span => {
-                        SemanticKind::Property
-                    }
-                    Some(declaration)
-                        if declaration.value_span.lo <= node.span.lo
-                            && node.span.hi <= declaration.value_span.hi =>
-                    {
-                        SemanticKind::Value
-                    }
-                    _ => SemanticKind::Keyword,
-                };
-                (node.span, kind)
+            | CssSyntaxKind::Dimension { .. } => SemanticKind::Number,
+            CssSyntaxKind::AtKeyword(_) => SemanticKind::Keyword,
+            CssSyntaxKind::Hash(_) | CssSyntaxKind::IdHash(_) if in_value(tree, node) => {
+                if literal_color(node).is_some() {
+                    SemanticKind::Color
+                } else {
+                    SemanticKind::Value
+                }
             }
+            CssSyntaxKind::Hash(_) | CssSyntaxKind::IdHash(_) | CssSyntaxKind::Delim('&') => {
+                SemanticKind::Selector
+            }
+            CssSyntaxKind::Function(_) if pseudo && !in_value(tree, node) => SemanticKind::Pseudo,
+            CssSyntaxKind::Function(_) => SemanticKind::Function,
+            CssSyntaxKind::Ident(name) if name.starts_with("--") => SemanticKind::Variable,
+            CssSyntaxKind::Ident(_) => match tree.declaration_at(node.span.lo) {
+                Some(d) if d.name_span == node.span => SemanticKind::Property,
+                Some(d) if d.value_span.lo <= node.span.lo && node.span.hi <= d.value_span.hi => {
+                    SemanticKind::Value
+                }
+                _ if pseudo => SemanticKind::Pseudo,
+                _ => SemanticKind::Selector,
+            },
             _ => return,
+        };
+        let virtual_span = if matches!(node.kind, CssSyntaxKind::Function(_)) {
+            Span::new(node.head_span.lo, node.head_span.hi.saturating_sub(1))
+        } else {
+            node.span
         };
         if let Some(span) = document.virtual_to_host_span(virtual_span) {
             result.push(SemanticToken { span, kind });
@@ -595,31 +541,35 @@ fn semantic_tokens(document: &VirtualCssDocument, tree: &CssSyntaxTree) -> Vec<S
     result
 }
 
-fn document_colors(document: &VirtualCssDocument, tree: &CssSyntaxTree) -> Vec<DocumentColor> {
-    let mut colors = Vec::new();
-    tree.visit(|node| match &node.kind {
-        CssSyntaxKind::Hash(value) | CssSyntaxKind::IdHash(value) => {
-            if let Some((red, green, blue, alpha)) = parse_hex_color(value)
-                && let Some(span) = document.virtual_to_host_span(node.span)
-            {
-                colors.push(document_color(span, red, green, blue, alpha));
-            }
-        }
+fn in_value(tree: &CssSyntaxTree, node: &CssSyntaxNode) -> bool {
+    tree.declaration_at(node.span.lo)
+        .is_some_and(|d| d.value_span.lo <= node.span.lo && node.span.hi <= d.value_span.hi)
+}
+
+fn literal_color(node: &CssSyntaxNode) -> Option<(f32, f32, f32, f32)> {
+    match &node.kind {
+        CssSyntaxKind::Hash(value) | CssSyntaxKind::IdHash(value) => parse_hex_color(value),
         CssSyntaxKind::Function(name)
             if node.closed
-                && matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "rgb" | "rgba" | "hsl" | "hsla"
-                ) =>
+                && ["rgb", "rgba", "hsl", "hsla"]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known)) =>
         {
-            let parsed = parse_color_function(name, &node.children);
-            if let Some((red, green, blue, alpha)) = parsed
-                && let Some(span) = document.virtual_to_host_span(node.span)
-            {
-                colors.push(document_color(span, red, green, blue, alpha));
-            }
+            parse_color_function(name, &node.children)
         }
-        _ => {}
+        _ => None,
+    }
+}
+
+fn document_colors(document: &VirtualCssDocument, tree: &CssSyntaxTree) -> Vec<DocumentColor> {
+    let mut colors = Vec::new();
+    tree.visit(|node| {
+        if let Some((r, g, b, a)) = literal_color(node)
+            && in_value(tree, node)
+            && let Some(span) = document.virtual_to_host_span(node.span)
+        {
+            colors.push(document_color(span, r, g, b, a));
+        }
     });
     colors
 }
@@ -751,6 +701,9 @@ fn parse_alpha(value: ColorComponent<'_>) -> Option<f32> {
 }
 
 fn parse_hex_color(value: &str) -> Option<(f32, f32, f32, f32)> {
+    if !value.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
     let expand = |value: u8| ((value << 4) | value) as f32 / 255.0;
     let pair = |part: &str| {
         u8::from_str_radix(part, 16)

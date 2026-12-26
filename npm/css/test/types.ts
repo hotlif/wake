@@ -1,9 +1,7 @@
 import {
-  assignVars,
   createVar,
   css,
   cx,
-  defineTokens,
   globalStyle,
   keyframes,
   type CSSVar,
@@ -11,8 +9,8 @@ import {
   type KeyframesName,
 } from '@crab-dev/css'
 
-const accent = createVar('accent')
-const spacing = createVar('spacing')
+const accent = createVar('red')
+const spacing = createVar(0)
 const defaultVariable = createVar()
 
 const fadeIn: KeyframesName = keyframes`
@@ -38,27 +36,24 @@ const combined: ClassName = cx(
   ['local', [null, { active: true, disabled: false }]],
 )
 
-const styles: Record<string, string | number> = assignVars({
+const styles: Record<string, string | number> = {
   [accent]: 'red',
   [spacing]: 8,
   [defaultVariable]: '1rem',
-})
+}
 
 const variable: CSSVar = spacing
 
-const tokens = defineTokens({
+const tokens = {
   color: 'red',
   nested: { gap: 8 },
   steps: ['sm', 'lg'],
-})
+} as const
 const tokenColor: 'red' = tokens.color
 const tokenGap: 8 = tokens.nested.gap
 
-// @ts-expect-error defineTokens returns a deeply readonly structure.
-tokens.nested.gap = 12
-
-// @ts-expect-error Functions are outside the static token value contract.
-defineTokens({ color: () => 'red' })
+const nested: CSSVar = createVar(accent)
+void nested
 
 // @ts-expect-error CSS variables are branded custom-property names.
 const invalidVariable: CSSVar = 'var(--ordinary-variable)'
@@ -66,11 +61,8 @@ const invalidVariable: CSSVar = 'var(--ordinary-variable)'
 // @ts-expect-error A raw string is not a compiler-generated class name.
 const invalidClassName: ClassName = 'button'
 
-// @ts-expect-error Variable values are limited to CSS-compatible primitives.
-assignVars({ [accent]: true })
-
-// @ts-expect-error Only branded variables created by createVar are accepted as keys.
-assignVars({ 'var(--ordinary-variable)': 'red' })
+// @ts-expect-error A fallback must be a string or number.
+createVar(true)
 
 void combined
 void styles

@@ -18,10 +18,10 @@ import { NextActions, NextLink, ResultPanel, Step, StepFlow, VisualFigure } from
 ## 完整示例
 
 ```tsx title="meter.tsx"
-import { assignVars, createVar, css } from "@crab-dev/css";
+import { createVar, css } from "@crab-dev/css";
 
-const accent = createVar("accent");
-const progress = createVar("progress");
+const accent = createVar("#2563eb");
+const progress = createVar(0);
 
 const meter = css`
   color: ${accent};
@@ -30,19 +30,19 @@ const meter = css`
 `;
 
 export function Meter({ color, value }: { color: string; value: number }) {
-  return <div className={meter} style={assignVars({
+  return <div className={meter} style={{
     [accent]: color,
     [progress]: value,
-  })} />;
+  }} />;
 }
 ```
 
 <Demo src="../examples/styles/dynamic-values.demo.tsx" />
 
 <StepFlow>
-  <Step number="01" title="声明变量">在模块顶层调用 createVar，获得 var(--...) 引用。</Step>
+  <Step number="01" title="声明变量">在模块顶层调用 createVar，获得 -- 开头的属性名。</Step>
   <Step number="02" title="写入模板">直接插值变量，不再额外包一层 var()。</Step>
-  <Step number="03" title="赋运行时值">用 assignVars 把 props 写入元素 style。</Step>
+  <Step number="03" title="赋运行时值">用计算属性名把 props 写入元素 style。</Step>
 </StepFlow>
 
 ## 用同一组变量表达主题

@@ -2,7 +2,7 @@
 //!
 //! Crab CSS 不执行 JavaScript，而是对一个**刻意受限的纯数据子集**做递归求值：字面量 /
 //! 模板字符串 / 对象 / 数组 / 标识符引用 / 成员访问 / 数字算术与字符串拼接。
-//! 函数调用、条件表达式、比较与位运算一律求值失败（返回 `None`）——宁可报警跳过，也不猜测语义。
+//! 函数仅接受可转换成受限表达式的单返回值函数，无法证明安全时停止求值。
 //!
 //! 该子集足以覆盖 design token 模式：
 //! ```js
@@ -11,6 +11,9 @@
 //! // css`padding: ${token.a.b};`
 //! ```
 
+mod helper;
+use helper::Helper;
+use std::sync::Arc;
 use wake_common::{FxHashMap, FxHashSet, Interner, Span};
 use wake_ecma_ast::*;
 
@@ -18,6 +21,13 @@ use wake_ecma_ast::*;
 #[derive(Clone, Debug, PartialEq)]
 pub enum StaticValue {
     Str(String),
+    Class(String),
+    Keyframes(String),
+    Variable {
+        key: String,
+        css: String,
+    },
+    Helper(Arc<Helper>),
     Num(f64),
     Bool(bool),
     Null,
@@ -29,6 +39,8 @@ pub enum StaticValue {
     ///
     /// 该 provenance 只能由语义绑定识别后的顶层 marker 调用创建，普通对象不能自行升级。
     Frozen(Box<StaticValue>),
+    /// No observed writes/escapes in this build graph. Does not imply Object.freeze.
+    Checked(Box<StaticValue>),
 }
 
 impl StaticValue {
@@ -47,11 +59,14 @@ impl StaticValue {
     /// `red` 而不是 `"red"`。数字按 JS 语义去掉多余小数（`8` 而非 `8.0`）。
     pub fn to_css_text(&self) -> Option<String> {
         match self {
-            StaticValue::Str(s) => Some(s.clone()),
+            StaticValue::Keyframes(s) | StaticValue::Class(s) | StaticValue::Str(s) => {
+                Some(s.clone())
+            }
+            StaticValue::Variable { key, .. } => Some(key.clone()),
             StaticValue::Num(n) if n.is_finite() => Some(format_number(*n)),
             StaticValue::Num(_) => None,
             StaticValue::Bool(b) => Some(b.to_string()),
-            StaticValue::Frozen(value) => value.to_css_text(),
+            StaticValue::Checked(value) | StaticValue::Frozen(value) => value.to_css_text(),
             // null/undefined/对象/数组插进 CSS 只会产生垃圾文本（JS 会得到 "[object Object]"），
             // 视为求值失败，由调用方报警跳过该声明。
             _ => None,
@@ -68,11 +83,15 @@ impl StaticValue {
     /// 返回 `None` 表示不可 CSS 化（`null`/`undefined` 等）——调用方据此报警跳过。
     pub fn to_css(&self) -> Option<String> {
         match self {
-            StaticValue::Str(s) => Some(s.clone()),
+            StaticValue::Keyframes(s) | StaticValue::Str(s) | StaticValue::Class(s) => {
+                Some(s.clone())
+            }
+            StaticValue::Variable { css, .. } => Some(css.clone()),
+            StaticValue::Helper(_) => None,
             StaticValue::Num(n) if n.is_finite() => Some(format_number(*n)),
             StaticValue::Num(_) => None,
             StaticValue::Bool(b) => Some(b.to_string()),
-            StaticValue::Frozen(value) => value.to_css(),
+            StaticValue::Checked(value) | StaticValue::Frozen(value) => value.to_css(),
             StaticValue::Arr(items) => {
                 let mut parts = Vec::with_capacity(items.len());
                 for it in items {
@@ -116,7 +135,7 @@ impl StaticValue {
         match self {
             StaticValue::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             StaticValue::Arr(items) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
-            StaticValue::Frozen(value) => value.get(key),
+            StaticValue::Checked(value) | StaticValue::Frozen(value) => value.get(key),
             _ => None,
         }
     }
@@ -150,7 +169,11 @@ impl std::hash::Hash for StaticValue {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
-            StaticValue::Str(value) => value.hash(state),
+            StaticValue::Keyframes(value) | StaticValue::Class(value) | StaticValue::Str(value) => {
+                value.hash(state)
+            }
+            StaticValue::Variable { key, css } => (key, css).hash(state),
+            StaticValue::Helper(value) => value.hash(state),
             StaticValue::Num(value) => {
                 // Derived `PartialEq` treats -0 and +0 as equal, so their hashes must agree too.
                 let normalized = if *value == 0.0 { 0.0 } else { *value };
@@ -159,7 +182,7 @@ impl std::hash::Hash for StaticValue {
             StaticValue::Bool(value) => value.hash(state),
             StaticValue::Obj(entries) => entries.hash(state),
             StaticValue::Arr(items) => items.hash(state),
-            StaticValue::Frozen(value) => value.hash(state),
+            StaticValue::Checked(value) | StaticValue::Frozen(value) => value.hash(state),
             StaticValue::Null | StaticValue::Undefined => {}
         }
     }
@@ -262,6 +285,12 @@ fn strip_vendor_prefix(key: &str) -> String {
 /// 求值作用域：名字 → 值。模块顶层 `const` 逐条累积填入。
 pub type Scope = FxHashMap<String, StaticValue>;
 
+pub(crate) struct Variable {
+    pub key: String,
+    pub resolved: std::cell::Cell<bool>,
+}
+pub(crate) type Variables = FxHashMap<Span, Variable>;
+
 /// 求值上下文。
 pub struct EvalCtx<'a> {
     pub interner: &'a Interner,
@@ -269,6 +298,7 @@ pub struct EvalCtx<'a> {
     pub scope: &'a Scope,
     /// 本模块 import 进来的绑定：本地名 → 值（由跨模块静态导出解析而来）。
     pub imported: &'a Scope,
+    pub(crate) variables: &'a Variables,
 }
 
 impl EvalCtx<'_> {
@@ -312,34 +342,50 @@ pub fn eval(expr: &Expression, ctx: &EvalCtx) -> Option<StaticValue> {
         Expression::Binary(b) => {
             let l = eval(&b.left, ctx)?;
             let r = eval(&b.right, ctx)?;
-            match (b.operator, &l, &r) {
-                (BinaryOperator::Add, StaticValue::Num(x), StaticValue::Num(y)) => {
-                    finite_number(x + y)
-                }
-                (BinaryOperator::Sub, StaticValue::Num(x), StaticValue::Num(y)) => {
-                    finite_number(x - y)
-                }
-                (BinaryOperator::Mul, StaticValue::Num(x), StaticValue::Num(y)) => {
-                    finite_number(x * y)
-                }
-                (BinaryOperator::Div, StaticValue::Num(x), StaticValue::Num(y)) => {
-                    finite_number(x / y)
-                }
-                (BinaryOperator::Rem, StaticValue::Num(x), StaticValue::Num(y)) => {
-                    finite_number(x % y)
-                }
-                (BinaryOperator::Exp, StaticValue::Num(x), StaticValue::Num(y)) => {
-                    finite_number(x.powf(*y))
-                }
-                // JS `+`：任一侧为字符串即字符串拼接。
-                (BinaryOperator::Add, StaticValue::Str(_), _)
-                | (BinaryOperator::Add, _, StaticValue::Str(_)) => Some(StaticValue::Str(format!(
-                    "{}{}",
-                    l.to_css_text()?,
-                    r.to_css_text()?
-                ))),
-                _ => None,
+            binary(b.operator, l, r)
+        }
+        Expression::Call(c) if !c.optional => {
+            if let Some(variable) = ctx.variables.get(&c.span) {
+                let key = variable.key.clone();
+                let css = match c.arguments.first().map(|arg| eval(arg, ctx)) {
+                    None | Some(Some(StaticValue::Undefined)) => format!("var({key})"),
+                    Some(Some(
+                        v @ (StaticValue::Num(_)
+                        | StaticValue::Str(_)
+                        | StaticValue::Variable { .. }),
+                    )) => format!("var({key}, {})", v.to_css()?),
+                    _ => return None,
+                };
+                variable.resolved.set(true);
+                return Some(StaticValue::Variable { key, css });
             }
+            let StaticValue::Helper(f) = eval(&c.callee, ctx)? else {
+                return None;
+            };
+            let args = c
+                .arguments
+                .iter()
+                .map(|a| eval(a, ctx))
+                .collect::<Option<Vec<_>>>()?;
+            match f.call(args)? {
+                StaticValue::Obj(_) | StaticValue::Arr(_) | StaticValue::Helper(_) => None,
+                value => Some(value),
+            }
+        }
+        Expression::Conditional(c) => match eval(&c.test, ctx)? {
+            StaticValue::Bool(true) => eval(&c.consequent, ctx),
+            StaticValue::Bool(false) => eval(&c.alternate, ctx),
+            _ => None,
+        },
+        Expression::Function(f) if !f.is_async && !f.is_generator && f.id.is_none() => {
+            Helper::compile(&f.params, helper::returned(f.body?)?, ctx)
+        }
+        Expression::Arrow(a) if !a.is_async => {
+            let body = match a.body {
+                ArrowBody::Expression(e) => e,
+                ArrowBody::Block(b) => helper::returned(b)?,
+            };
+            Helper::compile(&a.params, body, ctx)
         }
 
         Expression::TemplateLiteral(t) => eval_template(t, ctx).map(StaticValue::Str),
@@ -373,10 +419,12 @@ pub fn eval(expr: &Expression, ctx: &EvalCtx) -> Option<StaticValue> {
                         let spread = eval(&s.argument, ctx)?;
                         let inner = match spread {
                             StaticValue::Obj(inner) => inner,
-                            StaticValue::Frozen(value) => match *value {
-                                StaticValue::Obj(inner) => inner,
-                                _ => return None,
-                            },
+                            StaticValue::Checked(value) | StaticValue::Frozen(value) => {
+                                match *value {
+                                    StaticValue::Obj(inner) => inner,
+                                    _ => return None,
+                                }
+                            }
                             _ => return None,
                         };
                         for (k, v) in inner {
@@ -424,6 +472,47 @@ pub fn eval(expr: &Expression, ctx: &EvalCtx) -> Option<StaticValue> {
     }
 }
 
+fn binary(op: BinaryOperator, l: StaticValue, r: StaticValue) -> Option<StaticValue> {
+    let as_js = |value| match value {
+        StaticValue::Keyframes(s) => StaticValue::Str(s),
+        v => v,
+    };
+    let (l, r) = (as_js(l), as_js(r));
+    match (op, &l, &r) {
+        (
+            BinaryOperator::StrictEq | BinaryOperator::StrictNotEq,
+            StaticValue::Str(_)
+            | StaticValue::Bool(_)
+            | StaticValue::Num(_)
+            | StaticValue::Null
+            | StaticValue::Undefined,
+            StaticValue::Str(_)
+            | StaticValue::Bool(_)
+            | StaticValue::Num(_)
+            | StaticValue::Null
+            | StaticValue::Undefined,
+        ) => Some(StaticValue::Bool(
+            (l == r) == (op == BinaryOperator::StrictEq),
+        )),
+        (BinaryOperator::Add, StaticValue::Num(x), StaticValue::Num(y)) => finite_number(x + y),
+        (BinaryOperator::Sub, StaticValue::Num(x), StaticValue::Num(y)) => finite_number(x - y),
+        (BinaryOperator::Mul, StaticValue::Num(x), StaticValue::Num(y)) => finite_number(x * y),
+        (BinaryOperator::Div, StaticValue::Num(x), StaticValue::Num(y)) => finite_number(x / y),
+        (BinaryOperator::Rem, StaticValue::Num(x), StaticValue::Num(y)) => finite_number(x % y),
+        (BinaryOperator::Exp, StaticValue::Num(x), StaticValue::Num(y)) => {
+            finite_number(x.powf(*y))
+        }
+        // JS `+`：任一侧为字符串即字符串拼接。
+        (BinaryOperator::Add, StaticValue::Str(_), _)
+        | (BinaryOperator::Add, _, StaticValue::Str(_)) => Some(StaticValue::Str(format!(
+            "{}{}",
+            l.to_css_text()?,
+            r.to_css_text()?
+        ))),
+        _ => None,
+    }
+}
+
 fn finite_number(number: f64) -> Option<StaticValue> {
     number.is_finite().then_some(StaticValue::Num(number))
 }
@@ -453,7 +542,13 @@ pub fn cooked_text(q: &TemplateElement, interner: &Interner) -> Option<String> {
 ///
 /// 只走**顶层**声明：函数体/块内的同名变量不参与，避免作用域误命中。
 pub fn collect_module_scope(program: &Program, interner: &Interner, imported: &Scope) -> Scope {
-    collect_module_scope_with_frozen_calls(program, interner, imported, &FxHashSet::default())
+    collect_module_scope_with_frozen_calls(
+        program,
+        interner,
+        imported,
+        &FxHashSet::default(),
+        &Variables::default(),
+    )
 }
 
 pub(crate) fn collect_module_scope_with_frozen_calls(
@@ -461,10 +556,35 @@ pub(crate) fn collect_module_scope_with_frozen_calls(
     interner: &Interner,
     imported: &Scope,
     frozen_calls: &FxHashSet<Span>,
+    variables: &Variables,
 ) -> Scope {
     let mut scope = Scope::default();
-    let unsafe_bindings = mutated_top_level_bindings(program, interner);
+    let (unsafe_bindings, _) = mutated_top_level_bindings(program, interner);
     for stmt in program.body.iter() {
+        let statement = match stmt {
+            Statement::ExportNamed(e) => e.declaration.as_ref().unwrap_or(stmt),
+            _ => stmt,
+        };
+        if let Statement::FunctionDeclaration(f) = statement
+            && !f.is_generator
+            && !f.is_async
+            && let Some(id) = f.id
+            && let name = interner.resolve(id.name)
+            && !unsafe_bindings.contains(&name)
+            && let Some(body) = f.body.and_then(helper::returned)
+            && let Some(value) = Helper::compile(
+                &f.params,
+                body,
+                &EvalCtx {
+                    scope: &scope,
+                    imported,
+                    interner,
+                    variables,
+                },
+            )
+        {
+            scope.insert(name, value);
+        }
         // `export const x = ...` 的声明藏在 ExportNamed 里。
         let decl = match stmt {
             Statement::VariableDeclaration(d) => Some(*d),
@@ -485,6 +605,7 @@ pub(crate) fn collect_module_scope_with_frozen_calls(
             };
             let name = interner.resolve(id.name);
             let ctx = EvalCtx {
+                variables,
                 interner,
                 scope: &scope,
                 imported,
@@ -516,16 +637,14 @@ pub(crate) fn collect_module_scope_with_frozen_calls(
 /// escapes the object (assignment, call argument, return, spread, etc.) and is rejected
 /// conservatively; assignment/update roots are always rejected. Primitive constants are still
 /// safe because copying them cannot create a mutable alias.
-fn mutated_top_level_bindings(
-    program: &Program,
-    interner: &Interner,
-) -> wake_common::FxHashSet<String> {
+fn mutated_top_level_bindings(program: &Program, interner: &Interner) -> (FxHashSet<String>, bool) {
     struct Mutations<'a> {
         interner: &'a Interner,
         names: wake_common::FxHashSet<String>,
         /// `(alias, source root)` edges. Only propagate when the alias itself later mutates or
         /// escapes; a scalar projection such as `const pad = tokens.space` remains safe.
         aliases: Vec<(String, String)>,
+        has_interpolations: bool,
     }
 
     impl<'ast> Visit<'ast> for Mutations<'_> {
@@ -595,7 +714,8 @@ fn mutated_top_level_bindings(
                     }
                     return;
                 }
-                Expression::TaggedTemplate(_) => {
+                Expression::TaggedTemplate(t) => {
+                    self.has_interpolations |= !t.quasi.expressions.is_empty();
                     // Compiler templates are pure read sites. User tagged templates are screened
                     // separately by the transform's semantic marker registry before strict Crab
                     // interpolation uses this scope.
@@ -611,6 +731,12 @@ fn mutated_top_level_bindings(
                     }
                     for argument in call.arguments.iter() {
                         mark_escape_roots(argument, self);
+                    }
+                    if matches!(call.callee, Expression::Identifier(_)) {
+                        for argument in call.arguments.iter() {
+                            self.visit_expression(argument);
+                        }
+                        return;
                     }
                 }
                 Expression::New(new_expression) => {
@@ -763,6 +889,7 @@ fn mutated_top_level_bindings(
         interner,
         names: wake_common::FxHashSet::default(),
         aliases: Vec::new(),
+        has_interpolations: false,
     };
     mutations.visit_program(program);
     loop {
@@ -776,7 +903,28 @@ fn mutated_top_level_bindings(
             break;
         }
     }
-    mutations.names
+    (mutations.names, mutations.has_interpolations)
+}
+
+/// Specifiers whose structured exports cannot be treated as immutable by siblings.
+pub fn escaping_imports(program: &Program, interner: &Interner) -> FxHashSet<String> {
+    let imports = collect_imports(program, interner);
+    if imports.is_empty() {
+        return FxHashSet::default();
+    }
+    // A user tag can mutate objects too. CSS tags are read-only and are
+    // resolved by binding identity, including aliases and lexical shadowing.
+    let (unsafe_names, has_interpolations) = mutated_top_level_bindings(program, interner);
+    if has_interpolations
+        && super::BindingRegistry::collect(program, interner)
+            .structured_values_may_escape_through_user_tags(program)
+    {
+        return imports.into_iter().map(|(_, spec, _)| spec).collect();
+    }
+    imports
+        .into_iter()
+        .filter_map(|(local, spec, _)| unsafe_names.contains(&local).then_some(spec))
+        .collect()
 }
 
 /// Drop imported structured values that this module mutates, aliases, or passes to unknown code.
@@ -787,12 +935,18 @@ pub(crate) fn safe_imported_scope(
     interner: &Interner,
     imported: &Scope,
 ) -> Scope {
-    let unsafe_bindings = mutated_top_level_bindings(program, interner);
+    if imported.is_empty() {
+        return Scope::default();
+    }
+    let (unsafe_bindings, _) = mutated_top_level_bindings(program, interner);
     imported
         .iter()
         .filter(|(name, value)| {
             !unsafe_bindings.contains(*name)
-                || !matches!(value, StaticValue::Obj(_) | StaticValue::Arr(_))
+                || !matches!(
+                    value,
+                    StaticValue::Obj(_) | StaticValue::Arr(_) | StaticValue::Checked(_)
+                )
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
@@ -866,7 +1020,13 @@ pub fn collect_static_exports_with(
     interner: &Interner,
     imported: &Scope,
 ) -> StaticExports {
-    collect_static_exports_with_frozen_calls(program, interner, imported, &FxHashSet::default())
+    collect_static_exports_with_frozen_calls(
+        program,
+        interner,
+        imported,
+        &FxHashSet::default(),
+        &Variables::default(),
+    )
 }
 
 pub(crate) fn collect_static_exports_with_frozen_calls(
@@ -874,15 +1034,29 @@ pub(crate) fn collect_static_exports_with_frozen_calls(
     interner: &Interner,
     imported: &Scope,
     frozen_calls: &FxHashSet<Span>,
+    variables: &Variables,
 ) -> StaticExports {
     let imported = safe_imported_scope(program, interner, imported);
     let empty = &imported;
-    let scope = collect_module_scope_with_frozen_calls(program, interner, &imported, frozen_calls);
+    let scope = collect_module_scope_with_frozen_calls(
+        program,
+        interner,
+        &imported,
+        frozen_calls,
+        variables,
+    );
     let mut out = StaticExports::default();
 
     for stmt in program.body.iter() {
         match stmt {
             Statement::ExportNamed(e) => {
+                if let Some(Statement::FunctionDeclaration(f)) = e.declaration
+                    && let Some(id) = f.id
+                    && let name = interner.resolve(id.name)
+                    && let Some(value) = scope.get(&name)
+                {
+                    out.insert(name, value.clone());
+                }
                 // `export const x = 1;`
                 if let Some(Statement::VariableDeclaration(d)) = e.declaration {
                     for decl in d.declarations.iter() {
@@ -906,8 +1080,27 @@ pub(crate) fn collect_static_exports_with_frozen_calls(
                 }
             }
             Statement::ExportDefault(d) => {
+                if let ExportDefaultKind::Function(f) = d.declaration
+                    && !f.is_async
+                    && !f.is_generator
+                    && f.id.is_none()
+                    && let Some(body) = f.body.and_then(helper::returned)
+                    && let Some(value) = Helper::compile(
+                        &f.params,
+                        body,
+                        &EvalCtx {
+                            variables,
+                            interner,
+                            scope: &scope,
+                            imported: empty,
+                        },
+                    )
+                {
+                    out.insert("default".into(), value);
+                }
                 if let ExportDefaultKind::Expression(e) = &d.declaration {
                     let ctx = EvalCtx {
+                        variables,
                         interner,
                         scope: &scope,
                         imported: empty,

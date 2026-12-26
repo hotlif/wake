@@ -13,15 +13,15 @@ This document defines the protocol and ownership contract for editor intelligenc
 - `wake_css_lsp`: stdio protocol, document lifecycle, workspace resolution, saved dependency
   analysis and bounded caches.
 - `editors/vscode-css`: configuration, commands and platform server launch; highlighting comes only
-  from semantic tokens and has no TextMate fallback.
+  from semantic tokens with CSS TextMate scope mappings for theme colors.
 
 The compiler remains authoritative for static evaluation. Language features may add CSS syntax
 diagnostics, but a diagnostic using a `CRAB_CSS_*` code must originate in `wake_css_in_js`.
 
 ## Document model
 
-The VS Code extension and the server's open-document synchronization accept the `javascript`
-and `typescript` language IDs. Saved project dependencies are analyzed by file extension, including
+The VS Code extension and the server's open-document synchronization accept `javascript`, `typescript`,
+`javascriptreact` and `typescriptreact`. Saved project dependencies are analyzed by file extension, including
 `.jsx` and `.tsx` modules.
 
 Every open document is identified by URI and monotonically increasing editor version. A parsed
@@ -49,10 +49,15 @@ interpolation or synthetic wrapper are discarded.
 
 ## Protocol surface
 
-The server uses incremental text synchronization and supports semantic tokens, completion, hover,
+The server uses incremental text synchronization and supports semantic tokens, completion, CSS signature help, hover,
 publish diagnostics, document colors and presentations, document symbols, folding ranges,
 selection ranges, document/range formatting and code actions. It intentionally omits
 JavaScript/TypeScript definition, reference and rename providers.
+
+Completion uses the virtual CSS cursor context and maps replacement ranges back to the host.
+Property ranking uses per-document indexes of open snapshots. Value suggestions resolve static
+imports on demand, including unsaved dependencies and re-exports. Function snippets require client
+snippet support. Browser labels come from the pinned CSS facts and do not evaluate build targets.
 
 On-type validation is debounced by 150 ms and analyzes only the current document. Saving performs
 dependency-aware static export collection and compiler analysis for the saved module and known
@@ -62,8 +67,9 @@ document clears its diagnostics.
 Workspace dependency resolution follows the nearest project context. Node-style projects use the
 ordinary filesystem resolver; Yarn Plug'n'Play projects discovered through `.pnp.cjs` use the PnP
 manifest and PnP filesystem, including content-addressed zip entries. Both paths feed resolved
-modules into the same compiler static-export collector, so `defineTokens` provenance and
-`CRAB_CSS_*` diagnostics cannot diverge between build and editor analysis. A broken PnP loader or
+modules into the same static evaluator for constants, variables and expression helpers.
+Editor diagnostics follow the current import chain. Builds also check sibling consumers for
+mutations before accepting shared objects. A broken PnP loader or
 undeclared dependency is published as `WAKE_PNP_MANIFEST` or `WAKE_PNP_DEPENDENCY`; the LSP never
 silently substitutes its default resolver.
 

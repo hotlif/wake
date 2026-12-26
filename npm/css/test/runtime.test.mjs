@@ -8,26 +8,10 @@ import * as esm from '../dist/index.mjs'
 const require = createRequire(import.meta.url)
 const cjs = require('../dist/index.cjs')
 
-function errorMessageIncludes(fragment) {
-  return (error) => error instanceof Error && error.message.includes(fragment)
-}
-
-function isGeneratedVar(value, label) {
-  const prefix = `var(--crab-css-${label}-`
-  if (!value.startsWith(prefix) || !value.endsWith(')')) return false
-  const id = value.slice(prefix.length, -1)
-  return id.length > 0 && [...id].every((character) => {
-    const code = character.codePointAt(0)
-    return (code >= 48 && code <= 57) || (code >= 97 && code <= 122)
-  })
-}
-
 const publicExports = [
-  'assignVars',
   'createVar',
   'css',
   'cx',
-  'defineTokens',
   'globalStyle',
   'keyframes',
 ]
@@ -71,78 +55,18 @@ test('cx flattens nested arrays and conditional objects in source order', () => 
   assert.equal(cjs.cx(), '')
 })
 
-test('defineTokens deeply freezes pure structures without invoking accessors', () => {
+test('createVar returns raw keys without leaking defaults into names', () => {
   for (const implementation of [esm, cjs]) {
-    const tokens = implementation.defineTokens({
-      color: 'red',
-      nested: { gap: 8 },
-      steps: ['sm', { value: null }],
-    })
-    assert.ok(Object.isFrozen(tokens))
-    assert.ok(Object.isFrozen(tokens.nested))
-    assert.ok(Object.isFrozen(tokens.steps))
-    assert.ok(Object.isFrozen(tokens.steps[1]))
-    assert.throws(() => {
-      tokens.nested.gap = 12
-    }, TypeError)
-  }
-
-  let getterCalls = 0
-  const accessor = Object.defineProperty({}, 'color', {
-    get() {
-      getterCalls += 1
-      return 'red'
-    },
-  })
-  assert.throws(() => esm.defineTokens(accessor), errorMessageIncludes('does not accept accessors'))
-  assert.equal(getterCalls, 0)
-  for (const invalid of [null, new Date(), { value: Infinity }, { value: () => 'red' }]) {
-    assert.throws(() => esm.defineTokens(invalid), TypeError)
-  }
-})
-
-test('createVar is realm-unique across ESM and CommonJS and sanitizes debug labels', () => {
-  const first = esm.createVar('accent color')
-  const second = cjs.createVar('accent color')
-  const fallback = esm.createVar('!!!')
-
-  assert.ok(isGeneratedVar(first, 'accent-color'))
-  assert.ok(isGeneratedVar(second, 'accent-color'))
-  assert.ok(isGeneratedVar(fallback, 'var'))
-  assert.notEqual(first, second)
-  assert.notEqual(second, fallback)
-  assert.throws(() => esm.createVar(42), errorMessageIncludes('debugName must be a string'))
-})
-
-test('assignVars creates a fresh custom-property style object', () => {
-  const color = esm.createVar('color')
-  const spacing = esm.createVar('spacing')
-  const input = { [color]: 'rebeccapurple', [spacing]: 8 }
-  const styles = esm.assignVars(input)
-
-  assert.deepEqual(styles, {
-    [color.slice(4, -1)]: 'rebeccapurple',
-    [spacing.slice(4, -1)]: 8,
-  })
-  assert.notEqual(styles, input)
-  assert.throws(() => esm.assignVars(null), errorMessageIncludes('expects a CSS variable map'))
-  assert.throws(
-    () => esm.assignVars({ '--raw': 'red' }),
-    errorMessageIncludes('not a CSS variable reference'),
-  )
-  assert.throws(
-    () => esm.assignVars({ 'var(--bad)': Infinity }),
-    errorMessageIncludes('string or finite number'),
-  )
-  assert.throws(
-    () => esm.assignVars({ 'var(--bad)': true }),
-    errorMessageIncludes('string or finite number'),
-  )
-  for (const invalid of ['var(--bad value)', 'var(--bad())', 'var(--)', 'var( --bad)']) {
-    assert.throws(
-      () => esm.assignVars({ [invalid]: 'red' }),
-      errorMessageIncludes('not a CSS variable reference'),
-    )
+    const primary = implementation.createVar('tomato')
+    const secondary = implementation.createVar(primary)
+    const opacity = implementation.createVar(0)
+    assert.match(primary, /^--crab-css-[a-z0-9-]+$/)
+    assert.equal(primary.includes('tomato'), false)
+    assert.equal(new Set([primary, secondary, opacity, implementation.createVar()]).size, 4)
+    assert.equal({ [primary]: 'red' }[primary], 'red')
+    for (const invalid of [Infinity, NaN, true, null, {}]) {
+      assert.throws(() => implementation.createVar(invalid), TypeError)
+    }
   }
 })
 

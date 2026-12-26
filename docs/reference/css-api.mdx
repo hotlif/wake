@@ -1,6 +1,6 @@
 +++
 title = "CSS API"
-description = "查询样式模板、类名组合和 CSS 变量的六个公开接口。"
+description = "查询样式模板、类名组合和 CSS 变量的五个公开接口。"
 kind = "reference"
 status = "experimental"
 +++
@@ -14,7 +14,6 @@ status = "experimental"
 | `keyframes` | `KeyframesName` | 抽取局部关键帧 |
 | `globalStyle` | `void` | 抽取显式全局规则 |
 | `createVar` | `CSSVar` | 创建 CSS 自定义属性引用 |
-| `assignVars` | `Record<string, string \| number>` | 生成 inline style 变量对象 |
 
 首次使用请先阅读[样式教程](/styles/overview)。
 
@@ -32,8 +31,7 @@ globalStyle(strings: TemplateStringsArray, ...values: CSSInterpolation[]): void
 
 ```ts
 cx(...values: ClassValue[]): ClassName
-createVar(debugName?: string): CSSVar
-assignVars(variables: Readonly<Record<CSSVar, string | number>>): CSSVariableStyles
+createVar(fallback?: string | number): CSSVar
 ```
 
-静态 `cx` 可被内联；动态组合与 `assignVars` 保留小型运行时。完整用法从[CSS-in-JS 概览](/styles/overview)开始。
+`createVar` 返回 `--` 开头的属性名。直接插值时 Wake 生成 `var(--名称, 默认值)`。动态类名由 `cx` 在运行时组合。完整用法从[CSS-in-JS 概览](/styles/overview)开始。
