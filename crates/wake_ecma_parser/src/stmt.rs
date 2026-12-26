@@ -423,7 +423,14 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             if self.ts && self.ctx.ambient && init.is_some() && kind != VarKind::Const {
                 self.error(id.span(), "环境变量声明不允许此绑定或初始化器");
             }
-            if self.ts && kind == VarKind::Const && !self.ctx.ambient && need_semi && init.is_none()
+            // Declaration bodies (including unwrapped federation modules)
+            // may omit the initializer. The collector checks their signatures.
+            if self.ts
+                && kind == VarKind::Const
+                && !self.ctx.ambient
+                && need_semi
+                && init.is_none()
+                && !self.declaration_requires_strict_type_syntax()
             {
                 self.error(id.span(), "const 声明需要初始化器");
             }
