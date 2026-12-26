@@ -188,6 +188,8 @@ Windows 的 `test-host` profile 仅用于宿主。目标运行库参数只传给
 
 ### 1.2 Rust
 
+编译器语法兼容性使用 [独立语法基线](../conformance/syntax/README.md)。运行 `cargo test --locked -p wake_conformance` 和 `cargo syntax check`。
+
 局部修改先复现或运行聚焦测试，再运行所属 crate 门禁；将 `<crate>` 替换为实际包名，影响多个包时
 使用多个 `-p`。例如只改 `wake_lint_core` 的内部规则时，选择该 crate 及相应规则测试：
 
