@@ -98,7 +98,10 @@ jobs:
     # CI-only release settings. Published binaries use their own optimized profiles.
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt_level }}
+      # Keep one codegen unit per crate to deduplicate generic code in the
+      # shared CLI / Node engine. Both platform packages use the same profile.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -107,13 +110,10 @@ jobs:
             target: x86_64-pc-windows-msvc
             platform: win32-x64-msvc
             package_dir: wake-win32-x64-msvc
-            opt_level: "0"
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             platform: linux-x64-gnu
             package_dir: wake-linux-x64-gnu
-            # Unoptimized ELF binaries exceed the unpacked platform package budget.
-            opt_level: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
