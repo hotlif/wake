@@ -21,6 +21,11 @@ use crate::path_to_slash;
 
 /// 加载选项（prod/dev 差异，WAKE-COMPATIBILITY §M3）。
 pub(crate) struct LoadOptions {
+    pub browser_polyfills: Option<bool>,
+    pub auto_import_style: crate::AutoImportStyle,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub css_env: wake_transform_css_env::CssEnv,
+    pub css_polyfills: wake_transform_css_polyfill::CssPolyfills,
     pub stable_assets: bool,
     pub project_root: Option<std::path::PathBuf>,
     /// prod CSS 抽取：CSS 模块不再运行时注入 `<style>`，CSS 文本经 [`Loaded::css`] 带出聚合为 `.css`。
@@ -35,6 +40,11 @@ pub(crate) struct LoadOptions {
 impl Default for LoadOptions {
     fn default() -> LoadOptions {
         LoadOptions {
+            browser_polyfills: None,
+            auto_import_style: Default::default(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            css_env: Default::default(),
+            css_polyfills: Default::default(),
             stable_assets: false,
             project_root: None,
             extract_css: false,
@@ -47,7 +57,8 @@ impl Default for LoadOptions {
 /// 一次加载结果：JS 模块源码 + 源类型 + 可选带外产物。
 #[derive(Clone)]
 pub(crate) struct Loaded {
-    pub source: String,
+    pub css_warnings: Box<[wake_common::Diagnostic]>,
+    pub source: std::sync::Arc<str>,
     pub source_type: SourceType,
     /// 超阈值资源独立产物：`(文件名, 字节)`。
     ///
@@ -79,14 +90,16 @@ pub(crate) fn load_source(
             push_js_string(&mut source, &url);
             source.push_str(";\n");
             Ok(Loaded {
-                source,
+                css_warnings: Default::default(),
+                source: source.into(),
                 source_type: SourceType::Module,
                 assets: vec![(name, bytes)],
                 css: None,
             })
         } else {
             Ok(Loaded {
-                source: asset_to_js_module(path, &bytes),
+                css_warnings: Default::default(),
+                source: asset_to_js_module(path, &bytes).into(),
                 source_type: SourceType::Module,
                 assets: Vec::new(),
                 css: None,
@@ -109,15 +122,25 @@ pub(crate) fn load_source(
             let Prepared {
                 imports,
                 code,
-                assets,
+                mut assets,
                 exports,
             } = prepare_css(fs, path, &text, opts);
+            let polyfilled = if opts.browser_polyfills == Some(true) {
+                opts.css_polyfills
+                    .transform_split(code, &opts.public_path, true)
+            } else {
+                opts.css_polyfills.transform(code)
+            };
+            assets.extend(polyfilled.assets);
+            let code = polyfilled.css;
             if opts.extract_css {
                 // prod 抽取：JS 模块不注入 `<style>`，CSS 文本带出。
                 let (mut source, css) = split_css_imports(&imports, &code);
+                source.push_str(&polyfilled.runtime);
                 push_css_module_exports(&mut source, &exports);
                 Ok(Loaded {
-                    source,
+                    css_warnings: polyfilled.warnings,
+                    source: source.into(),
                     source_type: SourceType::Module,
                     assets,
                     css: Some(css),
@@ -125,13 +148,15 @@ pub(crate) fn load_source(
             } else {
                 let mut source = String::new();
                 emit_css_prelude(&mut source, &imports, &code);
+                source.push_str(&polyfilled.runtime);
                 if exports.is_some() {
                     push_css_module_exports(&mut source, &exports);
                 } else {
                     source.push_str("export default __wake_css__;\n");
                 }
                 Ok(Loaded {
-                    source,
+                    css_warnings: polyfilled.warnings,
+                    source: source.into(),
                     source_type: SourceType::Module,
                     assets,
                     css: None,
@@ -139,27 +164,35 @@ pub(crate) fn load_source(
             }
         } else if is_json_path(path) {
             Ok(Loaded {
-                source: json_to_js_module(&text),
+                css_warnings: Default::default(),
+                source: json_to_js_module(&text).into(),
                 source_type: SourceType::Module,
                 assets: Vec::new(),
                 css: None,
             })
         } else if is_raw_path(path) {
             Ok(Loaded {
-                source: raw_to_js_module(&text),
+                css_warnings: Default::default(),
+                source: raw_to_js_module(&text).into(),
                 source_type: SourceType::Module,
                 assets: Vec::new(),
                 css: None,
             })
         } else {
             let mut source = text;
-            if let Some(style_specifier) = crab_component_style_specifier(fs, path) {
-                source.push_str("\nimport ");
-                push_js_string(&mut source, &style_specifier);
-                source.push_str(";\n");
+            if let Some(split) = opts.browser_polyfills
+                && let Some(dir) = path.parent()
+                && dir.ends_with("wake-polyfill/modules")
+                && let Some(module) = path.file_stem().and_then(|s| s.to_str())
+                && let Some(guarded) =
+                    wake_transform_ecma_polyfill::browser_entry(module, &source, split)
+            {
+                source = guarded;
             }
+            opts.auto_import_style.transform(fs, path, &mut source);
             Ok(Loaded {
-                source,
+                css_warnings: Default::default(),
+                source: source.into(),
                 source_type: source_type_for(path),
                 assets: Vec::new(),
                 css: None,
@@ -206,6 +239,8 @@ fn prepare_css(fs: &dyn FileSystem, path: &Path, text: &str, opts: &LoadOptions)
     };
     let mut assets = Vec::new();
     let code = analyzed.rewrite_urls(|u| rewrite_one_css_url(fs, path, u, opts, &mut assets));
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let code = opts.css_env.transform(code);
     Prepared {
         imports,
         code,
@@ -374,76 +409,6 @@ pub(crate) fn source_type_for(path: &Path) -> SourceType {
         Some("cjs") => SourceType::Script,
         _ => SourceType::Module,
     }
-}
-
-fn is_crab_component_package_name(name: &str) -> bool {
-    name.strip_prefix("@crab-dev/rc-").is_some_and(|component| {
-        !component.is_empty()
-            && component
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-    })
-}
-
-fn is_crab_component_manifest(fs: &dyn FileSystem, package_dir: &Path) -> bool {
-    let manifest = package_dir.join("package.json");
-    if !fs.is_file(&manifest) {
-        return false;
-    }
-    fs.read_to_string(&manifest)
-        .ok()
-        .and_then(|source| serde_json::from_str::<serde_json::Value>(&source).ok())
-        .and_then(|package| package.get("name")?.as_str().map(str::to_owned))
-        .is_some_and(|name| is_crab_component_package_name(&name))
-}
-
-/// 返回 Crab UI 包的精确公开入口所在包根。
-///
-/// 包身份只认 `package.json#name = @crab-dev/rc-*`，因此物理目录名可以是 workspace 名、
-/// Yarn virtual/unplugged 目录或 zip 内路径；入口只允许包根及 `esm/`、`cjs/` 下的
-/// `index.js|mjs|cjs`，避免给内部实现文件意外追加样式依赖。
-pub(crate) fn crab_component_package_dir<'a>(
-    fs: &dyn FileSystem,
-    path: &'a Path,
-) -> Option<&'a Path> {
-    let entry_file = path.file_name()?.to_str()?;
-    if !matches!(entry_file, "index.js" | "index.mjs" | "index.cjs") {
-        return None;
-    }
-    let parent = path.parent()?;
-    let package_dir = match parent.file_name().and_then(|name| name.to_str()) {
-        Some("esm" | "cjs") => parent.parent()?,
-        _ => parent,
-    };
-    is_crab_component_manifest(fs, package_dir).then_some(package_dir)
-}
-
-/// 为 `@crab-dev/rc-*` 的真实包入口补上同包 `css/index.css`。
-///
-/// 这是 Wake 对 `babel-plugin-auto-import-style` 的原生等价实现：样式仍作为普通 CSS
-/// 模块进入依赖图，因而天然复用 dev 注入、prod 抽取、去重、资源改写和增量重建。导入追加在
-/// 组件入口已有依赖之后，使子组件样式先求值、本组件样式后求值，保持正确的级联顺序。
-/// 包身份只由 `package.json#name` 判断，以支持普通安装、workspace、Yarn PnP
-/// virtual/unplugged 目录及 zip 内路径，并作为 loader 派生组件样式 import 的唯一身份规则。
-fn crab_component_style_specifier(fs: &dyn FileSystem, path: &Path) -> Option<String> {
-    let package_dir = crab_component_package_dir(fs, path)?;
-    let style = package_dir.join("css").join("index.css");
-    if !fs.is_file(&style) {
-        return None;
-    }
-    let depth = path
-        .parent()?
-        .strip_prefix(package_dir)
-        .ok()?
-        .components()
-        .count();
-    let mut specifier = if depth == 0 {
-        "./".to_string()
-    } else {
-        "../".repeat(depth)
-    };
-    specifier.push_str("css/index.css");
-    Some(specifier)
 }
 
 /// 路径是否为 CSS 模块（`.css` / `.module.css` 等）。

@@ -655,6 +655,11 @@ pub enum IrNodeData {
         arguments: ListId,
         optional: bool,
     },
+    /// Tag, then an ordered list of props followed by child expressions.
+    JsxElement {
+        callee: NodeId,
+        arguments: ListId,
+    },
     NewExpression {
         callee: NodeId,
         arguments: ListId,
@@ -970,6 +975,7 @@ fn is_presemantic_inert_initializer(expression: Expression<'_>) -> bool {
         | Expression::Assignment(_)
         | Expression::Conditional(_)
         | Expression::Call(_)
+        | Expression::Jsx(_)
         | Expression::New(_)
         | Expression::Member(_)
         | Expression::Sequence(_)
@@ -1031,9 +1037,21 @@ impl DetachedNodeBuilder<'_> {
 }
 
 /// Owned standalone expression tree, suitable for validated defines and structured edits.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TypedExpressionOwner {
-    ir: TypedProgram,
+    // Only lower_expression_owner constructs this immutable, validated tree.
+    // Keep the root outside the Arc so the public const accessor stays const.
+    root: NodeId,
+    ir: std::sync::Arc<TypedProgram>,
+    // The arena is immutable after lowering. Cloned define inputs share this
+    // value across workers without caching mutable program revisions.
+    fingerprint: std::sync::Arc<std::sync::OnceLock<u64>>,
+}
+
+impl PartialEq for TypedExpressionOwner {
+    fn eq(&self, other: &Self) -> bool {
+        self.ir == other.ir
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1062,7 +1080,7 @@ impl ImportedOriginPolicy {
 
 impl TypedExpressionOwner {
     pub const fn root(&self) -> NodeId {
-        self.ir.root
+        self.root
     }
 
     pub fn nodes(&self) -> &[IrNode] {
@@ -1086,12 +1104,18 @@ impl TypedExpressionOwner {
     }
 
     pub fn fingerprint(&self) -> u64 {
-        self.ir.fingerprint()
+        *self.fingerprint.get_or_init(|| self.ir.fingerprint())
     }
 
     pub fn validate(&self) -> Result<(), TypedIrError> {
         self.ir.validate_root(false)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHILD_ENUMERATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PREORDER_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl TypedProgram {
@@ -1141,9 +1165,20 @@ impl TypedProgram {
         original_name: impl Into<String>,
         decl_kind: DeclKind,
     ) -> Result<SymbolId, TypedIrError> {
+        self.allocate_shared_symbol(original_name.into().into(), decl_kind)
+    }
+
+    pub(crate) fn reserve_symbols(&mut self, count: usize) {
+        self.symbols.reserve_exact(count);
+    }
+
+    pub(crate) fn allocate_shared_symbol(
+        &mut self,
+        original_name: Arc<str>,
+        decl_kind: DeclKind,
+    ) -> Result<SymbolId, TypedIrError> {
         let id = u32::try_from(self.symbols.len())
             .map_err(|_| error(None, "typed IR symbol arena exceeded u32::MAX entries"))?;
-        let original_name: Arc<str> = original_name.into().into();
         self.symbols.push(IrSymbol {
             emitted_name: original_name.clone(),
             original_name,
@@ -1421,7 +1456,7 @@ impl TypedProgram {
         owner: &TypedExpressionOwner,
         origin_policy: ImportedOriginPolicy,
     ) -> Result<NodeId, TypedIrError> {
-        owner.validate()?;
+        debug_assert!(owner.validate().is_ok());
         let node_offset = u32::try_from(self.nodes.len())
             .map_err(|_| error(None, "typed IR node arena exceeded u32::MAX entries"))?;
         let list_offset = u32::try_from(self.lists.len())
@@ -1608,6 +1643,129 @@ impl TypedProgram {
         Ok(children)
     }
 
+    /// Move the expressions, retaining their IDs and every nested scope. The caller
+    /// supplies disjoint runs from this statement list, without nested sequences.
+    pub(crate) fn merge_expression_statements(
+        &mut self,
+        list: ListId,
+        runs: &[Range<usize>],
+        rewrite: impl Fn(IrOrigin) -> IrOrigin,
+    ) -> Result<(), TypedIrError> {
+        let statements = &self.lists[list.index()];
+        let parent = statements.parent;
+        let mut end = 0;
+        for run in runs {
+            if run.start < end || run.len() < 2 || run.end > statements.items.len() {
+                return Err(error(Some(parent), "invalid expression run"));
+            }
+            for &id in &statements.items[run.clone()] {
+                if !matches!(
+                    self.nodes[id.index()].data,
+                    IrNodeData::ExpressionStatement {
+                        directive: false,
+                        ..
+                    }
+                ) {
+                    return Err(error(Some(id), "expected non-directive expression"));
+                }
+            }
+            end = run.end;
+        }
+        for run in runs {
+            let head = self.lists[list.index()].items[run.start];
+            let sequence = NodeId(push_index(self.nodes.len(), "node")?);
+            let expressions = ListId(push_index(self.lists.len(), "list")?);
+            let origin = rewrite(self.nodes[head.index()].origin);
+            let mut items = Vec::with_capacity(run.len());
+            for &id in &self.lists[list.index()].items[run.clone()] {
+                let IrNodeData::ExpressionStatement { expression, .. } =
+                    self.nodes[id.index()].data
+                else {
+                    unreachable!()
+                };
+                self.nodes[expression.index()].parent = Some(ParentLink {
+                    parent: sequence,
+                    role: ChildRole::SequenceItems,
+                    list: Some(expressions),
+                });
+                items.push(expression);
+                if id != head {
+                    let shell = &mut self.nodes[id.index()];
+                    shell.data = IrNodeData::EmptyStatement;
+                    shell.parent = None;
+                    shell.tombstone = true;
+                }
+            }
+            self.lists.push(IrList {
+                id: expressions,
+                parent: sequence,
+                role: ChildRole::SequenceItems,
+                items,
+            });
+            self.nodes.push(IrNode {
+                id: sequence,
+                origin,
+                tombstone: false,
+                parent: Some(ParentLink {
+                    parent: head,
+                    role: ChildRole::Expression,
+                    list: None,
+                }),
+                data: IrNodeData::SequenceExpression { expressions },
+            });
+            self.nodes[head.index()].origin = origin;
+            self.nodes[head.index()].data = IrNodeData::ExpressionStatement {
+                expression: sequence,
+                directive: false,
+            };
+        }
+        self.lists[list.index()]
+            .items
+            .retain(|id| !self.nodes[id.index()].tombstone);
+        self.revision = self.revision.wrapping_add(runs.len() as u64);
+        self.validate_grammar_ancestors(parent)
+    }
+
+    /// Only the literal key changes. Keep the receiver and its references in place.
+    pub(crate) fn simplify_member_key(
+        &mut self,
+        member: NodeId,
+        origin: IrOrigin,
+    ) -> Result<(NodeId, NameId), TypedIrError> {
+        let IrNodeData::MemberExpression {
+            property,
+            property_kind: PropertyKeyKind::Computed,
+            ..
+        } = self.nodes[member.index()].data
+        else {
+            return Err(error(Some(member), "expected computed property"));
+        };
+        let IrNodeData::StringLiteral { value } = &self.nodes[property.index()].data else {
+            return Err(error(Some(property), "expected string property"));
+        };
+        let original: Arc<str> = value
+            .as_str()
+            .ok_or_else(|| error(Some(property), "invalid property name"))?
+            .into();
+        let name = NameId(push_index(self.names.len(), "name")?);
+        self.names.push(IrName {
+            emitted: original.clone(),
+            original,
+            role: NameRole::Property,
+            syntax: NameSyntax::Identifier,
+            symbol: None,
+        });
+        self.nodes[property.index()].data = IrNodeData::Name { name };
+        let node = &mut self.nodes[member.index()];
+        node.origin = origin;
+        let IrNodeData::MemberExpression { property_kind, .. } = &mut node.data else {
+            unreachable!()
+        };
+        *property_kind = PropertyKeyKind::Identifier;
+        self.revision = self.revision.wrapping_add(1);
+        Ok((property, name))
+    }
+
     /// Join disjoint runs of same-kind declarations. Only the redundant statement shells
     /// die. Declarators, their initializer subtrees and their source origins stay in place.
     pub(crate) fn merge_declarations(
@@ -1679,7 +1837,7 @@ impl TypedProgram {
     pub(crate) fn replace_imports(
         &mut self,
         body: ListId,
-        edits: &[(usize, Vec<NodeId>)],
+        edits: &[(usize, impl AsRef<[NodeId]>)],
     ) -> Result<(), TypedIrError> {
         let statements = &self.lists[body.index()];
         let parent = statements.parent;
@@ -1688,6 +1846,15 @@ impl TypedProgram {
             return Err(error(Some(parent), "imports require the program body"));
         }
         let mut next = 0;
+        // Fresh one-for-one replacements have increasing arena IDs. This
+        // proves uniqueness without allocating a set or rebuilding the body.
+        let mut last = None;
+        let in_place = edits.iter().all(|(_, replacements)| {
+            let [id] = replacements.as_ref() else {
+                return false;
+            };
+            last.replace(*id).is_none_or(|prev| prev < *id)
+        });
         let mut unique = HashSet::new();
         for (position, replacements) in edits {
             if *position < next || *position >= statements.items.len() {
@@ -1701,33 +1868,47 @@ impl TypedProgram {
                 return Err(error(Some(old), "expected an import declaration"));
             }
             next = position + 1;
-            for &id in replacements {
+            for &id in replacements.as_ref() {
                 self.ensure_detached_live(id)?;
-                if !role_accepts(role, self.nodes[id.index()].data.category()) || !unique.insert(id)
+                if !role_accepts(role, self.nodes[id.index()].data.category())
+                    || (!in_place && !unique.insert(id))
                 {
                     return Err(error(Some(id), "expected a distinct replacement statement"));
                 }
             }
         }
-        let mut output = Vec::with_capacity(statements.items.len() - edits.len() + unique.len());
-        let mut cursor = 0;
-        for (position, replacements) in edits {
-            output.extend_from_slice(&statements.items[cursor..*position]);
-            output.extend_from_slice(replacements);
-            cursor = position + 1;
-        }
-        output.extend_from_slice(&statements.items[cursor..]);
-        let original = std::mem::replace(&mut self.lists[body.index()].items, output);
         let link = ParentLink {
             parent,
             role,
             list: Some(body),
         };
+        if in_place {
+            let mut removed = Vec::with_capacity(edits.len());
+            for (position, replacements) in edits {
+                let id = replacements.as_ref()[0];
+                let old = std::mem::replace(&mut self.lists[body.index()].items[*position], id);
+                self.nodes[id.index()].parent = Some(link);
+                self.nodes[old.index()].parent = None;
+                removed.push(old);
+            }
+            self.mark_tombstones(removed);
+            self.revision = self.revision.wrapping_add(edits.len() as u64);
+            return self.validate_node_grammar(parent);
+        }
+        let mut output = Vec::with_capacity(statements.items.len() - edits.len() + unique.len());
+        let mut cursor = 0;
+        for (position, replacements) in edits {
+            output.extend_from_slice(&statements.items[cursor..*position]);
+            output.extend_from_slice(replacements.as_ref());
+            cursor = position + 1;
+        }
+        output.extend_from_slice(&statements.items[cursor..]);
+        let original = std::mem::replace(&mut self.lists[body.index()].items, output);
         for (position, replacements) in edits {
             let old = original[*position];
             self.nodes[old.index()].parent = None;
             self.mark_tombstone_subtree(old);
-            for &id in replacements {
+            for &id in replacements.as_ref() {
                 self.nodes[id.index()].parent = Some(link);
             }
         }
@@ -1829,7 +2010,20 @@ impl TypedProgram {
     /// parent/list/grammar invariants. Internal passes use this entry so one logical traversal does
     /// not silently prepend another whole-arena validation sweep.
     pub(crate) fn preorder_validated(&self) -> Result<Vec<NodeId>, TypedIrError> {
-        self.subtree_preorder(self.root)
+        #[cfg(test)]
+        PREORDER_WALKS.set(PREORDER_WALKS.get() + 1);
+        // The arena bounds the full walk. Do not apply this reservation
+        // to projected queries or walks rooted at a single expression.
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        self.collect_subtree(
+            self.root,
+            |_| true,
+            |node| {
+                nodes.push(node);
+                None::<()>
+            },
+        )?;
+        Ok(nodes)
     }
 
     /// Root-first traversal of one already-validated live subtree.
@@ -1912,6 +2106,16 @@ impl TypedProgram {
     }
 
     fn validate_root(&self, require_program: bool) -> Result<(), TypedIrError> {
+        self.validate_with_symbols(require_program, |_| {})
+    }
+
+    /// Observe symbol occurrences in the program tree during the mandatory
+    /// reachability check. Detached trees are validated but never emitted.
+    pub(crate) fn validate_with_symbols(
+        &self,
+        require_program: bool,
+        mut visit: impl FnMut(SymbolId),
+    ) -> Result<(), TypedIrError> {
         let Some(root) = self.nodes.get(self.root.index()) else {
             return Err(error(None, "root node is missing"));
         };
@@ -1924,6 +2128,35 @@ impl TypedProgram {
                 "program root must contain Program syntax",
             ));
         }
+        // Take ownership rather than borrowing across the visitor. Nested
+        // validation gets its own buffers and oversized modules release theirs.
+        // Record the already checked child IDs in arena order. Reachability
+        // still has to detect duplicates and cycles, including detached trees,
+        // but it need not decode every syntax variant and list a second time.
+        #[derive(Default)]
+        struct Scratch {
+            reachable: Vec<bool>,
+            stack: Vec<NodeId>,
+            offsets: Vec<usize>,
+            children: Vec<NodeId>,
+        }
+        thread_local! {
+            static SCRATCH: std::cell::Cell<Scratch> = const { std::cell::Cell::new(Scratch {
+                reachable: Vec::new(), stack: Vec::new(), offsets: Vec::new(), children: Vec::new(),
+            }) };
+        }
+        let mut scratch = SCRATCH.take();
+        let Scratch {
+            reachable,
+            stack,
+            offsets,
+            children,
+        } = &mut scratch;
+        offsets.reserve(self.nodes.len() + 1);
+        children.reserve(self.nodes.len());
+        offsets.push(0);
+        let mut live = 0usize;
+        let mut has_templates = false;
         for (index, node) in self.nodes.iter().enumerate() {
             if node.id.index() != index {
                 return Err(error(
@@ -1948,7 +2181,7 @@ impl TypedProgram {
                     format!("name occurrence references unknown symbol id {symbol}"),
                 ));
             }
-            for edge in node.data.edges() {
+            for &edge in node.data.edges().iter() {
                 match edge {
                     Edge::Child(role, child) => {
                         let Some(record) = self.nodes.get(child.index()) else {
@@ -1983,6 +2216,9 @@ impl TypedProgram {
                                 "live node references a tombstone child",
                             ));
                         }
+                        if !node.tombstone {
+                            children.push(child);
+                        }
                     }
                     Edge::List(role, list_id) => {
                         let Some(list) = self.lists.get(list_id.index()) else {
@@ -1996,6 +2232,9 @@ impl TypedProgram {
                                 Some(node.id),
                                 format!("list ownership mismatch for {role:?}"),
                             ));
+                        }
+                        if !node.tombstone {
+                            children.extend_from_slice(&list.items);
                         }
                         for &child in &list.items {
                             let Some(record) = self.nodes.get(child.index()) else {
@@ -2034,7 +2273,13 @@ impl TypedProgram {
                     }
                 }
             }
+            offsets.push(children.len());
+            has_templates |= matches!(node.data, IrNodeData::TemplateLiteral { .. });
             if !node.tombstone {
+                live += 1;
+                if node.parent.is_none() {
+                    stack.push(node.id);
+                }
                 self.validate_node_grammar(node.id)?;
             }
         }
@@ -2046,32 +2291,20 @@ impl TypedProgram {
                 ));
             }
         }
-        if let IrNodeData::TemplateLiteral {
-            quasis,
-            expressions,
-        } = root.data
-        {
-            // A root template cannot occur, but keep the generic invariant below for diagnostics.
-            self.validate_template_lengths(root.id, quasis, expressions)?;
-        }
-        for node in &self.nodes {
-            if let IrNodeData::TemplateLiteral {
-                quasis,
-                expressions,
-            } = node.data
-            {
-                self.validate_template_lengths(node.id, quasis, expressions)?;
+        if has_templates {
+            for node in &self.nodes {
+                if let IrNodeData::TemplateLiteral {
+                    quasis,
+                    expressions,
+                } = node.data
+                {
+                    self.validate_template_lengths(node.id, quasis, expressions)?;
+                }
             }
         }
-        // Arena identity/bounds were checked above; a dense marker preserves cycle and duplicate
-        // detection without hashing every node in every complete validation pass.
-        let mut reachable = vec![false; self.nodes.len()];
-        let mut stack = self
-            .nodes
-            .iter()
-            .filter(|node| !node.tombstone && node.parent.is_none())
-            .map(IrNode::id)
-            .collect::<Vec<_>>();
+        reachable.resize(self.nodes.len(), false);
+        let mut visited = 0;
+        let mut in_program = false;
         while let Some(node) = stack.pop() {
             if std::mem::replace(&mut reachable[node.index()], true) {
                 return Err(error(
@@ -2079,15 +2312,38 @@ impl TypedProgram {
                     "live structure contains a cycle or duplicate child",
                 ));
             }
-            self.append_child_ids_unchecked(node, &mut stack);
-        }
-        for node in &self.nodes {
-            if !node.tombstone && !reachable[node.id.index()] {
-                return Err(error(
-                    Some(node.id),
-                    "live node is unreachable from every detached root",
-                ));
+            visited += 1;
+            let record = &self.nodes[node.index()];
+            if record.parent.is_none() {
+                in_program = node == self.root;
             }
+            if in_program
+                && let IrNodeData::Name { name } = record.data
+                && let Some(symbol) = self.names[name.index()].symbol
+            {
+                visit(symbol);
+            }
+            stack.extend_from_slice(&children[offsets[node.index()]..offsets[node.index() + 1]]);
+        }
+        if visited != live {
+            for node in &self.nodes {
+                if !node.tombstone && !reachable[node.id.index()] {
+                    return Err(error(
+                        Some(node.id),
+                        "live node is unreachable from every detached root",
+                    ));
+                }
+            }
+        }
+        if reachable.capacity() <= 16384
+            && stack.capacity() <= 4096
+            && children.capacity() <= 16384
+            && offsets.capacity() <= 16384
+        {
+            reachable.clear();
+            offsets.clear();
+            children.clear();
+            SCRATCH.set(scratch);
         }
         Ok(())
     }
@@ -2122,6 +2378,8 @@ impl TypedProgram {
     }
 
     fn append_child_ids_unchecked(&self, node: NodeId, children: &mut Vec<NodeId>) {
+        #[cfg(test)]
+        CHILD_ENUMERATIONS.set(CHILD_ENUMERATIONS.get() + 1);
         // Tree walks only need the child IDs. Feed them straight to the traversal stack
         // without materializing the role table for every visited node, including leaves.
         self.nodes[node.index()]
@@ -2209,6 +2467,7 @@ impl TypedProgram {
             | IrNodeData::LogicalExpression { .. }
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::TaggedTemplateExpression { .. }
             | IrNodeData::SpreadElement { .. }
@@ -3019,7 +3278,10 @@ impl TypedProgram {
     }
 
     fn mark_tombstone_subtree(&mut self, root: NodeId) {
-        let mut stack = vec![root];
+        self.mark_tombstones(vec![root]);
+    }
+
+    fn mark_tombstones(&mut self, mut stack: Vec<NodeId>) {
         while let Some(node) = stack.pop() {
             self.append_child_ids_unchecked(node, &mut stack);
             self.nodes[node.index()].tombstone = true;
@@ -3204,6 +3466,7 @@ impl IrNodeData {
             | Self::AssignmentExpression { .. }
             | Self::ConditionalExpression { .. }
             | Self::CallExpression { .. }
+            | Self::JsxElement { .. }
             | Self::NewExpression { .. }
             | Self::MemberExpression { .. }
             | Self::SequenceExpression { .. }
@@ -3527,6 +3790,7 @@ impl IrNodeData {
             Self::CallExpression {
                 callee, arguments, ..
             }
+            | Self::JsxElement { callee, arguments }
             | Self::NewExpression { callee, arguments } => {
                 child!(R::Callee, callee);
                 list!(R::Arguments, arguments);
@@ -3806,7 +4070,9 @@ impl IrNodeData {
                 slot!(consequent);
                 slot!(alternate);
             }
-            Self::CallExpression { callee, .. } | Self::NewExpression { callee, .. } => {
+            Self::CallExpression { callee, .. }
+            | Self::JsxElement { callee, .. }
+            | Self::NewExpression { callee, .. } => {
                 slot!(callee)
             }
             Self::MemberExpression {
@@ -3949,7 +4215,9 @@ impl IrNodeData {
                 list_slot!(elements);
             }
             Self::ObjectExpression { members } => list_slot!(members),
-            Self::CallExpression { arguments, .. } | Self::NewExpression { arguments, .. } => {
+            Self::CallExpression { arguments, .. }
+            | Self::JsxElement { arguments, .. }
+            | Self::NewExpression { arguments, .. } => {
                 list_slot!(arguments);
             }
             Self::SequenceExpression { expressions } => list_slot!(expressions),

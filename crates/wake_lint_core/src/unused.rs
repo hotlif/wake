@@ -17,10 +17,16 @@ struct UsageSyntax {
     rest_siblings: FxHashSet<Span>,
     calls: FxHashSet<Span>,
     has_with: bool,
+    collect_parameters: bool,
+    collect_dynamic: bool,
+    dynamic: FxHashMap<Span, Span>,
 }
 
 impl UsageSyntax {
     fn params(&mut self, params: &[Pattern<'_>]) {
+        if !self.collect_parameters {
+            return;
+        }
         self.parameters.push(
             params
                 .iter()
@@ -91,6 +97,17 @@ impl<'a> Visit<'a> for UsageSyntax {
         walk_function(self, function);
     }
     fn visit_expression(&mut self, expression: &Expression<'a>) {
+        if self.collect_dynamic
+            && let Expression::Member(m) = expression
+            && let Expression::Identifier(id) = m.object
+            && let MemberProperty::Computed(key) = m.property
+            && !matches!(
+                key,
+                Expression::StringLiteral(_) | Expression::NumberLiteral(_)
+            )
+        {
+            self.dynamic.insert(id.span, m.span);
+        }
         if let Expression::Call(call) = expression
             && !call.optional
             && let Expression::Identifier(id) = call.callee
@@ -179,10 +196,24 @@ pub(crate) fn check(
     diagnostics: &mut Vec<LintDiagnostic>,
 ) {
     let rule = &configuration["js/no-unused-vars"].configuration;
-    if rule.level == RuleLevel::Off {
+    let hint = configuration["compiler/unused-binding"].configuration.level;
+    let dynamic = configuration["compiler/dynamic-namespace-access"]
+        .configuration
+        .level;
+    let compiler_only = rule.level == RuleLevel::Off;
+    if compiler_only && hint == RuleLevel::Off && dynamic == RuleLevel::Off {
         return;
     }
-    let mut syntax = UsageSyntax::default();
+    let mut syntax = UsageSyntax {
+        collect_parameters: !compiler_only,
+        collect_dynamic: dynamic != RuleLevel::Off
+            && parsed.imports.iter().any(|i| {
+                i.bindings
+                    .iter()
+                    .any(|b| b.kind == SourceImportBindingKind::Namespace)
+            }),
+        ..Default::default()
+    };
     syntax.visit_program(program);
     if crate::source_helpers::dynamic_access(values, interner, &syntax.calls, syntax.has_with) {
         return;
@@ -221,6 +252,30 @@ pub(crate) fn check(
         .filter(|binding| original.contains(&(binding.span, binding.name)))
         .map(|binding| ((binding.span, binding.name), binding.symbol))
         .collect();
+    if dynamic != RuleLevel::Off && !syntax.dynamic.is_empty() {
+        let namespaces: FxHashSet<_> = parsed
+            .imports
+            .iter()
+            .flat_map(|i| &i.bindings)
+            .filter(|b| !b.type_only && b.kind == SourceImportBindingKind::Namespace)
+            .filter_map(|b| {
+                by_span
+                    .get(&(b.local.span, interner.intern(&b.local.name)))
+                    .copied()
+            })
+            .collect();
+        for &index in &values.references {
+            let r = &values.model.references[index];
+            if let Some(span) = syntax.dynamic.get(&r.span)
+                && r.resolved.is_some_and(|id| namespaces.contains(&id))
+            {
+                diagnostics.push(LintDiagnostic{rule_id:"compiler/dynamic-namespace-access".into(),level:dynamic,message_id:"dynamic".into(),message:"Dynamic namespace access may cause Wake to retain all exports. Use a static property when possible.".into(),start:span.lo,end:span.hi,fix:None});
+            }
+        }
+    }
+    if compiler_only && hint == RuleLevel::Off {
+        return;
+    }
     let mut self_regions: FxHashMap<_, Vec<_>> = FxHashMap::default();
     for (id, span) in syntax.self_regions {
         if let Some(&symbol) = by_span.get(&(id.span, id.name)) {
@@ -245,13 +300,17 @@ pub(crate) fn check(
         .collect();
     merge_regions(&mut ambient);
     let tags = jsx_tags(&parsed.syntax);
-    let jsx = configuration["aot-dom/jsx-uses-vars"].configuration.level != RuleLevel::Off;
+    let jsx = compiler_only
+        || configuration["aot-dom/jsx-uses-vars"].configuration.level != RuleLevel::Off;
     let mut used = FxHashSet::default();
     for &index in &values.references {
         let reference = &values.model.references[index];
         let Some(symbol) = reference.resolved else {
             continue;
         };
+        if compiler_only && reference.access.is_write() {
+            used.insert(symbol);
+        }
         if !reference.access.is_read()
             || syntax.discarded.contains(&reference.span)
             || (!jsx
@@ -423,6 +482,41 @@ pub(crate) fn check(
         {
             continue;
         }
+        if compiler_only {
+            if program.source_type == SourceType::Script && declaration.scope == 0 {
+                continue;
+            }
+            if !is_used
+                && matches!(
+                    declaration.decl_kind,
+                    DeclKind::Var
+                        | DeclKind::Let
+                        | DeclKind::Const
+                        | DeclKind::Function
+                        | DeclKind::Class
+                        | DeclKind::Import
+                )
+            {
+                let effect = if declaration.decl_kind == DeclKind::Import {
+                    "The module may still run for side effects."
+                } else {
+                    "Observable side effects must be preserved."
+                };
+                diagnostics.push(LintDiagnostic {
+                    rule_id: "compiler/unused-binding".into(),
+                    level: hint,
+                    message_id: "unused".into(),
+                    message: format!(
+                        "Wake may remove unused binding '{}'. {effect}",
+                        interner.resolve(declaration.name)
+                    ),
+                    start: declaration.span.lo,
+                    end: declaration.span.hi,
+                    fix: None,
+                });
+            }
+            continue;
+        }
         let filter = match declaration.decl_kind {
             DeclKind::Param => {
                 if rule.options["args"] == "none" {
@@ -465,6 +559,9 @@ pub(crate) fn check(
                 diagnostics,
             );
         }
+    }
+    if compiler_only {
+        return;
     }
     if let Some(types) = types {
         for symbol in &types.symbols {

@@ -98,7 +98,10 @@ jobs:
     # CI-only release settings. Published binaries use their own optimized profiles.
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt_level }}
+      # Keep one codegen unit per crate to deduplicate generic code in the
+      # shared CLI / Node engine. Both platform packages use the same profile.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -107,13 +110,10 @@ jobs:
             target: x86_64-pc-windows-msvc
             platform: win32-x64-msvc
             package_dir: wake-win32-x64-msvc
-            opt_level: "0"
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             platform: linux-x64-gnu
             package_dir: wake-linux-x64-gnu
-            # Unoptimized ELF binaries exceed the unpacked platform package budget.
-            opt_level: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -153,7 +153,7 @@ jobs:
           path: npm/wake/dist/browser
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/${{ matrix.package_dir }},npm/wake-core
+          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/${{ matrix.package_dir }},npm/wake-core
       - if: matrix.platform == 'win32-x64-msvc'
         run: corepack yarn workspace @crab-dev/wake test
       - if: matrix.platform == 'win32-x64-msvc'
@@ -418,6 +418,7 @@ jobs:
       - run: node scripts/lint/lint-extension-pnp-smoke.mjs
       - run: node scripts/lint/lint-lsp-smoke.mjs
       - run: node --test scripts/lint/lint-migration-report.test.mjs
+      - run: corepack yarn workspace wake-polyfill test
       - run: corepack yarn workspace @crab-dev/wake-lint-sdk test
 
   test262-es2024:
@@ -540,8 +541,6 @@ jobs:
           path: npm/wake/dist/browser
       - name: Worker WASM and local preview conformance
         if: matrix.browser_evidence != 'unavailable'
-        # Keep the native reference aligned with WASM. Selecting wake_test here
-        # enables extra serde_json features and changes the build identity.
         run: cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1
         env:
           WAKE_BROWSER_WASM_PATH: ${{ github.workspace }}/npm/wake/dist/browser/wake_browser.wasm
@@ -568,6 +567,9 @@ jobs:
         run: cargo build --locked --offline -p wake_test_host -p wake_cli
         env:
           CARGO_NET_OFFLINE: "true"
+      - name: Compare native ESM and bundled execution, cache and analysis
+        if: matrix.target == 'linux-x64-gnu'
+        run: node scripts/conformance/check-build-quality.mjs
       - name: Test packed AOT DOM with a precompiled component in Chrome
         if: matrix.target == 'linux-x64-gnu'
         run: node -r ./.pnp.cjs scripts/conformance/check-aot-dom-consumer.mjs
@@ -760,12 +762,22 @@ jobs:
       - run: cargo +nightly miri test -p wake_ecma_ast
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
-      # wake_turbo 引擎核心：engine.rs 的 thread-local 裸指针 unsafe + 红绿对拍，默认 Stacked Borrows。
-      # executor/concurrent 测试用 crossbeam（SB 下有已知假阳性、~11min），已 #[cfg_attr(miri, ignore)]
-      # 自动跳过——并发正确性归下方 loom job。
-      - run: cargo +nightly miri test -p wake_turbo
+      # wake_dataflow_engine 引擎核心：engine.rs 的 thread-local 裸指针 unsafe + 红绿对拍，默认 Stacked Borrows。
+      # Crossbeam epoch 的 intrusive list 会触发 Stacked Borrows 的重标记错误。
+      # 单独用 Tree Borrows 执行 worker 用例，其他模块继续使用默认模型。
+      - run: >-
+          cargo +nightly miri test -p wake_dataflow_engine --features incremental --lib
+          --test concurrent --test fork --test gate2 --test one_shot --test publication --test red_green
+          -- --skip worker::flow:: --skip worker::frontier:: --skip worker::ordered::
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
+      # Crossbeam 的全局 epoch 队列把指针存为整数，Miri 在进程退出时把
+      # SealedBag 和 Local 报为泄漏。仅对使用该队列的用例关闭退出时的泄漏检查。
+      - run: >-
+          cargo +nightly miri test -p wake_dataflow_engine --features incremental --lib
+          -- worker::flow:: worker::frontier:: worker::ordered::
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-ignore-leaks
 
   loom:
     if: *standalone-ci
@@ -778,8 +790,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/canary' }}
       # 穷举线程交错验证 single-flight 协议（tests/loom_single_flight.rs）。
-      # --cfg loom 下执行器/crossbeam 被排除（见 Cargo.toml），只编译引擎核心 + loom。
-      - run: cargo test -p wake_turbo --test loom_single_flight
+      # 使用最小原子模型检查任务发布和输入冻结。
+      - run: cargo test -p wake_dataflow_engine --features incremental --test loom_single_flight
         env:
           RUSTFLAGS: --cfg loom
 

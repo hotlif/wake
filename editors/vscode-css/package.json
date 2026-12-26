@@ -3,7 +3,7 @@
   "private": true,
   "displayName": "Crab CSS",
   "description": "CSS language intelligence for @crab-dev/css tagged templates.",
-  "version": "0.1.5",
+  "version": "0.1.7",
   "packageManager": "yarn@4.19.0",
   "publisher": "crab-dev",
   "license": "MIT",
@@ -41,21 +41,86 @@
   "activationEvents": [
     "onLanguage:javascript",
     "onLanguage:typescript",
+    "onLanguage:javascriptreact",
+    "onLanguage:typescriptreact",
     "onCommand:crabCss.restartLanguageServer",
     "onCommand:crabCss.showOutput"
   ],
   "contributes": {
     "semanticTokenTypes": [
       {
+        "id": "crabCssProperty",
+        "description": "Embedded CSS property."
+      },
+      {
+        "id": "crabCssAtRule",
+        "description": "Embedded CSS atrule."
+      },
+      {
+        "id": "crabCssNumber",
+        "description": "Embedded CSS number."
+      },
+      {
+        "id": "crabCssString",
+        "description": "Embedded CSS string."
+      },
+      {
+        "id": "crabCssFunction",
+        "description": "Embedded CSS function."
+      },
+      {
         "id": "crabCssValue",
-        "description": "A CSS identifier used as a value inside an @crab-dev/css template."
+        "description": "Embedded CSS value."
+      },
+      {
+        "id": "crabCssSelector",
+        "description": "Embedded CSS selector."
+      },
+      {
+        "id": "crabCssPseudo",
+        "description": "Embedded CSS pseudo."
+      },
+      {
+        "id": "crabCssVariable",
+        "description": "Embedded CSS variable."
+      },
+      {
+        "id": "crabCssColor",
+        "description": "Embedded CSS color."
       }
     ],
     "semanticTokenScopes": [
       {
         "scopes": {
+          "crabCssProperty": [
+            "support.type.property-name.css"
+          ],
+          "crabCssAtRule": [
+            "keyword.control.at-rule.css"
+          ],
+          "crabCssNumber": [
+            "constant.numeric.css"
+          ],
+          "crabCssString": [
+            "string.quoted.double.css"
+          ],
+          "crabCssFunction": [
+            "support.function.misc.css"
+          ],
           "crabCssValue": [
             "support.constant.property-value.css"
+          ],
+          "crabCssSelector": [
+            "entity.name.tag.css"
+          ],
+          "crabCssPseudo": [
+            "entity.other.attribute-name.pseudo-class.css"
+          ],
+          "crabCssVariable": [
+            "variable.css"
+          ],
+          "crabCssColor": [
+            "constant.other.color.rgb-value.hex.css"
           ]
         }
       }

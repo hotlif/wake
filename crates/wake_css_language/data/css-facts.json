@@ -7040,6 +7040,3343 @@
       ]
     }
   ],
+  "restrictions": {
+    "additive-symbols": [
+      "integer",
+      "string",
+      "image",
+      "identifier"
+    ],
+    "align-content": [
+      "enum"
+    ],
+    "align-items": [
+      "enum"
+    ],
+    "justify-items": [
+      "enum"
+    ],
+    "justify-self": [
+      "enum"
+    ],
+    "align-self": [
+      "enum"
+    ],
+    "all": [
+      "enum"
+    ],
+    "alt": [
+      "string",
+      "enum"
+    ],
+    "animation": [
+      "time",
+      "timing-function",
+      "enum",
+      "identifier",
+      "number"
+    ],
+    "animation-delay": [
+      "time"
+    ],
+    "animation-direction": [
+      "enum"
+    ],
+    "animation-duration": [
+      "time"
+    ],
+    "animation-fill-mode": [
+      "enum"
+    ],
+    "animation-iteration-count": [
+      "number",
+      "enum"
+    ],
+    "animation-name": [
+      "identifier",
+      "enum"
+    ],
+    "animation-play-state": [
+      "enum"
+    ],
+    "animation-timing-function": [
+      "timing-function"
+    ],
+    "backface-visibility": [
+      "enum"
+    ],
+    "background": [
+      "enum",
+      "image",
+      "color",
+      "position",
+      "length",
+      "repeat",
+      "percentage",
+      "box"
+    ],
+    "background-attachment": [
+      "enum"
+    ],
+    "background-blend-mode": [
+      "enum"
+    ],
+    "background-clip": [
+      "box"
+    ],
+    "background-color": [
+      "color"
+    ],
+    "background-image": [
+      "image",
+      "enum"
+    ],
+    "background-origin": [
+      "box"
+    ],
+    "background-position": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "background-position-x": [
+      "length",
+      "percentage"
+    ],
+    "background-position-y": [
+      "length",
+      "percentage"
+    ],
+    "background-repeat": [
+      "repeat"
+    ],
+    "background-size": [
+      "length",
+      "percentage"
+    ],
+    "behavior": [
+      "url"
+    ],
+    "block-size": [
+      "length",
+      "percentage"
+    ],
+    "border": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "border-block-end": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "border-block-start": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "border-block-end-color": [
+      "color"
+    ],
+    "border-block-start-color": [
+      "color"
+    ],
+    "border-block-end-style": [
+      "line-style"
+    ],
+    "border-block-start-style": [
+      "line-style"
+    ],
+    "border-block-end-width": [
+      "length",
+      "line-width"
+    ],
+    "border-block-start-width": [
+      "length",
+      "line-width"
+    ],
+    "border-bottom": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "border-bottom-color": [
+      "color"
+    ],
+    "border-bottom-left-radius": [
+      "length",
+      "percentage"
+    ],
+    "border-bottom-right-radius": [
+      "length",
+      "percentage"
+    ],
+    "border-bottom-style": [
+      "line-style"
+    ],
+    "border-bottom-width": [
+      "length",
+      "line-width"
+    ],
+    "border-collapse": [
+      "enum"
+    ],
+    "border-color": [
+      "color"
+    ],
+    "border-image": [
+      "length",
+      "percentage",
+      "number",
+      "url",
+      "enum"
+    ],
+    "border-image-outset": [
+      "length",
+      "number"
+    ],
+    "border-image-repeat": [
+      "enum"
+    ],
+    "border-image-slice": [
+      "number",
+      "percentage"
+    ],
+    "border-image-source": [
+      "image"
+    ],
+    "border-image-width": [
+      "length",
+      "percentage",
+      "number"
+    ],
+    "border-inline-end": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "border-inline-start": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "border-inline-end-color": [
+      "color"
+    ],
+    "border-inline-start-color": [
+      "color"
+    ],
+    "border-inline-end-style": [
+      "line-style"
+    ],
+    "border-inline-start-style": [
+      "line-style"
+    ],
+    "border-inline-end-width": [
+      "length",
+      "line-width"
+    ],
+    "border-inline-start-width": [
+      "length",
+      "line-width"
+    ],
+    "border-left": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "border-left-color": [
+      "color"
+    ],
+    "border-left-style": [
+      "line-style"
+    ],
+    "border-left-width": [
+      "length",
+      "line-width"
+    ],
+    "border-radius": [
+      "length",
+      "percentage"
+    ],
+    "border-right": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "border-right-color": [
+      "color"
+    ],
+    "border-right-style": [
+      "line-style"
+    ],
+    "border-right-width": [
+      "length",
+      "line-width"
+    ],
+    "border-spacing": [
+      "length"
+    ],
+    "border-style": [
+      "line-style"
+    ],
+    "border-top": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "border-top-color": [
+      "color"
+    ],
+    "border-top-left-radius": [
+      "length",
+      "percentage"
+    ],
+    "border-top-right-radius": [
+      "length",
+      "percentage"
+    ],
+    "border-top-style": [
+      "line-style"
+    ],
+    "border-top-width": [
+      "length",
+      "line-width"
+    ],
+    "border-width": [
+      "length",
+      "line-width"
+    ],
+    "bottom": [
+      "length",
+      "percentage"
+    ],
+    "box-decoration-break": [
+      "enum"
+    ],
+    "box-shadow": [
+      "length",
+      "color",
+      "enum"
+    ],
+    "box-sizing": [
+      "enum"
+    ],
+    "break-after": [
+      "enum"
+    ],
+    "break-before": [
+      "enum"
+    ],
+    "break-inside": [
+      "enum"
+    ],
+    "caption-side": [
+      "enum"
+    ],
+    "caret-color": [
+      "color",
+      "enum"
+    ],
+    "clear": [
+      "enum"
+    ],
+    "clip": [
+      "enum"
+    ],
+    "clip-path": [
+      "url",
+      "shape",
+      "geometry-box",
+      "enum"
+    ],
+    "clip-rule": [
+      "enum"
+    ],
+    "color": [
+      "color"
+    ],
+    "color-interpolation-filters": [
+      "enum"
+    ],
+    "column-count": [
+      "integer",
+      "enum"
+    ],
+    "column-fill": [
+      "enum"
+    ],
+    "column-gap": [
+      "length",
+      "enum"
+    ],
+    "column-rule": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "column-rule-color": [
+      "color"
+    ],
+    "column-rule-style": [
+      "line-style"
+    ],
+    "column-rule-width": [
+      "length",
+      "line-width"
+    ],
+    "columns": [
+      "length",
+      "integer",
+      "enum"
+    ],
+    "column-span": [
+      "enum"
+    ],
+    "column-width": [
+      "length",
+      "enum"
+    ],
+    "contain": [
+      "enum"
+    ],
+    "content": [
+      "string",
+      "url"
+    ],
+    "counter-increment": [
+      "identifier",
+      "integer"
+    ],
+    "counter-reset": [
+      "identifier",
+      "integer"
+    ],
+    "cursor": [
+      "url",
+      "number",
+      "enum"
+    ],
+    "direction": [
+      "enum"
+    ],
+    "display": [
+      "enum"
+    ],
+    "empty-cells": [
+      "enum"
+    ],
+    "enable-background": [
+      "integer",
+      "length",
+      "percentage",
+      "enum"
+    ],
+    "fallback": [
+      "identifier"
+    ],
+    "fill": [
+      "color",
+      "enum",
+      "url"
+    ],
+    "fill-opacity": [
+      "number(0-1)"
+    ],
+    "fill-rule": [
+      "enum"
+    ],
+    "filter": [
+      "enum",
+      "url"
+    ],
+    "flex": [
+      "length",
+      "number",
+      "percentage"
+    ],
+    "flex-basis": [
+      "length",
+      "number",
+      "percentage"
+    ],
+    "flex-direction": [
+      "enum"
+    ],
+    "flex-flow": [
+      "enum"
+    ],
+    "flex-grow": [
+      "number"
+    ],
+    "flex-shrink": [
+      "number"
+    ],
+    "flex-wrap": [
+      "enum"
+    ],
+    "float": [
+      "enum"
+    ],
+    "flood-color": [
+      "color"
+    ],
+    "flood-opacity": [
+      "number(0-1)",
+      "percentage"
+    ],
+    "font": [
+      "font"
+    ],
+    "font-family": [
+      "font"
+    ],
+    "font-feature-settings": [
+      "string",
+      "integer"
+    ],
+    "font-kerning": [
+      "enum"
+    ],
+    "font-language-override": [
+      "string"
+    ],
+    "font-size": [
+      "length",
+      "percentage"
+    ],
+    "font-size-adjust": [
+      "number"
+    ],
+    "font-stretch": [
+      "enum"
+    ],
+    "font-style": [
+      "enum"
+    ],
+    "font-synthesis": [
+      "enum"
+    ],
+    "font-variant": [
+      "enum"
+    ],
+    "font-variant-alternates": [
+      "enum"
+    ],
+    "font-variant-caps": [
+      "enum"
+    ],
+    "font-variant-east-asian": [
+      "enum"
+    ],
+    "font-variant-ligatures": [
+      "enum"
+    ],
+    "font-variant-numeric": [
+      "enum"
+    ],
+    "font-variant-position": [
+      "enum"
+    ],
+    "font-weight": [
+      "enum"
+    ],
+    "glyph-orientation-horizontal": [
+      "angle",
+      "number"
+    ],
+    "glyph-orientation-vertical": [
+      "angle",
+      "number",
+      "enum"
+    ],
+    "grid-area": [
+      "identifier",
+      "integer"
+    ],
+    "grid": [
+      "identifier",
+      "length",
+      "percentage",
+      "string",
+      "enum"
+    ],
+    "grid-auto-columns": [
+      "length",
+      "percentage"
+    ],
+    "grid-auto-flow": [
+      "enum"
+    ],
+    "grid-auto-rows": [
+      "length",
+      "percentage"
+    ],
+    "grid-column": [
+      "identifier",
+      "integer",
+      "enum"
+    ],
+    "grid-column-end": [
+      "identifier",
+      "integer",
+      "enum"
+    ],
+    "grid-column-gap": [
+      "length"
+    ],
+    "grid-column-start": [
+      "identifier",
+      "integer",
+      "enum"
+    ],
+    "grid-gap": [
+      "length"
+    ],
+    "grid-row": [
+      "identifier",
+      "integer",
+      "enum"
+    ],
+    "grid-row-end": [
+      "identifier",
+      "integer",
+      "enum"
+    ],
+    "grid-row-gap": [
+      "length"
+    ],
+    "grid-row-start": [
+      "identifier",
+      "integer",
+      "enum"
+    ],
+    "grid-template": [
+      "identifier",
+      "length",
+      "percentage",
+      "string",
+      "enum"
+    ],
+    "grid-template-areas": [
+      "string"
+    ],
+    "grid-template-columns": [
+      "identifier",
+      "length",
+      "percentage",
+      "enum"
+    ],
+    "grid-template-rows": [
+      "identifier",
+      "length",
+      "percentage",
+      "string",
+      "enum"
+    ],
+    "height": [
+      "length",
+      "percentage"
+    ],
+    "hyphens": [
+      "enum"
+    ],
+    "image-orientation": [
+      "angle"
+    ],
+    "image-rendering": [
+      "enum"
+    ],
+    "ime-mode": [
+      "enum"
+    ],
+    "inline-size": [
+      "length",
+      "percentage"
+    ],
+    "isolation": [
+      "enum"
+    ],
+    "justify-content": [
+      "enum"
+    ],
+    "kerning": [
+      "length",
+      "enum"
+    ],
+    "left": [
+      "length",
+      "percentage"
+    ],
+    "letter-spacing": [
+      "length"
+    ],
+    "lighting-color": [
+      "color"
+    ],
+    "line-break": [
+      "enum"
+    ],
+    "line-height": [
+      "number",
+      "length",
+      "percentage"
+    ],
+    "list-style": [
+      "image",
+      "enum",
+      "url"
+    ],
+    "list-style-image": [
+      "image"
+    ],
+    "list-style-position": [
+      "enum"
+    ],
+    "list-style-type": [
+      "enum",
+      "string"
+    ],
+    "margin": [
+      "length",
+      "percentage"
+    ],
+    "margin-block-end": [
+      "length",
+      "percentage"
+    ],
+    "margin-block-start": [
+      "length",
+      "percentage"
+    ],
+    "margin-bottom": [
+      "length",
+      "percentage"
+    ],
+    "margin-inline-end": [
+      "length",
+      "percentage"
+    ],
+    "margin-inline-start": [
+      "length",
+      "percentage"
+    ],
+    "margin-left": [
+      "length",
+      "percentage"
+    ],
+    "margin-right": [
+      "length",
+      "percentage"
+    ],
+    "margin-top": [
+      "length",
+      "percentage"
+    ],
+    "marker": [
+      "url"
+    ],
+    "marker-end": [
+      "url"
+    ],
+    "marker-mid": [
+      "url"
+    ],
+    "marker-start": [
+      "url"
+    ],
+    "mask-image": [
+      "url",
+      "image",
+      "enum"
+    ],
+    "mask-mode": [
+      "url",
+      "image",
+      "enum"
+    ],
+    "mask-origin": [
+      "geometry-box",
+      "enum"
+    ],
+    "mask-position": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "mask-repeat": [
+      "repeat"
+    ],
+    "mask-size": [
+      "length",
+      "percentage",
+      "enum"
+    ],
+    "mask-type": [
+      "enum"
+    ],
+    "max-block-size": [
+      "length",
+      "percentage"
+    ],
+    "max-height": [
+      "length",
+      "percentage"
+    ],
+    "max-inline-size": [
+      "length",
+      "percentage"
+    ],
+    "max-width": [
+      "length",
+      "percentage"
+    ],
+    "min-block-size": [
+      "length",
+      "percentage"
+    ],
+    "min-height": [
+      "length",
+      "percentage"
+    ],
+    "min-inline-size": [
+      "length",
+      "percentage"
+    ],
+    "min-width": [
+      "length",
+      "percentage"
+    ],
+    "mix-blend-mode": [
+      "enum"
+    ],
+    "motion": [
+      "url",
+      "length",
+      "percentage",
+      "angle",
+      "shape",
+      "geometry-box",
+      "enum"
+    ],
+    "motion-offset": [
+      "length",
+      "percentage"
+    ],
+    "motion-path": [
+      "url",
+      "shape",
+      "geometry-box",
+      "enum"
+    ],
+    "motion-rotation": [
+      "angle"
+    ],
+    "-moz-animation": [
+      "time",
+      "enum",
+      "timing-function",
+      "identifier",
+      "number"
+    ],
+    "-moz-animation-delay": [
+      "time"
+    ],
+    "-moz-animation-direction": [
+      "enum"
+    ],
+    "-moz-animation-duration": [
+      "time"
+    ],
+    "-moz-animation-iteration-count": [
+      "number",
+      "enum"
+    ],
+    "-moz-animation-name": [
+      "identifier",
+      "enum"
+    ],
+    "-moz-animation-play-state": [
+      "enum"
+    ],
+    "-moz-animation-timing-function": [
+      "timing-function"
+    ],
+    "-moz-appearance": [
+      "enum"
+    ],
+    "-moz-backface-visibility": [
+      "enum"
+    ],
+    "-moz-background-clip": [
+      "box",
+      "enum"
+    ],
+    "-moz-background-inline-policy": [
+      "enum"
+    ],
+    "-moz-background-origin": [
+      "box"
+    ],
+    "-moz-border-bottom-colors": [
+      "color"
+    ],
+    "-moz-border-image": [
+      "length",
+      "percentage",
+      "number",
+      "url",
+      "enum"
+    ],
+    "-moz-border-left-colors": [
+      "color"
+    ],
+    "-moz-border-right-colors": [
+      "color"
+    ],
+    "-moz-border-top-colors": [
+      "color"
+    ],
+    "-moz-box-align": [
+      "enum"
+    ],
+    "-moz-box-direction": [
+      "enum"
+    ],
+    "-moz-box-flex": [
+      "number"
+    ],
+    "-moz-box-flexgroup": [
+      "integer"
+    ],
+    "-moz-box-ordinal-group": [
+      "integer"
+    ],
+    "-moz-box-orient": [
+      "enum"
+    ],
+    "-moz-box-pack": [
+      "enum"
+    ],
+    "-moz-box-sizing": [
+      "enum"
+    ],
+    "-moz-column-count": [
+      "integer"
+    ],
+    "-moz-column-gap": [
+      "length"
+    ],
+    "-moz-column-rule": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "-moz-column-rule-color": [
+      "color"
+    ],
+    "-moz-column-rule-style": [
+      "line-style"
+    ],
+    "-moz-column-rule-width": [
+      "length",
+      "line-width"
+    ],
+    "-moz-columns": [
+      "length",
+      "integer"
+    ],
+    "-moz-column-width": [
+      "length"
+    ],
+    "-moz-font-feature-settings": [
+      "string",
+      "integer"
+    ],
+    "-moz-hyphens": [
+      "enum"
+    ],
+    "-moz-perspective": [
+      "length"
+    ],
+    "-moz-perspective-origin": [
+      "position",
+      "percentage",
+      "length"
+    ],
+    "-moz-text-align-last": [
+      "enum"
+    ],
+    "-moz-text-decoration-color": [
+      "color"
+    ],
+    "-moz-text-decoration-line": [
+      "enum"
+    ],
+    "-moz-text-decoration-style": [
+      "enum"
+    ],
+    "-moz-text-size-adjust": [
+      "enum",
+      "percentage"
+    ],
+    "-moz-transform": [
+      "enum"
+    ],
+    "-moz-transform-origin": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "-moz-transition": [
+      "time",
+      "property",
+      "timing-function",
+      "enum"
+    ],
+    "-moz-transition-delay": [
+      "time"
+    ],
+    "-moz-transition-duration": [
+      "time"
+    ],
+    "-moz-transition-property": [
+      "property"
+    ],
+    "-moz-transition-timing-function": [
+      "timing-function"
+    ],
+    "-moz-user-select": [
+      "enum"
+    ],
+    "-ms-accelerator": [
+      "enum"
+    ],
+    "-ms-behavior": [
+      "url"
+    ],
+    "-ms-block-progression": [
+      "enum"
+    ],
+    "-ms-content-zooming": [
+      "enum"
+    ],
+    "-ms-content-zoom-limit": [
+      "percentage"
+    ],
+    "-ms-content-zoom-limit-max": [
+      "percentage"
+    ],
+    "-ms-content-zoom-limit-min": [
+      "percentage"
+    ],
+    "-ms-content-zoom-snap-type": [
+      "enum"
+    ],
+    "-ms-filter": [
+      "string"
+    ],
+    "-ms-flex": [
+      "length",
+      "number",
+      "percentage"
+    ],
+    "-ms-flex-align": [
+      "enum"
+    ],
+    "-ms-flex-direction": [
+      "enum"
+    ],
+    "-ms-flex-flow": [
+      "enum"
+    ],
+    "-ms-flex-item-align": [
+      "enum"
+    ],
+    "-ms-flex-line-pack": [
+      "enum"
+    ],
+    "-ms-flex-order": [
+      "integer"
+    ],
+    "-ms-flex-pack": [
+      "enum"
+    ],
+    "-ms-flex-wrap": [
+      "enum"
+    ],
+    "-ms-flow-from": [
+      "identifier"
+    ],
+    "-ms-flow-into": [
+      "identifier"
+    ],
+    "-ms-grid-column": [
+      "integer",
+      "string",
+      "enum"
+    ],
+    "-ms-grid-column-align": [
+      "enum"
+    ],
+    "-ms-grid-column-span": [
+      "integer"
+    ],
+    "-ms-grid-layer": [
+      "integer"
+    ],
+    "-ms-grid-row": [
+      "integer",
+      "string",
+      "enum"
+    ],
+    "-ms-grid-row-align": [
+      "enum"
+    ],
+    "-ms-grid-row-span": [
+      "integer"
+    ],
+    "-ms-high-contrast-adjust": [
+      "enum"
+    ],
+    "-ms-hyphenate-limit-chars": [
+      "integer"
+    ],
+    "-ms-hyphenate-limit-lines": [
+      "integer"
+    ],
+    "-ms-hyphenate-limit-zone": [
+      "percentage",
+      "length"
+    ],
+    "-ms-hyphens": [
+      "enum"
+    ],
+    "-ms-ime-mode": [
+      "enum"
+    ],
+    "-ms-interpolation-mode": [
+      "enum"
+    ],
+    "-ms-layout-grid-char": [
+      "enum",
+      "length",
+      "percentage"
+    ],
+    "-ms-layout-grid-line": [
+      "length"
+    ],
+    "-ms-layout-grid-mode": [
+      "enum"
+    ],
+    "-ms-layout-grid-type": [
+      "enum"
+    ],
+    "-ms-line-break": [
+      "enum"
+    ],
+    "-ms-overflow-style": [
+      "enum"
+    ],
+    "-ms-perspective": [
+      "length"
+    ],
+    "-ms-perspective-origin": [
+      "position",
+      "percentage",
+      "length"
+    ],
+    "-ms-perspective-origin-x": [
+      "position",
+      "percentage",
+      "length"
+    ],
+    "-ms-perspective-origin-y": [
+      "position",
+      "percentage",
+      "length"
+    ],
+    "-ms-progress-appearance": [
+      "enum"
+    ],
+    "-ms-scrollbar-3dlight-color": [
+      "color"
+    ],
+    "-ms-scrollbar-arrow-color": [
+      "color"
+    ],
+    "-ms-scrollbar-base-color": [
+      "color"
+    ],
+    "-ms-scrollbar-darkshadow-color": [
+      "color"
+    ],
+    "-ms-scrollbar-face-color": [
+      "color"
+    ],
+    "-ms-scrollbar-highlight-color": [
+      "color"
+    ],
+    "-ms-scrollbar-shadow-color": [
+      "color"
+    ],
+    "-ms-scrollbar-track-color": [
+      "color"
+    ],
+    "-ms-scroll-chaining": [
+      "enum",
+      "length"
+    ],
+    "-ms-scroll-limit": [
+      "length"
+    ],
+    "-ms-scroll-limit-x-max": [
+      "length"
+    ],
+    "-ms-scroll-limit-x-min": [
+      "length"
+    ],
+    "-ms-scroll-limit-y-max": [
+      "length"
+    ],
+    "-ms-scroll-limit-y-min": [
+      "length"
+    ],
+    "-ms-scroll-rails": [
+      "enum",
+      "length"
+    ],
+    "-ms-scroll-snap-points-x": [
+      "enum"
+    ],
+    "-ms-scroll-snap-points-y": [
+      "enum"
+    ],
+    "-ms-scroll-snap-type": [
+      "enum"
+    ],
+    "-ms-scroll-snap-x": [
+      "enum"
+    ],
+    "-ms-scroll-snap-y": [
+      "enum"
+    ],
+    "-ms-scroll-translation": [
+      "enum"
+    ],
+    "-ms-text-align-last": [
+      "enum"
+    ],
+    "-ms-text-autospace": [
+      "enum"
+    ],
+    "-ms-text-combine-horizontal": [
+      "enum",
+      "integer"
+    ],
+    "-ms-text-justify": [
+      "enum"
+    ],
+    "-ms-text-kashida-space": [
+      "percentage"
+    ],
+    "-ms-text-overflow": [
+      "enum"
+    ],
+    "-ms-text-size-adjust": [
+      "enum",
+      "percentage"
+    ],
+    "-ms-text-underline-position": [
+      "enum"
+    ],
+    "-ms-touch-action": [
+      "enum"
+    ],
+    "-ms-touch-select": [
+      "enum"
+    ],
+    "-ms-transform": [
+      "enum"
+    ],
+    "-ms-transform-origin": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "-ms-transform-origin-x": [
+      "length",
+      "percentage"
+    ],
+    "-ms-transform-origin-y": [
+      "length",
+      "percentage"
+    ],
+    "-ms-transform-origin-z": [
+      "length",
+      "percentage"
+    ],
+    "-ms-user-select": [
+      "enum"
+    ],
+    "-ms-word-break": [
+      "enum"
+    ],
+    "-ms-word-wrap": [
+      "enum"
+    ],
+    "-ms-wrap-flow": [
+      "enum"
+    ],
+    "-ms-wrap-margin": [
+      "length",
+      "percentage"
+    ],
+    "-ms-wrap-through": [
+      "enum"
+    ],
+    "-ms-writing-mode": [
+      "enum"
+    ],
+    "-ms-zoom": [
+      "enum",
+      "integer",
+      "number",
+      "percentage"
+    ],
+    "-ms-zoom-animation": [
+      "enum"
+    ],
+    "nav-down": [
+      "enum",
+      "identifier",
+      "string"
+    ],
+    "nav-index": [
+      "number"
+    ],
+    "nav-left": [
+      "enum",
+      "identifier",
+      "string"
+    ],
+    "nav-right": [
+      "enum",
+      "identifier",
+      "string"
+    ],
+    "nav-up": [
+      "enum",
+      "identifier",
+      "string"
+    ],
+    "negative": [
+      "image",
+      "identifier",
+      "string"
+    ],
+    "-o-animation": [
+      "time",
+      "enum",
+      "timing-function",
+      "identifier",
+      "number"
+    ],
+    "-o-animation-delay": [
+      "time"
+    ],
+    "-o-animation-direction": [
+      "enum"
+    ],
+    "-o-animation-duration": [
+      "time"
+    ],
+    "-o-animation-fill-mode": [
+      "enum"
+    ],
+    "-o-animation-iteration-count": [
+      "number",
+      "enum"
+    ],
+    "-o-animation-name": [
+      "identifier",
+      "enum"
+    ],
+    "-o-animation-play-state": [
+      "enum"
+    ],
+    "-o-animation-timing-function": [
+      "timing-function"
+    ],
+    "object-fit": [
+      "enum"
+    ],
+    "object-position": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "-o-border-image": [
+      "length",
+      "percentage",
+      "number",
+      "image",
+      "enum"
+    ],
+    "-o-object-fit": [
+      "enum"
+    ],
+    "-o-object-position": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "opacity": [
+      "number(0-1)"
+    ],
+    "order": [
+      "integer"
+    ],
+    "orphans": [
+      "integer"
+    ],
+    "-o-table-baseline": [
+      "integer"
+    ],
+    "-o-tab-size": [
+      "integer",
+      "length"
+    ],
+    "-o-text-overflow": [
+      "enum"
+    ],
+    "-o-transform": [
+      "enum"
+    ],
+    "-o-transform-origin": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "-o-transition": [
+      "time",
+      "property",
+      "timing-function",
+      "enum"
+    ],
+    "-o-transition-delay": [
+      "time"
+    ],
+    "-o-transition-duration": [
+      "time"
+    ],
+    "-o-transition-property": [
+      "property"
+    ],
+    "-o-transition-timing-function": [
+      "timing-function"
+    ],
+    "offset-block-end": [
+      "length",
+      "percentage"
+    ],
+    "offset-block-start": [
+      "length",
+      "percentage"
+    ],
+    "offset-inline-end": [
+      "length",
+      "percentage"
+    ],
+    "offset-inline-start": [
+      "length",
+      "percentage"
+    ],
+    "outline": [
+      "length",
+      "line-width",
+      "line-style",
+      "color",
+      "enum"
+    ],
+    "outline-color": [
+      "enum",
+      "color"
+    ],
+    "outline-offset": [
+      "length"
+    ],
+    "outline-style": [
+      "line-style",
+      "enum"
+    ],
+    "outline-width": [
+      "length",
+      "line-width"
+    ],
+    "overflow": [
+      "enum"
+    ],
+    "overflow-wrap": [
+      "enum"
+    ],
+    "overflow-x": [
+      "enum"
+    ],
+    "overflow-y": [
+      "enum"
+    ],
+    "pad": [
+      "integer",
+      "image",
+      "string",
+      "identifier"
+    ],
+    "padding": [
+      "length",
+      "percentage"
+    ],
+    "padding-bottom": [
+      "length",
+      "percentage"
+    ],
+    "padding-block-end": [
+      "length",
+      "percentage"
+    ],
+    "padding-block-start": [
+      "length",
+      "percentage"
+    ],
+    "padding-inline-end": [
+      "length",
+      "percentage"
+    ],
+    "padding-inline-start": [
+      "length",
+      "percentage"
+    ],
+    "padding-left": [
+      "length",
+      "percentage"
+    ],
+    "padding-right": [
+      "length",
+      "percentage"
+    ],
+    "padding-top": [
+      "length",
+      "percentage"
+    ],
+    "page-break-after": [
+      "enum"
+    ],
+    "page-break-before": [
+      "enum"
+    ],
+    "page-break-inside": [
+      "enum"
+    ],
+    "paint-order": [
+      "enum"
+    ],
+    "perspective": [
+      "length",
+      "enum"
+    ],
+    "perspective-origin": [
+      "position",
+      "percentage",
+      "length"
+    ],
+    "pointer-events": [
+      "enum"
+    ],
+    "position": [
+      "enum"
+    ],
+    "prefix": [
+      "image",
+      "string",
+      "identifier"
+    ],
+    "quotes": [
+      "string"
+    ],
+    "range": [
+      "integer",
+      "enum"
+    ],
+    "resize": [
+      "enum"
+    ],
+    "right": [
+      "length",
+      "percentage"
+    ],
+    "ruby-align": [
+      "enum"
+    ],
+    "ruby-overhang": [
+      "enum"
+    ],
+    "ruby-position": [
+      "enum"
+    ],
+    "ruby-span": [
+      "enum"
+    ],
+    "scrollbar-3dlight-color": [
+      "color"
+    ],
+    "scrollbar-arrow-color": [
+      "color"
+    ],
+    "scrollbar-base-color": [
+      "color"
+    ],
+    "scrollbar-darkshadow-color": [
+      "color"
+    ],
+    "scrollbar-face-color": [
+      "color"
+    ],
+    "scrollbar-highlight-color": [
+      "color"
+    ],
+    "scrollbar-shadow-color": [
+      "color"
+    ],
+    "scrollbar-track-color": [
+      "color"
+    ],
+    "scroll-behavior": [
+      "enum"
+    ],
+    "scroll-snap-coordinate": [
+      "position",
+      "length",
+      "percentage",
+      "enum"
+    ],
+    "scroll-snap-destination": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "scroll-snap-points-x": [
+      "enum"
+    ],
+    "scroll-snap-points-y": [
+      "enum"
+    ],
+    "scroll-snap-type": [
+      "enum"
+    ],
+    "shape-image-threshold": [
+      "number"
+    ],
+    "shape-margin": [
+      "url",
+      "length",
+      "percentage"
+    ],
+    "shape-outside": [
+      "image",
+      "box",
+      "shape",
+      "enum"
+    ],
+    "shape-rendering": [
+      "enum"
+    ],
+    "size": [
+      "length"
+    ],
+    "src": [
+      "enum",
+      "url",
+      "identifier"
+    ],
+    "stop-color": [
+      "color"
+    ],
+    "stop-opacity": [
+      "number(0-1)"
+    ],
+    "stroke": [
+      "color",
+      "enum",
+      "url"
+    ],
+    "stroke-dasharray": [
+      "length",
+      "percentage",
+      "number",
+      "enum"
+    ],
+    "stroke-dashoffset": [
+      "percentage",
+      "length"
+    ],
+    "stroke-linecap": [
+      "enum"
+    ],
+    "stroke-linejoin": [
+      "enum"
+    ],
+    "stroke-miterlimit": [
+      "number"
+    ],
+    "stroke-opacity": [
+      "number(0-1)"
+    ],
+    "stroke-width": [
+      "percentage",
+      "length"
+    ],
+    "suffix": [
+      "image",
+      "string",
+      "identifier"
+    ],
+    "system": [
+      "enum",
+      "integer"
+    ],
+    "symbols": [
+      "image",
+      "string",
+      "identifier"
+    ],
+    "table-layout": [
+      "enum"
+    ],
+    "tab-size": [
+      "integer",
+      "length"
+    ],
+    "text-align": [
+      "string"
+    ],
+    "text-align-last": [
+      "enum"
+    ],
+    "text-anchor": [
+      "enum"
+    ],
+    "text-decoration": [
+      "enum",
+      "color"
+    ],
+    "text-decoration-color": [
+      "color"
+    ],
+    "text-decoration-line": [
+      "enum"
+    ],
+    "text-decoration-style": [
+      "enum"
+    ],
+    "text-indent": [
+      "percentage",
+      "length"
+    ],
+    "text-justify": [
+      "enum"
+    ],
+    "text-orientation": [
+      "enum"
+    ],
+    "text-overflow": [
+      "enum",
+      "string"
+    ],
+    "text-rendering": [
+      "enum"
+    ],
+    "text-shadow": [
+      "length",
+      "color"
+    ],
+    "text-transform": [
+      "enum"
+    ],
+    "text-underline-position": [
+      "enum"
+    ],
+    "top": [
+      "length",
+      "percentage"
+    ],
+    "touch-action": [
+      "enum"
+    ],
+    "transform": [
+      "enum"
+    ],
+    "transform-origin": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "transform-style": [
+      "enum"
+    ],
+    "transition": [
+      "time",
+      "property",
+      "timing-function",
+      "enum"
+    ],
+    "transition-delay": [
+      "time"
+    ],
+    "transition-duration": [
+      "time"
+    ],
+    "transition-property": [
+      "property"
+    ],
+    "transition-timing-function": [
+      "timing-function"
+    ],
+    "unicode-bidi": [
+      "enum"
+    ],
+    "unicode-range": [
+      "unicode-range"
+    ],
+    "user-select": [
+      "enum"
+    ],
+    "vertical-align": [
+      "percentage",
+      "length"
+    ],
+    "visibility": [
+      "enum"
+    ],
+    "-webkit-animation": [
+      "time",
+      "enum",
+      "timing-function",
+      "identifier",
+      "number"
+    ],
+    "-webkit-animation-delay": [
+      "time"
+    ],
+    "-webkit-animation-direction": [
+      "enum"
+    ],
+    "-webkit-animation-duration": [
+      "time"
+    ],
+    "-webkit-animation-fill-mode": [
+      "enum"
+    ],
+    "-webkit-animation-iteration-count": [
+      "number",
+      "enum"
+    ],
+    "-webkit-animation-name": [
+      "identifier",
+      "enum"
+    ],
+    "-webkit-animation-play-state": [
+      "enum"
+    ],
+    "-webkit-animation-timing-function": [
+      "timing-function"
+    ],
+    "-webkit-appearance": [
+      "enum"
+    ],
+    "-webkit-backdrop-filter": [
+      "enum",
+      "url"
+    ],
+    "-webkit-backface-visibility": [
+      "enum"
+    ],
+    "-webkit-background-clip": [
+      "box"
+    ],
+    "-webkit-background-composite": [
+      "enum"
+    ],
+    "-webkit-background-origin": [
+      "box"
+    ],
+    "-webkit-border-image": [
+      "length",
+      "percentage",
+      "number",
+      "url",
+      "enum"
+    ],
+    "-webkit-box-align": [
+      "enum"
+    ],
+    "-webkit-box-direction": [
+      "enum"
+    ],
+    "-webkit-box-flex": [
+      "number"
+    ],
+    "-webkit-box-flex-group": [
+      "integer"
+    ],
+    "-webkit-box-ordinal-group": [
+      "integer"
+    ],
+    "-webkit-box-orient": [
+      "enum"
+    ],
+    "-webkit-box-pack": [
+      "enum"
+    ],
+    "-webkit-box-sizing": [
+      "enum"
+    ],
+    "-webkit-break-after": [
+      "enum"
+    ],
+    "-webkit-break-before": [
+      "enum"
+    ],
+    "-webkit-break-inside": [
+      "enum"
+    ],
+    "-webkit-column-break-after": [
+      "enum"
+    ],
+    "-webkit-column-break-before": [
+      "enum"
+    ],
+    "-webkit-column-break-inside": [
+      "enum"
+    ],
+    "-webkit-column-count": [
+      "integer"
+    ],
+    "-webkit-column-gap": [
+      "length"
+    ],
+    "-webkit-column-rule": [
+      "length",
+      "line-width",
+      "line-style",
+      "color"
+    ],
+    "-webkit-column-rule-color": [
+      "color"
+    ],
+    "-webkit-column-rule-style": [
+      "line-style"
+    ],
+    "-webkit-column-rule-width": [
+      "length",
+      "line-width"
+    ],
+    "-webkit-columns": [
+      "length",
+      "integer"
+    ],
+    "-webkit-column-span": [
+      "enum"
+    ],
+    "-webkit-column-width": [
+      "length"
+    ],
+    "-webkit-filter": [
+      "enum",
+      "url"
+    ],
+    "-webkit-flow-from": [
+      "identifier"
+    ],
+    "-webkit-flow-into": [
+      "identifier"
+    ],
+    "-webkit-font-feature-settings": [
+      "string",
+      "integer"
+    ],
+    "-webkit-hyphens": [
+      "enum"
+    ],
+    "-webkit-margin-bottom-collapse": [
+      "enum"
+    ],
+    "-webkit-margin-collapse": [
+      "enum"
+    ],
+    "-webkit-margin-start": [
+      "percentage",
+      "length"
+    ],
+    "-webkit-margin-top-collapse": [
+      "enum"
+    ],
+    "-webkit-mask-clip": [
+      "box"
+    ],
+    "-webkit-mask-image": [
+      "url",
+      "image",
+      "enum"
+    ],
+    "-webkit-mask-origin": [
+      "box"
+    ],
+    "-webkit-mask-repeat": [
+      "repeat"
+    ],
+    "-webkit-mask-size": [
+      "length",
+      "percentage",
+      "enum"
+    ],
+    "-webkit-padding-start": [
+      "percentage",
+      "length"
+    ],
+    "-webkit-perspective": [
+      "length"
+    ],
+    "-webkit-perspective-origin": [
+      "position",
+      "percentage",
+      "length"
+    ],
+    "-webkit-region-fragment": [
+      "enum"
+    ],
+    "-webkit-tap-highlight-color": [
+      "color"
+    ],
+    "-webkit-text-fill-color": [
+      "color"
+    ],
+    "-webkit-text-size-adjust": [
+      "percentage"
+    ],
+    "-webkit-text-stroke": [
+      "length",
+      "line-width",
+      "color",
+      "percentage"
+    ],
+    "-webkit-text-stroke-color": [
+      "color"
+    ],
+    "-webkit-text-stroke-width": [
+      "length",
+      "line-width",
+      "percentage"
+    ],
+    "-webkit-touch-callout": [
+      "enum"
+    ],
+    "-webkit-transform": [
+      "enum"
+    ],
+    "-webkit-transform-origin": [
+      "position",
+      "length",
+      "percentage"
+    ],
+    "-webkit-transform-origin-x": [
+      "length",
+      "percentage"
+    ],
+    "-webkit-transform-origin-y": [
+      "length",
+      "percentage"
+    ],
+    "-webkit-transform-origin-z": [
+      "length",
+      "percentage"
+    ],
+    "-webkit-transform-style": [
+      "enum"
+    ],
+    "-webkit-transition": [
+      "time",
+      "property",
+      "timing-function",
+      "enum"
+    ],
+    "-webkit-transition-delay": [
+      "time"
+    ],
+    "-webkit-transition-duration": [
+      "time"
+    ],
+    "-webkit-transition-property": [
+      "property"
+    ],
+    "-webkit-transition-timing-function": [
+      "timing-function"
+    ],
+    "-webkit-user-drag": [
+      "enum"
+    ],
+    "-webkit-user-modify": [
+      "enum"
+    ],
+    "-webkit-user-select": [
+      "enum"
+    ],
+    "widows": [
+      "integer"
+    ],
+    "width": [
+      "length",
+      "percentage"
+    ],
+    "will-change": [
+      "enum",
+      "identifier"
+    ],
+    "word-break": [
+      "enum"
+    ],
+    "word-spacing": [
+      "length",
+      "percentage"
+    ],
+    "word-wrap": [
+      "enum"
+    ],
+    "writing-mode": [
+      "enum"
+    ],
+    "z-index": [
+      "integer"
+    ],
+    "zoom": [
+      "enum",
+      "integer",
+      "number",
+      "percentage"
+    ]
+  },
+  "browsers": {
+    "additive-symbols": "Firefox 33",
+    "align-content": "Edge 12, Firefox 28, Firefox Android 28, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 16",
+    "align-items": "Edge 12, Firefox 20, Firefox Android 20, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 16",
+    "justify-items": "Edge 12, Firefox 20, Firefox Android 20, Safari 9, Safari iOS 9, Chrome 52, Chrome Android 52, IE 11, Opera 12.1",
+    "justify-self": "Edge 16, Firefox 45, Firefox Android 45, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, IE 10, Opera 44",
+    "align-self": "Edge 12, Firefox 20, Firefox Android 20, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 10, Opera 12.1",
+    "all": "Edge 79, Firefox 27, Firefox Android 27, Safari 9.1, Safari iOS 9.3, Chrome 37, Chrome Android 37, Opera 24",
+    "animation": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, IE 10, Opera 30",
+    "animation-delay": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, IE 10, Opera 30",
+    "animation-direction": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, IE 10, Opera 30",
+    "animation-duration": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, IE 10, Opera 30",
+    "animation-fill-mode": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, IE 10, Opera 30",
+    "animation-iteration-count": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, IE 10, Opera 30",
+    "animation-name": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, IE 10, Opera 30",
+    "animation-play-state": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, IE 10, Opera 30",
+    "animation-timing-function": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, IE 10, Opera 30",
+    "backface-visibility": "Edge 12, Firefox 16, Firefox Android 16, Safari 15.4, Safari iOS 15.4, Chrome 36, Chrome Android 36, IE 10, Opera 23",
+    "background": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "background-attachment": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 3.2, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "background-blend-mode": "Edge 79, Firefox 30, Firefox Android 30, Safari 8, Safari iOS 8, Chrome 35, Chrome Android 35, Opera 22",
+    "background-clip": "Edge 12, Firefox 4, Firefox Android 4, Safari 5, Safari iOS 5, Chrome 1, Chrome Android 18, IE 9, Opera 10.5",
+    "background-color": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "background-image": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "background-origin": "Edge 12, Firefox 4, Firefox Android 4, Safari 3, Safari iOS 1, Chrome 1, Chrome Android 18, IE 9, Opera 10.5",
+    "background-position": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "background-position-x": "Edge 12, Firefox 49, Firefox Android 49, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 6, Opera 15",
+    "background-position-y": "Edge 12, Firefox 49, Firefox Android 49, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 6, Opera 15",
+    "background-repeat": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "background-size": "Edge 12, Firefox 4, Firefox Android 4, Safari 5, Safari iOS 4.2, Chrome 3, Chrome Android 18, IE 9, Opera 10",
+    "behavior": "IE 6",
+    "block-size": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 57, Chrome Android 57, Opera 44",
+    "border": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-block-end": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-block-start": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-block-end-color": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-block-start-color": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-block-end-style": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-block-start-style": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-block-end-width": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-block-start-width": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-bottom": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-bottom-color": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-bottom-left-radius": "Edge 12, Firefox 4, Firefox Android 4, Safari 5, Safari iOS 4.2, Chrome 4, Chrome Android 18, IE 9, Opera 10.5",
+    "border-bottom-right-radius": "Edge 12, Firefox 4, Firefox Android 4, Safari 5, Safari iOS 4.2, Chrome 4, Chrome Android 18, IE 9, Opera 10.5",
+    "border-bottom-style": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5.5, Opera 9.2",
+    "border-bottom-width": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-collapse": "Edge 12, Firefox 1, Firefox Android 4, Safari 1.1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5, Opera 4",
+    "border-color": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-image": "Edge 12, Firefox 15, Firefox Android 15, Safari 6, Safari iOS 6, Chrome 16, Chrome Android 18, IE 11, Opera 11",
+    "border-image-outset": "Edge 12, Firefox 15, Firefox Android 15, Safari 6, Safari iOS 6, Chrome 15, Chrome Android 18, IE 11, Opera 15",
+    "border-image-repeat": "Edge 12, Firefox 15, Firefox Android 15, Safari 6, Safari iOS 9.3, Chrome 15, Chrome Android 18, IE 11, Opera 15",
+    "border-image-slice": "Edge 12, Firefox 15, Firefox Android 15, Safari 6, Safari iOS 6, Chrome 15, Chrome Android 18, IE 11, Opera 15",
+    "border-image-source": "Edge 12, Firefox 15, Firefox Android 15, Safari 6, Safari iOS 6, Chrome 15, Chrome Android 18, IE 11, Opera 15",
+    "border-image-width": "Edge 12, Firefox 13, Firefox Android 14, Safari 6, Safari iOS 6, Chrome 16, Chrome Android 18, IE 11, Opera 15",
+    "border-inline-end": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-inline-start": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-inline-end-color": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-inline-start-color": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-inline-end-style": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-inline-start-style": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-inline-end-width": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-inline-start-width": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "border-left": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-left-color": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-left-style": "Edge 12, Firefox 1, Firefox Android 14, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5.5, Opera 9.2",
+    "border-left-width": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-radius": "Edge 12, Firefox 4, Firefox Android 4, Safari 5, Safari iOS 4.2, Chrome 4, Chrome Android 18, IE 9, Opera 10.5",
+    "border-right": "Edge 12, Firefox 1, Firefox Android 14, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5.5, Opera 9.2",
+    "border-right-color": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-right-style": "Edge 12, Firefox 1, Firefox Android 14, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5.5, Opera 9.2",
+    "border-right-width": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-spacing": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 8, Opera 4",
+    "border-style": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-top": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-top-color": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-top-left-radius": "Edge 12, Firefox 4, Firefox Android 4, Safari 5, Safari iOS 4.2, Chrome 4, Chrome Android 18, IE 9, Opera 10.5",
+    "border-top-right-radius": "Edge 12, Firefox 4, Firefox Android 4, Safari 5, Safari iOS 4.2, Chrome 4, Chrome Android 18, IE 9, Opera 10.5",
+    "border-top-style": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5.5, Opera 9.2",
+    "border-top-width": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "border-width": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 3, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "bottom": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5, Opera 6",
+    "box-decoration-break": "Edge 130, Firefox 32, Firefox Android 32, Chrome 130, Chrome Android 130, Opera 115",
+    "box-shadow": "Edge 12, Firefox 4, Firefox Android 4, Safari 5.1, Safari iOS 5, Chrome 10, Chrome Android 18, IE 9, Opera 10.5",
+    "box-sizing": "Edge 12, Firefox 29, Firefox Android 29, Safari 5.1, Safari iOS 6, Chrome 10, Chrome Android 18, IE 8, Opera 7",
+    "break-after": "Edge 12, Firefox 65, Firefox Android 65, Safari 10, Safari iOS 10, Chrome 50, Chrome Android 50, IE 10, Opera 37",
+    "break-before": "Edge 12, Firefox 65, Firefox Android 65, Safari 10, Safari iOS 10, Chrome 50, Chrome Android 50, IE 10, Opera 37",
+    "break-inside": "Edge 12, Firefox 65, Firefox Android 65, Safari 10, Safari iOS 10, Chrome 50, Chrome Android 50, IE 10, Opera 37",
+    "caption-side": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 8, Opera 4",
+    "caret-color": "Edge 79, Firefox 53, Firefox Android 53, Safari 11.1, Safari iOS 11.3, Chrome 57, Chrome Android 57, Opera 44",
+    "clear": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "clip": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "clip-path": "Edge 79, Firefox 3.5, Firefox Android 4, Safari 9.1, Safari iOS 9.3, Chrome 55, Chrome Android 55, IE 10, Opera 42",
+    "clip-rule": "Edge 79, Firefox 3.5, Firefox Android 4, Safari 5, Safari iOS 4.2, Chrome 15, Chrome Android 18, Opera 15",
+    "color": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "color-interpolation-filters": "Edge 79, Firefox 3, Firefox Android 4, Safari 3, Safari iOS 2, Chrome 1, Chrome Android 18, Opera 15",
+    "column-count": "Edge 12, Firefox 52, Firefox Android 52, Safari 9, Safari iOS 9, Chrome 50, Chrome Android 50, IE 10, Opera 37",
+    "column-fill": "Edge 12, Firefox 52, Firefox Android 52, Safari 9, Safari iOS 9, Chrome 50, Chrome Android 50, IE 10, Opera 37",
+    "column-gap": "Edge 12, Firefox 1.5, Firefox Android 4, Safari 3, Safari iOS 2, Chrome 1, Chrome Android 18, IE 10, Opera 11.1",
+    "column-rule": "Edge 12, Firefox 52, Firefox Android 52, Safari 9, Safari iOS 9, Chrome 50, Chrome Android 50, IE 10, Opera 11.1",
+    "column-rule-color": "Edge 12, Firefox 52, Firefox Android 52, Safari 9, Safari iOS 9, Chrome 50, Chrome Android 50, IE 10, Opera 11.1",
+    "column-rule-style": "Edge 12, Firefox 52, Firefox Android 52, Safari 9, Safari iOS 9, Chrome 50, Chrome Android 50, IE 10, Opera 11.1",
+    "column-rule-width": "Edge 12, Firefox 52, Firefox Android 52, Safari 9, Safari iOS 9, Chrome 50, Chrome Android 50, IE 10, Opera 11.1",
+    "columns": "Edge 12, Firefox 52, Firefox Android 52, Safari 9, Safari iOS 9, Chrome 50, Chrome Android 50, IE 10, Opera 11.1",
+    "column-span": "Edge 12, Firefox 71, Firefox Android 79, Safari 9, Safari iOS 9, Chrome 50, Chrome Android 50, IE 10, Opera 37",
+    "column-width": "Edge 12, Firefox 50, Firefox Android 50, Safari 9, Safari iOS 9, Chrome 50, Chrome Android 50, IE 10, Opera 11.1",
+    "contain": "Edge 79, Firefox 69, Firefox Android 79, Safari 15.4, Safari iOS 15.4, Chrome 52, Chrome Android 52, Opera 39",
+    "content": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 8, Opera 4",
+    "counter-increment": "Edge 12, Firefox 1, Firefox Android 25, Safari 3, Safari iOS 1, Chrome 2, Chrome Android 18, IE 8, Opera 9.2",
+    "counter-reset": "Edge 12, Firefox 1, Firefox Android 25, Safari 3, Safari iOS 1, Chrome 2, Chrome Android 18, IE 8, Opera 9.2",
+    "cursor": "Edge 12, Firefox 1, Firefox Android 95, Safari 1.2, Safari iOS 13.4, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "direction": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 2, Chrome Android 18, IE 5.5, Opera 9.2",
+    "display": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "empty-cells": "Edge 12, Firefox 1, Firefox Android 4, Safari 1.2, Safari iOS 1, Chrome 1, Chrome Android 18, IE 8, Opera 4",
+    "fallback": "Firefox 33",
+    "fill": "Edge 15, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "fill-opacity": "Edge 15, Firefox 1, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "fill-rule": "Edge 15, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "filter": "Edge 12, Firefox 35, Firefox Android 35, Safari 9.1, Safari iOS 9.3, Chrome 53, Chrome Android 53, Opera 40",
+    "flex": "Edge 12, Firefox 22, Firefox Android 22, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 12.1",
+    "flex-basis": "Edge 12, Firefox 22, Firefox Android 22, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 12.1",
+    "flex-direction": "Edge 12, Firefox 22, Firefox Android 22, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 12.1",
+    "flex-flow": "Edge 12, Firefox 28, Firefox Android 28, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 12.1",
+    "flex-grow": "Edge 12, Firefox 20, Firefox Android 20, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 12.1",
+    "flex-shrink": "Edge 12, Firefox 20, Firefox Android 20, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 10, Opera 12.1",
+    "flex-wrap": "Edge 12, Firefox 28, Firefox Android 28, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 16",
+    "float": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "flood-color": "Edge 12, Firefox 3, Firefox Android 4, Safari 6, Safari iOS 6, Chrome 5, Chrome Android 18, IE 11, Opera 15",
+    "flood-opacity": "Edge 12, Firefox 3, Firefox Android 4, Safari 6, Safari iOS 6, Chrome 5, Chrome Android 18, IE 11, Opera 15",
+    "font": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "font-family": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "font-feature-settings": "Edge 15, Firefox 34, Firefox Android 34, Safari 9.1, Safari iOS 9.3, Chrome 48, Chrome Android 48, IE 10, Opera 35",
+    "font-kerning": "Edge 79, Firefox 32, Firefox Android 32, Safari 9, Safari iOS 9, Chrome 33, Chrome Android 33, Opera 20",
+    "font-language-override": "Edge 143, Firefox 34, Firefox Android 34, Chrome 143, Chrome Android 143",
+    "font-size": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5.5, Opera 7",
+    "font-size-adjust": "Edge 127, Firefox 3, Firefox Android 4, Safari 16.4, Safari iOS 16.4, Chrome 127, Chrome Android 127, Opera 113",
+    "font-stretch": "Edge 12, Firefox 9, Firefox Android 9, Safari 11, Safari iOS 11, Chrome 60, Chrome Android 60, IE 9, Opera 47",
+    "font-style": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "font-synthesis": "Edge 97, Firefox 34, Firefox Android 34, Safari 9, Safari iOS 9, Chrome 97, Chrome Android 97, Opera 83",
+    "font-variant": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "font-variant-alternates": "Edge 111, Firefox 34, Firefox Android 34, Safari 9.1, Safari iOS 9.3, Chrome 111, Chrome Android 111, Opera 97",
+    "font-variant-caps": "Edge 79, Firefox 34, Firefox Android 34, Safari 9.1, Safari iOS 9.3, Chrome 52, Chrome Android 52, Opera 39",
+    "font-variant-east-asian": "Edge 79, Firefox 34, Firefox Android 34, Safari 9.1, Safari iOS 9.3, Chrome 63, Chrome Android 63, Opera 50",
+    "font-variant-ligatures": "Edge 79, Firefox 34, Firefox Android 34, Safari 9.1, Safari iOS 9.3, Chrome 34, Chrome Android 34, Opera 21",
+    "font-variant-numeric": "Edge 79, Firefox 34, Firefox Android 34, Safari 9.1, Safari iOS 9.3, Chrome 52, Chrome Android 52, Opera 39",
+    "font-variant-position": "Edge 117, Firefox 34, Firefox Android 34, Safari 9.1, Safari iOS 9.3, Chrome 117, Chrome Android 117, Opera 103",
+    "font-weight": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 2, Chrome Android 18, IE 3, Opera 3.5",
+    "glyph-orientation-vertical": "Safari 4, Safari iOS 3.2",
+    "grid-area": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-auto-columns": "Edge 16, Firefox 70, Firefox Android 79, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, IE 10, Opera 44",
+    "grid-auto-flow": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-auto-rows": "Edge 16, Firefox 70, Firefox Android 79, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, IE 10, Opera 44",
+    "grid-column": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-column-end": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-column-gap": "Firefox 52, Chrome 57, Safari 10.1, Opera 44",
+    "grid-column-start": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-gap": "Firefox 52, Chrome 57, Safari 10.1, Opera 44",
+    "grid-row": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-row-end": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-row-gap": "Firefox 52, Chrome 57, Safari 10.1, Opera 44",
+    "grid-row-start": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-template": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-template-areas": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "grid-template-columns": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, IE 10, Opera 44",
+    "grid-template-rows": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, IE 10, Opera 44",
+    "height": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "hyphens": "Edge 79, Firefox 43, Firefox Android 43, Safari 17, Safari iOS 17, Chrome 55, Chrome Android 55, IE 10, Opera 42",
+    "image-orientation": "Edge 81, Firefox 26, Firefox Android 26, Safari 13.1, Safari iOS 13.4, Chrome 81, Chrome Android 81, Opera 67",
+    "image-rendering": "Edge 79, Firefox 3.6, Firefox Android 4, Safari 6, Safari iOS 6, Chrome 13, Chrome Android 18, Opera 15",
+    "ime-mode": "Firefox 3, Firefox Android 4, IE 5",
+    "inline-size": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 57, Chrome Android 57, Opera 44",
+    "isolation": "Edge 79, Firefox 36, Firefox Android 36, Safari 8, Safari iOS 8, Chrome 41, Chrome Android 41, Opera 28",
+    "justify-content": "Edge 12, Firefox 20, Firefox Android 20, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 12.1",
+    "left": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5.5, Opera 5",
+    "letter-spacing": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "lighting-color": "Edge 12, Firefox 3, Firefox Android 4, Safari 6, Safari iOS 6, Chrome 5, Chrome Android 18, IE 11, Opera 15",
+    "line-break": "Edge 14, Firefox 69, Firefox Android 79, Safari 11, Safari iOS 11, Chrome 58, Chrome Android 58, IE 5.5, Opera 45",
+    "line-height": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "list-style": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "list-style-image": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "list-style-position": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "list-style-type": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "margin": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "margin-block-end": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "margin-block-start": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "margin-bottom": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "margin-inline-end": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "margin-inline-start": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "margin-left": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "margin-right": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "margin-top": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "marker": "Edge 15, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "marker-end": "Edge 15, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "marker-mid": "Edge 15, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "marker-start": "Edge 15, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "mask-image": "Edge 120, Firefox 53, Firefox Android 53, Safari 15.4, Safari iOS 15.4, Chrome 120, Chrome Android 120, Opera 15",
+    "mask-mode": "Edge 120, Firefox 53, Firefox Android 53, Safari 15.4, Safari iOS 15.4, Chrome 120, Chrome Android 120, Opera 106",
+    "mask-origin": "Edge 120, Firefox 53, Firefox Android 53, Safari 15.4, Safari iOS 15.4, Chrome 120, Chrome Android 120, Opera 106",
+    "mask-position": "Edge 120, Firefox 53, Firefox Android 53, Safari 15.4, Safari iOS 15.4, Chrome 120, Chrome Android 120, Opera 106",
+    "mask-repeat": "Edge 120, Firefox 53, Firefox Android 53, Safari 15.4, Safari iOS 15.4, Chrome 120, Chrome Android 120, Opera 106",
+    "mask-size": "Edge 120, Firefox 53, Firefox Android 53, Safari 15.4, Safari iOS 15.4, Chrome 120, Chrome Android 120, Opera 106",
+    "mask-type": "Edge 79, Firefox 35, Firefox Android 35, Safari 7, Safari iOS 7, Chrome 24, Chrome Android 25, Opera 15",
+    "max-block-size": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 57, Chrome Android 57, Opera 44",
+    "max-height": "Edge 12, Firefox 1, Firefox Android 4, Safari 1.3, Safari iOS 1, Chrome 1, Chrome Android 18, IE 7, Opera 7",
+    "max-inline-size": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 57, Chrome Android 57, Opera 44",
+    "max-width": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 7, Opera 4",
+    "min-block-size": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 57, Chrome Android 57, Opera 44",
+    "min-height": "Edge 12, Firefox 3, Firefox Android 4, Safari 1.3, Safari iOS 1, Chrome 1, Chrome Android 18, IE 7, Opera 4",
+    "min-inline-size": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 57, Chrome Android 57, Opera 44",
+    "min-width": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 7, Opera 4",
+    "mix-blend-mode": "Edge 79, Firefox 32, Firefox Android 32, Safari 8, Safari iOS 8, Chrome 41, Chrome Android 41, Opera 28",
+    "motion": "Chrome 46, Opera 33",
+    "motion-offset": "Chrome 46, Opera 33",
+    "motion-path": "Chrome 46, Opera 33",
+    "motion-rotation": "Chrome 46, Opera 33",
+    "-moz-animation": "Firefox 9",
+    "-moz-animation-delay": "Firefox 9",
+    "-moz-animation-direction": "Firefox 9",
+    "-moz-animation-duration": "Firefox 9",
+    "-moz-animation-iteration-count": "Firefox 9",
+    "-moz-animation-name": "Firefox 9",
+    "-moz-animation-play-state": "Firefox 9",
+    "-moz-animation-timing-function": "Firefox 9",
+    "-moz-appearance": "Firefox 1",
+    "-moz-backface-visibility": "Firefox 10",
+    "-moz-background-clip": "Firefox 1-3.6",
+    "-moz-background-inline-policy": "Firefox 1",
+    "-moz-background-origin": "Firefox 1",
+    "-moz-border-bottom-colors": "Firefox 1",
+    "-moz-border-image": "Firefox 3.6",
+    "-moz-border-left-colors": "Firefox 1",
+    "-moz-border-right-colors": "Firefox 1",
+    "-moz-border-top-colors": "Firefox 1",
+    "-moz-box-align": "Firefox 1",
+    "-moz-box-direction": "Firefox 1",
+    "-moz-box-flex": "Firefox 1",
+    "-moz-box-flexgroup": "Firefox 1",
+    "-moz-box-ordinal-group": "Firefox 1",
+    "-moz-box-orient": "Firefox 1",
+    "-moz-box-pack": "Firefox 1",
+    "-moz-box-sizing": "Firefox 1",
+    "-moz-column-count": "Firefox 3.5",
+    "-moz-column-gap": "Firefox 3.5",
+    "-moz-column-rule": "Firefox 3.5",
+    "-moz-column-rule-color": "Firefox 3.5",
+    "-moz-column-rule-style": "Firefox 3.5",
+    "-moz-column-rule-width": "Firefox 3.5",
+    "-moz-columns": "Firefox 9",
+    "-moz-column-width": "Firefox 3.5",
+    "-moz-font-feature-settings": "Firefox 4",
+    "-moz-hyphens": "Firefox 9",
+    "-moz-perspective": "Firefox 10",
+    "-moz-perspective-origin": "Firefox 10",
+    "-moz-text-align-last": "Firefox 12",
+    "-moz-text-decoration-color": "Firefox 6",
+    "-moz-text-decoration-line": "Firefox 6",
+    "-moz-text-decoration-style": "Firefox 6",
+    "-moz-text-size-adjust": "FF",
+    "-moz-transform": "Firefox 3.5",
+    "-moz-transform-origin": "Firefox 3.5",
+    "-moz-transition": "Firefox 4",
+    "-moz-transition-delay": "Firefox 4",
+    "-moz-transition-duration": "Firefox 4",
+    "-moz-transition-property": "Firefox 4",
+    "-moz-transition-timing-function": "Firefox 4",
+    "-moz-user-select": "Firefox 1.5",
+    "-ms-accelerator": "E, IE 10",
+    "-ms-behavior": "IE 8",
+    "-ms-block-progression": "IE 8",
+    "-ms-content-zoom-chaining": "E, IE 10",
+    "-ms-content-zooming": "E, IE 10",
+    "-ms-content-zoom-limit": "E, IE 10",
+    "-ms-content-zoom-limit-max": "E, IE 10",
+    "-ms-content-zoom-limit-min": "E, IE 10",
+    "-ms-content-zoom-snap": "E, IE 10",
+    "-ms-content-zoom-snap-points": "E, IE 10",
+    "-ms-content-zoom-snap-type": "E, IE 10",
+    "-ms-filter": "IE 8-9",
+    "-ms-flex": "IE 10",
+    "-ms-flex-align": "IE 10",
+    "-ms-flex-direction": "IE 10",
+    "-ms-flex-flow": "IE 10",
+    "-ms-flex-item-align": "IE 10",
+    "-ms-flex-line-pack": "IE 10",
+    "-ms-flex-order": "IE 10",
+    "-ms-flex-pack": "IE 10",
+    "-ms-flex-wrap": "IE 10",
+    "-ms-flow-from": "E, IE 10",
+    "-ms-flow-into": "E, IE 10",
+    "-ms-grid-column": "E, IE 10",
+    "-ms-grid-column-align": "E, IE 10",
+    "-ms-grid-columns": "E, IE 10",
+    "-ms-grid-column-span": "E, IE 10",
+    "-ms-grid-layer": "E, IE 10",
+    "-ms-grid-row": "E, IE 10",
+    "-ms-grid-row-align": "E, IE 10",
+    "-ms-grid-rows": "E, IE 10",
+    "-ms-grid-row-span": "E, IE 10",
+    "-ms-high-contrast-adjust": "E, IE 10",
+    "-ms-hyphenate-limit-chars": "E, IE 10",
+    "-ms-hyphenate-limit-lines": "E, IE 10",
+    "-ms-hyphenate-limit-zone": "E, IE 10",
+    "-ms-hyphens": "E, IE 10",
+    "-ms-ime-mode": "IE 10",
+    "-ms-interpolation-mode": "IE 7",
+    "-ms-layout-grid": "E, IE 10",
+    "-ms-layout-grid-char": "E, IE 10",
+    "-ms-layout-grid-line": "E, IE 10",
+    "-ms-layout-grid-mode": "E, IE 10",
+    "-ms-layout-grid-type": "E, IE 10",
+    "-ms-line-break": "E, IE 10",
+    "-ms-overflow-style": "E, IE 10",
+    "-ms-perspective": "IE 10",
+    "-ms-perspective-origin": "IE 10",
+    "-ms-perspective-origin-x": "IE 10",
+    "-ms-perspective-origin-y": "IE 10",
+    "-ms-progress-appearance": "IE 10",
+    "-ms-scrollbar-3dlight-color": "IE 8",
+    "-ms-scrollbar-arrow-color": "IE 8",
+    "-ms-scrollbar-base-color": "IE 8",
+    "-ms-scrollbar-darkshadow-color": "IE 8",
+    "-ms-scrollbar-face-color": "IE 8",
+    "-ms-scrollbar-highlight-color": "IE 8",
+    "-ms-scrollbar-shadow-color": "IE 8",
+    "-ms-scrollbar-track-color": "IE 8",
+    "-ms-scroll-chaining": "E, IE 10",
+    "-ms-scroll-limit": "E, IE 10",
+    "-ms-scroll-limit-x-max": "E, IE 10",
+    "-ms-scroll-limit-x-min": "E, IE 10",
+    "-ms-scroll-limit-y-max": "E, IE 10",
+    "-ms-scroll-limit-y-min": "E, IE 10",
+    "-ms-scroll-rails": "E, IE 10",
+    "-ms-scroll-snap-points-x": "E, IE 10",
+    "-ms-scroll-snap-points-y": "E, IE 10",
+    "-ms-scroll-snap-type": "E, IE 10",
+    "-ms-scroll-snap-x": "E, IE 10",
+    "-ms-scroll-snap-y": "E, IE 10",
+    "-ms-scroll-translation": "E, IE 10",
+    "-ms-text-align-last": "E, IE 8",
+    "-ms-text-autospace": "E, IE 8",
+    "-ms-text-combine-horizontal": "E, IE 11",
+    "-ms-text-justify": "E, IE 8",
+    "-ms-text-kashida-space": "E, IE 10",
+    "-ms-text-overflow": "IE 10",
+    "-ms-text-size-adjust": "E, IE 10",
+    "-ms-text-underline-position": "E, IE 10",
+    "-ms-touch-action": "IE 10",
+    "-ms-touch-select": "E, IE 10",
+    "-ms-transform": "IE 9-9",
+    "-ms-transform-origin": "IE 9-9",
+    "-ms-transform-origin-x": "IE 10",
+    "-ms-transform-origin-y": "IE 10",
+    "-ms-transform-origin-z": "IE 10",
+    "-ms-user-select": "E, IE 10",
+    "-ms-word-break": "IE 8",
+    "-ms-word-wrap": "IE 8",
+    "-ms-wrap-flow": "E, IE 10",
+    "-ms-wrap-margin": "E, IE 10",
+    "-ms-wrap-through": "E, IE 10",
+    "-ms-writing-mode": "IE 8",
+    "-ms-zoom": "IE 8",
+    "-ms-zoom-animation": "IE 10",
+    "nav-down": "Opera 9.5",
+    "nav-index": "Opera 9.5",
+    "nav-left": "Opera 9.5",
+    "nav-right": "Opera 9.5",
+    "nav-up": "Opera 9.5",
+    "negative": "Firefox 33",
+    "-o-animation": "Opera 12",
+    "-o-animation-delay": "Opera 12",
+    "-o-animation-direction": "Opera 12",
+    "-o-animation-duration": "Opera 12",
+    "-o-animation-fill-mode": "Opera 12",
+    "-o-animation-iteration-count": "Opera 12",
+    "-o-animation-name": "Opera 12",
+    "-o-animation-play-state": "Opera 12",
+    "-o-animation-timing-function": "Opera 12",
+    "object-fit": "Edge 79, Firefox 36, Firefox Android 36, Safari 10, Safari iOS 10, Chrome 32, Chrome Android 32, Opera 19",
+    "object-position": "Edge 79, Firefox 36, Firefox Android 36, Safari 10, Safari iOS 10, Chrome 32, Chrome Android 32, Opera 19",
+    "-o-border-image": "Opera 11.6",
+    "-o-object-fit": "Opera 10.6",
+    "-o-object-position": "Opera 10.6",
+    "opacity": "Edge 12, Firefox 1, Firefox Android 4, Safari 2, Safari iOS 1, Chrome 1, Chrome Android 18, IE 9, Opera 9",
+    "order": "Edge 12, Firefox 20, Firefox Android 20, Safari 9, Safari iOS 9, Chrome 29, Chrome Android 29, IE 11, Opera 12.1",
+    "orphans": "Edge 12, Safari 1.3, Safari iOS 1, Chrome 25, Chrome Android 25, IE 8, Opera 9.2",
+    "-o-table-baseline": "Opera 9.6",
+    "-o-tab-size": "Opera 10.6",
+    "-o-text-overflow": "Opera 10",
+    "-o-transform": "Opera 10.5",
+    "-o-transform-origin": "Opera 10.5",
+    "-o-transition": "Opera 11.5",
+    "-o-transition-delay": "Opera 11.5",
+    "-o-transition-duration": "Opera 11.5",
+    "-o-transition-property": "Opera 11.5",
+    "-o-transition-timing-function": "Opera 11.5",
+    "offset-block-end": "Firefox 41",
+    "offset-block-start": "Firefox 41",
+    "offset-inline-end": "Firefox 41",
+    "offset-inline-start": "Firefox 41",
+    "outline": "Edge 94, Firefox 88, Firefox Android 88, Safari 16.4, Safari iOS 16.4, Chrome 94, Chrome Android 94, IE 8, Opera 80",
+    "outline-color": "Edge 12, Firefox 1.5, Firefox Android 4, Safari 1.2, Safari iOS 1, Chrome 1, Chrome Android 18, IE 8, Opera 7",
+    "outline-offset": "Edge 15, Firefox 1.5, Firefox Android 4, Safari 1.2, Safari iOS 1, Chrome 1, Chrome Android 18, Opera 9.5",
+    "outline-style": "Edge 12, Firefox 1.5, Firefox Android 4, Safari 1.2, Safari iOS 1, Chrome 1, Chrome Android 18, IE 8, Opera 7",
+    "outline-width": "Edge 12, Firefox 1.5, Firefox Android 4, Safari 1.2, Safari iOS 1, Chrome 1, Chrome Android 18, IE 8, Opera 7",
+    "overflow": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "overflow-wrap": "Edge 18, Firefox 49, Firefox Android 49, Safari 7, Safari iOS 7, Chrome 23, Chrome Android 25, IE 5.5, Opera 12.1",
+    "overflow-x": "Edge 12, Firefox 3.5, Firefox Android 4, Safari 3, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5, Opera 9.5",
+    "overflow-y": "Edge 12, Firefox 3.5, Firefox Android 4, Safari 3, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5, Opera 9.5",
+    "pad": "Firefox 33",
+    "padding": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "padding-bottom": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "padding-block-end": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "padding-block-start": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "padding-inline-end": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "padding-inline-start": "Edge 79, Firefox 41, Firefox Android 41, Safari 12.1, Safari iOS 12.2, Chrome 69, Chrome Android 69, Opera 56",
+    "padding-left": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "padding-right": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "padding-top": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "page-break-after": "Edge 12, Firefox 1, Firefox Android 4, Safari 1.2, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "page-break-before": "Edge 12, Firefox 1, Firefox Android 4, Safari 1.2, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "page-break-inside": "Edge 12, Firefox 19, Firefox Android 19, Safari 1.3, Safari iOS 1, Chrome 1, Chrome Android 18, IE 8, Opera 7",
+    "paint-order": "Edge 123, Firefox 60, Firefox Android 60, Safari 11, Safari iOS 11, Chrome 123, Chrome Android 123, Opera 109",
+    "perspective": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 36, Chrome Android 36, IE 10, Opera 23",
+    "perspective-origin": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 36, Chrome Android 36, IE 10, Opera 23",
+    "pointer-events": "Edge 12, Firefox 1.5, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, IE 11, Opera 9",
+    "position": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 4",
+    "prefix": "Firefox 33",
+    "quotes": "Edge 12, Firefox 1.5, Firefox Android 4, Safari 9, Safari iOS 9, Chrome 11, Chrome Android 18, IE 8, Opera 4",
+    "range": "Firefox 33",
+    "resize": "Edge 79, Firefox 4, Safari 3, Chrome 1, Chrome Android 18, Opera 12.1",
+    "right": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5.5, Opera 5",
+    "ruby-align": "Edge 128, Firefox 38, Firefox Android 38, Safari 18.2, Safari iOS 18.2, Chrome 128, Chrome Android 128, Opera 114",
+    "ruby-overhang": "Safari 18.2, Safari iOS 18.2",
+    "ruby-position": "Edge 84, Firefox 38, Firefox Android 38, Safari 18.2, Safari iOS 18.2, Chrome 84, Chrome Android 84, Opera 70",
+    "ruby-span": "Firefox 10",
+    "scrollbar-3dlight-color": "IE 6",
+    "scrollbar-arrow-color": "IE 6",
+    "scrollbar-base-color": "IE 6",
+    "scrollbar-darkshadow-color": "IE 6",
+    "scrollbar-face-color": "IE 6",
+    "scrollbar-highlight-color": "IE 6",
+    "scrollbar-shadow-color": "IE 6",
+    "scrollbar-track-color": "IE 6",
+    "scroll-behavior": "Edge 79, Firefox 36, Firefox Android 36, Safari 15.4, Safari iOS 15.4, Chrome 61, Chrome Android 61, Opera 48",
+    "scroll-snap-coordinate": "Firefox 39",
+    "scroll-snap-destination": "Firefox 39",
+    "scroll-snap-points-x": "Firefox 39",
+    "scroll-snap-points-y": "Firefox 39",
+    "scroll-snap-type": "Edge 79, Firefox 99, Firefox Android 68, Safari 11, Safari iOS 11, Chrome 69, Chrome Android 69, IE 10, Opera 56",
+    "shape-image-threshold": "Edge 79, Firefox 62, Firefox Android 62, Safari 10.1, Safari iOS 10.3, Chrome 37, Chrome Android 37, Opera 24",
+    "shape-margin": "Edge 79, Firefox 62, Firefox Android 62, Safari 10.1, Safari iOS 10.3, Chrome 37, Chrome Android 37, Opera 24",
+    "shape-outside": "Edge 79, Firefox 62, Firefox Android 62, Safari 10.1, Safari iOS 10.3, Chrome 37, Chrome Android 37, Opera 24",
+    "shape-rendering": "Edge 79, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "size": "C, Opera 8",
+    "stop-color": "Edge 15, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "stop-opacity": "Edge 15, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "stroke": "Edge 15, Firefox 1.5, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "stroke-dasharray": "Edge 15, Firefox 1.5, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "stroke-dashoffset": "Edge 15, Firefox 1.5, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "stroke-linecap": "Edge 15, Firefox 1.5, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "stroke-linejoin": "Edge 15, Firefox 1.5, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "stroke-miterlimit": "Edge 15, Firefox 1.5, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "stroke-opacity": "Edge 15, Firefox 1.5, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "stroke-width": "Edge 15, Firefox 1.5, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "suffix": "Firefox 33",
+    "system": "Firefox 33",
+    "symbols": "Firefox 33",
+    "table-layout": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 3, Chrome 14, Chrome Android 18, IE 5, Opera 7",
+    "tab-size": "Edge 79, Firefox 91, Firefox Android 91, Safari 7, Safari iOS 7, Chrome 21, Chrome Android 25, Opera 15",
+    "text-align": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "text-align-last": "Edge 12, Firefox 49, Firefox Android 49, Safari 16, Safari iOS 16, Chrome 47, Chrome Android 47, IE 5.5, Opera 34",
+    "text-anchor": "Edge 14, Firefox 3, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "text-decoration": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "text-decoration-color": "Edge 79, Firefox 36, Firefox Android 36, Safari 12.1, Safari iOS 12.2, Chrome 57, Chrome Android 57, Opera 44",
+    "text-decoration-line": "Edge 79, Firefox 36, Firefox Android 36, Safari 12.1, Safari iOS 12.2, Chrome 57, Chrome Android 57, Opera 44",
+    "text-decoration-style": "Edge 79, Firefox 36, Firefox Android 36, Safari 12.1, Safari iOS 12.2, Chrome 57, Chrome Android 57, Opera 44",
+    "text-indent": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 3, Opera 3.5",
+    "text-justify": "Edge 145, Firefox 55, Firefox Android 55, Chrome 145, Chrome Android 145, IE 11",
+    "text-orientation": "Edge 79, Firefox 41, Firefox Android 41, Safari 14, Safari iOS 14, Chrome 48, Chrome Android 48, Opera 35",
+    "text-overflow": "Edge 12, Firefox 7, Firefox Android 7, Safari 1.3, Safari iOS 1, Chrome 1, Chrome Android 18, IE 6, Opera 11",
+    "text-rendering": "Edge 79, Firefox 1, Firefox Android 46, Safari 5, Safari iOS 4.2, Chrome 4, Chrome Android 18, Opera 15",
+    "text-shadow": "Edge 12, Firefox 3.5, Firefox Android 4, Safari 1.1, Safari iOS 1, Chrome 2, Chrome Android 18, IE 10, Opera 9.5",
+    "text-transform": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 7",
+    "text-underline-position": "Edge 12, Firefox 74, Firefox Android 79, Safari 12.1, Safari iOS 12.2, Chrome 33, Chrome Android 33, IE 6, Opera 20",
+    "top": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5, Opera 6",
+    "touch-action": "Edge 12, Firefox 52, Firefox Android 52, Safari 13, Safari iOS 9.3, Chrome 36, Chrome Android 36, IE 11, Opera 23",
+    "transform": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 36, Chrome Android 36, IE 10, Opera 23",
+    "transform-origin": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 36, Chrome Android 36, IE 10, Opera 23",
+    "transform-style": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 36, Chrome Android 36, Opera 23",
+    "transition": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 26, Chrome Android 26, IE 10, Opera 12.1",
+    "transition-delay": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 26, Chrome Android 26, IE 10, Opera 12.1",
+    "transition-duration": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 26, Chrome Android 26, IE 10, Opera 12.1",
+    "transition-property": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 26, Chrome Android 26, IE 10, Opera 12.1",
+    "transition-timing-function": "Edge 12, Firefox 16, Firefox Android 16, Safari 9, Safari iOS 9, Chrome 26, Chrome Android 26, IE 10, Opera 12.1",
+    "unicode-bidi": "Edge 12, Firefox 1, Firefox Android 4, Safari 1.3, Safari iOS 1, Chrome 2, Chrome Android 18, IE 5.5, Opera 9.2",
+    "user-select": "Edge 79, Firefox 69, Firefox Android 79, Chrome 54, Chrome Android 54, IE 10, Opera 41",
+    "vertical-align": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 4",
+    "visibility": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 4",
+    "-webkit-animation": "C, Safari 5",
+    "-webkit-animation-delay": "C, Safari 5",
+    "-webkit-animation-direction": "C, Safari 5",
+    "-webkit-animation-duration": "C, Safari 5",
+    "-webkit-animation-fill-mode": "C, Safari 5",
+    "-webkit-animation-iteration-count": "C, Safari 5",
+    "-webkit-animation-name": "C, Safari 5",
+    "-webkit-animation-play-state": "C, Safari 5",
+    "-webkit-animation-timing-function": "C, Safari 5",
+    "-webkit-appearance": "C, Safari 3",
+    "-webkit-backdrop-filter": "Safari 9",
+    "-webkit-backface-visibility": "C, Safari 5",
+    "-webkit-background-clip": "C, Safari 3",
+    "-webkit-background-composite": "C, Safari 3",
+    "-webkit-background-origin": "C, Safari 3",
+    "-webkit-border-image": "C, Safari 5",
+    "-webkit-box-align": "C, Safari 3",
+    "-webkit-box-direction": "C, Safari 3",
+    "-webkit-box-flex": "C, Safari 3",
+    "-webkit-box-flex-group": "C, Safari 3",
+    "-webkit-box-ordinal-group": "C, Safari 3",
+    "-webkit-box-orient": "C, Safari 3",
+    "-webkit-box-pack": "C, Safari 3",
+    "-webkit-box-reflect": "Edge 79, Safari 4, Safari iOS 3.2, Chrome 4, Chrome Android 18, Opera 15",
+    "-webkit-box-sizing": "C, Safari 3",
+    "-webkit-break-after": "Safari 7",
+    "-webkit-break-before": "Safari 7",
+    "-webkit-break-inside": "Safari 7",
+    "-webkit-column-break-after": "Edge 79, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-column-break-before": "Edge 79, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-column-break-inside": "Edge 79, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-column-count": "C, Safari 3",
+    "-webkit-column-gap": "C, Safari 3",
+    "-webkit-column-rule": "C, Safari 3",
+    "-webkit-column-rule-color": "C, Safari 3",
+    "-webkit-column-rule-style": "C, Safari 3",
+    "-webkit-column-rule-width": "C, Safari 3",
+    "-webkit-columns": "C, Safari 3",
+    "-webkit-column-span": "C, Safari 3",
+    "-webkit-column-width": "C, Safari 3",
+    "-webkit-filter": "Chrome 18, Opera 15, Safari 6",
+    "-webkit-flow-from": "Safari 6.1",
+    "-webkit-flow-into": "Safari 6.1",
+    "-webkit-font-feature-settings": "Chrome 16",
+    "-webkit-hyphens": "Safari 5.1",
+    "-webkit-line-break": "C, Safari 3",
+    "-webkit-margin-bottom-collapse": "C, Safari 3",
+    "-webkit-margin-collapse": "C, Safari 3",
+    "-webkit-margin-start": "C, Safari 3",
+    "-webkit-margin-top-collapse": "C, Safari 3",
+    "-webkit-mask-clip": "C, Opera 15, Safari 4",
+    "-webkit-mask-image": "C, Opera 15, Safari 4",
+    "-webkit-mask-origin": "C, Opera 15, Safari 4",
+    "-webkit-mask-repeat": "C, Opera 15, Safari 4",
+    "-webkit-mask-size": "C, Opera 15, Safari 4",
+    "-webkit-nbsp-mode": "Safari 4, Safari iOS 3.2",
+    "-webkit-overflow-scrolling": "C, Safari 5",
+    "-webkit-padding-start": "C, Safari 3",
+    "-webkit-perspective": "C, Safari 4",
+    "-webkit-perspective-origin": "C, Safari 4",
+    "-webkit-region-fragment": "Safari 7",
+    "-webkit-tap-highlight-color": "Edge 12, Safari iOS 4, Chrome 16, Chrome Android 18, Opera 15",
+    "-webkit-text-fill-color": "Edge 12, Firefox 49, Firefox Android 49, Safari 3, Safari iOS 2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-text-size-adjust": "E, C, Safari 3",
+    "-webkit-text-stroke": "Edge 15, Firefox 49, Firefox Android 49, Safari 3, Safari iOS 2, Chrome 4, Chrome Android 18, Opera 15",
+    "-webkit-text-stroke-color": "Edge 15, Firefox 49, Firefox Android 49, Safari 3, Safari iOS 2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-text-stroke-width": "Edge 15, Firefox 49, Firefox Android 49, Safari 3, Safari iOS 2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-touch-callout": "Safari iOS 2",
+    "-webkit-transform": "C, Opera 12, Safari 3.1",
+    "-webkit-transform-origin": "C, Opera 15, Safari 3.1",
+    "-webkit-transform-origin-x": "Edge 79, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-transform-origin-y": "Edge 79, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-transform-origin-z": "Edge 79, Safari 4, Safari iOS 3.2, Chrome 2, Chrome Android 18, Opera 15",
+    "-webkit-transform-style": "C, Safari 4",
+    "-webkit-transition": "C, Opera 12, Safari 5",
+    "-webkit-transition-delay": "C, Opera 12, Safari 5",
+    "-webkit-transition-duration": "C, Opera 12, Safari 5",
+    "-webkit-transition-property": "C, Opera 12, Safari 5",
+    "-webkit-transition-timing-function": "C, Opera 12, Safari 5",
+    "-webkit-user-drag": "Edge 79, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-user-modify": "C, Safari 3",
+    "-webkit-user-select": "C, Safari 3",
+    "widows": "Edge 12, Safari 1.3, Safari iOS 1, Chrome 25, Chrome Android 25, IE 8, Opera 9.2",
+    "width": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 3.5",
+    "will-change": "Edge 79, Firefox 36, Firefox Android 36, Safari 9.1, Safari iOS 9.3, Chrome 36, Chrome Android 36, Opera 23",
+    "word-break": "Edge 12, Firefox 15, Firefox Android 15, Safari 3, Safari iOS 2, Chrome 1, Chrome Android 18, IE 5.5, Opera 15",
+    "word-spacing": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 6, Opera 3.5",
+    "writing-mode": "Edge 12, Firefox 41, Firefox Android 41, Safari 10.1, Safari iOS 10.3, Chrome 48, Chrome Android 48, IE 9, Opera 35",
+    "z-index": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 4, Opera 4",
+    "zoom": "Edge 12, Firefox 126, Firefox Android 126, Safari 3.1, Safari iOS 3, Chrome 1, Chrome Android 18, IE 5.5, Opera 15",
+    "-moz-float-edge": "Firefox 1, Firefox Android 4",
+    "-moz-force-broken-image-icon": "Firefox 1, Firefox Android 4",
+    "-moz-orient": "Firefox 6, Firefox Android 6",
+    "-webkit-border-before": "Edge 79, Safari 5.1, Safari iOS 5, Chrome 8, Chrome Android 18, Opera 15",
+    "-webkit-mask-composite": "Edge 18, Safari 3.1, Safari iOS 2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-mask-position-x": "Edge 18, Firefox 49, Firefox Android 49, Safari 3.1, Safari iOS 2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-mask-position-y": "Edge 18, Firefox 49, Firefox Android 49, Safari 3.1, Safari iOS 2, Chrome 1, Chrome Android 18, Opera 15",
+    "-webkit-mask-repeat-x": "Opera 15",
+    "-webkit-mask-repeat-y": "Opera 15",
+    "accent-color": "Edge 93, Firefox 92, Firefox Android 92, Chrome 93, Opera 79",
+    "alignment-baseline": "Edge 79, Safari 5.1, Safari iOS 5, Chrome 1, Chrome Android 18, Opera 15",
+    "anchor-name": "Edge 125, Firefox 147, Firefox Android 147, Safari 26, Safari iOS 26, Chrome 125, Chrome Android 125, Opera 111",
+    "anchor-scope": "Edge 131, Firefox 147, Firefox Android 147, Safari 26, Safari iOS 26, Chrome 131, Chrome Android 131, Opera 116",
+    "animation-composition": "Edge 112, Firefox 115, Firefox Android 115, Safari 16, Safari iOS 16, Chrome 112, Chrome Android 112, Opera 98",
+    "animation-range": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "animation-range-end": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "animation-range-start": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "animation-timeline": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "appearance": "Edge 84, Firefox 80, Firefox Android 80, Safari 15.4, Safari iOS 15.4, Chrome 84, Chrome Android 84, Opera 70",
+    "aspect-ratio": "Edge 88, Firefox 89, Firefox Android 89, Safari 15, Safari iOS 15, Chrome 88, Chrome Android 88, Opera 74",
+    "backdrop-filter": "Edge 79, Firefox 103, Firefox Android 103, Safari 18, Safari iOS 18, Chrome 76, Chrome Android 76, Opera 63",
+    "baseline-shift": "Edge 79, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "baseline-source": "Edge 111, Firefox 115, Firefox Android 115, Chrome 111, Chrome Android 111, Opera 97",
+    "border-block": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "border-block-color": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "border-block-style": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "border-block-width": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "border-end-end-radius": "Edge 89, Firefox 66, Firefox Android 66, Safari 15, Safari iOS 15, Chrome 89, Chrome Android 89, Opera 75",
+    "border-end-start-radius": "Edge 89, Firefox 66, Firefox Android 66, Safari 15, Safari iOS 15, Chrome 89, Chrome Android 89, Opera 75",
+    "border-inline": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "border-inline-color": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "border-inline-style": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "border-inline-width": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "border-start-end-radius": "Edge 89, Firefox 66, Firefox Android 66, Safari 15, Safari iOS 15, Chrome 89, Chrome Android 89, Opera 75",
+    "border-start-start-radius": "Edge 89, Firefox 66, Firefox Android 66, Safari 15, Safari iOS 15, Chrome 89, Chrome Android 89, Opera 75",
+    "box-align": "Opera 15",
+    "box-direction": "Opera 15",
+    "box-flex": "Opera 15",
+    "box-flex-group": "Opera 15",
+    "box-lines": "Opera 15",
+    "box-ordinal-group": "Opera 15",
+    "box-orient": "Opera 15",
+    "box-pack": "Opera 15",
+    "caret-animation": "Edge 140, Chrome 140, Chrome Android 140, Opera 124",
+    "caret-shape": "Edge 144, Chrome 144, Chrome Android 144",
+    "color-scheme": "Edge 81, Firefox 96, Firefox Android 96, Safari 13, Safari iOS 13, Chrome 81, Chrome Android 81, Opera 68",
+    "column-height": "Edge 145, Chrome 145, Chrome Android 145",
+    "column-wrap": "Edge 145, Chrome 145, Chrome Android 145",
+    "contain-intrinsic-block-size": "Edge 95, Firefox 107, Firefox Android 107, Safari 17, Safari iOS 17, Chrome 95, Chrome Android 95, Opera 81",
+    "contain-intrinsic-height": "Edge 95, Firefox 107, Firefox Android 107, Safari 17, Safari iOS 17, Chrome 95, Chrome Android 95, Opera 81",
+    "contain-intrinsic-inline-size": "Edge 95, Firefox 107, Firefox Android 107, Safari 17, Safari iOS 17, Chrome 95, Chrome Android 95, Opera 81",
+    "contain-intrinsic-size": "Edge 83, Firefox 107, Firefox Android 107, Safari 17, Safari iOS 17, Chrome 83, Chrome Android 83, Opera 69",
+    "contain-intrinsic-width": "Edge 95, Firefox 107, Firefox Android 107, Safari 17, Safari iOS 17, Chrome 95, Chrome Android 95, Opera 81",
+    "container": "Edge 105, Firefox 110, Firefox Android 110, Safari 16, Safari iOS 16, Chrome 105, Chrome Android 105, Opera 91",
+    "container-name": "Edge 105, Firefox 110, Firefox Android 110, Safari 16, Safari iOS 16, Chrome 105, Chrome Android 105, Opera 91",
+    "container-type": "Edge 105, Firefox 110, Firefox Android 110, Safari 16, Safari iOS 16, Chrome 105, Chrome Android 105, Opera 91",
+    "content-visibility": "Edge 85, Firefox 125, Firefox Android 125, Safari 18, Safari iOS 18, Chrome 85, Chrome Android 85, Opera 71",
+    "corner-block-end-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-block-start-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-bottom-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-bottom-left-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-bottom-right-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-end-end-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-end-start-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-inline-end-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-inline-start-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-left-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-right-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-start-start-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-start-end-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-top-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-top-left-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "corner-top-right-shape": "Edge 139, Chrome 139, Chrome Android 139, Opera 123",
+    "counter-set": "Edge 85, Firefox 68, Firefox Android 68, Safari 17.2, Safari iOS 17.2, Chrome 85, Chrome Android 85, Opera 71",
+    "cx": "Edge 79, Firefox 69, Firefox Android 79, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, Opera 30",
+    "cy": "Edge 79, Firefox 69, Firefox Android 79, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, Opera 30",
+    "d": "Edge 79, Firefox 97, Firefox Android 97, Chrome 52, Chrome Android 52, Opera 39",
+    "dominant-baseline": "Edge 79, Firefox 1, Firefox Android 4, Safari 4, Safari iOS 3.2, Chrome 1, Chrome Android 18, Opera 15",
+    "dynamic-range-limit": "Edge 136, Safari 26, Safari iOS 26, Chrome 136, Chrome Android 136, Opera 121",
+    "field-sizing": "Edge 123, Safari 26.2, Safari iOS 26.2, Chrome 123, Chrome Android 123, Opera 109",
+    "font-optical-sizing": "Edge 17, Firefox 62, Firefox Android 62, Safari 13.1, Safari iOS 13.4, Chrome 79, Chrome Android 79, Opera 66",
+    "font-palette": "Edge 101, Firefox 107, Firefox Android 107, Safari 15.4, Safari iOS 15.4, Chrome 101, Chrome Android 101, Opera 87",
+    "font-smooth": "Opera 15",
+    "font-synthesis-position": "Firefox 118, Firefox Android 118",
+    "font-synthesis-small-caps": "Edge 97, Firefox 111, Firefox Android 111, Safari 16.4, Safari iOS 16.4, Chrome 97, Chrome Android 97, Opera 83",
+    "font-synthesis-style": "Edge 97, Firefox 111, Firefox Android 111, Safari 16.4, Safari iOS 16.4, Chrome 97, Chrome Android 97, Opera 83",
+    "font-synthesis-weight": "Edge 97, Firefox 111, Firefox Android 111, Safari 16.4, Safari iOS 16.4, Chrome 97, Chrome Android 97, Opera 83",
+    "font-variant-emoji": "Edge 131, Firefox 141, Firefox Android 141, Chrome 131, Chrome Android 131, Opera 116",
+    "font-variation-settings": "Edge 17, Firefox 62, Firefox Android 62, Safari 11, Safari iOS 11, Chrome 62, Chrome Android 62, Opera 49",
+    "font-width": "Safari 18.4",
+    "forced-color-adjust": "Edge 79, Firefox 113, Firefox Android 113, Chrome 89, Chrome Android 89, IE 10, Opera 75",
+    "gap": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 57, Chrome Android 57, Opera 44",
+    "hyphenate-character": "Edge 106, Firefox 98, Firefox Android 98, Safari 17, Safari iOS 17, Chrome 106, Chrome Android 106, Opera 92",
+    "hyphenate-limit-chars": "Edge 109, Firefox 137, Firefox Android 137, Chrome 109, Chrome Android 109, Opera 95",
+    "initial-letter": "Edge 110, Chrome 110, Chrome Android 110, Opera 96",
+    "inset": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "inset-block": "Edge 87, Firefox 63, Firefox Android 63, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "inset-block-end": "Edge 87, Firefox 63, Firefox Android 63, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "inset-block-start": "Edge 87, Firefox 63, Firefox Android 63, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "inset-inline": "Edge 87, Firefox 63, Firefox Android 63, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "inset-inline-end": "Edge 87, Firefox 63, Firefox Android 63, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "inset-inline-start": "Edge 87, Firefox 63, Firefox Android 63, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "interpolate-size": "Edge 129, Chrome 129, Chrome Android 129, Opera 115",
+    "interactivity": "Edge 135, Chrome 135, Chrome Android 135, Opera 120",
+    "interest-delay": "Edge 142, Chrome 142, Chrome Android 142",
+    "interest-delay-end": "Edge 142, Chrome 142, Chrome Android 142",
+    "interest-delay-start": "Edge 142, Chrome 142, Chrome Android 142",
+    "line-clamp": "Opera 15",
+    "margin-block": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "margin-inline": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "margin-trim": "Safari 16.4, Safari iOS 16.4",
+    "mask": "Edge 120, Firefox 53, Firefox Android 53, Safari 15.4, Safari iOS 15.4, Chrome 120, Chrome Android 120, Opera 106",
+    "mask-border": "Safari 17.2, Safari iOS 17.2, Opera 15",
+    "mask-border-outset": "Safari 17.2, Safari iOS 17.2, Opera 15",
+    "mask-border-repeat": "Safari 17.2, Safari iOS 17.2, Opera 15",
+    "mask-border-slice": "Safari 17.2, Safari iOS 17.2, Opera 15",
+    "mask-border-source": "Safari 17.2, Safari iOS 17.2, Opera 15",
+    "mask-border-width": "Safari 17.2, Safari iOS 17.2, Opera 15",
+    "mask-clip": "Edge 120, Firefox 53, Firefox Android 53, Safari 15.4, Safari iOS 15.4, Chrome 120, Chrome Android 120, Opera 106",
+    "mask-composite": "Edge 120, Firefox 53, Firefox Android 53, Safari 15.4, Safari iOS 15.4, Chrome 120, Chrome Android 120, Opera 106",
+    "math-depth": "Edge 109, Firefox 117, Firefox Android 117, Chrome 109, Chrome Android 109, Opera 95",
+    "math-shift": "Edge 109, Firefox 146, Firefox Android 146, Safari 26.2, Safari iOS 26.2, Chrome 109, Chrome Android 109, Opera 95",
+    "math-style": "Edge 109, Firefox 117, Firefox Android 117, Safari 14.1, Safari iOS 14.5, Chrome 109, Chrome Android 109, Opera 95",
+    "object-view-box": "Edge 104, Chrome 104, Chrome Android 104, Opera 90",
+    "offset": "Edge 79, Firefox 72, Firefox Android 79, Safari 16, Safari iOS 16, Chrome 55, Chrome Android 55, Opera 42",
+    "offset-anchor": "Edge 116, Firefox 72, Firefox Android 79, Safari 16, Safari iOS 16, Chrome 116, Chrome Android 116, Opera 102",
+    "offset-distance": "Edge 79, Firefox 72, Firefox Android 79, Safari 16, Safari iOS 16, Chrome 55, Chrome Android 55, Opera 42",
+    "offset-path": "Edge 79, Firefox 72, Firefox Android 79, Safari 15.4, Safari iOS 15.4, Chrome 55, Chrome Android 55, Opera 45",
+    "offset-position": "Edge 116, Firefox 122, Firefox Android 122, Safari 16, Safari iOS 16, Chrome 116, Chrome Android 116, Opera 102",
+    "offset-rotate": "Edge 79, Firefox 72, Firefox Android 79, Safari 16, Safari iOS 16, Chrome 56, Chrome Android 56, Opera 43",
+    "overflow-anchor": "Edge 79, Firefox 66, Firefox Android 66, Spreview, Chrome 56, Chrome Android 56, Opera 43",
+    "overflow-block": "Edge 135, Firefox 69, Firefox Android 79, Safari 26, Safari iOS 26, Chrome 135, Chrome Android 135, Opera 120",
+    "overflow-clip-margin": "Opera 76",
+    "overflow-inline": "Edge 135, Firefox 69, Firefox Android 79, Safari 26, Safari iOS 26, Chrome 135, Chrome Android 135, Opera 120",
+    "overlay": "Edge 117, Chrome 117, Chrome Android 117, Opera 103",
+    "overscroll-behavior": "Edge 18, Firefox 59, Firefox Android 59, Safari 16, Safari iOS 16, Chrome 63, Chrome Android 63, Opera 50",
+    "overscroll-behavior-block": "Edge 79, Firefox 73, Firefox Android 79, Safari 16, Safari iOS 16, Chrome 77, Chrome Android 77, Opera 64",
+    "overscroll-behavior-inline": "Edge 79, Firefox 73, Firefox Android 79, Safari 16, Safari iOS 16, Chrome 77, Chrome Android 77, Opera 64",
+    "overscroll-behavior-x": "Edge 18, Firefox 59, Firefox Android 59, Safari 16, Safari iOS 16, Chrome 63, Chrome Android 63, Opera 50",
+    "overscroll-behavior-y": "Edge 18, Firefox 59, Firefox Android 59, Safari 16, Safari iOS 16, Chrome 63, Chrome Android 63, Opera 50",
+    "padding-block": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "padding-inline": "Edge 87, Firefox 66, Firefox Android 66, Safari 14.1, Safari iOS 14.5, Chrome 87, Chrome Android 87, Opera 73",
+    "page": "Edge 85, Firefox 110, Firefox Android 110, Safari 1, Safari iOS 1, Chrome 85, Chrome Android 85, Opera 71",
+    "place-content": "Edge 79, Firefox 45, Firefox Android 45, Safari 9, Safari iOS 9, Chrome 59, Chrome Android 59, Opera 46",
+    "place-items": "Edge 79, Firefox 45, Firefox Android 45, Safari 11, Safari iOS 11, Chrome 59, Chrome Android 59, Opera 46",
+    "place-self": "Edge 79, Firefox 45, Firefox Android 45, Safari 11, Safari iOS 11, Chrome 59, Chrome Android 59, Opera 46",
+    "position-anchor": "Edge 125, Firefox 147, Firefox Android 147, Safari 26, Safari iOS 26, Chrome 125, Chrome Android 125, Opera 111",
+    "position-area": "Edge 129, Firefox 147, Firefox Android 147, Safari 26, Safari iOS 26, Chrome 129, Chrome Android 129, Opera 115",
+    "position-try": "Edge 125, Firefox 147, Firefox Android 147, Safari 26, Safari iOS 26, Chrome 125, Chrome Android 125, Opera 111",
+    "position-try-fallbacks": "Edge 128, Firefox 147, Firefox Android 147, Safari 26, Safari iOS 26, Chrome 128, Chrome Android 128, Opera 114",
+    "position-try-order": "Edge 125, Safari 26, Safari iOS 26, Chrome 125, Chrome Android 125, Opera 111",
+    "position-visibility": "Edge 125, Firefox 147, Firefox Android 147, Safari 26.2, Safari iOS 26.2, Chrome 125, Chrome Android 125, Opera 111",
+    "print-color-adjust": "Edge 136, Firefox 97, Firefox Android 97, Safari 15.4, Safari iOS 15.4, Chrome 136, Chrome Android 136, Opera 121",
+    "r": "Edge 79, Firefox 69, Firefox Android 79, Safari 9, Safari iOS 9, Chrome 43, Chrome Android 43, Opera 30",
+    "reading-flow": "Edge 137, Chrome 137, Chrome Android 137, Opera 121",
+    "reading-order": "Edge 137, Chrome 137, Chrome Android 137, Opera 121",
+    "rotate": "Edge 104, Firefox 72, Firefox Android 79, Safari 14.1, Safari iOS 14.5, Chrome 104, Chrome Android 104, Opera 90",
+    "row-gap": "Edge 16, Firefox 52, Firefox Android 52, Safari 10.1, Safari iOS 10.3, Chrome 47, Chrome Android 47, Opera 34",
+    "rx": "Edge 79, Firefox 69, Firefox Android 79, Safari 17.4, Safari iOS 17.4, Chrome 43, Chrome Android 43, Opera 30",
+    "ry": "Edge 79, Firefox 69, Firefox Android 79, Safari 17.4, Safari iOS 17.4, Chrome 43, Chrome Android 43, Opera 30",
+    "scale": "Edge 104, Firefox 72, Firefox Android 79, Safari 14.1, Safari iOS 14.5, Chrome 104, Chrome Android 104, Opera 90",
+    "scroll-initial-target": "Edge 133, Chrome 133, Chrome Android 133, Opera 118",
+    "scroll-margin": "Edge 79, Firefox 90, Firefox Android 90, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-block": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-block-end": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-block-start": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-bottom": "Edge 79, Firefox 68, Firefox Android 68, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-inline": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-inline-end": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-inline-start": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-left": "Edge 79, Firefox 68, Firefox Android 68, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-right": "Edge 79, Firefox 68, Firefox Android 68, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-margin-top": "Edge 79, Firefox 68, Firefox Android 68, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-marker-group": "Edge 135, Chrome 135, Chrome Android 135, Opera 120",
+    "scroll-padding": "Edge 79, Firefox 68, Firefox Android 68, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-block": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-block-end": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-block-start": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-bottom": "Edge 79, Firefox 68, Firefox Android 68, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-inline": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-inline-end": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-inline-start": "Edge 79, Firefox 68, Firefox Android 68, Safari 15, Safari iOS 15, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-left": "Edge 79, Firefox 68, Firefox Android 68, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-right": "Edge 79, Firefox 68, Firefox Android 68, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-padding-top": "Edge 79, Firefox 68, Firefox Android 68, Safari 14.1, Safari iOS 14.5, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-snap-align": "Edge 79, Firefox 68, Firefox Android 68, Safari 11, Safari iOS 11, Chrome 69, Chrome Android 69, Opera 56",
+    "scroll-snap-stop": "Edge 79, Firefox 103, Firefox Android 103, Safari 15, Safari iOS 15, Chrome 75, Chrome Android 75, Opera 62",
+    "scroll-target-group": "Edge 140, Chrome 140, Chrome Android 140, Opera 124",
+    "scroll-timeline": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "scroll-timeline-axis": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "scroll-timeline-name": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "scrollbar-color": "Edge 121, Firefox 64, Firefox Android 64, Safari 26.2, Safari iOS 26.2, Chrome 121, Chrome Android 121, Opera 107",
+    "scrollbar-gutter": "Edge 94, Firefox 97, Firefox Android 97, Safari 18.2, Safari iOS 18.2, Chrome 94, Chrome Android 94, Opera 80",
+    "scrollbar-width": "Edge 121, Firefox 64, Firefox Android 64, Safari 18.2, Safari iOS 18.2, Chrome 121, Chrome Android 121, Opera 107",
+    "speak-as": "Safari 11.1, Safari iOS 11.3",
+    "stroke-color": "Safari 11.1, Safari iOS 11.3",
+    "text-autospace": "Edge 140, Firefox 145, Firefox Android 145, Safari 18.4, Safari iOS 18.4, Chrome 140, Chrome Android 140, Opera 124",
+    "text-box": "Edge 133, Safari 18.2, Safari iOS 18.2, Chrome 133, Chrome Android 133, Opera 118",
+    "text-box-edge": "Edge 133, Safari 18.2, Safari iOS 18.2, Chrome 133, Chrome Android 133, Opera 118",
+    "text-box-trim": "Edge 133, Safari 18.2, Safari iOS 18.2, Chrome 133, Chrome Android 133, Opera 118",
+    "text-combine-upright": "Edge 79, Firefox 48, Firefox Android 48, Safari 15.4, Safari iOS 15.4, Chrome 48, Chrome Android 48, IE 11, Opera 35",
+    "text-decoration-inset": "Firefox 146, Firefox Android 146",
+    "text-decoration-skip": "Safari 12.1, Safari iOS 12.2, Opera 44",
+    "text-decoration-skip-ink": "Edge 79, Firefox 70, Firefox Android 79, Safari 15.4, Safari iOS 15.4, Chrome 64, Chrome Android 64, Opera 50",
+    "text-decoration-thickness": "Edge 89, Firefox 70, Firefox Android 79, Safari 12.1, Safari iOS 12.2, Chrome 89, Chrome Android 89, Opera 75",
+    "text-emphasis": "Edge 99, Firefox 46, Firefox Android 46, Safari 7, Safari iOS 7, Chrome 99, Chrome Android 99, Opera 85",
+    "text-emphasis-color": "Edge 99, Firefox 46, Firefox Android 46, Safari 7, Safari iOS 7, Chrome 99, Chrome Android 99, Opera 85",
+    "text-emphasis-position": "Edge 99, Firefox 46, Firefox Android 46, Safari 7, Safari iOS 7, Chrome 99, Chrome Android 99, Opera 85",
+    "text-emphasis-style": "Edge 99, Firefox 46, Firefox Android 46, Safari 7, Safari iOS 7, Chrome 99, Chrome Android 99, Opera 85",
+    "text-size-adjust": "Edge 79, Chrome 54, Chrome Android 54, Opera 41",
+    "text-spacing-trim": "Edge 123, Chrome 123, Chrome Android 123, Opera 109",
+    "text-underline-offset": "Edge 87, Firefox 70, Firefox Android 79, Safari 12.1, Safari iOS 12.2, Chrome 87, Chrome Android 87, Opera 73",
+    "text-wrap": "Edge 114, Firefox 121, Firefox Android 121, Safari 17.4, Safari iOS 17.4, Chrome 114, Chrome Android 114, Opera 100",
+    "text-wrap-mode": "Edge 130, Firefox 124, Firefox Android 124, Safari 17.4, Safari iOS 17.4, Chrome 130, Chrome Android 130, Opera 115",
+    "text-wrap-style": "Edge 130, Firefox 124, Firefox Android 124, Safari 17.5, Safari iOS 17.5, Chrome 130, Chrome Android 130, Opera 115",
+    "timeline-scope": "Edge 116, Safari 26, Safari iOS 26, Chrome 116, Chrome Android 116, Opera 102",
+    "transform-box": "Edge 79, Firefox 55, Firefox Android 55, Safari 11, Safari iOS 11, Chrome 64, Chrome Android 64, Opera 51",
+    "transition-behavior": "Edge 117, Firefox 129, Firefox Android 129, Safari 17.4, Safari iOS 17.4, Chrome 117, Chrome Android 117, Opera 103",
+    "translate": "Edge 104, Firefox 72, Firefox Android 79, Safari 14.1, Safari iOS 14.5, Chrome 104, Chrome Android 104, Opera 90",
+    "vector-effect": "Edge 79, Firefox 15, Firefox Android 15, Safari 5.1, Safari iOS 5, Chrome 6, Chrome Android 18, Opera 15",
+    "view-timeline": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "view-timeline-axis": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "view-timeline-inset": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "view-timeline-name": "Edge 115, Safari 26, Safari iOS 26, Chrome 115, Chrome Android 115, Opera 101",
+    "view-transition-class": "Edge 125, Firefox 144, Firefox Android 144, Safari 18.2, Safari iOS 18.2, Chrome 125, Chrome Android 125, Opera 111",
+    "view-transition-name": "Edge 111, Firefox 144, Firefox Android 144, Safari 18, Safari iOS 18, Chrome 111, Chrome Android 111, Opera 97",
+    "white-space": "Edge 12, Firefox 1, Firefox Android 4, Safari 1, Safari iOS 1, Chrome 1, Chrome Android 18, IE 5.5, Opera 4",
+    "white-space-collapse": "Edge 114, Firefox 124, Firefox Android 124, Safari 17.4, Safari iOS 17.4, Chrome 114, Chrome Android 114, Opera 100",
+    "x": "Edge 79, Firefox 69, Firefox Android 79, Safari 9, Safari iOS 9, Chrome 42, Chrome Android 42, Opera 29",
+    "y": "Edge 79, Firefox 69, Firefox Android 79, Safari 9, Safari iOS 9, Chrome 42, Chrome Android 42, Opera 29"
+  },
+  "colors": [
+    "aliceblue",
+    "antiquewhite",
+    "aqua",
+    "aquamarine",
+    "azure",
+    "beige",
+    "bisque",
+    "black",
+    "blanchedalmond",
+    "blue",
+    "blueviolet",
+    "brown",
+    "burlywood",
+    "cadetblue",
+    "chartreuse",
+    "chocolate",
+    "coral",
+    "cornflowerblue",
+    "cornsilk",
+    "crimson",
+    "cyan",
+    "darkblue",
+    "darkcyan",
+    "darkgoldenrod",
+    "darkgray",
+    "darkgrey",
+    "darkgreen",
+    "darkkhaki",
+    "darkmagenta",
+    "darkolivegreen",
+    "darkorange",
+    "darkorchid",
+    "darkred",
+    "darksalmon",
+    "darkseagreen",
+    "darkslateblue",
+    "darkslategray",
+    "darkslategrey",
+    "darkturquoise",
+    "darkviolet",
+    "deeppink",
+    "deepskyblue",
+    "dimgray",
+    "dimgrey",
+    "dodgerblue",
+    "firebrick",
+    "floralwhite",
+    "forestgreen",
+    "fuchsia",
+    "gainsboro",
+    "ghostwhite",
+    "gold",
+    "goldenrod",
+    "gray",
+    "grey",
+    "green",
+    "greenyellow",
+    "honeydew",
+    "hotpink",
+    "indianred",
+    "indigo",
+    "ivory",
+    "khaki",
+    "lavender",
+    "lavenderblush",
+    "lawngreen",
+    "lemonchiffon",
+    "lightblue",
+    "lightcoral",
+    "lightcyan",
+    "lightgoldenrodyellow",
+    "lightgray",
+    "lightgrey",
+    "lightgreen",
+    "lightpink",
+    "lightsalmon",
+    "lightseagreen",
+    "lightskyblue",
+    "lightslategray",
+    "lightslategrey",
+    "lightsteelblue",
+    "lightyellow",
+    "lime",
+    "limegreen",
+    "linen",
+    "magenta",
+    "maroon",
+    "mediumaquamarine",
+    "mediumblue",
+    "mediumorchid",
+    "mediumpurple",
+    "mediumseagreen",
+    "mediumslateblue",
+    "mediumspringgreen",
+    "mediumturquoise",
+    "mediumvioletred",
+    "midnightblue",
+    "mintcream",
+    "mistyrose",
+    "moccasin",
+    "navajowhite",
+    "navy",
+    "oldlace",
+    "olive",
+    "olivedrab",
+    "orange",
+    "orangered",
+    "orchid",
+    "palegoldenrod",
+    "palegreen",
+    "paleturquoise",
+    "palevioletred",
+    "papayawhip",
+    "peachpuff",
+    "peru",
+    "pink",
+    "plum",
+    "powderblue",
+    "purple",
+    "red",
+    "rebeccapurple",
+    "rosybrown",
+    "royalblue",
+    "saddlebrown",
+    "salmon",
+    "sandybrown",
+    "seagreen",
+    "seashell",
+    "sienna",
+    "silver",
+    "skyblue",
+    "slateblue",
+    "slategray",
+    "slategrey",
+    "snow",
+    "springgreen",
+    "steelblue",
+    "tan",
+    "teal",
+    "thistle",
+    "tomato",
+    "turquoise",
+    "violet",
+    "wheat",
+    "white",
+    "whitesmoke",
+    "yellow",
+    "yellowgreen",
+    "currentColor",
+    "transparent"
+  ],
+  "colorFunctions": {
+    "rgb()": "rgb(${1:red}, ${2:green}, ${3:blue})",
+    "rgba()": "rgba(${1:red}, ${2:green}, ${3:blue}, ${4:alpha})",
+    "rgb relative()": "rgb(from ${1:color} ${2:r} ${3:g} ${4:b})",
+    "hsl()": "hsl(${1:hue}, ${2:saturation}, ${3:lightness})",
+    "hsla()": "hsla(${1:hue}, ${2:saturation}, ${3:lightness}, ${4:alpha})",
+    "hsl relative()": "hsl(from ${1:color} ${2:h} ${3:s} ${4:l})",
+    "hwb()": "hwb(${1:hue} ${2:white} ${3:black})",
+    "hwb relative()": "hwb(from ${1:color} ${2:h} ${3:w} ${4:b})",
+    "lab()": "lab(${1:lightness} ${2:a} ${3:b} ${4:alpha})",
+    "lab relative()": "lab(from ${1:color} ${2:lightness} ${3:channel_a} ${4:channel_b} ${5:alpha})",
+    "oklab()": "oklab(${1:lightness} ${2:a} ${3:b})",
+    "oklab relative()": "oklab(from ${1:color} ${2:l} ${3:a} ${4:b})",
+    "lch()": "lch(${1:lightness} ${2:chrome} ${3:hue} ${4:alpha})",
+    "lch relative()": "lch(from ${1:color} ${2:lightness} ${3:chrome} ${4:hue} ${5:alpha})",
+    "oklch()": "oklch(${1:lightness} ${2:chroma} ${3:hue})",
+    "oklch relative()": "oklch(from ${1:color} ${2:l} ${3:c} ${4:h})",
+    "color()": "color(${1|srgb,srgb-linear,display-p3,a98-rgb,prophoto-rgb,rec2020,xyx,xyz-d50,xyz-d65|} ${2:red} ${3:green} ${4:blue})",
+    "color relative()": "color(from ${1:color} ${2|srgb,srgb-linear,display-p3,a98-rgb,prophoto-rgb,rec2020,xyx,xyz-d50,xyz-d65|} ${3:r} ${4:g} ${5:b})",
+    "color-mix()": "color-mix(in ${1|srgb,srgb-linear,lab,oklab,xyz,xyz-d50,xyz-d65|}, ${3:color} ${4:percentage}, ${5:color} ${6:percentage})",
+    "color-mix hue()": "color-mix(in ${1|hsl,hwb,lch,oklch|} ${2|shorter hue,longer hue,increasing hue,decreasing hue|}, ${3:color} ${4:percentage}, ${5:color} ${6:percentage})"
+  },
+  "units": {
+    "length": [
+      "cap",
+      "ch",
+      "cm",
+      "cqb",
+      "cqh",
+      "cqi",
+      "cqmax",
+      "cqmin",
+      "cqw",
+      "dvb",
+      "dvh",
+      "dvi",
+      "dvw",
+      "em",
+      "ex",
+      "ic",
+      "in",
+      "lh",
+      "lvb",
+      "lvh",
+      "lvi",
+      "lvw",
+      "mm",
+      "pc",
+      "pt",
+      "px",
+      "q",
+      "rcap",
+      "rch",
+      "rem",
+      "rex",
+      "ric",
+      "rlh",
+      "svb",
+      "svh",
+      "svi",
+      "svw",
+      "vb",
+      "vh",
+      "vi",
+      "vmax",
+      "vmin",
+      "vw"
+    ],
+    "angle": [
+      "deg",
+      "rad",
+      "grad",
+      "turn"
+    ],
+    "time": [
+      "ms",
+      "s"
+    ],
+    "frequency": [
+      "Hz",
+      "kHz"
+    ],
+    "resolution": [
+      "dpi",
+      "dpcm",
+      "dppx"
+    ],
+    "percentage": [
+      "%",
+      "fr"
+    ]
+  },
+  "keywords": {
+    "color": [
+      "rgb()",
+      "rgba()",
+      "rgb relative()",
+      "hsl()",
+      "hsla()",
+      "hsl relative()",
+      "hwb()",
+      "hwb relative()",
+      "lab()",
+      "lab relative()",
+      "oklab()",
+      "oklab relative()",
+      "lch()",
+      "lch relative()",
+      "oklch()",
+      "oklch relative()",
+      "color()",
+      "color relative()",
+      "color-mix()",
+      "color-mix hue()",
+      "lab()",
+      "lab relative()",
+      "lch()",
+      "lch relative()"
+    ],
+    "image": [
+      "url()",
+      "image()",
+      "-webkit-image-set()",
+      "image-set()",
+      "-moz-element()",
+      "element()",
+      "cross-fade()",
+      "-webkit-gradient()",
+      "-webkit-linear-gradient()",
+      "-moz-linear-gradient()",
+      "-o-linear-gradient()",
+      "linear-gradient()",
+      "-webkit-repeating-linear-gradient()",
+      "-moz-repeating-linear-gradient()",
+      "-o-repeating-linear-gradient()",
+      "repeating-linear-gradient()",
+      "-webkit-radial-gradient()",
+      "-moz-radial-gradient()",
+      "radial-gradient()",
+      "-webkit-repeating-radial-gradient()",
+      "-moz-repeating-radial-gradient()",
+      "repeating-radial-gradient()"
+    ],
+    "timing-function": [
+      "ease",
+      "ease-in",
+      "ease-in-out",
+      "ease-out",
+      "linear",
+      "step-end",
+      "step-start",
+      "steps()",
+      "cubic-bezier()",
+      "cubic-bezier(0.6, -0.28, 0.735, 0.045)",
+      "cubic-bezier(0.68, -0.55, 0.265, 1.55)",
+      "cubic-bezier(0.175, 0.885, 0.32, 1.275)",
+      "cubic-bezier(0.6, 0.04, 0.98, 0.335)",
+      "cubic-bezier(0.785, 0.135, 0.15, 0.86)",
+      "cubic-bezier(0.075, 0.82, 0.165, 1)",
+      "cubic-bezier(0.55, 0.055, 0.675, 0.19)",
+      "cubic-bezier(0.645, 0.045, 0.355, 1)",
+      "cubic-bezier(0.215, 0.610, 0.355, 1)",
+      "cubic-bezier(0.95, 0.05, 0.795, 0.035)",
+      "cubic-bezier(1, 0, 0, 1)",
+      "cubic-bezier(0.19, 1, 0.22, 1)",
+      "cubic-bezier(0.47, 0, 0.745, 0.715)",
+      "cubic-bezier(0.445, 0.05, 0.55, 0.95)",
+      "cubic-bezier(0.39, 0.575, 0.565, 1)",
+      "cubic-bezier(0.55, 0.085, 0.68, 0.53)",
+      "cubic-bezier(0.455, 0.03, 0.515, 0.955)",
+      "cubic-bezier(0.25, 0.46, 0.45, 0.94)",
+      "cubic-bezier(0.895, 0.03, 0.685, 0.22)",
+      "cubic-bezier(0.77, 0, 0.175, 1)",
+      "cubic-bezier(0.165, 0.84, 0.44, 1)",
+      "cubic-bezier(0.755, 0.05, 0.855, 0.06)",
+      "cubic-bezier(0.86, 0, 0.07, 1)",
+      "cubic-bezier(0.23, 1, 0.320, 1)"
+    ],
+    "line-style": [
+      "dashed",
+      "dotted",
+      "double",
+      "groove",
+      "hidden",
+      "inset",
+      "none",
+      "outset",
+      "ridge",
+      "solid"
+    ],
+    "line-width": [
+      "medium",
+      "thick",
+      "thin"
+    ],
+    "position": [
+      "bottom",
+      "center",
+      "left",
+      "right",
+      "top"
+    ],
+    "repeat": [
+      "no-repeat",
+      "repeat",
+      "repeat-x",
+      "repeat-y",
+      "round",
+      "space"
+    ],
+    "shape": [
+      "circle()",
+      "ellipse()",
+      "inset()",
+      "polygon()"
+    ],
+    "box": [
+      "border-box",
+      "content-box",
+      "padding-box"
+    ],
+    "geometry-box": [
+      "margin-box",
+      "fill-box",
+      "stroke-box",
+      "view-box"
+    ]
+  },
   "atRules": [
     "@-moz-document",
     "@-moz-keyframes",

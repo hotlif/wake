@@ -10,7 +10,8 @@ fn options() -> LintOptions {
 #[test]
 fn redeclarations_use_lexical_scope_and_original_declaration_occurrences() {
     let source = "var repeated; var repeated; function f(param){var param; var local; var local;} { let scoped; } { let scoped; } function g(arg=1){var arg;} function same(){} function same(){}";
-    let result = lint_text(source, SourceType::Module, &options()).unwrap();
+    // Duplicate top-level functions are valid in scripts, but an early error in modules.
+    let result = lint_text(source, SourceType::Script, &options()).unwrap();
     assert!(
         result.parse_diagnostics.is_empty(),
         "{:?}",

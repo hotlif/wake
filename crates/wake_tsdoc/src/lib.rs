@@ -469,8 +469,12 @@ pub fn prepare_library_declarations_with_file_system(
                     .read_to_string(&path)
                     .map_err(|error| ApiError::Io(path.clone(), error))?;
                 let source_type = declaration_source_type(&path)?;
-                let facts = parse_declaration_facts(&source, source_type)
-                    .map_err(|error| ApiError::InvalidSource(path.clone(), error.to_string()))?;
+                let facts = if is_declaration_file_path(&path) {
+                    validate_declaration_module_allow_any(&source, source_type)
+                } else {
+                    parse_declaration_facts(&source, source_type)
+                }
+                .map_err(|error| ApiError::InvalidSource(path.clone(), error.to_string()))?;
                 if facts.contains_forbidden_any() {
                     return Err(ApiError::InvalidSource(
                         path.clone(),

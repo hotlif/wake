@@ -178,6 +178,15 @@ struct ResolverContext {
     environment: ResolutionEnvironment,
 }
 
+// One request sees one snapshot of open documents. Never reuse an export
+// across revisions of a transitive dependency.
+#[derive(Default)]
+struct ScopeWalk {
+    visiting: HashSet<PathBuf>,
+    exports: HashMap<PathBuf, Scope>,
+    diagnostics: Vec<LanguageDiagnostic>,
+}
+
 struct WorkspaceAnalyzer {
     context: Arc<ResolverContext>,
     cache: Mutex<DependencyCache>,
@@ -206,17 +215,9 @@ impl WorkspaceAnalyzer {
         open: &HashMap<PathBuf, Arc<LanguageDocument>>,
     ) -> (Scope, Vec<LanguageDiagnostic>) {
         let context = self.resolver_context(path);
-        let mut diagnostics = Vec::new();
-        let scope = self.imported_scope_inner(
-            path,
-            document,
-            open,
-            &context,
-            &mut HashSet::new(),
-            &mut diagnostics,
-            0,
-        );
-        (scope, diagnostics)
+        let mut walk = ScopeWalk::default();
+        let scope = self.imported_scope_inner(path, document, open, &context, &mut walk);
+        (scope, walk.diagnostics)
     }
 
     fn resolver_context(&self, _path: &Path) -> Arc<ResolverContext> {
@@ -229,24 +230,37 @@ impl WorkspaceAnalyzer {
         document: &LanguageDocument,
         open: &HashMap<PathBuf, Arc<LanguageDocument>>,
         context: &ResolverContext,
-        visiting: &mut HashSet<PathBuf>,
-        diagnostics: &mut Vec<LanguageDiagnostic>,
-        depth: usize,
+        walk: &mut ScopeWalk,
     ) -> Scope {
-        if depth >= CLOSED_CACHE_ENTRIES || !visiting.insert(path.to_path_buf()) {
+        use wake_css_in_js::StaticValue;
+        let root = walk.visiting.is_empty();
+        if walk.visiting.len() >= CLOSED_CACHE_ENTRIES || !walk.visiting.insert(path.to_path_buf())
+        {
             return Scope::default();
         }
         let mut imported = Scope::default();
+        let mut forwarded = Scope::default();
         let from_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        for import in document.static_imports() {
-            if import.specifier == "@crab-dev/css" || import.imported == "*" {
+        let imports = document.static_imports();
+        let forwards = if root {
+            Vec::new()
+        } else {
+            document.static_reexports()
+        };
+        let mut seen = HashSet::new();
+        for specifier in imports
+            .iter()
+            .map(|i| &i.specifier)
+            .chain(forwards.iter().map(|i| &i.specifier))
+        {
+            if specifier == "@crab-dev/css" || !seen.insert(specifier) {
                 continue;
             }
-            let dependency_path = match context.resolver.resolve(&import.specifier, from_dir) {
+            let dependency_path = match context.resolver.resolve(specifier, from_dir) {
                 Ok(path) => path,
                 Err(error) => {
                     if !matches!(error.kind(), ResolveErrorKind::NotFound) {
-                        diagnostics.push(LanguageDiagnostic {
+                        walk.diagnostics.push(LanguageDiagnostic {
                             span: Span::DUMMY,
                             severity: LanguageSeverity::Error,
                             code: match error.kind() {
@@ -267,28 +281,74 @@ impl WorkspaceAnalyzer {
                 .entry(dependency_path.clone())
                 .or_default()
                 .insert(path.to_path_buf());
-            let dependency = open
-                .get(&dependency_path)
-                .cloned()
-                .or_else(|| self.load_dependency(&dependency_path, context));
-            let Some(dependency) = dependency else {
+            if walk.visiting.contains(&dependency_path) {
+                continue;
+            }
+            if !walk.exports.contains_key(&dependency_path) {
+                let Some(dependency) = open
+                    .get(&dependency_path)
+                    .cloned()
+                    .or_else(|| self.load_dependency(&dependency_path, context))
+                else {
+                    continue;
+                };
+                self.imported_scope_inner(&dependency_path, &dependency, open, context, walk);
+            }
+            let Some(exports) = walk.exports.get(&dependency_path) else {
                 continue;
             };
-            let dependency_scope = self.imported_scope_inner(
-                &dependency_path,
-                &dependency,
-                open,
-                context,
-                visiting,
-                diagnostics,
-                depth + 1,
-            );
-            let exports = dependency.static_exports(&dependency_scope);
-            if let Some(value) = exports.get(&import.imported) {
-                imported.insert(import.local, value.clone());
+            let namespace = || {
+                let mut entries = exports
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                StaticValue::Obj(entries)
+            };
+            for import in imports.iter().filter(|i| i.specifier == *specifier) {
+                let value = if import.imported == "*" {
+                    namespace()
+                } else if let Some(v) = exports.get(&import.imported) {
+                    v.clone()
+                } else {
+                    continue;
+                };
+                let value = match value {
+                    StaticValue::Obj(_) | StaticValue::Arr(_) => {
+                        StaticValue::Checked(Box::new(value))
+                    }
+                    _ => value,
+                };
+                imported.insert(import.local.clone(), value);
+            }
+            for edge in forwards.iter().filter(|i| i.specifier == *specifier) {
+                match (&edge.imported, &edge.exported) {
+                    (Some(name), Some(alias)) => {
+                        if let Some(v) = exports.get(name) {
+                            forwarded.insert(alias.clone(), v.clone());
+                        }
+                    }
+                    (None, Some(alias)) => {
+                        forwarded.insert(alias.clone(), namespace());
+                    }
+                    (None, None) => {
+                        for (name, value) in exports {
+                            if name != "default" {
+                                forwarded
+                                    .entry(name.clone())
+                                    .or_insert_with(|| value.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        visiting.remove(path);
+        walk.visiting.remove(path);
+        if !root {
+            forwarded.extend(document.static_exports(&imported));
+            walk.exports.insert(path.to_path_buf(), forwarded);
+        }
         imported
     }
 
@@ -385,6 +445,7 @@ pub struct Backend {
     workspace: Arc<WorkspaceAnalyzer>,
     root: Arc<RwLock<Option<PathBuf>>>,
     compiler_compatible: Arc<AtomicBool>,
+    snippets: AtomicBool,
 }
 
 impl Backend {
@@ -397,6 +458,7 @@ impl Backend {
             workspace: Arc::new(WorkspaceAnalyzer::new()),
             root: Arc::new(RwLock::new(None)),
             compiler_compatible: Arc::new(AtomicBool::new(true)),
+            snippets: AtomicBool::new(false),
         }
     }
 
@@ -540,6 +602,17 @@ impl Backend {
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         let root = initialize_root(&params);
+        self.snippets.store(
+            params
+                .capabilities
+                .text_document
+                .as_ref()
+                .and_then(|d| d.completion.as_ref())
+                .and_then(|c| c.completion_item.as_ref())
+                .and_then(|i| i.snippet_support)
+                .unwrap_or(false),
+            Ordering::Relaxed,
+        );
         *self.root.write().await = root;
         if let Some(options) = params.initialization_options
             && let Ok(settings) = serde_json::from_value::<Settings>(options)
@@ -569,7 +642,7 @@ impl LanguageServer for Backend {
                 .show_message(
                     MessageType::WARNING,
                     format!(
-                        "@crab-dev/css {version} is outside the supported range >=0.1.0 <0.2.0; exact compiler diagnostics are disabled"
+                        "@crab-dev/css {version} is outside the supported range 0.1.x or 0.4.x; exact compiler diagnostics are disabled"
                     ),
                 )
                 .await;
@@ -585,6 +658,8 @@ impl LanguageServer for Backend {
         let language = match item.language_id.as_str() {
             "javascript" => HostLanguage::JavaScript,
             "typescript" => HostLanguage::TypeScript,
+            "typescriptreact" => HostLanguage::Tsx,
+            "javascriptreact" => HostLanguage::Jsx,
             _ => return,
         };
         let analysis = Arc::new(LanguageDocument::analyze(
@@ -616,9 +691,7 @@ impl LanguageServer for Backend {
         let analysis = Arc::new(LanguageDocument::analyze(uri.to_string(), text, language));
         let should_trigger_completion = completion_position.is_some_and(|position| {
             let offset = position_to_offset(analysis.source(), position);
-            analysis
-                .completions(offset)
-                .is_some_and(|items| !items.is_empty())
+            analysis.should_suggest(offset)
         });
         documents.insert(
             uri.clone(),
@@ -686,34 +759,89 @@ impl LanguageServer for Backend {
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = &params.text_document_position.text_document.uri;
-        let Some((_, document)) = self.document(uri).await else {
+        let Some((version, document)) = self.document(uri).await else {
             return Ok(None);
         };
         let offset = position_to_offset(document.source(), params.text_document_position.position);
-        let Some(completions) = document.completions(offset) else {
+        if !document.should_suggest(offset) {
+            return Ok(None);
+        }
+        let mut usage = HashMap::new();
+        let imports = if document.needs_imports(offset)
+            && let Some(path) = uri.to_file_path()
+        {
+            let open = open_path_snapshot(&self.documents).await;
+            let workspace = Arc::clone(&self.workspace);
+            let input = Arc::clone(&document);
+            let path = path.into_owned();
+            // File resolution belongs on the blocking pool. Never hold the open
+            // document lock while reading dependencies or computing exports.
+            let result = tokio::task::spawn_blocking(move || {
+                workspace.imported_scope(&path, &input, &open).0
+            })
+            .await
+            .map_err(|_| tower_lsp_server::jsonrpc::Error::internal_error())?;
+            if self
+                .document(uri)
+                .await
+                .is_none_or(|(current, _)| current != version)
+            {
+                return Ok(None);
+            }
+            result
+        } else {
+            if document.property_position(offset) {
+                let docs = self.documents.read().await;
+                for (other, entry) in docs.iter() {
+                    if other != uri {
+                        for (name, count) in entry.analysis.property_usage() {
+                            *usage.entry(name.clone()).or_default() += count;
+                        }
+                    }
+                }
+            }
+            Scope::default()
+        };
+        let Some(items) = document.complete_with(offset, &imports, &usage) else {
             return Ok(None);
         };
-        let items = completions
-            .into_iter()
-            .enumerate()
-            .map(|(sort_index, item)| CompletionItem {
-                label: item.label,
-                kind: Some(match item.kind {
-                    CssCompletionKind::Property => CompletionItemKind::PROPERTY,
-                    CssCompletionKind::Value => CompletionItemKind::VALUE,
-                    CssCompletionKind::Keyword => CompletionItemKind::KEYWORD,
-                }),
-                detail: Some(item.detail),
-                documentation: Some(Documentation::MarkupContent(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: item.documentation,
-                })),
-                insert_text: Some(item.insert_text),
-                sort_text: Some(format!("{sort_index:04}")),
-                ..CompletionItem::default()
-            })
-            .collect();
-        Ok(Some(CompletionResponse::Array(items)))
+        let snippets = self.snippets.load(Ordering::Relaxed);
+        Ok(Some(CompletionResponse::Array(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| completion_item(document.source(), index, item, snippets))
+                .collect(),
+        )))
+    }
+
+    async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
+        let position = params.text_document_position_params;
+        let Some((_, doc)) = self.document(&position.text_document.uri).await else {
+            return Ok(None);
+        };
+        let offset = position_to_offset(doc.source(), position.position);
+        let Some((name, parameters, active)) = doc.css_signature(offset) else {
+            return Ok(None);
+        };
+        Ok(Some(SignatureHelp {
+            signatures: vec![SignatureInformation {
+                label: format!("{name}({})", parameters.join(", ")),
+                documentation: None,
+                parameters: Some(
+                    parameters
+                        .iter()
+                        .map(|p| ParameterInformation {
+                            label: ParameterLabel::Simple((*p).to_owned()),
+                            documentation: None,
+                        })
+                        .collect(),
+                ),
+                active_parameter: Some(active as u32),
+            }],
+            active_signature: Some(0),
+            active_parameter: Some(active as u32),
+        }))
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -963,6 +1091,21 @@ impl LanguageServer for Backend {
     }
 }
 
+// Keep wire indices and the advertised legend in one place.
+const CSS_TOKENS: &[(SemanticKind, &str)] = &[
+    (SemanticKind::Property, "crabCssProperty"),
+    (SemanticKind::Keyword, "crabCssAtRule"),
+    (SemanticKind::Number, "crabCssNumber"),
+    (SemanticKind::String, "crabCssString"),
+    (SemanticKind::Function, "crabCssFunction"),
+    (SemanticKind::Value, "crabCssValue"),
+    (SemanticKind::Selector, "crabCssSelector"),
+    (SemanticKind::Pseudo, "crabCssPseudo"),
+    (SemanticKind::Variable, "crabCssVariable"),
+    (SemanticKind::Color, "crabCssColor"),
+    (SemanticKind::Comment, "comment"),
+];
+
 fn server_capabilities() -> ServerCapabilities {
     ServerCapabilities {
         position_encoding: Some(PositionEncodingKind::UTF16),
@@ -975,8 +1118,17 @@ fn server_capabilities() -> ServerCapabilities {
             },
         )),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".into(), ",".into()]),
+            ..SignatureHelpOptions::default()
+        }),
         completion_provider: Some(CompletionOptions {
-            trigger_characters: Some(vec![":", "@", "-"].into_iter().map(String::from).collect()),
+            trigger_characters: Some(
+                vec![":", "@", "-", "(", ","]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            ),
             ..CompletionOptions::default()
         }),
         selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
@@ -990,14 +1142,10 @@ fn server_capabilities() -> ServerCapabilities {
             SemanticTokensOptions {
                 work_done_progress_options: WorkDoneProgressOptions::default(),
                 legend: SemanticTokensLegend {
-                    token_types: vec![
-                        SemanticTokenType::PROPERTY,
-                        SemanticTokenType::KEYWORD,
-                        SemanticTokenType::NUMBER,
-                        SemanticTokenType::STRING,
-                        SemanticTokenType::FUNCTION,
-                        SemanticTokenType::new("crabCssValue"),
-                    ],
+                    token_types: CSS_TOKENS
+                        .iter()
+                        .map(|&(_, name)| SemanticTokenType::new(name))
+                        .collect(),
                     token_modifiers: Vec::new(),
                 },
                 range: Some(false),
@@ -1138,40 +1286,88 @@ fn to_lsp_text_edits(document: &LanguageDocument, edits: Vec<CssTextEdit>) -> Ve
         .collect()
 }
 
+fn completion_item(
+    source: &SourceFile,
+    index: usize,
+    item: wake_css_language::Completion,
+    snippets: bool,
+) -> CompletionItem {
+    let snippet = item.snippet.filter(|_| snippets);
+    let format = if snippet.is_some() {
+        InsertTextFormat::SNIPPET
+    } else {
+        InsertTextFormat::PLAIN_TEXT
+    };
+    let text = snippet.unwrap_or(item.insert_text);
+    CompletionItem {
+        label: item.label,
+        kind: Some(match item.kind {
+            CssCompletionKind::Property => CompletionItemKind::PROPERTY,
+            CssCompletionKind::Value => CompletionItemKind::VALUE,
+            CssCompletionKind::Keyword => CompletionItemKind::KEYWORD,
+        }),
+        detail: Some(item.detail),
+        documentation: (!item.documentation.is_empty()).then_some(Documentation::MarkupContent(
+            MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: item.documentation,
+            },
+        )),
+        insert_text_format: Some(format),
+        filter_text: Some(item.filter_text),
+        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+            range: span_to_range(source, item.replace),
+            new_text: text,
+        })),
+        sort_text: Some(format!("{index:04}")),
+        ..CompletionItem::default()
+    }
+}
+
 fn encode_semantic_tokens(document: &LanguageDocument) -> Vec<SemanticToken> {
     let mut previous_line = 0;
     let mut previous_start = 0;
-    document
-        .semantic_tokens()
-        .into_iter()
-        .filter_map(|token| {
-            let range = span_to_range(document.source(), token.span);
-            (range.start.line == range.end.line).then(|| {
-                let delta_line = range.start.line - previous_line;
-                let delta_start = if delta_line == 0 {
-                    range.start.character - previous_start
+    let source = document.source();
+    let tokens = document.semantic_tokens();
+    let mut encoded = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let range = span_to_range(source, token.span);
+        let token_type = CSS_TOKENS
+            .iter()
+            .position(|(kind, _)| *kind == token.kind)
+            .expect("semantic kind must have a legend entry") as u32;
+        // The client accepts single-line UTF-16 spans. Split block comments
+        // without emitting CRLF bytes or advancing the delta on empty lines.
+        for line in range.start.line..=range.end.line {
+            let start = if line == range.start.line {
+                range.start.character
+            } else {
+                0
+            };
+            let end = if line == range.end.line {
+                range.end.character
+            } else {
+                source.line_text(line as usize).encode_utf16().count() as u32
+            };
+            if end <= start {
+                continue;
+            }
+            encoded.push(SemanticToken {
+                delta_line: line - previous_line,
+                delta_start: if line == previous_line {
+                    start - previous_start
                 } else {
-                    range.start.character
-                };
-                previous_line = range.start.line;
-                previous_start = range.start.character;
-                SemanticToken {
-                    delta_line,
-                    delta_start,
-                    length: range.end.character - range.start.character,
-                    token_type: match token.kind {
-                        SemanticKind::Property => 0,
-                        SemanticKind::Value => 5,
-                        SemanticKind::Keyword => 1,
-                        SemanticKind::Number => 2,
-                        SemanticKind::String => 3,
-                        SemanticKind::Function => 4,
-                    },
-                    token_modifiers_bitset: 0,
-                }
-            })
-        })
-        .collect()
+                    start
+                },
+                length: end - start,
+                token_type,
+                token_modifiers_bitset: 0,
+            });
+            previous_line = line;
+            previous_start = start;
+        }
+    }
+    encoded
 }
 
 fn language_from_path(path: &Path) -> Option<HostLanguage> {
@@ -1200,7 +1396,7 @@ fn crab_css_version(root: &Path) -> Option<String> {
 
 fn version_is_supported(version: &str) -> bool {
     let normalized = version.trim_start_matches(['^', '~', '=', 'v', ' ']);
-    normalized == "workspace:*" || normalized.starts_with("0.1.")
+    normalized == "workspace:*" || normalized.starts_with("0.1.") || normalized.starts_with("0.4.")
 }
 
 trait NumberOrStringExt {

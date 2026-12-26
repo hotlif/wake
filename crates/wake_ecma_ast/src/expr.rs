@@ -42,6 +42,7 @@ pub enum Expression<'a> {
     Logical(&'a LogicalExpression<'a>),
     Assignment(&'a AssignmentExpression<'a>),
     Conditional(&'a ConditionalExpression<'a>),
+    Jsx(&'a JsxElement<'a>),
     Call(&'a CallExpression<'a>),
     New(&'a NewExpression<'a>),
     Member(&'a MemberExpression<'a>),
@@ -85,6 +86,7 @@ impl Expression<'_> {
             Logical(l) => l.span,
             Assignment(a) => a.span,
             Conditional(c) => c.span,
+            Jsx(element) => element.span,
             Call(c) => c.span,
             New(n) => n.span,
             Member(m) => m.span,
@@ -547,4 +549,13 @@ pub struct PropertyDefinition<'a> {
 pub struct StaticBlock<'a> {
     pub span: Span,
     pub body: AVec<'a, Statement<'a>>,
+}
+
+/// Unlowered JSX. Null tag marks a fragment; intrinsic names are string literals.
+#[derive(Debug)]
+pub struct JsxElement<'a> {
+    pub span: Span,
+    pub tag: Expression<'a>,
+    pub props: Expression<'a>,
+    pub children: AVec<'a, Expression<'a>>,
 }

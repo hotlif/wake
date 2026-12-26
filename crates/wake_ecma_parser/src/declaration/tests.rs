@@ -867,3 +867,15 @@ fn strict_validation_reaches_ambient_container_members() {
     .unwrap_err();
     assert!(error.message().contains("must not have initializers"));
 }
+
+#[test]
+fn ambient_exports_accept_uninitialized_constants_only_in_declaration_bodies() {
+    let source =
+        "export const resolvedValue: string;\nexport function loadLazyValue(): Promise<string>;";
+    let ts = SourceType::TypeScript;
+    validate_declaration_module(source, ts).unwrap();
+    validate_declaration_module_allow_any(source, ts).unwrap();
+    assert!(parse_declaration_facts(source, ts).is_err());
+    assert!(crate::parse(source, &Interner::new(), ts).has_errors());
+    assert!(validate_declaration_module("export const value: number = compute();", ts).is_err());
+}

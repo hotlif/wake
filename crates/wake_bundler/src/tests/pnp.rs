@@ -407,3 +407,65 @@ fn pnp_bundle_runs_in_node() {
         out.bundle
     );
 }
+
+#[test]
+fn only_injected_polyfills_use_the_application_pnp_issuer() {
+    let data = r#"{"enableTopLevelFallback":false,"fallbackExclusionList":[],"fallbackPool":[],
+      "packageRegistryData":[
+        [null,[[null,{"packageLocation":"./","packageDependencies":[["lib","1"],["wake-polyfill","1"]],"linkType":"SOFT"}]]],
+        ["lib",[["1",{"packageLocation":"./store/lib/","packageDependencies":[["lib","1"]],"linkType":"HARD"}]]],
+        ["wake-polyfill",[["1",{"packageLocation":"./store/polyfill/","packageDependencies":[["wake-polyfill","1"]],"linkType":"HARD"}]]]
+      ]}"#;
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            ".pnp.cjs",
+            format!("const RAW_RUNTIME_STATE =\n'{data}';\n"),
+        ),
+        ("src/index.js", "import 'lib';".into()),
+        (
+            "store/lib/package.json",
+            r#"{"name":"lib","main":"index.js"}"#.into(),
+        ),
+        (
+            "store/lib/index.js",
+            "console.log(Object.hasOwn({},'x'));".into(),
+        ),
+        (
+            "store/polyfill/package.json",
+            r#"{"name":"wake-polyfill","exports":{"./*":"./*.js"}}"#.into(),
+        ),
+        (
+            "store/polyfill/es.object.has-own.js",
+            "console.log('installed-guard');".into(),
+        ),
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let create = || {
+        let mut bundler = IncrementalBundler::new(fs.clone());
+        bundler.set_target_env(
+            wake_transform_ecma_env::TargetEnv::new(vec![
+                wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+            ])
+            .with_polyfills(true),
+        );
+        bundler.enable_persistent_cache(dir.path().join("cache"));
+        bundler
+    };
+    let out = create().build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(out.bundle.contains("installed-guard"));
+    let mut b = create();
+    let warm = b.build(Path::new("src/index.js"));
+    assert!(!warm.has_errors(), "{:?}", warm.diagnostics);
+    assert_eq!(warm.bundle, out.bundle);
+    assert_eq!(b.task_exec_count(), 0);
+    fs.insert(
+        "store/lib/index.js",
+        "import 'wake-polyfill/es.object.has-own';",
+    );
+    let out = b.build(Path::new("src/index.js"));
+    assert!(
+        out.has_errors(),
+        "source import must still require a declaration in lib"
+    );
+}

@@ -215,13 +215,13 @@ async function api() {
   // @ts-expect-error Rule listing is a boolean option.
   await lint({ listRules: 'yes' })
   const explained = await lint({ printConfig: 'src/virtual.tsx', rules: {
-    'js/eqeqeq': { level: 'error', options: { allow_null: true } }, 'js/no-debugger': 'off',
+    'js/eqeqeq': { level: 'error', options: { allow_null: true } }, 'js/no-debugger': 'off', 'compiler/unused-binding': 'info',
   } })
   const ruleSource: string | undefined = explained.config?.rules['js/eqeqeq']?.source
   const typeCompiler: string | undefined = explained.config?.types?.compiler
   const typeProjects: string[] | undefined = explained.config?.types?.projects
   void [typeCompiler, typeProjects]
-  const ruleLevel: 'off' | 'warn' | 'error' | undefined = explained.config?.rules['js/eqeqeq']?.level
+  const ruleLevel: 'off' | 'info' | 'warn' | 'error' | undefined = explained.config?.rules['js/eqeqeq']?.level
   void [ruleSource, ruleLevel]
   // @ts-expect-error A configuration target is a filename, not a boolean.
   await lint({ printConfig: true })

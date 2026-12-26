@@ -585,8 +585,9 @@ mod tests {
         overlays: BTreeMap<PathBuf, Arc<str>>,
     ) -> BuiltGraph {
         let root = root();
-        let scheduler =
-            super::super::execution::Scheduler::new(Arc::new(wake_turbo::Executor::new(2)));
+        let scheduler = super::super::execution::Scheduler::new(Arc::new(
+            wake_dataflow_engine::Executor::new(2),
+        ));
         let cancellation = CancellationToken::default();
         let batch = scheduler.admit(&cancellation).unwrap();
         build(

@@ -1,7 +1,10 @@
 //! Immutable, source-bound project facts. Resolution and filesystem authority stay in the app.
 mod check;
+mod compiler;
 pub(crate) mod parameters;
 mod topology;
+mod typescript;
+pub use typescript::{TypeGroup, TypeOutput};
 
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
@@ -12,6 +15,8 @@ use wake_ecma_ast::{SourceIdentifierRole, SourceNodeKind, SourceValueBindingKind
 use wake_ecma_parser::{ParseOptions, parse_source};
 
 pub(crate) const RULE_IDS: &[&str] = &[
+    "compiler/unused-export",
+    "compiler/discarded-call",
     "import/no-unresolved",
     "import/no-cycle",
     "import/no-duplicates",
@@ -171,6 +176,7 @@ impl ModuleFile {
 pub struct ModuleGraph {
     files: Vec<ModuleFile>,
     global_ambient_names: Vec<String>,
+    hints: OnceLock<Vec<compiler::Hints>>,
     cycles: [OnceLock<Result<topology::Cycles, LintError>>; 16],
     limits: Limits,
 }
@@ -234,6 +240,7 @@ impl ModuleGraph {
             files,
             global_ambient_names,
             limits,
+            hints: OnceLock::new(),
             cycles: std::array::from_fn(|_| OnceLock::new()),
         })
     }

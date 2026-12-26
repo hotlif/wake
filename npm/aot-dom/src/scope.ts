@@ -1,3 +1,4 @@
+import { enqueueMicrotask } from './microtask.js'
 import type { Root, Job, Observer } from './reactivity.js'
 import type { Cleanup, Ref, Setter } from '../types/index.js'
 import { advancePropagation, cell, createDirectEffect, createEffect, createMemo, createSignal, untrack, writeSignal } from './reactivity.js'
@@ -487,7 +488,7 @@ function flush() {
 function requestFlush() {
   if (!scheduled && !batchDepth && (pendingText || pending.roots.size)) {
     scheduled = true
-    queueMicrotask(flush)
+    enqueueMicrotask(flush)
   }
 }
 
@@ -613,7 +614,16 @@ function updateCell(instance, source, next) {
 
 export function useCell<T>(initial: T | (() => T)): [() => T, Setter<T>] {
   const instance = owner()
-  return createSignal(typeof initial === 'function' ? (initial as () => T)() : initial, updateCell, instance)
+  const hot = instance.hotCells
+  const value = hot && hot.cells.length < hot.values.length
+    ? hot.values[hot.cells.length] as T
+    : typeof initial === 'function' ? (initial as () => T)() : initial
+  const pair = createSignal(value, updateCell, instance)
+  if (hot) {
+    hot.layout += 'c'
+    hot.cells.push(pair[0][cell])
+  }
+  return pair
 }
 
 export function useList<T>(initial: readonly T[]) {
@@ -639,7 +649,14 @@ export function useList<T>(initial: readonly T[]) {
   return [read, write, exchange] as const
 }
 
-export function useRef<T>(current: T): Ref<T> { return { current } }
+export function useRef<T>(initial: T): Ref<T> {
+  const hot = current?.hotCells
+  if (!hot) return { current: initial }
+  hot.layout += 'r'
+  const ref = hot.restoring?.refs[hot.refs.length] ?? { current: initial }
+  hot.refs.push(ref)
+  return ref as Ref<T>
+}
 
 function dependenciesChanged(previous, next) {
   return !previous || !next || previous.length !== next.length ||

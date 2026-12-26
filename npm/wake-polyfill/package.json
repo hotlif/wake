@@ -1,0 +1,29 @@
+{
+  "name": "wake-polyfill",
+  "version": "0.4.3",
+  "license": "MIT",
+  "description": "Individual side-effect entries for Wake runtime compatibility",
+  "type": "module",
+  "sideEffects": true,
+  "exports": {
+    "./*": "./modules/*.js"
+  },
+  "files": [
+    "modules"
+  ],
+  "scripts": {
+    "test": "node --test test/runtime.test.mjs"
+  },
+  "dependencies": {
+    "core-js": "3.52.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hotlif/wake.git",
+    "directory": "npm/wake-polyfill"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

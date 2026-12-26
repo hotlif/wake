@@ -521,3 +521,87 @@ fn minify_preserves_void_call_side_effects() {
         output.bundle
     );
 }
+
+#[test]
+fn env_helpers_survive_bundling_and_minification() {
+    for minimize in [false, true] {
+        let fs = MemoryFileSystem::from_files([
+            (
+                "src/index.js",
+                r#"import { ns } from "./barrel.js"; import {read} from "./async.js";
+                function f(){using r={ [Symbol.dispose](){console.log("disposed")} };return /(?<x>a)/.exec("a").groups.x}
+                console.log(ns.x,f());read().then(console.log);"#,
+            ),
+            ("src/barrel.js", r#"export * as ns from "./dep.js";"#),
+            ("src/dep.js", "export const x=2;"),
+            (
+                "src/async.js",
+                "export async function read(){return await Promise.resolve(3)}",
+            ),
+        ]);
+        let mut bundler = IncrementalBundler::new(Arc::new(fs));
+        bundler.set_target_env(TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+        ]));
+        if minimize {
+            bundler.enable_minify();
+        }
+        let output = bundler.build(Path::new("src/index.js"));
+        assert!(!output.has_errors(), "{:?}", output.diagnostics);
+        assert!(!output.bundle.contains("using r") && output.bundle.contains("async function"));
+        if node_available() {
+            let result = std::process::Command::new("node")
+                .args(["-e", &output.bundle])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&result.stdout).trim(),
+                "disposed\n2 a\n3"
+            );
+        }
+    }
+}
+
+#[test]
+fn private_brands_survive_module_linking_and_minification() {
+    for minimize in [false, true] {
+        let fs = MemoryFileSystem::from_files([
+            (
+                "src/index.js",
+                r#"import {C,values} from "./model.js";const a=new C();console.log(C.test(a),values(a).next().value)"#,
+            ),
+            (
+                "src/model.js",
+                r#"export class C{#read(){return 7}static test(x){return #read in x}get(){return this.#read()}}export function* values(a){yield a.get()}"#,
+            ),
+        ]);
+        let mut bundler = IncrementalBundler::new(Arc::new(fs));
+        bundler.set_target_env(TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+        ]));
+        if minimize {
+            bundler.enable_minify();
+        }
+        let output = bundler.build(Path::new("src/index.js"));
+        assert!(!output.has_errors(), "{:?}", output.diagnostics);
+        assert!(!output.bundle.contains("#read") && output.bundle.contains("yield"));
+        if node_available() {
+            let result = std::process::Command::new("node")
+                .args(["-e", &output.bundle])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stderr),
+                output.bundle
+            );
+            assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "true 7");
+        }
+    }
+}

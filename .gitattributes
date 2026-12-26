@@ -1,2 +1,5 @@
 # Compared byte-for-byte with the generated npm runtime on all CI platforms.
 crates/wake_app/assets/federation-runtime.mjs text eol=lf
+
+# Generated public entries have a byte-for-byte contract on Windows too.
+npm/wake-polyfill/modules/*.js text eol=lf

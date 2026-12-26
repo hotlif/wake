@@ -487,7 +487,80 @@ fn optimize_owned_program(
     interner: &Interner,
     input: &OptimizeInput<'_>,
 ) -> Result<OwnedOptimizationResult, MinifyDiagnostic> {
-    optimize_with_templates(program, interner, input, None)
+    optimize_with_templates(program, interner, input, None, None)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SEMANTIC_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// These statements cannot introduce bindings or nested scopes. Keep the
+// ordinary typed planner and all of its wrapper/define checks. Anything
+// outside this closed set still uses the parser's semantic model.
+pub fn binding_free_effects(program: &Program<'_>) -> bool {
+    inspect_binding_free_effects(program, |_| {}).is_some()
+}
+
+/// Return the number of bare imports and visit each direct call receiver.
+/// Discard any observations if a later statement invalidates the proof.
+pub fn inspect_binding_free_effects(
+    program: &Program<'_>,
+    receiver: impl FnMut(wake_common::Atom),
+) -> Option<usize> {
+    effect_shape(program, receiver).map(|shape| shape.imports)
+}
+
+struct EffectShape {
+    imports: usize,
+    arguments: usize,
+}
+
+fn effect_shape(
+    program: &Program<'_>,
+    mut receiver: impl FnMut(wake_common::Atom),
+) -> Option<EffectShape> {
+    use wake_ecma_ast::{Expression, MemberProperty};
+    let mut imports = 0;
+    let mut arguments = 0;
+    for statement in &program.body {
+        match statement {
+            Statement::Import(import)
+                if import.specifiers.is_empty() && import.attributes.is_none() =>
+            {
+                imports += 1
+            }
+            Statement::Expression(stmt) => {
+                let Expression::Call(call) = stmt.expression else {
+                    return None;
+                };
+                let Expression::Member(member) = call.callee else {
+                    return None;
+                };
+                let Expression::Identifier(object) = member.object else {
+                    return None;
+                };
+                if call.optional
+                    || member.optional
+                    || !matches!(member.property, MemberProperty::Ident(_))
+                    || !call.arguments.iter().all(|arg| {
+                        matches!(
+                            arg,
+                            Expression::StringLiteral(_)
+                                | Expression::BooleanLiteral(_)
+                                | Expression::NullLiteral(_)
+                        )
+                    })
+                {
+                    return None;
+                }
+                arguments += call.arguments.len();
+                receiver(object.name);
+            }
+            _ => return None,
+        }
+    }
+    Some(EffectShape { imports, arguments })
 }
 
 pub(crate) fn optimize_with_templates(
@@ -495,28 +568,38 @@ pub(crate) fn optimize_with_templates(
     interner: &Interner,
     input: &OptimizeInput<'_>,
     templates: Option<&Templates>,
+    bound: Option<&SemanticModel>,
 ) -> Result<OwnedOptimizationResult, MinifyDiagnostic> {
     let lowering_progress = wake_common::progress::step("ir-lower", String::new);
-    let semantic_free = lower_exact_trivial_without_semantic(program, interner, input);
+    let semantic_free = if bound.is_none()
+        && !input.minify
+        && input.bundled_commonjs()
+        && let Some(shape) = effect_shape(program, |_| {})
+    {
+        TypedProgram::lower_effects(program, interner, shape.imports, shape.arguments).ok()
+    } else {
+        lower_exact_trivial_without_semantic(program, interner, input)
+    };
     let (owned, export_bindings) = if let Some(owned) = semantic_free {
         (owned, Vec::new())
     } else {
-        let semantic = {
+        let local;
+        let semantic = if let Some(model) = bound {
+            model
+        } else {
             let _progress = wake_common::progress::step("parser-semantic", String::new);
-            analyze(program, interner)
+            #[cfg(test)]
+            SEMANTIC_FALLBACKS.with(|count| count.set(count.get() + 1));
+            local = analyze(program, interner);
+            &local
         };
-        let export_bindings = collect_export_symbol_bindings(program, interner, &semantic);
-        let mut lowering_plan = pre_lower_export_function_elision(
-            program,
-            interner,
-            &semantic,
-            &export_bindings,
-            input,
-        );
+        let export_bindings = collect_export_symbol_bindings(program, interner, semantic);
+        let mut lowering_plan =
+            pre_lower_export_function_elision(program, interner, semantic, &export_bindings, input);
         lowering_plan.bundled_commonjs = input.bundled_commonjs();
         lowering_plan.aot_imports.clone_from(&input.aot_imports);
         let owned =
-            TypedProgram::lower_with_plan(program, interner, Some(&semantic), &lowering_plan)
+            TypedProgram::lower_with_plan(program, interner, Some(semantic), &lowering_plan)
                 .map_err(|error| {
                     diagnostic(
                         input,
@@ -530,12 +613,15 @@ pub(crate) fn optimize_with_templates(
     };
     drop(lowering_progress);
     let edits = typed_edit_input(input)?;
-    let mut reserved_names = input.reserved_names.clone();
-    reserved_names.extend(
-        export_bindings
-            .iter()
-            .map(|binding| binding.local_name.clone()),
-    );
+    let mut reserved_names = Vec::new();
+    if input.minify {
+        reserved_names.clone_from(&input.reserved_names);
+        reserved_names.extend(
+            export_bindings
+                .iter()
+                .map(|binding| binding.local_name.clone()),
+        );
+    }
     let pipeline_options = TypedPipelineOptions {
         minify: input.minify,
         compact_bundled_loader: input.compact_bundled_loader,

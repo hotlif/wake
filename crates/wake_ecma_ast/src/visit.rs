@@ -216,6 +216,13 @@ pub fn walk_expression<'a, V: Visit<'a>>(v: &mut V, node: &Expression<'a>) {
             v.visit_expression(&c.consequent);
             v.visit_expression(&c.alternate);
         }
+        Jsx(e) => {
+            v.visit_expression(&e.tag);
+            v.visit_expression(&e.props);
+            for child in &e.children {
+                v.visit_expression(child);
+            }
+        }
         Call(c) => {
             v.visit_expression(&c.callee);
             for arg in c.arguments.iter() {

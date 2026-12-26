@@ -10,6 +10,9 @@ description = "Wake 基础设施：Span、Atom interner、诊断、FileSystem �
 workspace = true
 
 [dependencies]
+once_cell.workspace = true
+boxcar.workspace = true
+arc-swap.workspace = true
 rustc-hash.workspace = true
 flate2.workspace = true
 
@@ -20,3 +23,6 @@ criterion.workspace = true
 [[bench]]
 name = "interner"
 harness = false
+
+[features]
+stage-profile = []

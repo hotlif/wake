@@ -1,17 +1,17 @@
 //! 字符串驻留：UTF-8 文本使用 [`Atom`]，ECMAScript 码元值使用独立的 [`JsAtom`]。
 //!
 //! 比较退化为 `u32 == u32`，跨线程无拷贝——parser 与 bundler 同构设计的第一块基石
-//! （DESIGN §4.1）。分片锁 + `FxHashMap` 降低 Scan 阶段全线程高频写的竞争。
+//! （DESIGN §4.1）。每个字符串槽只发布一次，同值竞争者读取同一不可变值。
 //!
 //! **正确性纪律（DESIGN §10.3）**：两类句柄都仅在进程内有效，**禁止落盘**——
 //! 持久化前必须还原为无损值。因此这里刻意不为句柄实现 `Serialize`/`rkyv`。
 
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
 
-use rustc_hash::FxHashMap;
+use once_cell::race::OnceBox;
 
 use crate::JsString;
 
@@ -73,89 +73,133 @@ impl std::fmt::Debug for Atom {
     }
 }
 
-#[derive(Default)]
-struct Shard<T> {
-    map: FxHashMap<T, u32>,
-    store: Vec<T>,
+// Each page owns a disjoint range of stable indices. A probe visits one
+// lane per page before trying the other lanes on capacity overflow. Slots
+// never move or become vacant, so the first empty slot proves absence.
+const WIDTH: usize = 128;
+// A directory bounds linked depth even for pathological hash collisions.
+// Most compilation units use just one page per occupied shard. Keep the
+// first directory small without changing the index, probe order or capacity.
+const GROUP: usize = 64;
+struct Page<T> {
+    slots: [OnceBox<T>; WIDTH],
+}
+struct Directory<T> {
+    pages: [OnceBox<Page<T>>; GROUP],
+    next: OnceBox<Directory<T>>,
 }
 
+impl<T> Directory<T> {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            pages: [const { OnceBox::new() }; GROUP],
+            next: OnceBox::new(),
+        })
+    }
+}
 struct Table<T, const CAPACITY: usize = SHARD_CAPACITY> {
-    shards: Box<[RwLock<Shard<T>>]>,
+    shards: Box<[OnceBox<Directory<T>>]>,
 }
-
-impl<T: Clone + Hash + Eq + Default, const CAPACITY: usize> Table<T, CAPACITY> {
+impl<T: Eq, const CAPACITY: usize> Table<T, CAPACITY> {
     fn new() -> Self {
         assert!(CAPACITY > 0 && CAPACITY <= SHARD_CAPACITY);
         Self {
-            shards: (0..SHARD_COUNT)
-                .map(|_| RwLock::new(Shard::default()))
-                .collect(),
+            shards: (0..SHARD_COUNT).map(|_| OnceBox::new()).collect(),
         }
     }
 
-    // 片内索引用尽时才探测下一片。表只追加，满片永不腾空，故查找遇到第一处
-    // 未满的分片即可停止。每次只持有一把锁，溢出不会改变既有句柄的含义。
-    #[inline]
-    fn candidates<Q: Hash + ?Sized>(&self, value: &Q) -> impl Iterator<Item = usize> {
-        let h = BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(value);
-        (0..SHARD_COUNT).map(move |i| (h as usize).wrapping_add(i) & (SHARD_COUNT - 1))
+    fn resolve(&self, atom: Atom) -> &T {
+        let index = atom.index() as usize;
+        let mut page = self.shards[atom.shard()].get().expect("foreign atom");
+        for _ in 0..index / WIDTH / GROUP {
+            page = page.next.get().expect("foreign atom");
+        }
+        page.pages[index / WIDTH % GROUP]
+            .get()
+            .expect("foreign atom")
+            .slots[index % WIDTH]
+            .get()
+            .expect("foreign atom")
     }
 
     fn lookup<Q: Hash + Eq + ?Sized>(&self, value: &Q) -> Option<Atom>
     where
         T: Borrow<Q>,
     {
-        for id in self.candidates(value) {
-            let shard = self.shards[id].read().unwrap();
-            if let Some(&index) = shard.map.get(value) {
-                return Some(Atom::encode(id, index));
-            }
-            if shard.store.len() < CAPACITY {
-                break;
-            }
-        }
-        None
+        self.find(value, None::<fn(&Q) -> T>)
     }
-
     fn intern<Q: Hash + Eq + ?Sized>(&self, value: &Q, own: impl FnOnce(&Q) -> T) -> Atom
     where
         T: Borrow<Q>,
     {
-        for id in self.candidates(value) {
-            {
-                let shard = self.shards[id].read().unwrap();
-                if let Some(&index) = shard.map.get(value) {
-                    return Atom::encode(id, index);
+        self.find(value, Some(own))
+            .expect("interner exhausted all 32-bit string IDs")
+    }
+
+    fn find<Q: Hash + Eq + ?Sized>(
+        &self,
+        value: &Q,
+        mut own: Option<impl FnOnce(&Q) -> T>,
+    ) -> Option<Atom>
+    where
+        T: Borrow<Q>,
+    {
+        let hash = BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(value) as usize;
+        let width = WIDTH.min(CAPACITY);
+        let mut pending = None;
+        for offset in 0..SHARD_COUNT {
+            let shard = hash.wrapping_add(offset) & (SHARD_COUNT - 1);
+            for probe in 0..width {
+                let lane = ((hash >> SHARD_BITS) + probe) % width;
+                let mut link = &self.shards[shard];
+                for index in (lane..CAPACITY).step_by(WIDTH) {
+                    let writing = own.is_some() || pending.is_some();
+                    let group = if writing {
+                        link.get_or_init(Directory::new)
+                    } else {
+                        link.get()?
+                    };
+                    let n = index / WIDTH % GROUP;
+                    let page = if writing {
+                        group.pages[n].get_or_init(|| {
+                            Box::new(Page {
+                                slots: [const { OnceBox::new() }; WIDTH],
+                            })
+                        })
+                    } else {
+                        group.pages[n].get()?
+                    };
+                    let slot = &page.slots[lane];
+                    if slot.get().is_none() {
+                        let item = match pending.take() {
+                            Some(item) => item,
+                            None => Box::new(own.take()?(value)),
+                        };
+                        match slot.set(item) {
+                            Ok(()) => return Some(Atom::encode(shard, index as u32)),
+                            Err(item) => pending = Some(item),
+                        }
+                    }
+                    if slot.get().expect("slot already published").borrow() == value {
+                        return Some(Atom::encode(shard, index as u32));
+                    }
+                    if n + 1 == GROUP {
+                        link = &group.next;
+                    }
                 }
-                if shard.store.len() == CAPACITY {
-                    continue;
-                }
-            }
-            // 等待写锁期间可能已有线程插入该值，或用掉了片内最后一个序号。
-            let mut shard = self.shards[id].write().unwrap();
-            if let Some(&index) = shard.map.get(value) {
-                return Atom::encode(id, index);
-            }
-            let index = shard.store.len();
-            if index < CAPACITY {
-                let owned = own(value);
-                shard.store.push(owned.clone());
-                shard.map.insert(owned, index as u32);
-                return Atom::encode(id, index as u32);
             }
         }
-        panic!("interner exhausted all 32-bit string IDs")
+        None
     }
 }
 
-/// 字符串驻留表。分片锁，`intern` 无需全局锁；`resolve` 只锁对应分片。
-///
+/// 字符串驻留表。槽位通过原子发布转为只读，持有表即可借用值。
 /// 通常整个进程共享一个 `Interner`（放进编译上下文里以 `&` 传递）。
 pub struct Interner {
     identity: u64,
     utf8: Table<Arc<str>>,
     // Existing UTF-8-only users do not allocate a second table.
-    js: OnceLock<Table<JsString>>,
+    js: OnceBox<Table<JsString>>,
 }
 
 impl Default for Interner {
@@ -171,7 +215,7 @@ impl Interner {
         Interner {
             identity,
             utf8: Table::new(),
-            js: OnceLock::new(),
+            js: OnceBox::new(),
         }
     }
 
@@ -195,28 +239,29 @@ impl Interner {
     ///
     /// 热路径不应调用此函数（比较用 Atom 即可）；仅诊断 / codegen / 落盘前使用。
     pub fn resolve(&self, atom: Atom) -> String {
-        let shard = self.utf8.shards[atom.shard()].read().unwrap();
-        shard.store[atom.index() as usize].as_ref().to_owned()
+        self.utf8.resolve(atom).as_ref().to_owned()
     }
 
     /// 以闭包借用形式还原，避免分配（诊断渲染热路径用）。
     pub fn with_resolved<R>(&self, atom: Atom, f: impl FnOnce(&str) -> R) -> R {
-        let shard = self.utf8.shards[atom.shard()].read().unwrap();
-        f(shard.store[atom.index() as usize].as_ref())
+        f(self.utf8.resolve(atom).as_ref())
     }
 
     /// Intern an exact ECMAScript value, including isolated UTF-16 surrogates.
     /// UTF-8 `Atom` identities are kept in a separate table and cannot be mixed with these IDs.
     pub fn intern_js(&self, value: impl Into<JsString>) -> JsAtom {
         let value = value.into();
-        JsAtom(self.js.get_or_init(Table::new).intern(&value, Clone::clone))
+        JsAtom(
+            self.js
+                .get_or_init(|| Box::new(Table::new()))
+                .intern(&value, Clone::clone),
+        )
     }
 
     /// Resolve a string value by sharing immutable storage; no code units are copied or lost.
     pub fn resolve_js(&self, atom: JsAtom) -> JsString {
         let shards = self.js.get().expect("JsAtom belongs to another interner");
-        let shard = shards.shards[atom.0.shard()].read().unwrap();
-        shard.store[atom.0.index() as usize].clone()
+        shards.resolve(atom.0).clone()
     }
 
     /// Convert an identifier/source-text atom into an equal runtime string value.
@@ -283,7 +328,12 @@ mod tests {
         let table = Table::<Arc<str>, 1>::new();
         let names = (0..)
             .map(|i| format!("id{i}"))
-            .filter(|name| table.candidates(name.as_str()).next() == Some(SHARD_COUNT - 1))
+            .filter(|name| {
+                BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(name.as_str())
+                    as usize
+                    & (SHARD_COUNT - 1)
+                    == SHARD_COUNT - 1
+            })
             .take(3)
             .collect::<Vec<_>>();
         for (name, expected) in names.iter().zip([SHARD_COUNT - 1, 0, 1]) {
@@ -292,6 +342,24 @@ mod tests {
             assert_eq!(id.shard(), expected);
             assert_eq!(table.lookup(name.as_str()), Some(id));
             assert_eq!(table.intern(name.as_str(), |_| unreachable!()), id);
+        }
+    }
+
+    #[test]
+    fn colliding_names_cross_directory_boundary() {
+        // Use the same hash for every key to exercise the linked directory.
+        #[derive(Eq, PartialEq)]
+        struct Key(usize);
+        impl std::hash::Hash for Key {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(0);
+            }
+        }
+        let table = Table::<Key>::new();
+        for i in 0..=GROUP {
+            let atom = table.intern(&Key(i), |key| Key(key.0));
+            assert_eq!(table.resolve(atom).0, i);
+            assert_eq!(table.lookup(&Key(i)), Some(atom));
         }
     }
 

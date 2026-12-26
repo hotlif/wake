@@ -257,7 +257,7 @@ fn semantic_tokens_keep_css_values_distinct_from_host_keywords() {
         &:hover { cursor: pointer; }\n\
     `;";
     let document = analyze(source);
-    for value in ["inline-flex", "--duration", "ease-in-out", "pointer"] {
+    for value in ["inline-flex", "ease-in-out", "pointer"] {
         assert!(document.semantic_tokens().iter().any(|token| {
             token.kind == SemanticKind::Value && token.span.slice(source) == value
         }));
@@ -284,7 +284,7 @@ fn global_style_selectors_are_not_classified_as_declarations() {
     }));
     assert!(
         document.semantic_tokens().iter().any(|token| {
-            token.kind == SemanticKind::Keyword && token.span.slice(source) == "a"
+            token.kind == SemanticKind::Selector && token.span.slice(source) == "a"
         })
     );
     assert!(document.semantic_tokens().iter().any(|token| {
@@ -307,7 +307,8 @@ fn css_syntax_tree_ignores_comments_and_decodes_escaped_properties() {
         document
             .semantic_tokens()
             .iter()
-            .all(|token| !token.span.contains_offset(comment_display))
+            .all(|token| token.kind == SemanticKind::Comment
+                || !token.span.contains_offset(comment_display))
     );
     let escaped = source.find("d\\69 splay").unwrap() as u32;
     let hover = document.hover(escaped + 2).expect("escaped property hover");
@@ -401,6 +402,11 @@ fn compiler_diagnostics_share_the_build_time_source_of_truth() {
     let source = "import { css } from '@crab-dev/css'; function value() { return 1; }\n\
         const box = css`width: ${value()}px;`;";
     let diagnostics = analyze(source).compiler_diagnostics("src/component.tsx", &Scope::default());
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let dynamic = source.replace("return 1", "return Math.random()");
+    let diagnostics =
+        analyze(&dynamic).compiler_diagnostics("src/component.tsx", &Scope::default());
     assert!(
         diagnostics
             .iter()
@@ -422,4 +428,145 @@ fn symbols_folds_and_selection_use_host_ranges() {
             .unwrap()
             .contains_offset(color)
     );
+}
+
+#[test]
+fn only_literal_colors_in_declarations_and_create_var_have_swatches() {
+    let source = r#"import { createVar as variable, css, globalStyle } from '@crab-dev/css';
+        const theme = { color: variable('#1234'), surface: variable('rgb(12 34 56)') };
+        const ordinary = '#fff';
+        function render(variable) { return variable('#aaa'); }
+        globalStyle`#abc { color: #456; }`;
+        const box = css`color: var(--fg, #acf); background: ${theme.surface}; content: '#ddd';`;"#;
+    let colors = analyze(source).colors();
+    assert_eq!(
+        colors
+            .iter()
+            .map(|color| color.span.slice(source))
+            .collect::<Vec<_>>(),
+        ["#1234", "rgb(12 34 56)", "#456", "#acf"]
+    );
+}
+
+#[test]
+fn embedded_css_uses_distinct_theme_roles() {
+    let source = "import {css} from '@crab-dev/css';const a=css`/* ok */ &:hover {--fg: #abc; color: var(--fg); }`;";
+    let tokens = analyze(source).semantic_tokens();
+    for (text, role) in [
+        ("hover", SemanticKind::Pseudo),
+        ("&", SemanticKind::Selector),
+        ("/* ok */", SemanticKind::Comment),
+        ("--fg", SemanticKind::Variable),
+        ("#abc", SemanticKind::Color),
+        ("color", SemanticKind::Property),
+        ("var", SemanticKind::Function),
+    ] {
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.span.slice(source) == text && t.kind == role),
+            "{text}: {tokens:?}"
+        );
+    }
+}
+
+fn suggestions(body: &str) -> Vec<super::Completion> {
+    let source = format!(
+        "import {{css, keyframes, createVar}} from '@crab-dev/css';const theme={{brand:createVar('#345')}};const fade=keyframes`from{{opacity:0}}`;const space=(n:number)=>`${{n * 4}}px`;const a=css`{body}`;"
+    );
+    let offset = source.find('|').unwrap() as u32;
+    analyze(&source.replace('|', ""))
+        .completions(offset)
+        .unwrap_or_default()
+}
+
+#[test]
+fn completion_contexts_and_restrictions() {
+    for (body, label) in [
+        ("disp|:flex;", "display"),
+        ("DISP|", "display"),
+        ("bgc|", "background-color"),
+        ("color: re|", "red"),
+        ("width: ca|", "calc()"),
+        ("width: 10p|", "10px"),
+        ("padding: |", "0"),
+        ("background: lin|", "linear-gradient()"),
+        ("animation-duration: 2m|", "2ms"),
+        ("&:|", ":hover"),
+        ("&::be|", "::before"),
+        ("@|", "@media"),
+        ("@media (min-w|) {}", "min-width"),
+        ("&:hover { disp| }", "display"),
+        ("--brand: red; color: var(--br|);", "--brand"),
+        ("color: |", "${theme.brand}"),
+        ("animation: fa|", "${fade}"),
+        ("padding: sp|", "${space()}"),
+    ] {
+        let items = suggestions(body);
+        assert!(
+            items.iter().any(|i| i.label == label),
+            "{body} expected {label}"
+        );
+        let unique = items
+            .iter()
+            .map(|i| &i.label)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(items.len(), unique.len(), "{body}");
+    }
+}
+
+#[test]
+fn completion_does_not_escape_into_other_languages_or_literals() {
+    for body in [
+        "/* dis| */",
+        "content: 'dis|';",
+        "background: url(foo|);",
+        "color: ${theme.br|};",
+        "color: #ff|;",
+    ] {
+        assert!(suggestions(body).is_empty(), "{body}");
+    }
+    assert!(!suggestions("display: |").iter().any(|x| x.label == "red"));
+    assert!(!suggestions("width: 10|").iter().any(|x| x.label == "10ms"));
+}
+
+#[test]
+fn completion_ranking_and_signature_follow_cursor() {
+    for (body, first) in [
+        ("width: 10p|", "10px"),
+        ("bgc|", "background-color"),
+        ("&:|", ":hover"),
+        ("@|", "@media"),
+        ("display: |", "block"),
+        ("@media (prefers-color-scheme: da|) {}", "dark"),
+        ("color: red !imp|", "important"),
+    ] {
+        assert_eq!(suggestions(body)[0].label, first, "{body}");
+    }
+    let source = "import {css} from '@crab-dev/css';const a=css`width:clamp(0px, calc(50% - 1rem), 900px);`;";
+    let document = analyze(source);
+    let (name, _, arg) = document
+        .css_signature(source.find("900").unwrap() as u32)
+        .unwrap();
+    assert_eq!((name, arg), ("clamp", 2));
+    let display = suggestions("disp|").remove(0);
+    assert!(display.documentation.contains("Browser support"));
+    assert!(
+        !suggestions("width: |")
+            .iter()
+            .any(|item| item.label == "${theme.brand}")
+    );
+}
+
+#[test]
+fn property_ranking_uses_open_documents_without_polluting_the_local_index() {
+    let other = analyze("import {css} from '@crab-dev/css'; const b=css`box-shadow:none;`;");
+    let src = "import {css} from '@crab-dev/css'; const a=css`bo`;";
+    let cursor = src.find("bo`").unwrap() as u32 + 2;
+    let current = analyze(src);
+    let ranked = current
+        .complete_with(cursor, &Default::default(), other.property_usage())
+        .unwrap();
+    assert_eq!(ranked[0].label, "box-shadow");
+    assert_eq!(current.completions(cursor).unwrap()[0].label, "border");
 }

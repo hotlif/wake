@@ -188,6 +188,8 @@ Windows 的 `test-host` profile 仅用于宿主。目标运行库参数只传给
 
 ### 1.2 Rust
 
+编译器语法兼容性使用 [独立语法基线](../conformance/syntax/README.md)。运行 `cargo test --locked -p wake_conformance` 和 `cargo syntax check`。
+
 局部修改先复现或运行聚焦测试，再运行所属 crate 门禁；将 `<crate>` 替换为实际包名，影响多个包时
 使用多个 `-p`。例如只改 `wake_lint_core` 的内部规则时，选择该 crate 及相应规则测试：
 
@@ -498,7 +500,7 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `macos-browser` | 完整 CI / macOS x64、arm64 | 两种架构均执行浏览器身份、CDP、Worker WASM、AOT DOM、截图、Federation 和覆盖率检查 |
 | `browser-stable-readiness` | Ubuntu / Node 26 | 验证五平台共享 exact-major readiness 仍明确 blocked，避免把 experimental 证据误标为 stable |
 | `typescript-7` | Ubuntu、Windows / Node 26 + TypeScript 7 | TS7 CLI 版本、严格类型与 TS/TSX 兼容 fixture |
-| `miri` | Ubuntu / nightly | `wake_ecma_ast` 和 `wake_turbo` 手写 unsafe/内存模型 |
+| `miri` | Ubuntu / nightly | `wake_ecma_ast` 和 `wake_dataflow_engine` 手写 unsafe/内存模型 |
 | `loom` | Ubuntu / Rust 1.100.1 | single-flight 线程交错 |
 | `bench-smoke` | Ubuntu / Rust 1.100.1 + Node 26 | 验证确定性 Northstar 2k 语料与 committed oracle、增量工作量门禁，并编译全部 benchmark |
 | `css` | Ubuntu / Rust 1.100.1 + Node 26 | 用本轮构建的 Wake CLI/host 跑 CSS runtime，并单独跑 Node realm 门禁 |
@@ -602,7 +604,7 @@ mapped fixture 都不能替代运行时差分、重解析和完整 source-map �
   同实例开 map、未映射冷缓存后新进程开 map、shared rebucket 均有回归；
 - 同一线程配置下重复 optimize 的名字、指纹和 pass 统计已有确定性用例；bundler 另有 1/4 worker
   的代码、分包 map 和 assets 对拍。更多调度配置以及优化器保留依赖/pass 统计的跨线程对拍仍需扩展；
-- `wake_turbo` 红绿参考、并发压力、循环检测和纯并行降级通过。
+- `wake_dataflow_engine` 红绿参考、并发压力、循环检测和纯并行降级通过。
 
 #### 3.2.1 BuildSession 所有权门禁
 

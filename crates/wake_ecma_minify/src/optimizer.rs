@@ -32,7 +32,7 @@ pub fn aot_state_bindings(
     interner: &Interner,
     semantic: &wake_ecma_semantic::SemanticModel,
 ) -> FxHashSet<wake_ecma_semantic::SymbolId> {
-    wake_aot_dom::analyze(program, interner, semantic).states
+    wake_transform_aot_dom::analyze(program, interner, semantic).states
 }
 
 /// Project the same helper decisions as typed lowering onto the parser's
@@ -42,7 +42,7 @@ pub fn unused_aot_helpers(
     interner: &Interner,
 ) -> [Option<wake_common::Atom>; 2] {
     let semantic = wake_ecma_semantic::analyze(program, interner);
-    wake_aot_dom::analyze(program, interner, &semantic).unused_helpers()
+    wake_transform_aot_dom::analyze(program, interner, &semantic).unused_helpers()
 }
 
 /// Shared spellings for typed compact factories and the bundler's synthetic concat wrapper.
@@ -443,6 +443,7 @@ impl LinkerAotImports {
 
 #[derive(Debug, Clone)]
 pub struct OptimizeInput<'source> {
+    pub bindings: Option<&'source wake_ecma_semantic::BoundModule>,
     pub source: &'source str,
     pub minify: bool,
     pub defines: Vec<ValidatedDefine>,
@@ -467,6 +468,7 @@ impl<'source> OptimizeInput<'source> {
     pub fn new(source: &'source str) -> Self {
         Self {
             source,
+            bindings: None,
             minify: true,
             defines: Vec::new(),
             drop_debugger: false,
@@ -788,6 +790,21 @@ impl OptimizedProgram {
         self.linker_module_id
     }
 
+    /// Statement sites paired with sealed bare-import requests. Only the
+    /// optimizer can prove that no other finalization work is outstanding.
+    #[doc(hidden)]
+    pub fn sealed_effect_sites(&self) -> Option<&[usize]> {
+        if self.minify
+            || !self.bundled_commonjs
+            || !self.typed_report.trivial_effect_module
+            || self.typed_module_plan.is_finalized()
+            || self.typed_module_plan.sealed_revision() != Some(self.owned_program.revision())
+        {
+            return None;
+        }
+        self.typed_module_plan.effect_sites()
+    }
+
     /// Whether bundled codegen can borrow the sealed program because finalization is a proven
     /// no-op for these final link facts. This remains paired with the optimizer-owned plan; callers
     /// cannot assert the proof for an unrelated typed program.
@@ -869,8 +886,9 @@ fn optimize_impl(
     } else {
         0
     };
+    let semantic = input.bindings.and_then(|m| m.model_for(&program, interner));
     let result = program.with_ast(|ast| {
-        crate::owned_optimizer::optimize_with_templates(ast, interner, input, templates)
+        crate::owned_optimizer::optimize_with_templates(ast, interner, input, templates, semantic)
     })?;
     Ok(OptimizedProgram {
         owned_program: result.program,
@@ -1078,21 +1096,21 @@ fn stable_fingerprint(
         hash.write_str(specifier);
         hash.write_u64(*kind as u64);
     }
-    let mut reserved = input.reserved_names.clone();
+    let mut reserved: Vec<_> = input.reserved_names.iter().collect();
     reserved.sort();
     hash.write_u64(reserved.len() as u64);
     for name in reserved {
-        hash.write_str(&name);
+        hash.write_str(name);
     }
-    let mut defines = input.defines.clone();
+    let mut defines: Vec<_> = input.defines.iter().collect();
     defines.sort_unstable_by(|left, right| left.key.cmp(&right.key));
     hash.write_u64(defines.len() as u64);
     for define in defines {
         hash.write_str(&define.key);
-        match define.value {
+        match &define.value {
             ValidatedDefineValue::Primitive(ConstVal::Bool(value)) => {
                 hash.write_u64(0);
-                hash.write_bool(value);
+                hash.write_bool(*value);
             }
             ValidatedDefineValue::Primitive(ConstVal::Str(value)) => {
                 hash.write_u64(1);
@@ -1164,7 +1182,7 @@ fn stable_fingerprint(
             hash.write_u64(owner.fingerprint());
         }
     }
-    let mut dependencies = input.dependencies.clone();
+    let mut dependencies: Vec<_> = input.dependencies.iter().collect();
     dependencies.sort_unstable_by(|left, right| {
         origin_key(left.origin)
             .cmp(&origin_key(right.origin))

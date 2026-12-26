@@ -32,7 +32,7 @@ sample size / warmup:
 首屏与延迟分块的请求数、原始和压缩字节。浏览器复核还要分开记录首次加载、脚本解析与执行、
 首次挂载、交互耗时，以及同一轮更新的 DOM 写入次数。未访问的分块不能抵消首屏增长。
 
-[成本选择器](../crates/wake_aot_dom/src/cost.rs) 先限制首屏请求与字节。冷路径优先比较体积，
+[成本选择器](../crates/wake_transform_aot_dom/src/cost.rs) 先限制首屏请求与字节。冷路径优先比较体积，
 热路径优先比较分配与操作次数。热路径若增加代码量，至少一项动态指标须降低四分之一，另一项
 不能恶化。增长上限取剩余预算与原候选体积一半中的较小值。比较使用确定性的静态估算，
 实际压缩和浏览器测量用于复核。历史结果保留各自的输入与运行时，不能作为 AOT DOM 的实测结论。
@@ -49,7 +49,7 @@ sample size / warmup:
 | `wake_lint_core` | `lint` | 16 KiB 和 128 KiB 源码的 lint 吞吐 |
 | `wake_compiler` | `transpile` | TSX 单模块 parse/lower/optimize/emit 端到端吞吐 |
 | `wake_resolver` | `resolve` | 包、目录和缓存解析 |
-| `wake_turbo` | `engine` | 调度、命中、失效与扇出 |
+| `wake_dataflow_engine` | `engine` | 调度、命中、失效与扇出 |
 | `wake_bundler` | `bundle` | 合成模块冷构建与重复构建 |
 | `wake_bundler` | `northstar` | 2,001 模块常驻会话，连续单文件与 16 文件编辑，见[审计与复测](NORTHSTAR-BASELINE.md) |
 
@@ -81,11 +81,41 @@ cargo bench -p wake_ecma_lexer --bench lexer
 cargo bench -p wake_ecma_parser --bench parser
 cargo bench -p wake_compiler --bench transpile
 cargo bench -p wake_resolver --bench resolve
-cargo bench -p wake_turbo --bench engine
+cargo bench -p wake_dataflow_engine --features incremental --bench engine
 cargo bench -p wake_bundler --bench bundle
 ```
 
+使用 `cargo bench -p wake_bundler --bench bundle -- typescript_130` 单独测量类型检查。
+该组使用一个入口、128 个消费模块和一个导出泛型函数及数值的共享模块。
+`checked` 和 `unchecked` 分别开启及关闭检查。每次 `cold` 新建会话，`edit` 在保留会话中
+交替修改共享数值，保持导出类型不变。所有场景都断言无诊断错误且模块数为 130。
+这里使用内存文件系统，不能据此估计磁盘扫描摘要恢复或开发服务器启动时间。
+
+优化前后的 Release 对照可以使用同一份 `crates/wake_bundler/examples/typescript_incremental.rs`。
+运行 `cargo run --release --locked -p wake_bundler --example typescript_incremental`，追加 `-- off` 可关闭检查。
+该程序每组预热 5 次后输出 21 个微秒样本。冷构建包含创建会话，不含进程启动。三种增量构建均修改
+共享文件的数值并提交事件，`edit` 保持类型不变，`unused` 额外修改未导入的导出类型，
+`signature` 额外修改被 128 个模块导入的类型。计时含失效通知和产物生成。比较前核对末行的产物哈希，
+同一工具链下交错运行两版并保留所有样本。
+
 优化前后至少各运行两轮；首轮用于发现频率爬升、杀毒扫描或缓存预热造成的异常。Criterion 的统计目录是生成物，不提交仓库。
+
+### TypeScript 绑定复用与导入签名缓存
+
+在 Linux x86_64、4 核 CPU 配额、rustc 1.100.1、Release（opt-level 3，ThinLTO）下，
+用上面的 130 模块探针对比本次优化前后的工作区快照。两版均启用类型检查，使用内存文件系统。
+按旧、新、新、旧顺序运行 6 组，每版每个场景 252 个样本。以下是耗时中位数，单位为毫秒。
+
+| 场景 | 优化前 | 优化后 | 耗时变化 |
+| --- | ---: | ---: | ---: |
+| 新建会话冷构建 | 30.532 | 29.270 | −4.1% |
+| 只改实现 | 3.514 | 3.578 | +1.8% |
+| 改未导入的导出类型 | 4.712 | 3.458 | −26.6% |
+| 改已导入的导出类型 | 5.135 | 4.580 | −10.8% |
+
+每轮产物哈希均为 `18308735644528251922`。独立运行各 3 次，进程峰值 RSS 中位数从
+27,056 KiB 变为 27,324 KiB。冷构建和只改实现的差异小于轮间波动。未导入的类型变化时，
+12 轮中有 11 轮优化后的中位耗时更低。测试不含磁盘缓存恢复，结果只适用于这一组输入。
 
 ## 3. 2k modules 压力样例
 
@@ -2033,17 +2063,222 @@ PR 的核心对比包括 15 项 Criterion 和 27 项应用指标。前者覆盖�
   新增应用诊断项只报告，原有应用指标沿用复测规则。
 - [规模测试](../.github/workflows/performance-scale.yml)每天在 Linux、Windows 和 macOS 测 100、1,000、
   10,000 模块，每周一加测 50,000 模块。二叉依赖图中每个普通模块都引用共享模块，分别测冷构建、
-  修改入口、叶子、共享模块以及无变化通知。记录更新、读取、缓存命中率和耗时。独立进程用系统分配器
+  修改入口、叶子、共享模块以及单文件和双文件无变化通知。记录更新、读取、缓存命中率和耗时。独立进程用系统分配器
   统计累计申请字节，realloc 按申请的新大小计，不能当作峰值内存。完整数据保存 90 天。
+  两轮分别运行默认配置与 `--hot`。后者同时开启模块热替换、代码分割和 tree shaking。
+  冷构建必须更新全部模块，单文件修改只更新一个，无变化通知更新零个。任何场景遗漏、重复或缓存计数不符都导致失败。
+  Linux 另在同一个会话中执行一万次编辑，每 19 次插入一次语法错误，修复后与新建会话的产物、分块和源码映射逐项对照。
 - npm 消费测试记录安装包文件字节，另由 [npm 对比](#pr-的-npm-安装与启动对比) 测量默认安装的
   完整依赖和启动时间。PR 的平台包使用 CI 构建参数，正式发布前另测发布构建的两种发行版。
+
+### 保留会话的冷扫描与链接
+
+大规模 HMR 首次扫描按广度优先的层次处理。单层达到 128 个文件、路径互不重复且没有既有内容单元时，
+读取任务可同时计算内容键并创建新输入。工作线程解析前一批文件时，驱动线程可以继续准备后面的文件。
+涉及既有输入更新的层仍先完成写入，再运行查询。缓存命中不提交解析任务，未命中结果按提交顺序消费。
+
+常规解析路径在同层达到 128 条请求时合并重复工作。发起目录、说明符、依赖种类、内部包解析标记和联邦上下文必须全部相同。
+每条依赖仍占用原来的位置，失败诊断使用对应文件的路径和源码范围。`resolve_exec_count` 统计逻辑请求数，
+实际提交的解析任务数由单元测试另行检查。结果不会跨扫描层或构建代次保存。
+
+链接指纹和优化计划共享同一份按模块编号排列的列表。首次并行准备链接输入时，工作线程只创建新单元。
+已有句柄或涉及 CSS 令牌读取关系时，由驱动线程按顺序处理。用以下测试检查工作量和输出。
+
+```sh
+cargo test --locked -p wake_bundler --lib retained_frontier_coalesces
+cargo test --locked -p wake_bundler --lib repeated_failed_resolution
+cargo test --locked -p wake_bundler --lib cold_hot_plans_keep_serial_order
+```
+
+### 增量构建的工厂复用
+
+`performance_scale --hot` 对应保留会话的 HMR 合成图，默认不生成源码映射。
+开发服务器开启映射，另用下方测试检查映射与完整构建逐字节相同。
+HMR 构建选择最大的同步工厂分块（入口或懒加载），从 1,024 个模块开始按顺序每 64 个模块保留一组已缩进的工厂文本、
+映射相对位置和构建标识输入。命中要求模块 ID、顺序和不可变代码的内存身份都一致。
+运行时参数名偏离默认值时，对应组重新生成。仅运行时能力标记变化时重新生成引导代码，工厂参数仍可复用。不同会话分支只共享只读数据。
+
+工厂组缓冲区的预算为 16 MiB，超出时回退到普通组装路径。异步工厂、压缩和隔离运行时沿用各自的输出路径。
+稳定链接且保留的依赖请求一致时可复用图布局。未命中的工厂组和映射片段按工作量与线程数分批处理，小批量走串行路径。
+
+在保留会话中，未压缩的 HMR 构建达到 1,024 个模块且至少 128 个模块需要重新优化时，
+普通静态模块可在同一任务内完成优化和代码生成。下一代通过链接计划、模块内容和保留请求验证复用条件，
+无需同时保存优化器中间结果。动态导入模块仍等分块完成后再生成代码。混合批次先准备全部引擎输入，
+全静态批次可在准备后续输入的同时开始前面的任务。启用磁盘缓存、死模块消除、隔离分块、
+组件工厂或存在顶层 await、资源 URL 时沿用分阶段处理。
+
+常驻 HMR 会话在模块编号连续、链接计划和优化选项仍有效时，按刷新编号更新工厂表。
+全局 define、优化器选项、映射开关和链接身份分别核对。动态导入等依赖分块布局的模块每轮重新检查发射输入。
+若优化器保留的请求发生变化，先替换对应的依赖边再重新计算布局。模块顺序、运行时名称和映射事实由会话持有。
+热更新快照每 128 个模块共享一页不可变代码引用。比较两代快照时，内存身份相同的页可以整页跳过。
+提交完整产物仍须复制最终字节，并为公开的分块元数据提供模块编号列表。
+
+动态分块会话另用最多 16 MiB 缓存其余分块的工厂文本和相对位置，超出预算的分块按原路径生成。
+布局不变时，只重新渲染含变更模块或布局相关模块的分块。分块之间并行计算，驱动线程按原顺序提交结果。
+构建标识输入按全局模块顺序每 64 个模块缓存一组，与分块顺序无关。每次重新计算全局构建标识、
+注册包装代码、文件名和分块引用，因此复用工厂文本不保证文件哈希不变。
+非连续编号、死模块消除、顶层 await、资源 URL 和跨文件 CSS 静态求值等情况保留完整规划。
+
+当整张图的同步 HMR 工厂都已在并行优化阶段确定发射输入，且 IIFE 输出无需提取 CSS 时，
+跳过分块所需的第二份依赖表。后续稀疏更新仅在依赖形状稳定、没有顶层 await 且输出条件仍成立时复用这一结论。
+新增动态导入或改变模块拓扑后，重新检查完整布局。混合图仍按计划顺序整理依赖边。
+用 `retained_split_edits_only_plan_boundaries` 对照两个动态路由、未变分块复用和无缓存单线程输出。
+用 `cold_hot_plans_keep_serial_order` 检查单文件、重叠通知、无变化、切换动态导入和全局选项变更。
+用 `hot_edit_reuses_unchanged_factory_pages` 检查工厂组核对数量、增量补丁、文件名和映射。
+
+首次 HMR 构建在内存输入和加载缓存均为空、未启用磁盘缓存、隔离分块、外部包或联邦配置时，
+可从首个有多条分支的 BFS 层开始跨层发现。在工作线程上读取、解析并使用标准解析器解析相对依赖，
+按完成顺序为路径身份唯一的目标安排后续工作。一个路径只入队一次，回边和菱形依赖无需重复读取。
+多个安装位置可能折叠成同一包身份时，先按原始依赖顺序选出安装位置。注入的 polyfill 和包桥接仍按原调用方规则处理。
+输入单元只追加，诊断、缓存和模块编号按 BFS 顺序提交。计时中的读取阶段覆盖提前执行的解析和相对路径解析。
+用 `grandchild_runs_before_slow_sibling_and_keeps_bfs_ids` 检查阻塞同层读取时的跨层推进、共享依赖和源映射。
+
+跨层发现使用一个协调线程向现有工作池分发任务，完成通道最多缓存工作线程数的 8 倍批次。
+BFS 驱动按最多 512 个模块一页接收结果，当前页提交时仍可解析后续页。每层的子节点先按页序累积，
+整层提交后才开始提交下一层。乱序到达的结果另存入路径表，慢分支仍可能使该表增长。
+读取计时包含等待当前页的时间，后台解析也能与提交重叠，不能据此推算文件系统耗时。
+跨三页的共享子节点和循环引用由 `paged_discovery_preserves_ids_and_maps_across_shared_children` 对照单线程产物。
+
+非压缩的打包输出在没有绑定、实际编辑和辅助代码变更时，可以直接为裸导入建立静态请求，
+保留全局对象的简单方法调用。仅接受非计算属性和受限字面量实参，仍按正常链接信息完成请求替换。
+不满足条件时使用完整语义分析。`readable_effect_imports_match_full_pipeline_without_rebinding`
+对照两条路径的 IR 节点、名称、请求以及运行时能力。不可变表达式的结构指纹按所有者共享，普通可变 IR 仍按当前内容计算。
+
+裸导入计划记录语句位置和静态请求，不分配 require、动态导入、默认值读取与命名空间读取的占位绑定。
+构造时即可按语句顺序封存请求。调试构建额外执行完整遍历并核对计划。只有对应优化产物仍持有同一封存版本时，
+代码生成器才可以按这些位置写入同步内部模块 ID，并在同一次输出中记录请求范围、映射和运行时能力。
+外部、异步、共享运行时、资源改写等情况使用通用最终化。重复导入且目标数超过 16 时也走通用路径，
+避免重复线性查找。用 `direct_effect_emission_matches_full_finalization` 对照两条路径在开启和关闭映射、
+保留和移除 ES 模块标记时的输出。用 `effect_emission_falls_back_for_external_and_async_edges` 核对回退。
+
+可读输出中的纯副作用导入各自生成一个替换语句。新节点 ID 严格递增时可以证明互异，
+验证全部位置和父子关系后原位替换，复用一次栈遍历被移除的子树。一个导入展开为多个语句等情形
+沿用列表重建。直接发射时把十进制模块编号写入输出缓冲区，按实际写入的字节推进源码映射。
+
+保留会话的 Turbo 任务用原子版本领取首次计算权。结果、依赖、指纹和重算回调一起发布为只读 Memo。
+分叉共享只读 Memo，各自持有版本与通知状态。同键并发请求等待当前计算完成，失败时恢复此前版本并唤醒等待者。
+扫描由单一驱动方维护队列和编号，Worker 并行执行独立作业，按序提交使用有界信箱。
+评估时分别统计互斥锁竞争、信箱等待和空闲休眠。标准库锁等待减少不能证明所有操作都具备无锁进展保证。
+用 `single_flight_shared_subtasks`、`fork_reuses_memos_and_isolates_inputs_and_revisions`
+和 `matches_reference_on_random_workload` 验证并发去重、分叉隔离和失效传播。
+
+扫描线程为模块记录和内存摘要准备一份只读依赖列表。驱动线程按原有 BFS 顺序分配编号，
+命中内存摘要时也只复制共享句柄。磁盘摘要格式和公开的解析结果保持不变。
+用 `retained_scan_retires_only_unreferenced_content_after_swaps` 检查共享和淘汰，
+用 `paged_discovery_preserves_ids_and_maps_across_shared_children` 对比并行和串行产物。
+
+跨层扫描在每个工作批次中保留前 8 条成功的相对依赖解析，键包含目录、说明符和请求类型。
+批内未命中时查询本轮扫描共享的 1024 个槽。每个槽先登记完整键，随后由首次请求的线程执行解析。
+其他工作线程只等待同键结果，散列冲突直接调用原解析器。解析器、平台和解析配置在扫描内固定，
+扫描结束丢弃所有槽。用 `workers_share_one_resolution_and_collisions_never_alias` 检查并发复用和冲突回退。
+用 `sibling_resolution_is_local_to_directory_and_request_kind` 检查同目录复用、跨目录以及 require 与 import 隔离。
+
+在剩余的 HMR 分层扫描中，同一 BFS 层有至少 128 个读取缺失、路径互异且没有旧输入单元时，
+未接入磁盘缓存的构建可在每个读取任务里直接解析新文件。任务在只读的上一层摘要表中检查命中。
+这个阶段的读取计时包含提前开始的解析。路径编号、诊断和下一层依赖仍按 BFS 顺序提交。
+对已有输入做写入的层仍等写入完成后才查询，避免并行读取跨越输入版本。
+
+并行链接计划在连续编号且具备完整绑定信息时，每组处理 128 个模块。工作线程追踪模块内部的声明、
+顶层副作用根和导入引用。`wake_graph::LiveQueue` 为每组保留一个待处理请求列表。同组的绑定标记只交给一个线程，
+跨组请求随完成结果进入目标组，运行中的组收到请求后在归还标记时重新调度。重复请求由已观察导出集合截断。
+所有请求处理完成后，按相同的分组把状态移交给并行链接任务，在准备优化器输入时计算最终保留集合。
+中间无需重建按模块编号索引的哈希表。
+命名空间、再导出、超出位图容量的声明或导出、缺失摘要以及 AOT 附加导出请求仍走完整分析。
+用 `parallel_named_liveness_matches_serial_across_batches` 检查具名导入、共享依赖和改成星号转发后的回退。
+
+普通全局运行时有至少两个可独立输出的非入口分块时，可并行拼接已有工厂页、计算源码位置和文件名。
+入口等所有引用的文件名确定后再生成。延迟输出保留未物化状态，隔离和联邦作用域包装沿用各自的发射路径。
+
+`wake_dataflow_engine::Executor::drive_ready` 从完成队列接收结果，再运行新解锁的任务。并发任务数最多为工作线程数的 4 倍。
+`ordered_window` 为需要有序提交的单次构建优化任务和批量读取限制待提交任务数。
+读取达到 128 个模块时，驱动线程按顺序登记已完成批次的缓存，同时允许后续批次继续读取。
+解析任务对照上一代摘要检查链接事实并准备缓存副本。依赖形状检查全部通过后才更新模块记录。
+
+批量修改沿用首次构建的读取批次上限。工作线程在读文件时计算内容键、复制不可变源码，并通过
+`wake_dataflow_engine::incremental::engine::PreparedInput` 预先计算输入指纹。值和指纹一起交给驱动线程，全部读取成功才按顺序提交。
+输入指纹未变化时不推进版本。解析线程在检查依赖形状时同时准备依赖列表、存活信息和模块类型。
+驱动线程完成本批输入单元的写入后，工作线程可以在驱动线程继续准备请求时开始解析和检查依赖形状。
+全部检查通过后才按模块顺序发布结果。任何依赖形状变化都触发完整图扫描。
+需要重新计算会话链接指纹时，按 BFS 顺序每 128 个模块计算一份摘要，最后按相同顺序合并。
+至少 1,024 个模块时可并行计算摘要。单线程与多线程使用相同分组，磁盘缓存键不受影响。
+全静态 HMR 冷构建和增量构建共用直接发射调度。多线程每组最多 16 个模块。先完成的结果立即写回对应计划，
+诊断最后按计划编号排序。用 `static_batches_refill_past_a_blocked_first_job` 检查首组阻塞时后续组仍能提交。
+单线程每轮最多处理 128 个静态模块。
+需要写入引擎输入的混合批次仍保留同步点。
+
+保留会话在加载快照移除时记录实际失效路径，包括别名。重新确认内容相同后会移除对应记录。
+文件身份可以直接定位到稳定模块编号时，仅刷新这些编号。包身份合并、批量资源失效或无法核对路径时，
+仍检查完整快照。上次有诊断、CSS 或资源产物时按原顺序完整重放。
+同一内容键可以属于多个模块，交换内容时先处理整批变更，再清理没有引用的摘要和解析句柄。
+这些索引仅由当前会话持有，不写入磁盘缓存。完整输出仍需要遍历存活模块。
+
+普通构建仍返回完整代码。保留会话通过分块 ID 和工厂页表找到上次的专属字符串。
+相同页跳过，等宽变化只替换对应范围，变宽区域合并后只移动一次后缀。页数变化重新拼接。
+入口代码和 bundle 各自拥有独立字符串，达到 256 KiB 时可由两个工作线程并行修改。
+构建标识逐页写入同一 xxHash 流。用 `retained_full_output_patches_pages_without_reallocating_unchanged_bytes`
+检查等宽更新复用缓冲区、跨页编辑、UTF-8 长度变化、旧快照及冷构建映射一致性。
+开发服务器按片段计算文件哈希和映射，在首次读取该版本的完整 JS 时拼接并缓存。
+
+任务引擎在同一次分片访问中核对版本并读取所需字段。首次执行直接使用注册时取回的标准回调，
+深度检查按需查表。依赖登记、逐任务互斥、二次版本检查和早期截断仍然生效。
+用 `--dev` 测量开发路径，输出的 `deferred` 标记说明是否推迟拼接。完整代码校验在计时结束后执行。
+用 `--bulk` 追加每轮改动四分之一模块的场景。原有 `batch` 只发失效通知，文件内容保持不变。
+
+```sh
+cargo test --locked -p wake_bundler --lib static_hot_batches_execute_concurrently
+cargo test --locked -p wake_bundler --lib confirmed_run_drains_in_order
+cargo test --locked -p wake_bundler --lib retained_scan_retires_only_unreferenced_content
+cargo test --locked -p wake_bundler --lib hot_edit_reuses_unchanged_factory_pages
+cargo test --locked -p wake_bundler --test performance_invariants large_hot_fork
+cargo test --locked -p wake_bundler --test performance_invariants development_defers
+```
+
+### 独立编译内核与调度对照
+
+`performance_kernels` 的参数依次为模块数、并行线程数和计入统计的轮数。每轮轮换起始顺序。
+CSV 各列为模块数、线程数、轮次、执行方式、块数、墙钟纳秒。先预热一整轮，所有方式都运行
+相同的解析、优化和一次性发射逻辑，在计时结束后逐模块核对 JS 字节。直接并行计入创建和
+回收 scoped 线程的时间，Dataflow 复用已启动的执行池。逐模块派发还包含每次构造选项与
+输出容器的成本。该实验没有文件读取、图发现、链接或产物发布，不能拿它与整图耗时相减来估算调度开销。
+
+```sh
+cargo build --release --locked -p wake_bundler --example performance_kernels
+target/release/examples/performance_kernels 10000 4 8
+target/release/examples/performance_kernels 50000 4 8
+```
+
+Linux 上可单独构建阶段追踪版本。先保存常规 Release 二进制，同一目录重建会替换示例。
+输出中的每个阶段记录独占线程 CPU 时间、申请字节数、申请次数和显式 dealloc 释放的字节数。
+realloc 的新大小计为申请，旧大小不计为显式释放。火焰图的父级宽度包含子级时间。
+跨任务传递当前活动名，栈最多保留 10 层。未插桩的时间不计入，图中没有原生调用栈。
+跟踪版本包含额外的计时和计数开销，不能用于延迟对比。
+
+```sh
+mkdir -p .tmp/scale
+cargo build --release --locked -p wake_bundler --example performance_scale --features stage-profile
+target/release/examples/performance_scale 50000 1 --files --bulk --allocations 2>.tmp/scale/stages.log
+node scripts/performance/stage-profile.mjs .tmp/scale/stages.log cold >.tmp/scale/cold.svg
+node scripts/performance/stage-profile.mjs .tmp/scale/stages.log bulk >.tmp/scale/bulk.svg
+node --test scripts/performance/metrics.test.mjs scripts/performance/stage-profile.test.mjs
+```
+
+日常和每周的普通及 HMR 规模测试均包含批量更新。每轮修改四分之一的模块，更新数和读取数
+必须等于向下取整的修改数，并核对缓存数与样本完整性。延迟分布保留在报告中，不用单次耗时作为硬门槛。
+
+### 本地规模测试与 Crab UI 对照
 
 本地运行规模测试和可选的 Crab UI 对照。浏览器需要 Node 22.15+、OpenSSL 和
 `WAKE_SYSTEM_BROWSER_PATH` 指向 Chromium。外部站点以只读方式提供已生成的静态文件。
 
 ```sh
 cargo build --release --locked -p wake_bundler --example performance_scale
+target/release/examples/performance_scale 10000 3 --hot --bulk
+target/release/examples/performance_scale 10000 3 --dev --bulk
 node scripts/performance/scale.mjs .tmp/scale --weekly
+node scripts/performance/scale.mjs .tmp/scale/hot --weekly --hot
+WAKE_STRESS_EDITS=10000 cargo test --locked -p wake_bundler --test performance_invariants long_session_recovers
+cargo build --locked -p wake_cli
+node scripts/conformance/check-build-quality.mjs
 node scripts/performance/avatar.mjs ../crab-dev/.website/docs-dist 3 .tmp/avatar.json
 ```
 

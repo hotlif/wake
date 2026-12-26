@@ -1,9 +1,9 @@
 //! Build one release index and optionally emit per-chunk binding files.
 //! Runtime bytes are independent of all release data.
 use super::{
-    BTreeMap, BTreeSet, BodyPlacement, FxHashMap, ModuleEdges, ModuleRec, ModuleRequestKind,
-    portable::Layout,
+    BTreeMap, BTreeSet, BodyPlacement, FxHashMap, ModuleEdges, ModuleRequestKind, portable::Layout,
 };
+use crate::incremental::ModuleTable;
 use crate::{
     BrowserDelivery, BrowserStartup, OutputAsset, OutputChunk,
     loader::{base64, digest128, join_public_path},
@@ -55,7 +55,7 @@ pub(super) struct Plan<'a> {
 
 impl<'a> Plan<'a> {
     pub(super) fn new(
-        modules: &FxHashMap<u32, ModuleRec>,
+        modules: &ModuleTable,
         edges: &FxHashMap<u32, ModuleEdges>,
         layout: &'a Layout,
         policy: BrowserDelivery,

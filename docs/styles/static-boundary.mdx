@@ -16,8 +16,8 @@ css 模板中的值需要在构建时确定。固定间距直接写在模板中�
 ```tsx title="src/StaticCard.tsx"
 import { css } from "@crab-dev/css";
 const unit = 4;
-const gap = `${unit * 2}px`;
-const box = css`padding: ${gap};`;
+const gap = (n = 2) => `${unit * n}px`;
+const box = css`padding: ${gap()};`;
 export function StaticCard() { return <div className={box}>固定间距</div>; }
 ```
 
@@ -25,13 +25,13 @@ export function StaticCard() { return <div className={box}>固定间距</div>; }
 
 ## 会被拒绝
 
-用户函数调用、getter、可变对象和逃逸引用，以及 window、process、网络、文件系统和随机值，不能作为任意可执行插值。相对 `url()` 也需要移到普通 CSS 资源管线。无法确定值时，构建会指出具体表达式；按下面的表格选择调整方式。
+带副作用的函数调用、getter、可变对象和逃逸引用，以及 window、process、网络、文件系统和随机值，不能作为任意可执行插值。相对 `url()` 也需要移到普通 CSS 资源管线。无法确定值时，构建会指出具体表达式；按下面的表格选择调整方式。
 
 ## 解决方法
 
 | 不能静态确定的来源 | 调整方式 |
 | --- | --- |
-| AOT DOM props 或状态 | 用 createVar/assignVars 写运行时值 |
+| AOT DOM props 或状态 | 用 createVar 和 style 写运行时值 |
 | 固定设计常量 | 提取为清楚的不可变叶子常量 |
 | 主题选择 | 分配 CSS 自定义属性，模板保持静态 |
 | 相对图片、字体 | 使用普通 CSS url 或资源 import |

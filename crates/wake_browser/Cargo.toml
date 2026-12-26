@@ -20,7 +20,8 @@ wake_resolver.workspace = true
 wake_federation_contract.workspace = true
 wake_federation_build.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Keep identity and source map key order identical to workspace builds on WASM.
+serde_json = { workspace = true, features = ["preserve_order"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wake_test_browser.workspace = true

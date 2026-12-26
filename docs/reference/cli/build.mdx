@@ -18,7 +18,7 @@ npx wake build --outdir dist
 ## 用法
 
 ```text
-npx wake build [ENTRY] [--config FILE] [--outdir DIR] [--cache] [--sourcemap] [--watch] [--progress]
+npx wake build [ENTRY] [--config FILE] [--outdir DIR] [--cache] [--sourcemap] [--watch | --analyze] [--progress]
 ```
 
 | 参数 | 默认 | 说明 |
@@ -28,8 +28,21 @@ npx wake build [ENTRY] [--config FILE] [--outdir DIR] [--cache] [--sourcemap] [-
 | `--cache` | 关闭 | 启用持久构建缓存 |
 | `--config` | 自动查找 | 指定 `wake.config.toml`，相对路径从当前工作目录解析 |
 | `--sourcemap` | 关闭 | 输出与生产压缩、代码分割兼容的 source map |
+| `--analyze` | 关闭 | 成功后将 JSON 产物清单写入标准输出，与 `--watch` 互斥 |
 | `--watch` | 关闭 | 持续监听项目输入并重建输出文件 |
 | `--progress` | 关闭 | 在 stderr 报告活动阶段、模块和耗时，自动使用 plain 界面 |
+
+## 定位大文件
+
+```bash
+npx wake build --cache --analyze > build-report.json
+```
+
+报告采用 `wake.build.analysis.v1` 格式。构建日志写入标准错误。请将报告保存在输出目录外。
+
+- `files` 按原始字节数降序排列，同样大小的文件按路径升序排列。每项包含 `path`、`kind` 和 `bytes`。
+- `totalBytes` 和 `bytesByKind` 统计构建结果清单中的文件，包括启用的源码映射，不计单独写入的 `manifest.json`。浏览器首屏下载量需另行测量。
+- `moduleCount`、`updatedModuleCount` 和 `cachedModuleCount` 分别记录模块总数、更新数和缓存命中数。
 
 ## 持续构建
 
@@ -93,6 +106,24 @@ Remove-Item Env:WAKE_PROGRESS
 
 默认关闭诊断，不创建采样线程。开启会增加计时、同步和日志成本，性能基准应关闭它。
 `WAKE_TIMING=1` 仍可额外输出现有的构建完成后阶段统计。
+
+## 检查 Tree Shaking
+
+要查看某个模块的导出保留情况，可以在启用 Tree Shaking 的构建中设置
+`WAKE_TRACE_SHAKING`。值是模块路径中要匹配的文本，路径分隔符用 `/`。
+
+```sh
+WAKE_TRACE_SHAKING=src/entry.js wake build 2> shake.log
+```
+
+链接器重新计算时会向 stderr 输出带有 `[wake:shake]` 的记录。复用已有链接计划时不会重复输出。
+`requested` 表示被其他模块请求的导出名，`retained` 表示链接器需要保留的名字。
+入口或需要保守处理的模块会标出 `all exports`。
+
+对具名导入，`module initialization` 表示初始化阶段引用了这个绑定。
+`discarded pure call` 表示调用结果无人使用，且调用和参数求值都能安全省略。
+依赖模块仍可能执行初始化代码。这里展示的是链接决策，后续优化器还会清理无用声明。
+性能测试前请取消设置这个变量。
 
 ## 交互式控制台
 

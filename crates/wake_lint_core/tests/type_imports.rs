@@ -92,7 +92,7 @@ fn value_exports_writes_and_unsupported_import_forms_do_not_become_type_imports(
 
 #[test]
 fn type_import_rule_has_closed_options_defaults_language_gate_and_real_suppression() {
-    let source = "import { T } from 'pkg'; let t: T;";
+    let source = "import { T } from 'pkg'; export let t: T;";
     assert!(
         lint_text(source, SourceType::TypeScript, &LintOptions::default())
             .unwrap()

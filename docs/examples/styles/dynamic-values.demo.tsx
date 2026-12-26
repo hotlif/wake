@@ -1,5 +1,5 @@
 import { useState } from "@crab-dev/aot-dom";
-import { assignVars, createVar, css } from "@crab-dev/css";
+import { createVar, css } from "@crab-dev/css";
 
 export const meta = {
   title: "动态变量",
@@ -10,8 +10,8 @@ export const meta = {
   padding: "lg",
 };
 
-const accent = createVar("meter-accent");
-const progress = createVar("meter-progress");
+const accent = createVar("#2563eb");
+const progress = createVar(0);
 
 const layout = css`
   display: grid;
@@ -52,7 +52,7 @@ export default function DynamicValuesDemo() {
   const [color, setColor] = useState("#2563eb");
 
   return (
-    <div className={layout} style={assignVars({ [accent]: color, [progress]: value / 100 })}>
+    <div className={layout} style={{ [accent]: color, [progress]: value / 100 }}>
       <div className={track} aria-label={`进度 ${value}%`} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={value} />
       <div className={controls}>
         <label htmlFor="demo-progress">进度：{value}%</label>

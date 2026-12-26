@@ -26,7 +26,17 @@ impl<'a> GeneratedFiles<'a> {
         (!self.files.is_empty()).then_some(&mut self.expected)
     }
 
+    #[cfg(all(test, windows))]
     pub(super) fn write(&mut self, path: &Path, bytes: &'a [u8]) -> Result<(), WakeError> {
+        if self.reserve_chunk(path, bytes) {
+            return Ok(());
+        }
+        atomic_write(path, bytes)
+    }
+
+    pub(super) fn reserve_chunk(&mut self, path: &Path, bytes: &'a [u8]) -> bool {
+        #[cfg(not(windows))]
+        let _ = (path, bytes);
         // Keep the number of live handles bounded even for split applications.
         #[cfg(windows)]
         if self.files.len() < 64
@@ -34,9 +44,9 @@ impl<'a> GeneratedFiles<'a> {
             && let Some(pin) = reserve(path)
         {
             self.files.insert(path.to_path_buf(), (bytes, pin));
-            return Ok(());
+            return true;
         }
-        atomic_write(path, bytes)
+        false
     }
 
     #[cfg(windows)]

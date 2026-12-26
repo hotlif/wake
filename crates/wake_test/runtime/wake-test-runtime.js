@@ -3008,6 +3008,7 @@
     if (typeof callback !== 'function' || callback.length > 0) throw new TypeError('Global lifecycle module must default-export a function without done callbacks')
     installRealTimerTracking()
     resumeRealTimerTracking()
+    const started = realDateNow()
     let timer
     try {
       await Promise.race([
@@ -3016,6 +3017,8 @@
           timer = realSetTimeout(() => reject(new Error('Global lifecycle exceeded its timeout')), timeout)
         }),
       ])
+      // Synchronous callbacks can prevent the timeout task from running.
+      if (realDateNow() - started >= timeout) throw new Error('Global lifecycle exceeded its timeout')
     } finally {
       if (timer !== undefined) realClearTimeout(timer)
       pauseRealTimerTracking()

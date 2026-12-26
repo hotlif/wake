@@ -32,10 +32,9 @@ entry = "src/entry.tsx"
 
 [aot_dom]
 enabled = true
-jsx_import_source = "@crab-dev/aot-dom"
 ```
 
-依赖由 npm 或 Yarn 安装。Wake 读取已有依赖，处理模块、[样式](/styles/overview)和[静态资源](/app/assets)。编译 TypeScript 时，Wake 会去除类型语法。类型正确性另用 `tsc --noEmit` 检查。
+依赖由 npm 或 Yarn 安装。Wake 读取已有依赖，处理模块、[样式](/styles/overview)和[静态资源](/app/assets)。Wake 默认检查基础类型、常见对象结构和泛型调用。应用打包时还会检查已解析的 TypeScript 模块之间的类型。可在 `tsconfig.json` 中设置 `compilerOptions.noCheck` 为 `true` 关闭检查。完整项目的类型检查请运行 `tsc --noEmit`。
 
 ## 验证完整流程
 

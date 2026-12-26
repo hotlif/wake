@@ -30,13 +30,14 @@ pub(crate) struct TsTypeParametersInfo {
 #[derive(Clone, Copy)]
 pub(crate) enum TsTypeParameterContext {
     TypeDeclaration,
+    Interface,
     FunctionLike,
     Class,
 }
 
 impl TsTypeParameterContext {
     fn allows_const(self) -> bool {
-        matches!(self, Self::FunctionLike | Self::Class)
+        matches!(self, Self::FunctionLike | Self::Class | Self::Interface)
     }
 }
 
@@ -91,7 +92,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             return;
         }
         // x is T
-        if (self.at_ident_name() || self.at_keyword(Keyword::This)) && self.peek_contextual("is") {
+        if (self.at_ident_name() || self.at_keyword(Keyword::This))
+            && self.peek_contextual("is")
+            && !self.peek().newline_before
+        {
             self.bump(); // x / this
             self.bump(); // is
             self.ts_type();
@@ -116,7 +120,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             wake_ecma_ast::SourceTypeScopeKind::TypeParameters,
             self.cur.span.lo,
         );
-        let strict = self.declaration_requires_strict_type_syntax();
+
         let reference_mark = self.declaration_type_reference_mark();
         let mut bindings = Vec::new();
         let mut saw_parameter = false;
@@ -131,10 +135,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 self.bump();
             }
             if self.at_keyword(Keyword::Const) {
-                if strict && !context.allows_const() {
+                if !context.allows_const() {
                     self.error(self.cur.span, "const 类型参数仅允许用于函数、方法或类");
                 }
                 self.bump();
+                while self.at_keyword(Keyword::In) || self.at_contextual("out") {
+                    self.bump();
+                }
             }
             if self.at_ident_name() {
                 let binding = self.intern_ident(self.cur.span);
@@ -142,7 +149,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 bindings.push(binding);
                 self.bump(); // 参数名
                 saw_parameter = true;
-            } else if strict {
+            } else {
                 self.error_expected("类型参数名");
                 reported_missing_parameter = true;
             }
@@ -161,7 +168,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             }
             info.jsx_unambiguous = true;
         }
-        if strict && !saw_parameter && !reported_missing_parameter {
+        if !saw_parameter && !reported_missing_parameter {
             self.error_expected("类型参数名");
         }
         info.closed = self.at_type_gt();
@@ -178,18 +185,36 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.ts_type_arguments_inner(false);
     }
 
+    pub(crate) fn at_type_lt(&self) -> bool {
+        matches!(self.cur.kind, TokenKind::Lt | TokenKind::Shl)
+    }
     fn ts_type_arguments_inner(&mut self, expression: bool) {
-        if !self.at(TokenKind::Lt) {
+        if !self.at_type_lt() {
             return;
         }
         self.source_begin(SourceNodeKind::TsTypeArguments, self.cur.span.lo);
-        let strict = self.declaration_requires_strict_type_syntax();
+
         let mut saw_argument = false;
         let mut reported_missing_argument = false;
-        self.bump(); // <
+        if self.at(TokenKind::Shl) {
+            let lo = self.start();
+            self.source_token(
+                wake_ecma_lexer::Token::new(
+                    TokenKind::Lt,
+                    Span::new(lo, lo + 1),
+                    self.cur.newline_before,
+                ),
+                crate::SourceTokenContext::JavaScript,
+            );
+            self.prev_end = lo + 1;
+            self.cur = self.lexer.next_at(lo + 1, false);
+            self.lookahead = None;
+        } else {
+            self.bump();
+        }
         while !self.at_type_gt() && !self.at(TokenKind::Eof) {
             if self.at(TokenKind::Comma) {
-                if strict {
+                {
                     self.error_expected("类型实参");
                     reported_missing_argument = true;
                 }
@@ -202,7 +227,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 break;
             }
         }
-        if strict && !saw_argument && !reported_missing_argument {
+        if !saw_argument && !reported_missing_argument {
             self.error_expected("类型实参");
         }
         if expression {
@@ -238,11 +263,16 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     }
 
     fn try_ts_type_arguments_with_context(&mut self, constructor: bool) -> bool {
-        debug_assert!(self.at(TokenKind::Lt));
+        debug_assert!(self.at_type_lt());
         let cp = self.checkpoint();
         self.ts_type_arguments_inner(true);
         if self.diagnostics.len() == cp.diag_len
-            && (constructor || self.can_follow_type_args_in_expr())
+            && ((constructor
+                && !matches!(
+                    self.cur.kind,
+                    TokenKind::Ident | TokenKind::Number | TokenKind::Str
+                ))
+                || self.can_follow_type_args_in_expr())
         {
             if self.at(TokenKind::Dot)
                 || (self.at(TokenKind::QuestionDot)
@@ -316,7 +346,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     pub(crate) fn ts_type(&mut self) {
         self.source_begin(SourceNodeKind::TsType, self.cur.span.lo);
         self.declaration_begin_type();
+        let previous = self.allow_conditional_type;
+        self.allow_conditional_type = true;
         self.ts_type_inner();
+        self.allow_conditional_type = previous;
         self.declaration_end_type();
         self.source_end(self.prev_end);
     }
@@ -332,7 +365,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             self.declaration_begin_infer_scope();
             self.bump(); // extends
             // extends 类型：不再吃条件，避免贪婪。
-            self.ts_union();
+            self.allow_conditional_type = false;
+            if self.ts_at_function_type_start() {
+                self.ts_function_type()
+            } else {
+                self.ts_union();
+            }
+            self.allow_conditional_type = true;
             let has_true = self.eat(TokenKind::Question);
             let infer_scope = self.declaration_activate_infer_scope();
             if has_true {
@@ -377,7 +416,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             } else {
                 self.ts_entity_name(TsEntityReferenceNamespace::Value);
             }
-            if self.at(TokenKind::Lt) {
+            if self.at(TokenKind::Lt) && !self.newline_before() {
                 self.ts_type_arguments();
             }
             // 类型查询同样可以继续索引：`typeof VALUE[keyof typeof VALUE]`。
@@ -386,7 +425,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             return;
         }
         // infer T (extends U)?
-        if self.at_contextual("infer") {
+        if self.at_contextual("infer") && self.peek().kind != TokenKind::Dot {
             self.bump();
             let binding = if self.at_ident_name() {
                 let span = self.cur.span;
@@ -401,6 +440,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 None
             };
             if self.at_keyword(Keyword::Extends) && !self.newline_before() {
+                let cp = self.checkpoint();
                 self.bump();
                 let constraint_scope = self.declaration_type_scope_mark();
                 if let Some((name, span)) = binding {
@@ -408,6 +448,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 }
                 self.ts_type_operand();
                 self.declaration_restore_type_scope(constraint_scope);
+                if self.at(TokenKind::Question) && self.allow_conditional_type {
+                    self.rewind(cp);
+                }
             }
             if let Some((binding, span)) = binding
                 && !self.declaration_record_infer_binding(binding)
@@ -418,13 +461,28 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             return;
         }
         // keyof / readonly / unique：算子 + 操作数。
-        if self.at_contextual("keyof")
+        if (self.at_contextual("keyof")
             || self.at_contextual("readonly")
-            || self.at_contextual("unique")
+            || self.at_contextual("unique"))
+            && self.peek().kind != TokenKind::Dot
         {
             self.source_begin(SourceNodeKind::TsTypeOperator, self.start());
+            let readonly = self.at_contextual("readonly");
+            let unique = self.at_contextual("unique");
             self.bump();
+            let lo = self.start();
+            let tuple = self.at(TokenKind::LBracket);
+            if readonly && self.at_contextual("readonly") && self.peek().kind != TokenKind::Dot {
+                self.error(self.cur.span, "重复 readonly");
+            }
+            let symbol = self.at_contextual("symbol");
             self.ts_type_operand();
+            if readonly && !tuple && !self.slice(self.span_to(lo)).trim_end().ends_with("[]") {
+                self.error(self.span_to(lo), "readonly 仅适用于数组和元组");
+            }
+            if unique && !symbol {
+                self.error(self.span_to(lo), "unique 仅适用于 symbol");
+            }
             self.source_end(self.prev_end);
             return;
         }
@@ -495,6 +553,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 {
                     self.error_expected("负数字面量类型");
                 } else if matches!(self.cur.kind, TokenKind::Number | TokenKind::BigInt) {
+                    self.check_number(self.cur.span, self.at(TokenKind::BigInt));
                     self.bump();
                 }
             }
@@ -507,18 +566,33 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             // import 类型。
             TokenKind::Keyword(Keyword::Import) => {
                 self.ts_import_type();
-                if self.at(TokenKind::Lt) {
+                if self.at_type_lt() && !self.newline_before() {
                     self.ts_type_arguments();
                 }
             }
             // 类型引用：`A.B.C<Args>`（含 unique/keyof 之外的上下文关键字作名字）。
             TokenKind::Ident | TokenKind::Keyword(_) => {
                 self.source_begin(SourceNodeKind::TsTypeReference, self.start());
+                if self.at_contextual("intrinsic") && self.peek().kind == TokenKind::LBracket {
+                    self.error(self.cur.span, "intrinsic 后不能有索引");
+                }
                 if self.at_contextual("any") {
                     self.declaration_record_any(self.cur.span);
                 }
+                let primitive = matches!(
+                    self.slice(self.cur.span),
+                    "string"
+                        | "number"
+                        | "boolean"
+                        | "symbol"
+                        | "bigint"
+                        | "never"
+                        | "unknown"
+                        | "any"
+                        | "object"
+                ) && self.peek().kind != TokenKind::Dot;
                 self.ts_entity_name(TsEntityReferenceNamespace::Type);
-                if self.at(TokenKind::Lt) {
+                if !primitive && self.at_type_lt() && !self.newline_before() {
                     self.ts_type_arguments();
                 }
                 self.source_end(self.prev_end);
@@ -554,24 +628,19 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 DeclarationRequestRole::ImportTypeExpression,
             );
             self.bump();
-        } else if self.declaration_requires_strict_type_syntax() || self.source_syntax.is_some() {
+        } else {
             self.error_expected("import 类型的字符串模块名");
         }
 
         let mut attributes = Some(Vec::new());
-        if self.declaration_requires_strict_type_syntax() || self.source_syntax.is_some() {
-            if self.eat(TokenKind::Comma) {
-                attributes = self.ts_declaration_import_type_options();
-                self.eat(TokenKind::Comma);
-            }
-            self.expect(TokenKind::RParen);
-        } else {
-            self.ts_skip_balanced_tail(1);
+        if self.eat(TokenKind::Comma) {
+            attributes = self.ts_declaration_import_type_options();
         }
+        self.expect(TokenKind::RParen);
         self.source_type_import(Span::new(lo, self.prev_end), source, attributes);
         while self.at(TokenKind::Dot) {
             self.bump();
-            if self.at_ident_name() {
+            if matches!(self.cur.kind, TokenKind::Ident | TokenKind::Keyword(_)) {
                 self.bump();
             } else {
                 break;
@@ -595,6 +664,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let mut attributes = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             let name;
+            if self.at(TokenKind::Str) || self.slice(self.cur.span).contains('\\') {
+                self.error(self.cur.span, "import 类型选项需要 with");
+            }
             if matches!(
                 self.cur.kind,
                 TokenKind::Ident | TokenKind::Keyword(_) | TokenKind::Str
@@ -725,7 +797,14 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
     /// 实体名 `A.B.C`（用于类型引用/typeof）。
     fn ts_entity_name(&mut self, namespace: TsEntityReferenceNamespace) {
-        if self.at_ident_name() {
+        // TypeScript treats keyword-shaped parameter types as unresolved
+        // type references. A value query still needs a value name or this.
+        if self.at_ident_name()
+            || self.at_keyword(Keyword::This)
+            || (matches!(namespace, TsEntityReferenceNamespace::Type)
+                && matches!(self.cur.kind, TokenKind::Keyword(_))
+                && matches!(self.peek().kind, TokenKind::RParen | TokenKind::Comma))
+        {
             let binding = self
                 .interner
                 .intern(&self.lexer.identifier_text(self.cur.span));
@@ -753,9 +832,13 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
         while self.at(TokenKind::Dot) {
             self.bump();
-            if self.at_ident_name() {
+            if matches!(self.cur.kind, TokenKind::Ident | TokenKind::Keyword(_))
+                || (matches!(namespace, TsEntityReferenceNamespace::Value)
+                    && self.at(TokenKind::PrivateIdent))
+            {
                 self.bump();
             } else {
+                self.error_expected("限定名称");
                 break;
             }
         }
@@ -776,7 +859,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             return true; // abstract new () => R
         }
         if self.at(TokenKind::LParen) {
-            return self.ts_paren_is_function_type();
+            return self.peek().kind != TokenKind::LParen && self.ts_paren_is_function_type();
         }
         false
     }
@@ -879,6 +962,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     }
 
     fn ts_declaration_type_member_inner(&mut self) -> bool {
+        let mut accessor = false;
         let mut signature_requires_return_type = true;
         let mut mapped_readonly_modifier = None;
         // `readonly` is a modifier unless it is itself the property name (`readonly: T`).
@@ -937,6 +1021,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                     | TokenKind::RBrace
             )
         {
+            accessor = true;
             signature_requires_return_type = !at_set;
             self.bump();
         }
@@ -982,7 +1067,34 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         } else {
             self.eat(TokenKind::Question);
         }
+        if accessor {
+            if !self.at(TokenKind::LParen) {
+                self.error_expected("访问器参数列表");
+            } else {
+                let next = self.peek().kind;
+                if at_get && next != TokenKind::RParen
+                    || at_set
+                        && matches!(
+                            next,
+                            TokenKind::RParen
+                                | TokenKind::DotDotDot
+                                | TokenKind::Keyword(Keyword::This)
+                        )
+                {
+                    self.error(self.cur.span, "访问器参数无效");
+                }
+            }
+        }
         if self.at(TokenKind::Lt) || self.at(TokenKind::LParen) {
+            if accessor && at_set {
+                let cp = self.checkpoint();
+                self.bump();
+                let optional = self.at_ident_name() && self.peek().kind == TokenKind::Question;
+                self.rewind(cp);
+                if optional {
+                    self.error(self.cur.span, "setter 参数不能是可选的");
+                }
+            }
             self.ts_declaration_member_signature(signature_requires_return_type);
         } else if self.eat(TokenKind::Colon) {
             self.ts_type_or_predicate();
@@ -1017,6 +1129,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         }
         let return_type_anchor = self.cur.span;
         if self.eat(TokenKind::Colon) {
+            if !requires_return_type {
+                self.error(return_type_anchor, "setter 不能指定返回类型");
+            }
             self.ts_type_or_predicate();
         } else if requires_return_type {
             self.declaration_record_implicit_any(return_type_anchor);
@@ -1153,15 +1268,28 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         let source_list = self.source_list_start(wake_ecma_ast::SourceListKind::Tuple);
         self.source_begin(SourceNodeKind::TsTupleType, self.cur.span.lo);
         self.expect(TokenKind::LBracket);
+        let mut seen_optional = false;
         while !self.at(TokenKind::RBracket) && !self.at(TokenKind::Eof) {
-            self.eat(TokenKind::DotDotDot);
-            if self.ts_tuple_label_ahead() {
+            let element = self.start();
+            let rest = self.eat(TokenKind::DotDotDot);
+            let named = self.ts_tuple_label_ahead();
+            let mut optional = false;
+            if named {
                 self.bump();
-                self.eat(TokenKind::Question);
+                optional = self.eat(TokenKind::Question);
                 self.expect(TokenKind::Colon);
             }
             self.ts_type();
-            self.eat(TokenKind::Question);
+            if self.eat(TokenKind::Question) {
+                if named {
+                    self.error(self.span_to(element), "可选标记应位于元组标签之后");
+                }
+                optional = true;
+            }
+            if seen_optional && !optional && !rest {
+                self.error(self.span_to(element), "元组必选成员不能跟在可选成员之后");
+            }
+            seen_optional |= optional;
             if self.at(TokenKind::Eq) {
                 self.error(self.cur.span, "声明元组元素不能包含初始化器");
                 self.ts_recover_declaration_tuple_element();
@@ -1367,10 +1495,21 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     pub(crate) fn ts_inline_type_specifier_ahead(&mut self) -> bool {
         let p = self.peek();
         if matches!(p.kind, TokenKind::Keyword(Keyword::As)) {
-            return false;
+            let cp = self.checkpoint();
+            self.bump();
+            let next = self.peek().kind;
+            let modifier = matches!(next, TokenKind::Comma | TokenKind::RBrace)
+                || (next == TokenKind::Keyword(Keyword::As) && {
+                    self.bump();
+                    !matches!(self.peek().kind, TokenKind::Comma | TokenKind::RBrace)
+                });
+            self.rewind(cp);
+            return modifier;
         }
-        matches!(p.kind, TokenKind::Ident | TokenKind::Str)
-            || matches!(p.kind, TokenKind::Keyword(kw) if !kw.is_reserved())
+        matches!(
+            p.kind,
+            TokenKind::Ident | TokenKind::Str | TokenKind::Keyword(_)
+        )
     }
 
     // ==================================================================
@@ -1416,6 +1555,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// 后者由 `__esDecorate` 内部倒序遍历实现（见 codegen 发射的运行时辅助）。
     pub(crate) fn parse_decorators(&mut self) -> wake_ecma_ast::AVec<'a, Expression<'a>> {
         let mut out = self.new_vec::<Expression>();
+        if self.disable_decorators && self.at(TokenKind::At) {
+            self.error(self.cur.span, "当前语法未启用装饰器");
+        }
         while self.at(TokenKind::At) {
             self.bump(); // @
             out.push(self.parse_decorator_expression());
@@ -1426,7 +1568,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
     /// 消费参数属性/参数修饰符（public/private/protected/readonly/override）。
     /// 返回是否消费了任一修饰符（→ 该参数为「参数属性」，需在构造函数体注入 `this.x = x`）。
     pub(crate) fn ts_skip_param_modifiers(&mut self) -> bool {
-        let mut any = false;
+        let mut last = 0;
         loop {
             let is_mod = matches!(
                 self.cur.kind,
@@ -1436,14 +1578,25 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             if !is_mod {
                 break;
             }
+            let order = if self.at_contextual("readonly") {
+                3
+            } else if self.at_contextual("override") {
+                2
+            } else {
+                1
+            };
+            let span = self.cur.span;
             // 仅当其后是绑定起始（标识符/`{`/`[`/另一修饰符）时才当修饰符。
             match self.peek().kind {
                 TokenKind::Ident | TokenKind::LBrace | TokenKind::LBracket => self.bump(),
                 TokenKind::Keyword(kw) if !kw.is_reserved() => self.bump(),
                 _ => break,
             };
-            any = true;
+            if order <= last {
+                self.error(span, "参数修饰符重复或顺序错误");
+            }
+            last = order;
         }
-        any
+        last != 0
     }
 }

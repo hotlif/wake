@@ -11,9 +11,8 @@ workspace = true
 [dependencies]
 wake_common.workspace = true
 wake_html.workspace = true
-wake_turbo.workspace = true
 wake_bundler.workspace = true
-wake_ecma_transform.workspace = true
+wake_transform_ecma_env.workspace = true
 wake_federation_contract.workspace = true
 actix-web.workspace = true
 actix-ws.workspace = true

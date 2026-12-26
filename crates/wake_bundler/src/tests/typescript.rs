@@ -38,26 +38,22 @@ fn typescript_project_erases_types() {
 }
 
 #[test]
-fn browserslist_target_lowers_exponentiation() {
+fn floor_preserves_exponentiation() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         "const base = 2; console.log(base ** 3);",
     )]));
     let mut old = IncrementalBundler::new(fs);
-    old.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "49"),
+    old.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let lowered = old.build(Path::new("src/index.js"));
     assert!(!lowered.has_errors(), "{:?}", lowered.diagnostics);
-    assert!(
-        lowered.bundle.contains("Math.pow(base, 3)"),
-        "{}",
-        lowered.bundle
-    );
+    assert!(lowered.bundle.contains("base ** 3"));
     assert!(!lowered.bundle.contains("base**3"), "{}", lowered.bundle);
 
-    old.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "120"),
+    old.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "120"),
     ]));
     let preserved = old.build(Path::new("src/index.js"));
     assert!(!preserved.has_errors(), "{:?}", preserved.diagnostics);
@@ -75,8 +71,8 @@ fn browserslist_target_lowers_safe_nullish_and_logical_assignments() {
         "let a; let b = a ?? 2; a ||= 3; a &&= 4; a ??= 5; export { a, b };",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "49"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
@@ -87,7 +83,7 @@ fn browserslist_target_lowers_safe_nullish_and_logical_assignments() {
 }
 
 #[test]
-fn browserslist_target_lowers_array_call_and_new_spread() {
+fn floor_preserves_array_call_and_new_spread() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         "const iterable=new Set([2,3]); \
@@ -106,30 +102,16 @@ fn browserslist_target_lowers_array_call_and_new_spread() {
          export {values,called,complex,receiverCalls,keyCalls,built,closed};",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("..."), "{}", out.bundle);
+    assert!(out.bundle.contains("..."));
     assert!(!out.bundle.contains("Array.from"), "{}", out.bundle);
-    assert!(
-        out.bundle.contains("Symbol.iterator")
-            && out.bundle.contains("value.slice(0, limit)")
-            && out.bundle.contains("(iterable)"),
-        "iterator helper must be injected and used: {}",
-        out.bundle
-    );
-    assert!(
-        out.bundle.contains(".add") && out.bundle.contains(".apply(__wake_t"),
-        "method receiver and function value must be captured: {}",
-        out.bundle
-    );
-    assert!(
-        out.bundle.contains("Function.prototype.bind.apply"),
-        "constructor spread must use bind/apply: {}",
-        out.bundle
-    );
+    assert!(out.bundle.contains("[Symbol.iterator]"));
+    assert!(out.bundle.contains(".add(..."));
+    assert!(!out.bundle.contains("Function.prototype.bind.apply"));
 
     if !node_available() {
         return;
@@ -140,7 +122,7 @@ fn browserslist_target_lowers_array_call_and_new_spread() {
     std::fs::write(&bundle_path, &out.bundle).unwrap();
     let script = format!(
         "const r=require({:?}); \
-         if(JSON.stringify(r.values)!=='[1,2,3,4]'||r.called!==20||r.complex!==20||r.receiverCalls!==1||r.keyCalls!==1||r.built.total!==10||!r.closed)process.exit(2);",
+         if(JSON.stringify(r.values)!=='[1,2,3,4]'||r.called!==20||r.complex!==20||r.receiverCalls!==1||r.keyCalls!==1||r.built.total!==10||r.closed)process.exit(2);",
         bundle_path.to_string_lossy()
     );
     let output = std::process::Command::new("node")
@@ -198,8 +180,8 @@ fn typescript_7_fixture() -> MemoryFileSystem {
         (
             "src/index.tsx",
             "import legacy from './legacy.cts';\n\
-             import { scale } from './math.mts';\n\
-             import { type MissingType } from './missing-types.ts';\n\
+             import { scale } from './math.mjs';\n\
+             import type { MissingType } from './missing-types.ts';\n\
              interface Row { readonly id: string; label: string }\n\
              export function format(value: string): number;\n\
              export function format(value: number): number;\n\
@@ -916,6 +898,438 @@ fn using_declarations_dispose_in_node() {
             );
         } else {
             readable_observation = Some(observation);
+        }
+    }
+}
+
+#[test]
+fn typescript_erased_dependencies_do_not_hide_runtime_side_effects() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "index.ts",
+            r#"
+            import type { Missing } from './types-only';
+            export type { AlsoMissing } from './exports-only';
+            import {} from './init';
+            import { type Shape, value } from './values';
+            enum Level { First = 4, Next, Label = "ok" }
+            class Base {}
+            class View extends Base {
+                constructor(public level: number = Level.Next) { super(); }
+            }
+            const view = new View() satisfies View;
+            console.log(globalThis.started, value, Level[view.level], Level.Label);
+        "#,
+        ),
+        ("init.ts", "globalThis.started = 'ready';"),
+        (
+            "values.ts",
+            "export interface Shape {} export const value: number = 7;",
+        ),
+    ]);
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler.enable_sourcemap();
+    let out = bundler.build(Path::new("index.ts"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.module_count, 3);
+    let map: serde_json::Value =
+        serde_json::from_str(out.entry().source_map.as_deref().unwrap()).unwrap();
+    assert!(
+        map["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap().ends_with("index.ts"))
+    );
+    if !node_available() {
+        return;
+    }
+    let result = std::process::Command::new("node")
+        .arg("-e")
+        .arg(out.bundle.as_str())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        "ready 7 Next ok"
+    );
+}
+
+#[test]
+fn typescript_cache_invalidates_when_check_mode_or_source_changes() {
+    let fs = Arc::new(MemoryFileSystem::from_files([(
+        "index.ts",
+        "export const value: number = 'wrong';",
+    )]));
+    let mut b = IncrementalBundler::new(fs.clone());
+    let entry = Path::new("index.ts");
+    let output = b.build(entry);
+    assert!(output.has_errors(), "{:?}", output.diagnostics);
+    b.set_script_options(
+        false,
+        "react",
+        wake_common::ScriptOptions {
+            no_check: true,
+            ..Default::default()
+        },
+    );
+    let output = b.build(entry);
+    assert!(!output.has_errors(), "{:?}", output.diagnostics);
+    b.set_script_options(false, "react", Default::default());
+    assert!(b.build(entry).has_errors());
+    fs.insert("index.ts", "export const value: number = 42;");
+    let output = b.build(entry);
+    assert!(!output.has_errors(), "{:?}", output.diagnostics);
+}
+
+#[test]
+fn executable_bundle_finishes_preserved_jsx() {
+    let mut b = IncrementalBundler::new(Arc::new(jsx_fixture()));
+    b.set_script_options(
+        false,
+        "@crab-dev/aot-dom",
+        wake_common::ScriptOptions {
+            jsx: wake_common::JsxMode::Preserve,
+            ..Default::default()
+        },
+    );
+    let out = b.build(Path::new("index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(!out.bundle.contains("<span>"), "{}", out.bundle);
+    let parsed = wake_ecma_parser::parse(
+        &out.bundle,
+        &wake_common::Interner::new(),
+        wake_ecma_ast::SourceType::Script,
+    );
+    assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
+}
+
+#[test]
+fn typescript_cross_module_inference() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.ts",
+            "import { get as read } from './barrel'; export const value:number=read();",
+        ),
+        ("barrel.ts", "export { get } from './dep';"),
+        ("dep.ts", "export function get(){return 1}"),
+    ]));
+    let mut b = IncrementalBundler::new(fs.clone());
+    let entry = Path::new("index.ts");
+    assert!(!b.build(entry).has_errors());
+    fs.insert("dep.ts", "export function get(){return 'bad'}");
+    let out = b.build(entry);
+    assert!(out.has_errors(), "{:?}", out.diagnostics);
+    b.set_script_options(
+        false,
+        "react",
+        wake_common::ScriptOptions {
+            no_check: true,
+            ..Default::default()
+        },
+    );
+    assert!(!b.build(entry).has_errors());
+    b.set_script_options(false, "react", Default::default());
+    fs.insert("dep.ts", "export function get(){return 42}");
+    assert!(!b.build(entry).has_errors());
+}
+
+#[test]
+fn typescript_type_import_is_not_a_runtime_edge() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.ts",
+            "import type { User as Profile } from './types'; export const u:Profile={id:1};",
+        ),
+        (
+            "types.ts",
+            "export interface User {id:number} console.log('not-in-runtime');",
+        ),
+    ]));
+    let mut b = IncrementalBundler::new(fs.clone());
+    let entry = Path::new("index.ts");
+    let out = b.build(entry);
+    assert!(!out.has_errors() && !out.bundle.contains("not-in-runtime"));
+    fs.insert("types.ts", "export interface User {id:string}");
+    let out = b.build(entry);
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("TS2322") && d.path.as_deref() == Some("index.ts")),
+        "{:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn typescript_generic_interface_across_modules() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.ts",
+            "import {unwrap} from './lib'; export const value:number=unwrap({item:'bad'});",
+        ),
+        (
+            "lib.ts",
+            "import type {Box} from './model'; export function unwrap<T>(box:Box<T>):T{return box.item}",
+        ),
+        ("model.ts", "export interface Box<T> {item:T}"),
+    ]));
+    let mut b = IncrementalBundler::new(fs.clone());
+    let entry = Path::new("index.ts");
+    let out = b.build(entry);
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("TS2322") && d.path.as_deref() == Some("index.ts")),
+        "{:?}",
+        out.diagnostics
+    );
+    fs.insert(
+        "index.ts",
+        "import {unwrap} from './lib'; export const value:number=unwrap({item:42});",
+    );
+    assert!(!b.build(entry).has_errors());
+}
+
+#[test]
+fn typescript_persistent_cache_rechecks_consumers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("types.bin");
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.ts",
+            "import {score} from './dep'; export const value:number=score;",
+        ),
+        ("dep.ts", "export const score=3;"),
+    ]));
+    let entry = Path::new("index.ts");
+    let cached = || {
+        IncrementalBundler::new(fs.clone())
+            .enable_persistent_cache(path.clone())
+            .build(entry)
+    };
+    let first = cached();
+    assert!(!first.has_errors());
+    assert!(path.is_file());
+    assert_eq!(cached().bundle, first.bundle);
+    fs.insert("dep.ts", "export const score='oops';");
+    let restored = cached();
+    let cold = IncrementalBundler::new(fs.clone()).build(entry);
+    for out in [restored, cold] {
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("TS2322")
+                    && d.path.as_deref() == Some("index.ts")),
+            "{:?}",
+            out.diagnostics
+        );
+    }
+}
+
+#[test]
+fn explicit_type_edits_refresh_runtime_edges() {
+    let fs = Arc::new(MemoryFileSystem::from_files([(
+        "effect.ts",
+        "export type T = string; console.log('source-effect');",
+    )]));
+    let mut b = IncrementalBundler::new(fs.clone());
+    b.enable_tree_shaking().enable_minify();
+    for (request, expected) in [
+        ("import type {T}", false),
+        ("import {type T}", true),
+        ("export type {T}", false),
+        ("export {type T}", true),
+        ("import type {T}", false),
+    ] {
+        fs.insert(
+            "index.ts",
+            format!("{request} from './effect.js'; export const n=1;"),
+        );
+        let out = b.build(Path::new("index.ts"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&out.bundle)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            if expected { "source-effect" } else { "" },
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn esm_verbatim_type_diagnostics_track_export_changes() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.ts",
+            "import {User as U} from './types.js'; export {User} from './types.js';",
+        ),
+        ("types.ts", "export interface User {id: number}"),
+    ]));
+    let mut b = IncrementalBundler::new(fs.clone());
+    let entry = Path::new("index.ts");
+    let out = b.build(entry);
+    for code in ["TS1484", "TS1205"] {
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some(code)),
+            "{:?}",
+            out.diagnostics
+        );
+    }
+    fs.insert(
+        "types.ts",
+        "export interface User {id: number} export const User = 1;",
+    );
+    let out = b.build(entry);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+}
+
+#[test]
+fn esm_tsx_runtime_uses_js_requests_in_both_modes() {
+    let fs = Arc::new(typescript_7_fixture());
+    fs.insert(
+        "src/index.tsx",
+        "import {view} from './Button.js'; export const result = view;",
+    );
+    fs.insert("src/Button.tsx", "import {scale} from './math.mjs'; import {value} from './value.js'; export const view = <button>{scale(value)}</button>;");
+    fs.insert("src/value.ts", "export const value: number = 7;");
+    for dev in [false, true] {
+        let mut b = IncrementalBundler::new(fs.clone());
+        b.set_jsx_runtime(dev, "@crab-dev/aot-dom");
+        let out = b.build(Path::new("src/index.tsx"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let result=std::process::Command::new("node").arg("-e").arg(format!("{}\nconst r=module.exports.result; if(r.type!=='button'||r.props.children!==14||r.runtime!=={:?}) throw Error(JSON.stringify(r));",out.bundle,if dev {"development"} else {"production"})).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stderr),
+            out.bundle
+        );
+    }
+}
+
+#[test]
+fn esm_extra_roots_are_checked_without_runtime_edges() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("index.ts", "export const main = 1;"),
+        (
+            "other.ts",
+            "import {id} from './id.js'; const other: number = id; console.log('type-root-only');",
+        ),
+        ("id.ts", "export const id='oops';"),
+    ]));
+    let mut b = IncrementalBundler::new(fs.clone());
+    b.typescript_files = vec!["other.ts".into()];
+    let entry = Path::new("index.ts");
+    let out = b.build(entry);
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("TS2322")),
+        "{:?}",
+        out.diagnostics
+    );
+    fs.insert("id.ts", "export const id=1;");
+    let out = b.build(entry);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.module_count, 1);
+    assert!(!out.bundle.contains("type-root-only"));
+    fs.insert("other.ts", "const broken: number = 'bad';");
+    assert!(b.build(entry).has_errors());
+}
+
+#[test]
+fn typescript_erased_reexports_invalidate_consumers_without_runtime_edges() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.ts",
+            "import type { Profile } from './api.js'; export const user:Profile={id:1};",
+        ),
+        (
+            "api.ts",
+            "export type { User as Profile } from './model.js'; console.log('api-side-effect');",
+        ),
+        (
+            "model.ts",
+            "export interface User {id:number} console.log('model-side-effect');",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs.clone());
+    let entry = Path::new("index.ts");
+    let initial = bundler.build(entry);
+    assert!(!initial.has_errors(), "{:?}", initial.diagnostics);
+    assert!(!initial.bundle.contains("-side-effect"));
+    fs.insert("model.ts", "export interface User {id:string}");
+    let changed = bundler.build(entry);
+    assert!(
+        changed
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("TS2322") && d.path.as_deref() == Some("index.ts")),
+        "{:?}",
+        changed.diagnostics
+    );
+    fs.insert("model.ts", "export interface User {id:number}");
+    let restored = bundler.build(entry);
+    assert!(!restored.has_errors() && !restored.bundle.contains("-side-effect"));
+}
+
+#[test]
+fn typescript_type_stars_refresh_without_runtime_edges() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.ts",
+            "import type { Count } from './api.js'; export const n:Count=42;",
+        ),
+        (
+            "api.ts",
+            "export type * from './model.js'; console.log('barrel-effect');",
+        ),
+        (
+            "model.ts",
+            "export type Count=number; console.log('model-effect');",
+        ),
+    ]));
+    let mut bundler = IncrementalBundler::new(fs.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("type-stars.bin");
+    for (ty, errors) in [("number", 0), ("string", 1), ("number", 0)] {
+        fs.insert(
+            "model.ts",
+            format!("export type Count={ty}; console.log('model-effect');"),
+        );
+        let entry = Path::new("index.ts");
+        let cold = IncrementalBundler::new(fs.clone()).build(entry);
+        let restored = IncrementalBundler::new(fs.clone())
+            .enable_persistent_cache(cache.clone())
+            .build(entry);
+        for out in [bundler.build(entry), restored, cold] {
+            assert_eq!(
+                out.diagnostics
+                    .iter()
+                    .filter(|d| d.code.as_deref() == Some("TS2322"))
+                    .count(),
+                errors,
+                "{:?}",
+                out.diagnostics
+            );
+            assert!(!out.bundle.contains("-effect"));
         }
     }
 }

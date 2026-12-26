@@ -16,6 +16,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use wake_common::{Diagnostic as WakeDiagnostic, Interner, Severity as WakeSeverity, SourceFile};
+pub use wake_common::{JsxMode, ScriptOptions};
 use wake_ecma_ast::{
     Expression, MemberProperty, ModuleAst, Program, Statement, UnaryOperator, Visit,
     walk_expression, walk_statement,
@@ -37,12 +38,12 @@ use wake_ecma_minify::{
     OneShotOptimizer, OptimizeDependency, OptimizeInput, OptimizedProgram, SyntheticReason,
     TrustedExpression, TrustedExpressionEdit, ValidatedDefine, optimize,
 };
-use wake_ecma_parser::{ParseOptions, parse, parse_for_output};
+use wake_ecma_parser::{ParseOptions, parse, parse_configured};
 
 pub use esm_bindings::EsmBindings;
 pub use wake_common::Span;
 pub use wake_ecma_ast::SourceType;
-pub use wake_ecma_transform::{BrowserTarget, TargetEnv};
+pub use wake_transform_ecma_env::{BrowserTarget, TargetEnv};
 
 /// Stable optimizer implementation identity for caller-owned cache keys.
 pub const OPTIMIZER_PIPELINE_VERSION: &str = wake_ecma_minify::PIPELINE_VERSION;
@@ -154,12 +155,17 @@ impl From<wake_ecma_ast::DependencyKind> for ParsedDependencyKind {
 /// One parser-owned dependency with stable string and source coordinates.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct ParsedDependency {
+    injected_polyfill: bool,
     specifier: String,
     kind: ParsedDependencyKind,
     span: Span,
 }
 
 impl ParsedDependency {
+    pub const fn is_injected_polyfill(&self) -> bool {
+        self.injected_polyfill
+    }
+
     pub fn specifier(&self) -> &str {
         &self.specifier
     }
@@ -340,6 +346,7 @@ pub struct ParseInput<'source> {
     source: &'source str,
     source_type: SourceType,
     target: TargetEnv,
+    script: ScriptOptions,
     jsx_import_source: &'source str,
     jsx_development: bool,
     file_name: &'source str,
@@ -351,6 +358,7 @@ impl<'source> ParseInput<'source> {
             source,
             source_type,
             target: TargetEnv::esnext(),
+            script: ScriptOptions::default(),
             jsx_import_source: "@crab-dev/aot-dom",
             jsx_development: false,
             file_name: "",
@@ -359,6 +367,11 @@ impl<'source> ParseInput<'source> {
 
     pub fn with_target(mut self, target: TargetEnv) -> Self {
         self.target = target;
+        self
+    }
+
+    pub fn with_script(mut self, script: ScriptOptions) -> Self {
+        self.script = script;
         self
     }
 
@@ -392,6 +405,7 @@ impl Hash for ParseInput<'_> {
         self.source.hash(state);
         source_type_tag(self.source_type).hash(state);
         self.target.hash(state);
+        self.script.hash(state);
         self.jsx_import_source.hash(state);
         self.jsx_development.hash(state);
         self.file_name.hash(state);
@@ -411,6 +425,7 @@ const fn source_type_tag(source_type: SourceType) -> u8 {
 /// Parser output tied to one backend's interner identity.
 #[derive(Clone)]
 pub struct ParsedModule {
+    check: Option<Arc<type_check::ModuleCheck>>,
     ast: Arc<ModuleAst>,
     dependencies: Vec<ParsedDependency>,
     diagnostics: Vec<CompilerDiagnostic>,
@@ -689,58 +704,7 @@ fn canonical_strings(values: impl IntoIterator<Item = String>) -> Vec<String> {
     values
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct ExpressionReplacement {
-    target: Span,
-    source: String,
-}
-
-/// Owned structural edits produced by an upper-layer transform such as CSS-in-JS.
-///
-/// Replacement strings are parsed with the backend's own interner before they enter the optimizer;
-/// callers cannot manufacture a lower-layer `TrustedExpression`.
-#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
-pub struct TransformEdits {
-    expression_replacements: Vec<ExpressionReplacement>,
-    statement_removals: Vec<Span>,
-    binding_removals: Vec<Span>,
-}
-
-impl TransformEdits {
-    pub fn replace_expression(&mut self, target: Span, source: impl Into<String>) {
-        self.expression_replacements.push(ExpressionReplacement {
-            target,
-            source: source.into(),
-        });
-        self.expression_replacements
-            .sort_unstable_by_key(|edit| (edit.target.lo, edit.target.hi, edit.source.clone()));
-    }
-
-    pub fn remove_statement(&mut self, target: Span) {
-        insert_span(&mut self.statement_removals, target);
-    }
-
-    pub fn remove_binding(&mut self, target: Span) {
-        insert_span(&mut self.binding_removals, target);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.expression_replacements.is_empty()
-            && self.statement_removals.is_empty()
-            && self.binding_removals.is_empty()
-    }
-}
-
-fn insert_span(spans: &mut Vec<Span>, target: Span) {
-    if spans
-        .iter()
-        .any(|span| span.lo == target.lo && span.hi == target.hi)
-    {
-        return;
-    }
-    spans.push(target);
-    spans.sort_unstable_by_key(|span| (span.lo, span.hi));
-}
+pub use wake_transform::TransformEdits;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum FinalModuleTarget {
@@ -891,6 +855,20 @@ impl ModuleFinalizeFacts {
     }
 
     fn resolution(&self, specifier: &str, kind: ModuleRequestKind) -> Option<&FinalModuleTarget> {
+        if self.resolutions.len() > 16 {
+            let i = self
+                .resolutions
+                .binary_search_by(|candidate| {
+                    candidate
+                        .request
+                        .specifier
+                        .as_str()
+                        .cmp(specifier)
+                        .then(candidate.request.kind.cmp(&kind))
+                })
+                .ok()?;
+            return Some(&self.resolutions[i].target);
+        }
         self.resolutions
             .iter()
             .find(|resolution| {
@@ -1289,6 +1267,12 @@ impl OptimizedModule {
         self.optimized.has_dynamic_scope_hazard()
     }
 
+    /// The optimizer has proven that only discarded static imports and
+    /// binding-free global calls survive. No export usage can change them.
+    pub fn has_sealed_effect_sites(&self) -> bool {
+        self.optimized.sealed_effect_sites().is_some()
+    }
+
     pub fn can_emit_sealed_without_finalization(&self, no_esmodule: bool) -> bool {
         self.optimized
             .can_emit_sealed_without_finalization(no_esmodule)
@@ -1371,18 +1355,70 @@ impl CompilerBackend {
                 ),
             ));
         }
-        let output = parse_for_output(
+        let mut output = parse_configured(
             input.source,
             &self.interner,
             input.source_type,
             ParseOptions {
                 jsx_import_source: input.jsx_import_source,
-                jsx_dev: input.jsx_development,
+                jsx_dev: input.script.development.unwrap_or(input.jsx_development),
                 file_name: input.file_name,
                 transform_features: input.target.required_features(),
             },
             bundled,
+            Some(&input.script),
         );
+        let mut check = None;
+        if input.source_type.is_typescript() && !input.script.no_check && !output.has_errors() {
+            let prepared =
+                wake_typescript_checker::PreparedModule::new(&output.module, &self.interner);
+            let check_options = wake_typescript_checker::CheckOptions::from(&input.script);
+            let mut requests = Vec::new();
+            if bundled {
+                for fact in &output.annotations {
+                    if let wake_ecma_ast::TypeFact::Import { request, .. }
+                    | wake_ecma_ast::TypeFact::TypeExportAll { request }
+                    | wake_ecma_ast::TypeFact::TypeExport {
+                        request: Some(request),
+                        ..
+                    } = fact
+                    {
+                        let spec = input.source[request.lo as usize..request.hi as usize]
+                            .trim_matches(['\'', '"']);
+                        if requests.last().is_none_or(|s| s != spec) {
+                            requests.push(spec.to_owned());
+                        }
+                    }
+                }
+            }
+            let state = if bundled
+                && (!requests.is_empty()
+                    || output.dependencies.iter().any(|d| {
+                        matches!(
+                            d.kind,
+                            wake_ecma_ast::DependencyKind::Import
+                                | wake_ecma_ast::DependencyKind::ExportFrom
+                        )
+                    })) {
+                type_check::CheckState::Linked {
+                    requests,
+                    facts: output.annotations,
+                    check_options,
+                    last: Default::default(),
+                }
+            } else {
+                let (errors, exports) = prepared.check_with_options(
+                    &output.module,
+                    &self.interner,
+                    &output.annotations,
+                    check_options,
+                    &TypeImports::default(),
+                );
+                output.diagnostics.extend(errors);
+                type_check::CheckState::Leaf(Arc::new(exports))
+            };
+            check = Some(Arc::new(type_check::ModuleCheck { prepared, state }));
+        }
         let mut diagnostics: Vec<_> = output
             .diagnostics
             .into_iter()
@@ -1408,6 +1444,7 @@ impl CompilerBackend {
                     return None;
                 };
                 Some(ParsedDependency {
+                    injected_polyfill: dependency.injected_polyfill,
                     specifier: specifier.to_owned(),
                     kind: dependency.kind.into(),
                     span: dependency.span,
@@ -1430,6 +1467,7 @@ impl CompilerBackend {
             }
         });
         Ok(ParsedModule {
+            check,
             ast: output.module,
             dependencies,
             diagnostics,
@@ -1490,6 +1528,7 @@ impl CompilerBackend {
             ));
         }
         let mut input = OptimizeInput::new(parsed.source());
+        input.bindings = parsed.check.as_ref().map(|c| c.prepared.bindings());
         input.minify = options.minify;
         input.drop_console = options.drop_console;
         input.drop_debugger = options.drop_debugger;
@@ -1546,22 +1585,22 @@ impl CompilerBackend {
                 },
             })
             .collect();
-        for edit in &edits.expression_replacements {
-            let parsed_replacement = parse(&edit.source, &self.interner, SourceType::Module);
+        for (target, source) in edits.expression_replacements() {
+            let parsed_replacement = parse(source, &self.interner, SourceType::Module);
             if parsed_replacement.has_errors() {
                 return Err(CompilerError::new(
                     CompilerErrorKind::InvalidConfiguration,
                     CompilerStage::Transform,
                     format!(
                         "replacement at {}..{} is not valid JavaScript{}",
-                        edit.target.lo,
-                        edit.target.hi,
+                        target.lo,
+                        target.hi,
                         parse_error_suffix(&parsed_replacement.diagnostics)
                     ),
                 ));
             }
             let trusted = TrustedExpressionEdit::from_parsed_program(
-                edit.target,
+                target,
                 &parsed_replacement.module,
                 &self.interner,
             );
@@ -1571,14 +1610,14 @@ impl CompilerBackend {
                     CompilerStage::Transform,
                     format!(
                         "replacement at {}..{} must be exactly one lowerable expression",
-                        edit.target.lo, edit.target.hi
+                        target.lo, target.hi
                     ),
                 ));
             }
             input.add_expression_edit(trusted);
         }
-        input.extend_statement_removals(edits.statement_removals.iter().copied());
-        input.extend_binding_removals(edits.binding_removals.iter().copied());
+        input.extend_statement_removals(edits.statement_removals().iter().copied());
+        input.extend_binding_removals(edits.binding_removals().iter().copied());
 
         let optimized = match lifetime {
             LifetimeMode::Retained => optimize(parsed.ast.clone(), &self.interner, &input),
@@ -1878,6 +1917,17 @@ struct FinalLinker<'a> {
 }
 
 impl ModuleLinker for FinalLinker<'_> {
+    fn synchronous_effect_target(&self, specifier: &str) -> Option<u32> {
+        if !self.facts.resource_urls.is_empty() {
+            return None;
+        }
+        let id = self.module_id(
+            specifier,
+            wake_ecma_codegen::ModuleRequestKind::StaticImport,
+        )?;
+        (!self.is_async_module(id)).then_some(id)
+    }
+
     fn resource_urls(&self) -> Vec<(Span, String, String)> {
         self.facts.resource_urls.clone()
     }
@@ -2427,3 +2477,6 @@ mod tests {
         assert!(runtime_names.is_some());
     }
 }
+
+mod type_check;
+pub use type_check::{TypeExports, TypeImports, TypeResult};

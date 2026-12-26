@@ -1071,6 +1071,9 @@ fn mount_watch_plan_unions_default_source_entry_public_and_extra_roots() {
             resolve_options: ResolveOptions::default(),
             define: Vec::new(),
             target_env: TargetEnv::default(),
+            typescript_files: Vec::new(),
+            script: Default::default(),
+            auto_import_style: Default::default(),
             jsx_import_source: "@crab-dev/aot-dom".to_owned(),
         }),
         watch_interests: vec![WatchInterest::tree(root.path().join("extra"))],
@@ -1151,6 +1154,7 @@ fn publication_snapshot(
         module_count: 1,
         updated_module_count: 1,
         cached_module_count: 0,
+        hot: None,
         component_plan: None,
         browser_startup: None,
         diagnostics: Vec::new(),
@@ -1456,6 +1460,9 @@ fn federation_build_options_reach_the_single_mount_session() {
             resolve_options: ResolveOptions::default(),
             define: Vec::new(),
             target_env: TargetEnv::default(),
+            typescript_files: Vec::new(),
+            script: Default::default(),
+            auto_import_style: Default::default(),
             jsx_import_source: "@crab-dev/aot-dom".to_string(),
         }),
         watch_interests: Vec::new(),
@@ -1528,6 +1535,9 @@ fn host_only_synthetic_container_publishes_its_application_loader() {
             resolve_options: ResolveOptions::default(),
             define: Vec::new(),
             target_env: TargetEnv::default(),
+            typescript_files: Vec::new(),
+            script: Default::default(),
+            auto_import_style: Default::default(),
             jsx_import_source: "@crab-dev/aot-dom".to_owned(),
         }),
         watch_interests: Vec::new(),
@@ -1581,6 +1591,9 @@ fn federation_runtime_and_types_share_one_mount_generation_snapshot() {
             resolve_options: ResolveOptions::default(),
             define: Vec::new(),
             target_env: TargetEnv::default(),
+            typescript_files: Vec::new(),
+            script: Default::default(),
+            auto_import_style: Default::default(),
             jsx_import_source: "@crab-dev/aot-dom".to_owned(),
         }),
         watch_interests: Vec::new(),
@@ -1927,6 +1940,9 @@ fn duplicate_enabled_federation_container_names_are_rejected_across_mounts() {
                 resolve_options: ResolveOptions::default(),
                 define: Vec::new(),
                 target_env: TargetEnv::default(),
+                typescript_files: Vec::new(),
+                script: Default::default(),
+                auto_import_style: Default::default(),
                 jsx_import_source: "@crab-dev/aot-dom".to_owned(),
                 watch_interests: vec![WatchInterest::tree(workspace.path().join("src"))],
                 refresh: None,
@@ -1986,6 +2002,9 @@ fn sibling_remote_broadcast_lag_cannot_refresh_or_starve_this_socket() {
                 resolve_options: ResolveOptions::default(),
                 define: Vec::new(),
                 target_env: TargetEnv::default(),
+                typescript_files: Vec::new(),
+                script: Default::default(),
+                auto_import_style: Default::default(),
                 jsx_import_source: "@crab-dev/aot-dom".to_owned(),
                 watch_interests: vec![WatchInterest::tree(workspace.path().join("src"))],
                 refresh: None,
@@ -2589,6 +2608,9 @@ fn lazy_mounts_build_once_and_route_by_the_longest_base_path() {
                 resolve_options: ResolveOptions::default(),
                 define: Vec::new(),
                 target_env: TargetEnv::default(),
+                typescript_files: Vec::new(),
+                script: Default::default(),
+                auto_import_style: Default::default(),
                 jsx_import_source: "@crab-dev/aot-dom".to_string(),
                 watch_interests: vec![WatchInterest::tree(workspace.path().join("src"))],
                 refresh: None,
@@ -2668,6 +2690,9 @@ fn many_lazy_mount_descriptors_do_not_build_at_startup() {
             resolve_options: ResolveOptions::default(),
             define: Vec::new(),
             target_env: TargetEnv::default(),
+            typescript_files: Vec::new(),
+            script: Default::default(),
+            auto_import_style: Default::default(),
             jsx_import_source: "@crab-dev/aot-dom".to_string(),
             watch_interests: vec![WatchInterest::tree(root.path().join("src"))],
             refresh: None,
@@ -2801,6 +2826,9 @@ fn lazy_candidate_is_registered_but_not_materialized_until_first_request() {
                 resolve_options: ResolveOptions::default(),
                 define: Vec::new(),
                 target_env: TargetEnv::default(),
+                typescript_files: Vec::new(),
+                script: Default::default(),
+                auto_import_style: Default::default(),
                 jsx_import_source: "@crab-dev/aot-dom".to_owned(),
                 file_system: None,
                 watch_interests: Vec::new(),
@@ -2861,6 +2889,9 @@ fn lazy_load_rejection_registers_new_recovery_interest_before_returning() {
         resolve_options: ResolveOptions::default(),
         define: Vec::new(),
         target_env: TargetEnv::default(),
+        typescript_files: Vec::new(),
+        script: Default::default(),
+        auto_import_style: Default::default(),
         jsx_import_source: "@crab-dev/aot-dom".to_owned(),
         file_system: Arc::new(OsFileSystem),
     };
@@ -2979,6 +3010,9 @@ fn demand_validation_waits_for_requests_and_observes_latest_control() {
             resolve_options: ResolveOptions::default(),
             define: Vec::new(),
             target_env: TargetEnv::default(),
+            typescript_files: Vec::new(),
+            script: Default::default(),
+            auto_import_style: Default::default(),
             jsx_import_source: "@crab-dev/aot-dom".into(),
             file_system: Arc::new(OsFileSystem),
         };
@@ -3069,7 +3103,7 @@ fn startup_rescan_failure_is_not_reported_as_ready() {
 
 #[test]
 #[allow(clippy::result_large_err)]
-fn startup_candidate_rescan_reuses_module_compilation() {
+fn startup_candidate_rescan_builds_once_after_registration() {
     let _network_guard = lock_network_test();
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("src")).unwrap();
@@ -3124,8 +3158,8 @@ fn startup_candidate_rescan_reuses_module_compilation() {
     server.close().unwrap();
     assert_eq!(
         *events.lock().unwrap(),
-        vec![(2, 0), (0, 2)],
-        "startup must retain its Rescan fence without recompiling unchanged modules"
+        vec![(2, 0)],
+        "the authoritative startup Rescan should be the only build"
     );
 }
 
@@ -3199,7 +3233,7 @@ fn worker_disk_cache_corruption_warns_and_repairs_before_startup_ready() {
                 .iter()
                 .filter(|e| matches!(e, ServerEvent::Rebuilt { .. }))
                 .count(),
-            2
+            1
         );
         let warnings: usize = events
             .iter()
@@ -3424,4 +3458,200 @@ fn adaptive_watch_quiet_only_shortens_simple_source_writes() {
         assert_eq!(watch_quiet(&[event], false), WATCH_SETTLE_QUIET);
     }
     assert_eq!(watch_quiet(&[], true), WATCH_SETTLE_QUIET);
+}
+
+#[test]
+fn module_updates_use_the_existing_reload_channel() {
+    let runtime = client_runtime();
+    assert!(runtime.contains(r#"m.type === "module""#));
+    assert!(!runtime.contains("eval("));
+    assert!(!runtime.contains("new Function("));
+}
+
+#[test]
+fn module_patch_requires_same_graph_and_single_changed_factory() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("index.js", "import('./page.js');"),
+        (
+            "page.js",
+            "import './dep.js'; module.hot.accept(); console.log(1);",
+        ),
+        ("dep.js", "console.log('dep');"),
+    ]));
+    let mut session = BuildSession::new(
+        fs.clone(),
+        BundlerBuildOptions {
+            module_hot: true,
+            code_splitting: true,
+            ..Default::default()
+        },
+    );
+    let mut build = |files: &[&str]| {
+        session.invalidate_paths(&files.iter().map(PathBuf::from).collect::<Vec<_>>(), false);
+        let out = session.build_current_ref(BuildRequest::new("index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        bundle_state_from_output(out)
+    };
+    let mut prior = PublishedMountGeneration {
+        bundle: build(&[]),
+        ..Default::default()
+    };
+    fs.insert(
+        "page.js",
+        "import './dep.js'; module.hot.accept(); console.log(2);",
+    );
+    let mut next = build(&["page.js"]);
+    let msg = module_update(&prior, &mut next, "", "/").unwrap();
+    assert!(msg.contains("\"type\":\"module\""));
+    let (_, script) = next.patch.as_ref().unwrap();
+    assert!(script.contains("console.log(2)"));
+    assert!(!script.contains("console.log('dep')"));
+    prior.bundle = next;
+    fs.insert(
+        "page.js",
+        "import './dep.js'; module.hot.accept(); console.log(3);",
+    );
+    fs.insert("dep.js", "console.log(4);");
+    let mut both = build(&["page.js", "dep.js"]);
+    assert!(module_update(&prior, &mut both, "", "/").is_none());
+    prior.bundle = both;
+    fs.insert("page.js", "module.hot.accept(); console.log(3);");
+    let mut topology = build(&["page.js"]);
+    assert!(module_update(&prior, &mut topology, "", "/").is_none());
+}
+
+#[test]
+fn module_patch_awaits_imports_but_never_replays_direct_top_level_await() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("index.js", "import './page.tsx';"),
+        (
+            "page.tsx",
+            "import './guard.js'; export function Counter(){return 1}",
+        ),
+        ("guard.js", "await Promise.resolve(1);"),
+    ]));
+    let mut session = BuildSession::new(
+        fs.clone(),
+        BundlerBuildOptions {
+            module_hot: true,
+            code_splitting: true,
+            ..Default::default()
+        },
+    );
+    let mut build = |files: &[&str]| {
+        session.invalidate_paths(&files.iter().map(PathBuf::from).collect::<Vec<_>>(), false);
+        let out = session.build_current_ref(BuildRequest::new("index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        bundle_state_from_output(out)
+    };
+    let mut prior = PublishedMountGeneration {
+        bundle: build(&[]),
+        ..Default::default()
+    };
+    assert!(prior.bundle.js.contains("module.hot.discover"));
+    fs.insert(
+        "page.tsx",
+        "import './guard.js'; export function Counter(){return 2}",
+    );
+    let mut next = build(&["page.tsx"]);
+    assert!(module_update(&prior, &mut next, "", "/").is_some());
+    assert!(next.patch.as_ref().unwrap().1.contains("async function("));
+    prior.bundle = next;
+    fs.insert("guard.js", "await Promise.resolve(2);");
+    let mut changed_guard = build(&["guard.js"]);
+    assert!(module_update(&prior, &mut changed_guard, "", "/").is_none());
+}
+
+#[test]
+fn style_update_allows_only_one_runtime_sheet_reference() {
+    let build = |file: &str| PublishedMountGeneration {
+        bundle: BundleState {
+            runtime_style: Some(file.into()),
+            js: format!(r#"Object.assign(W.s, {{1:["{file}"]}});"#),
+            assets: [(file.to_owned(), vec![0])].into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let old = build("a.css");
+    let mut next = build("b.css").bundle;
+    assert!(style_update(&old, &next, "", "/").is_some());
+    assert!(style_update(&old, &next, "new", "/").is_none());
+    next.js.push_str("console.log(1)");
+    assert!(style_update(&old, &next, "", "/").is_none());
+    let mut old = old;
+    old.bundle.js.push_str(r#""a.css""#);
+    let mut next = build("b.css").bundle;
+    next.js.push_str(r#""a.css""#);
+    assert!(style_update(&old, &next, "", "/").is_none());
+}
+
+#[test]
+fn paged_responses_pin_generation_and_keep_normal_build_filenames() {
+    use actix_web::body::{BodySize, MessageBody};
+    for lazy in [false, true] {
+        let fs = Arc::new(MemoryFileSystem::default());
+        let mut source = String::new();
+        for id in 0..1024 {
+            source.push_str(&format!("import './m{id}.js';"));
+            fs.insert(format!("m{id}.js"), format!("console.log('初版{id}');"));
+        }
+        fs.insert("app.js", source);
+        fs.insert(
+            "index.js",
+            if lazy {
+                "import('./app.js');"
+            } else {
+                "import './app.js';"
+            },
+        );
+        let req = BuildRequest::new("index.js");
+        let options = BundlerBuildOptions {
+            module_hot: true,
+            code_splitting: true,
+            tree_shaking: true,
+            source_map: true,
+            ..Default::default()
+        };
+        let mut session = BuildSession::new(fs.clone(), options.clone());
+        let reference = BuildSession::new(fs.clone(), options).build_current(req.clone());
+        let (out, chunk) = session.build_for_dev_server(req.clone());
+        let chunk = chunk.unwrap();
+        let original = reference
+            .chunks
+            .iter()
+            .find(|c| c.chunk_id == chunk.id())
+            .unwrap();
+        assert_eq!(chunk.id() != 0, lazy);
+        if lazy {
+            assert!(out.chunks.iter().any(|c| c.file_name == original.file_name));
+        } else {
+            assert_eq!(out.entry().file_name, "bundle.js");
+            let map = out.entry().source_map.as_ref().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(map).unwrap()["file"],
+                "bundle.js"
+            );
+        }
+        let response = paged_javascript_response(chunk.clone(), Some("/test.js.map"));
+        assert_eq!(response.headers().get("SourceMap").unwrap(), "/test.js.map");
+        assert_eq!(
+            response.body().size(),
+            BodySize::Sized(original.code.len() as u64)
+        );
+        let normal = session.build_current_ref(req.clone());
+        assert_eq!(normal.entry().file_name, reference.entry().file_name);
+        assert_eq!(normal.entry().source_map, reference.entry().source_map);
+        fs.insert("m0.js", "console.log('下一版');");
+        session.invalidate_paths(&["m0.js".into()], false);
+        let (_, new) = session.build_for_dev_server(req);
+        let mut next = vec![];
+        new.unwrap().write_to(&mut next).unwrap();
+        assert!(String::from_utf8(next).unwrap().contains("下一版"));
+        let body = actix_web::rt::System::new()
+            .block_on(actix_web::body::to_bytes(response.into_body()))
+            .unwrap();
+        assert_eq!(&body[..], original.code.as_bytes());
+        assert!(!chunk.is_materialized());
+    }
 }

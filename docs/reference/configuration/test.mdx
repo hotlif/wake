@@ -82,6 +82,8 @@ setup 和 coverage.collect glob 相对该 project 的 root。
 按声明顺序运行，teardown 逆序运行；两阶段共享该 realm，但与 suite 不共享全局变量。可以通过文件
 或外部服务协调资源。失败和取消后仍尝试执行全部 teardown，使用独立 timeout_ms 预算；生命周期
 失败属于测试失败并产生 WAKE_TEST_LIFECYCLE diagnostic，CLI/Node 不把它当作成功。它不提供完整 Node 环境。
+测试运行时和 DOM 初始化有独立的 30 秒执行上限，不占用钩子的 `timeout_ms`。
+钩子超时后，运行时最多额外留出 250 毫秒处理诊断和暂停计时器。超过钩子预算的回调仍按失败处理。
 生命周期 realm 的计时器在 phase 之间暂停，teardown 时恢复并最终取消；它不提供在 suite 执行期间
 独立运行的后台事件循环，需要持续运行的服务应由外部服务提供。
 

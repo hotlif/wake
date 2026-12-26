@@ -241,7 +241,7 @@ fn coverage_collect_cannot_pass_thresholds_by_allowing_an_empty_test_set() {
 fn project_setup_timeout_and_coverage_override_root_configuration() {
     let directory = fixture(
         "",
-        "[test]\nsetup = ['missing.ts']\ntimeout_ms = 1\n[test.coverage]\nenabled = false\n[[test.projects]]\nname = 'client'\nroot = 'client'\nsetup = ['setup.ts']\ntimeout_ms = 1000\ninclude = ['**/*.test.ts']\n[test.projects.coverage]\nenabled = true\ncollect = ['src/*.ts']\nreporters = ['json']\n[test.projects.coverage.threshold]\nlines = 100\n",
+        "[test]\nsetup = ['missing.ts']\ntimeout_ms = 1\n[test.coverage]\nenabled = false\n[[test.projects]]\nname = 'client'\nroot = 'client'\nsetup = ['setup.ts']\ntimeout_ms = 5000\ninclude = ['**/*.test.ts']\n[test.projects.coverage]\nenabled = true\ncollect = ['src/*.ts']\nreporters = ['json']\n[test.projects.coverage.threshold]\nlines = 100\n",
     );
     fs::create_dir_all(directory.path().join("client/src")).unwrap();
     fs::write(
@@ -326,11 +326,11 @@ fn never_settling_lifecycle_times_out_and_teardown_still_runs() {
     );
     fs::write(
         directory.path().join("setup.ts"),
-        "export default () => new Promise(() => {})",
+        "export default () => { globalThis.setupStarted = true; return new Promise(() => {}) }",
     )
     .unwrap();
     let marker = serde_json::to_string(&normalize_path(&directory.path().join("closed"))).unwrap();
-    fs::write(directory.path().join("teardown.ts"), format!("import {{writeFileSync}} from 'node:fs'; export default () => writeFileSync({marker}, 'yes')")).unwrap();
+    fs::write(directory.path().join("teardown.ts"), format!("import {{writeFileSync}} from 'node:fs'; export default () => writeFileSync({marker}, String(globalThis.setupStarted))")).unwrap();
     let result = run_tests(options(directory.path())).unwrap();
     assert!(!result.success);
     assert_eq!(result.counts.tests.total, 0);
@@ -342,7 +342,13 @@ fn never_settling_lifecycle_times_out_and_teardown_still_runs() {
                 && (item.message.contains("timeout") || item.message.contains("deadline"))),
         "{result:#?}"
     );
-    assert!(directory.path().join("closed").is_file());
+    assert_eq!(
+        fs::read_to_string(directory.path().join("closed"))
+            .ok()
+            .as_deref(),
+        Some("true"),
+        "{result:#?}"
+    );
 }
 
 #[test]

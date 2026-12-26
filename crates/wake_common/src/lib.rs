@@ -4,16 +4,19 @@
 //! 这是所有其他 crate 的地基，本身 **不** 依赖任何其他 wake crate（DESIGN §4.1）。
 //!
 //! - [`Span`] / [`SourceFile`]：字节偏移位置 + 行列还原。
-//! - [`Atom`] / [`Interner`]：分片锁字符串驻留，比较退化为 `u32`。
+//! - [`Atom`] / [`Interner`]：分片原子发布字符串驻留，比较退化为 `u32`。
 //! - [`JsString`] / [`JsAtom`]：无损 UTF-16 码元值及独立的进程内驻留身份。
 //! - [`Diagnostic`] + [`render`]：统一诊断结构 + rustc 风格彩色报错。
 //! - [`FileSystem`] / [`MemoryFileSystem`] / [`OsFileSystem`]：可测试的文件系统抽象。
 //!
 //! 全部 map 统一使用 [`FxHashMap`]（非加密 hash，DESIGN §10.8.3）。
 
+mod script;
+pub use script::{JsxMode, ScriptOptions};
 pub mod atom;
 pub mod diagnostic;
 pub mod fs;
+pub mod index;
 pub mod js_string;
 pub mod progress;
 pub mod render;

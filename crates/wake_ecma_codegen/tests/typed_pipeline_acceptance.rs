@@ -617,9 +617,10 @@ fn typed_pipeline_template_line_terminators_match_source_with_downlevel() {
     for downlevel in [false, true] {
         let mut options = wake_ecma_parser::ParseOptions::default();
         if downlevel {
-            options
-                .transform_features
-                .insert(wake_ecma_transform::EcmaFeature::TemplateLiteral);
+            options.transform_features = wake_transform_ecma_env::TargetEnv::new(vec![
+                wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+            ])
+            .required_features();
         }
         let build = build_typed_with_options(&source, SourceType::Script, options);
         assert_eq!(build.optimized, build.mapped);
@@ -665,9 +666,10 @@ globalThis.__wake_result=[
     for downlevel in [false, true] {
         let mut options = wake_ecma_parser::ParseOptions::default();
         if downlevel {
-            options
-                .transform_features
-                .insert(wake_ecma_transform::EcmaFeature::TemplateLiteral);
+            options.transform_features = wake_transform_ecma_env::TargetEnv::new(vec![
+                wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+            ])
+            .required_features();
         }
         let build = build_typed_with_options(source, SourceType::Script, options);
         assert_eq!(build.optimized, build.mapped);
@@ -714,9 +716,10 @@ globalThis.__wake_result=[
     for downlevel in [false, true] {
         let mut options = wake_ecma_parser::ParseOptions::default();
         if downlevel {
-            options
-                .transform_features
-                .insert(wake_ecma_transform::EcmaFeature::TemplateLiteral);
+            options.transform_features = wake_transform_ecma_env::TargetEnv::new(vec![
+                wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+            ])
+            .required_features();
         }
         let build = build_typed_with_options(source, SourceType::Script, options);
         assert_eq!(build.optimized, build.mapped);

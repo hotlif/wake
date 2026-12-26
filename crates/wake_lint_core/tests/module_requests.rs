@@ -117,7 +117,7 @@ fn dynamic_or_incomplete_scopes_do_not_prove_require_identity() {
     assert!(ambient.incomplete);
     let ordinary = inspect_module(
         "function f(eval) { eval(code); } require('./known');",
-        SourceType::Module,
+        SourceType::Script,
     );
     assert_eq!(ordinary.requests.len(), 1);
     assert!(!ordinary.incomplete);

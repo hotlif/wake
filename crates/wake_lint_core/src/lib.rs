@@ -53,7 +53,9 @@ pub use globals::{
     ENVIRONMENT_GLOBALS_VERSION, EffectiveGlobal, GlobalMode, STANDARD_GLOBALS_VERSION,
     effective_globals, validate_environments, validate_globals,
 };
-pub use module_graph::{ModuleFile, ModuleGraph, ModuleId, ModuleResolution, PackageDependency};
+pub use module_graph::{
+    ModuleFile, ModuleGraph, ModuleId, ModuleResolution, PackageDependency, TypeGroup, TypeOutput,
+};
 pub use module_requests::{ModuleRequest, ModuleRequestKind, ModuleRequests, inspect_module};
 pub use registry::RULES;
 use serde::{Deserialize, Serialize};
@@ -70,7 +72,7 @@ pub use wake_ecma_ast::{
 pub use wake_ecma_parser::SourceType;
 use wake_ecma_parser::{ParseOptions, parse_source};
 
-pub const PIPELINE_VERSION: &str = "wake-lint-core-v79";
+pub const PIPELINE_VERSION: &str = "wake-lint-core-v80";
 /// Included alongside the lint pipeline in all persistent single-file identities.
 pub const PARSER_PIPELINE_VERSION: &str = wake_ecma_parser::PIPELINE_VERSION;
 
@@ -78,6 +80,7 @@ pub const PARSER_PIPELINE_VERSION: &str = wake_ecma_parser::PIPELINE_VERSION;
 #[serde(rename_all = "lowercase")]
 pub enum RuleLevel {
     Off,
+    Info,
     Warn,
     Error,
 }
@@ -389,6 +392,7 @@ fn lint_text_inner(
                         "ts/consistent-type-imports",
                         "ts/consistent-type-exports",
                         "js/no-unused-vars",
+                        "compiler/unused-binding",
                     ]
                     .iter()
                     .any(|id| levels[*id] != RuleLevel::Off))

@@ -79,15 +79,40 @@ impl<'s> RuleVisitor<'s> {
 
     fn check_condition(&mut self, expression: Expression<'_>) {
         if self.truthiness(expression).is_some() {
+            self.report_constant(expression);
+        }
+    }
+    fn report_constant(&mut self, expression: Expression<'_>) {
+        self.report(
+            "js/no-constant-condition",
+            expression.span(),
+            "constant",
+            "Condition has a constant truthiness.",
+        );
+    }
+
+    fn check_branch(
+        &mut self,
+        test: Expression<'_>,
+        consequent: Span,
+        alternate: Option<Span>,
+        check_constant: bool,
+    ) {
+        let Some(truthy) = self.truthiness(test) else {
+            return;
+        };
+        if check_constant {
+            self.report_constant(test);
+        }
+        if let Some(dead) = if truthy { alternate } else { Some(consequent) } {
             self.report(
-                "js/no-constant-condition",
-                expression.span(),
-                "constant",
-                "Condition has a constant truthiness.",
+                "compiler/dead-branch",
+                dead,
+                "deadBranch",
+                "Wake may remove this branch because the condition excludes it.",
             );
         }
     }
-
     fn check_condition_assignments(&mut self, expression: Expression<'_>) {
         if self.levels["js/no-cond-assign"] == RuleLevel::Off {
             return;
@@ -386,12 +411,20 @@ impl<'a> Visit<'a> for RuleVisitor<'_> {
                 "Unexpected debugger statement.",
             ),
             Statement::Block(block) => self.check_block(block),
-            Statement::If(v) => self.check_condition(v.test),
-            Statement::While(v)
-                if self.boolean_option("js/no-constant-condition", "check_loops") =>
-            {
-                self.check_condition(v.test)
+            Statement::If(v) => {
+                self.check_branch(
+                    v.test,
+                    v.consequent.span(),
+                    v.alternate.map(|stmt| stmt.span()),
+                    true,
+                );
             }
+            Statement::While(v) => self.check_branch(
+                v.test,
+                v.body.span(),
+                None,
+                self.boolean_option("js/no-constant-condition", "check_loops"),
+            ),
             Statement::DoWhile(v)
                 if self.boolean_option("js/no-constant-condition", "check_loops") =>
             {
@@ -493,7 +526,9 @@ impl<'a> Visit<'a> for RuleVisitor<'_> {
                     "Use a strict equality comparison.",
                 )
             }
-            Expression::Conditional(v) => self.check_condition(v.test),
+            Expression::Conditional(v) => {
+                self.check_branch(v.test, v.consequent.span(), Some(v.alternate.span()), true)
+            }
             Expression::Object(v) => self.check_object(v),
             _ => {}
         }

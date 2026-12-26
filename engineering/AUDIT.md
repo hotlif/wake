@@ -21,7 +21,7 @@
 - 主 README 只概述 Node API，缺少稳定/实验接口的完整生命周期与错误参考。
 - crate 注释仍引用 DESIGN、PLAN 和 WAKE-COMPATIBILITY 章节，但对应文档不存在。
 - 文档站生产构建此前没有独立 CI job，也没有 slug/链接静态检查。
-- `wake_turbo` 顶层 rustdoc 把已经有实现和测试的 single-flight、并发整合、Loom 与循环检测写成“尚未落地”。
+- `wake_dataflow_engine` 顶层 rustdoc 把已经有实现和测试的 single-flight、并发整合、Loom 与循环检测写成“尚未落地”。
 
 以上项目由本轮工程文档、API 页面、注释校正和 `docs:check` 门禁解决。
 

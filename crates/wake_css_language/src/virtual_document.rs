@@ -83,32 +83,36 @@ impl VirtualCssDocument {
     pub fn host_to_virtual_offset(&self, offset: u32) -> Option<u32> {
         self.segments.iter().find_map(|segment| {
             (segment.host.lo <= offset && offset <= segment.host.hi)
-                .then_some(segment.virtual_css.lo + offset - segment.host.lo)
+                .then(|| segment.virtual_css.lo + offset - segment.host.lo)
         })
     }
 
     pub fn virtual_to_host_offset(&self, offset: u32) -> Option<u32> {
         self.segments.iter().find_map(|segment| {
             (segment.virtual_css.lo <= offset && offset <= segment.virtual_css.hi)
-                .then_some(segment.host.lo + offset - segment.virtual_css.lo)
+                .then(|| segment.host.lo + offset - segment.virtual_css.lo)
         })
     }
 
     pub fn host_to_virtual_span(&self, span: Span) -> Option<Span> {
         self.segments.iter().find_map(|segment| {
-            segment.host.contains(span).then_some(Span::new(
-                segment.virtual_css.lo + span.lo - segment.host.lo,
-                segment.virtual_css.lo + span.hi - segment.host.lo,
-            ))
+            segment.host.contains(span).then(|| {
+                Span::new(
+                    segment.virtual_css.lo + span.lo - segment.host.lo,
+                    segment.virtual_css.lo + span.hi - segment.host.lo,
+                )
+            })
         })
     }
 
     pub fn virtual_to_host_span(&self, span: Span) -> Option<Span> {
         self.segments.iter().find_map(|segment| {
-            segment.virtual_css.contains(span).then_some(Span::new(
-                segment.host.lo + span.lo - segment.virtual_css.lo,
-                segment.host.lo + span.hi - segment.virtual_css.lo,
-            ))
+            segment.virtual_css.contains(span).then(|| {
+                Span::new(
+                    segment.host.lo + span.lo - segment.virtual_css.lo,
+                    segment.host.lo + span.hi - segment.virtual_css.lo,
+                )
+            })
         })
     }
 

@@ -4,6 +4,8 @@
 //! may exceed wall time. Context belongs only to active execution, never cached inputs,
 //! recomputers, fingerprints, build results, or long-lived callbacks.
 
+#[cfg(feature = "stage-profile")]
+pub mod profile;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -40,11 +42,15 @@ pub fn enabled() -> bool {
 
 /// Execution context captured at task submission, not when defining cached work.
 #[derive(Clone, Default)]
-pub struct ProgressContext(Option<Context>);
+pub struct ProgressContext(
+    Option<Context>,
+    #[cfg(feature = "stage-profile")] Option<&'static str>,
+);
 
 #[derive(Clone)]
 struct Context {
-    build: Arc<Build>,
+    // Only active spans own a build. Queued callbacks may outlive the CLI request.
+    build: Weak<Build>,
     parent: Option<u64>,
     module: Option<Arc<str>>,
 }
@@ -52,11 +58,14 @@ struct Context {
 impl ProgressContext {
     /// Capture the caller's build, parent activity and module.
     pub fn capture() -> Self {
-        if enabled() {
+        let context = if enabled() {
             Self::current()
         } else {
             Self::default()
-        }
+        };
+        #[cfg(feature = "stage-profile")]
+        let context = Self(context.0, profile::current());
+        context
     }
 
     fn current() -> Self {
@@ -69,12 +78,16 @@ impl ProgressContext {
         if self.0.is_none() && !enabled() {
             return EnterGuard {
                 previous: None,
+                #[cfg(feature = "stage-profile")]
+                _profile: profile::Scope::enter(self.1),
                 thread: PhantomData,
             };
         }
         let previous = CURRENT.with(|current| current.replace(self.clone()));
         EnterGuard {
             previous: Some(previous),
+            #[cfg(feature = "stage-profile")]
+            _profile: profile::Scope::enter(self.1),
             thread: PhantomData,
         }
     }
@@ -82,6 +95,8 @@ impl ProgressContext {
 
 /// A thread-local scope; use a cloned context, not this guard, to cross threads.
 pub struct EnterGuard {
+    #[cfg(feature = "stage-profile")]
+    _profile: profile::Scope,
     previous: Option<ProgressContext>,
     thread: PhantomData<Rc<()>>,
 }
@@ -126,6 +141,8 @@ fn start(
     if !enabled() {
         return Span {
             registration: None,
+            #[cfg(feature = "stage-profile")]
+            _profile: Some(profile::Scope::enter(Some(name))),
             entered: None,
         };
     }
@@ -135,25 +152,28 @@ fn start(
     } else {
         ProgressContext::current().0
     };
-    let (build, parent, module) = match context {
-        Some(context) => (context.build, context.parent, context.module),
-        None => (
-            Build::new(
-                shared_sampler(),
-                name,
-                detail.clone(),
-                Arc::new(Instant::now),
+    let (build, parent, module) =
+        match context.and_then(|ctx| Some((ctx.build.upgrade()?, ctx.parent, ctx.module))) {
+            Some(inherited) => inherited,
+            None => (
+                Build::new(
+                    shared_sampler(),
+                    name,
+                    detail.clone(),
+                    Arc::new(Instant::now),
+                ),
+                None,
+                None,
             ),
-            None,
-            None,
-        ),
-    };
+        };
     build.start(name, detail, kind, parent, module)
 }
 
 /// RAII activity and context scope. Drop in stack order on the creating thread.
 #[must_use = "keep the progress guard alive for the observed operation"]
 pub struct Span {
+    #[cfg(feature = "stage-profile")]
+    _profile: Option<profile::Scope>,
     registration: Option<(Arc<Build>, u64)>,
     entered: Option<EnterGuard>,
 }
@@ -405,12 +425,18 @@ impl Build {
                 format!("begin #{id} {name} parent={parent:?} {detail}"),
             ));
         }
-        let context = ProgressContext(Some(Context {
-            build: self.clone(),
-            parent: Some(id),
-            module,
-        }));
+        let context = ProgressContext(
+            Some(Context {
+                build: Arc::downgrade(self),
+                parent: Some(id),
+                module,
+            }),
+            #[cfg(feature = "stage-profile")]
+            Some(name),
+        );
         Span {
+            #[cfg(feature = "stage-profile")]
+            _profile: None,
             registration: Some((self.clone(), id)),
             entered: Some(context.enter()),
         }
@@ -681,6 +707,19 @@ mod tests {
     }
 
     #[test]
+    fn queued_context_does_not_delay_the_last_spans_summary() {
+        let f = Fixture::new();
+        let root = f
+            .build("entry.js")
+            .start("bundle", String::new(), Kind::Phase, None, None);
+        let queued = ProgressContext::current();
+        assert!(!f.text().contains("summary"));
+        drop(root);
+        assert!(f.text().contains("summary"));
+        assert!(queued.0.unwrap().build.upgrade().is_none());
+    }
+
+    #[test]
     fn context_crosses_threads_and_restores_after_unwinding() {
         let f = Fixture::new();
         let build = f.build("first.js");
@@ -691,13 +730,22 @@ mod tests {
             let _phase = other.start("scan", String::new(), Kind::Phase, None, None);
             panic!("controlled unwind");
         }));
-        assert_eq!(ProgressContext::current().0.unwrap().build.id, build.id);
+        assert_eq!(
+            ProgressContext::current()
+                .0
+                .unwrap()
+                .build
+                .upgrade()
+                .unwrap()
+                .id,
+            build.id
+        );
         let (ready, wait) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let _entered = context.enter();
             let inherited = ProgressContext::current().0.unwrap();
-            let _step = inherited.build.start(
+            let _step = inherited.build.upgrade().unwrap().start(
                 "fold",
                 "iteration=2".into(),
                 Kind::Step,

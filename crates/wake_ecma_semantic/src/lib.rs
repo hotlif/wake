@@ -186,6 +186,30 @@ impl ReferenceAccess {
     }
 }
 
+/// Resolved bindings belong to exactly one immutable parser generation.
+/// Equal source text or structure hashes alone do not establish symbol identity.
+#[derive(Debug)]
+pub struct BoundModule {
+    owner: std::sync::Weak<ModuleAst>,
+    model: SemanticModel,
+}
+
+impl BoundModule {
+    pub fn bind(ast: &std::sync::Arc<ModuleAst>, interner: &Interner) -> Self {
+        assert_eq!(ast.interner_identity(), Some(interner.identity()));
+        Self {
+            owner: std::sync::Arc::downgrade(ast),
+            model: ast.with_ast(|program| analyze(program, interner)),
+        }
+    }
+
+    pub fn model_for(&self, ast: &ModuleAst, interner: &Interner) -> Option<&SemanticModel> {
+        (std::ptr::eq(self.owner.as_ptr(), ast)
+            && ast.interner_identity() == Some(interner.identity()))
+        .then_some(&self.model)
+    }
+}
+
 /// 语义模型：作用域树 + 符号表 + 引用列表。
 #[derive(Debug)]
 pub struct SemanticModel {
@@ -1405,6 +1429,13 @@ impl Resolver<'_> {
                 self.visit_expression(&c.test);
                 self.visit_expression(&c.consequent);
                 self.visit_expression(&c.alternate);
+            }
+            Expression::Jsx(e) => {
+                self.visit_expression(&e.tag);
+                self.visit_expression(&e.props);
+                for child in &e.children {
+                    self.visit_expression(child);
+                }
             }
             Expression::Call(c) => {
                 self.visit_expression(&c.callee);

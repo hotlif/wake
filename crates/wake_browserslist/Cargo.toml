@@ -1,0 +1,21 @@
+[package]
+name = "wake_browserslist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Wake browser targets and static ECMAScript compatibility tables"
+
+[lints]
+workspace = true
+
+[features]
+default = ["query"]
+query = ["dep:browserslist-rs"]
+
+[dependencies]
+browserslist-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+sha2.workspace = true
+serde_json.workspace = true

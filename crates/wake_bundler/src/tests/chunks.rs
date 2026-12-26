@@ -834,3 +834,166 @@ fn public_path_chunk_url_loads_in_browser_like_env() {
         "chunk 应经 `/app/` 前缀加载"
     );
 }
+
+#[test]
+fn polyfill_dependencies_stay_in_the_lazy_chunk_and_follow_target_changes() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "src/index.js",
+            "export const load=()=>import('./lazy.js').then(m=>m.run())",
+        ),
+        (
+            "src/lazy.js",
+            "export function run(){return [2,1].toSorted().join(',')}",
+        ),
+        (
+            "node_modules/wake-polyfill/package.json",
+            r#"{"name":"wake-polyfill","exports":{"./*":"./modules/*.js"},"sideEffects":true}"#,
+        ),
+        (
+            "node_modules/wake-polyfill/modules/es.array.to-sorted.js",
+            "globalThis.patchHits=(globalThis.patchHits||0)+1;Array.prototype.toSorted=function(){return this.slice().sort()}",
+        ),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_code_splitting();
+    b.enable_tree_shaking();
+    let target = |name, v| {
+        TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(name, v)])
+            .with_polyfills(true)
+    };
+    for (name, v, expected) in [
+        ("chrome", "70", true),
+        ("firefox", "115", false),
+        ("chrome", "70", true),
+    ] {
+        b.set_target_env(target(name, v));
+        let out = b.build(Path::new("src/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert!(!out.entry().code.contains("patchHits"));
+        assert_eq!(
+            out.chunks
+                .iter()
+                .filter(|c| c.code.contains("patchHits"))
+                .count(),
+            usize::from(expected),
+            "{:?}",
+            out.chunks.iter().map(|c| &c.code).collect::<Vec<_>>()
+        );
+        if expected && node_available() {
+            let dir = tempfile::tempdir().unwrap();
+            let entry = write_chunks(&out, dir.path());
+            let script = format!(
+                r#"delete Array.prototype.toSorted;const app=require({:?});if(globalThis.patchHits||Array.prototype.toSorted)throw Error("early");Promise.all([app.load(),app.load()]).then(xs=>console.log(xs.join('|'),globalThis.patchHits))"#,
+                entry.to_string_lossy()
+            );
+            let r = std::process::Command::new("node")
+                .args(["-e", &script])
+                .output()
+                .unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "1,2|1,2 1");
+        }
+    }
+}
+
+#[test]
+#[ignore = "set WAKE_POLYFILL_FIXTURE to a project with wake-polyfill and core-js installed"]
+fn real_polyfill_runtime() {
+    let root = PathBuf::from(std::env::var_os("WAKE_POLYFILL_FIXTURE").unwrap());
+    for minify in [false, true] {
+        let mut b = IncrementalBundler::new(Arc::new(OsFileSystem));
+        b.enable_tree_shaking();
+        b.enable_code_splitting();
+        if minify {
+            b.enable_minify();
+        }
+        b.set_target_env(
+            TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(
+                "chrome", "70",
+            )])
+            .with_polyfills(true),
+        );
+        let out = b.build(&root.join("index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = write_chunks(&out, tmp.path());
+        let code = format!(
+            r#"delete Array.prototype.toSorted;delete Object.groupBy;delete Promise.allSettled;const app=require({:?});if(Array.prototype.toSorted||Object.groupBy||Promise.allSettled)throw Error('eager');app.load().then(console.log)"#,
+            entry.to_string_lossy()
+        );
+        let result = std::process::Command::new("node")
+            .args(["-e", &code])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "1,2:2:9");
+    }
+}
+
+#[test]
+fn browser_polyfills_check_native_support_before_loading() {
+    let fs = MemoryFileSystem::from_files([
+        ("index.js", "globalThis.result=[1].toSorted()[0]"),
+        (
+            "node_modules/wake-polyfill/package.json",
+            r#"{"name":"wake-polyfill","exports":{"./*":"./modules/*.js"},"sideEffects":true}"#,
+        ),
+        (
+            "node_modules/wake-polyfill/modules/es.array.to-sorted.js",
+            "import 'core-js/modules/es.array.to-sorted.js'",
+        ),
+        ("node_modules/core-js/package.json", r#"{"name":"core-js"}"#),
+        (
+            "node_modules/core-js/modules/es.array.to-sorted.js",
+            "globalThis.patchHits=1;Array.prototype.toSorted=function(){return [2]}",
+        ),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.set_target_env(
+        TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(
+            "chrome", "100",
+        )])
+        .with_polyfills(true),
+    );
+    for split in [false, true] {
+        if split {
+            b.enable_code_splitting();
+        }
+        let out = b.build(Path::new("index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(out.entry().code.contains("patchHits"), !split);
+        if node_available() {
+            let dir = tempfile::tempdir().unwrap();
+            let entry = write_chunks(&out, dir.path());
+            for (setup, expected) in [
+                ("Array.prototype.toSorted=function(){return this}", "1 0"),
+                ("delete Array.prototype.toSorted", "2 1"),
+                // V8 has toSorted but writes through inherited setters for length one.
+                (
+                    "Object.defineProperty(globalThis,'navigator',{value:{userAgent:'Chrome/156.0.0.0'},configurable:true})",
+                    "2 1",
+                ),
+                (
+                    "Object.defineProperty(globalThis,'navigator',{value:{userAgent:'Firefox/156.0'},configurable:true})",
+                    "1 0",
+                ),
+            ] {
+                let script = format!(
+                    "{setup};require({:?});process.on('beforeExit',()=>console.log(globalThis.result,globalThis.patchHits||0))",
+                    entry.to_string_lossy()
+                );
+                let r = std::process::Command::new("node")
+                    .args(["-e", &script])
+                    .output()
+                    .unwrap();
+                assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+                assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), expected);
+            }
+        }
+    }
+}

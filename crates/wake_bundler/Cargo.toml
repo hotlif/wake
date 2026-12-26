@@ -10,6 +10,8 @@ description = "编排器：Scan/Link/Emit 三阶段，函数包装打包。DESIG
 workspace = true
 
 [dependencies]
+wake_transform_auto_import_style.workspace = true
+wake_transform.workspace = true
 wake_common.workspace = true
 wake_compiler_core.workspace = true
 wake_ecma_ast.workspace = true
@@ -17,11 +19,15 @@ wake_ecma_parser.workspace = true
 wake_ecma_semantic.workspace = true
 wake_ecma_codegen.workspace = true
 wake_ecma_minify.workspace = true
-wake_ecma_transform.workspace = true
+wake_transform_ecma_env.workspace = true
+wake_transform_ecma_polyfill.workspace = true
+wake_transform_jsx.workspace = true
 wake_resolver.workspace = true
-wake_turbo.workspace = true
+wake_dataflow_engine = { workspace = true, features = ["incremental"] }
 wake_css.workspace = true
+wake_transform_css_polyfill.workspace = true
 wake_css_in_js.workspace = true
+wake_transform_css_in_js.workspace = true
 wake_graph.workspace = true
 wake_cache.workspace = true
 wake_federation_contract.workspace = true
@@ -30,6 +36,11 @@ sha2.workspace = true
 crossbeam-utils.workspace = true
 
 serde_json.workspace = true
+# BrowserBuildOptions exposes no browser targets. Keep the native CSS
+# lowering dependency (and its OS entropy backend) out of the standalone ABI.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+wake_transform_css_env.workspace = true
+
 [dev-dependencies]
 criterion.workspace = true
 tempfile.workspace = true
@@ -41,3 +52,9 @@ harness = false
 [[bench]]
 name = "northstar"
 harness = false
+
+[features]
+stage-profile = ["wake_common/stage-profile", "wake_dataflow_engine/stage-profile"]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix.workspace = true

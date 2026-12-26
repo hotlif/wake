@@ -152,7 +152,7 @@ fn control_discovery_tracks_nearest_ancestor_pnp_and_install_root_only() {
     std::fs::write(install.join("yarn.lock"), "lock").unwrap();
     std::fs::write(outer.path().join("package-lock.json"), "unrelated").unwrap();
 
-    let paths = project_control_paths(&root, &root, None);
+    let paths = project_control_paths(&root, &root, None, &[]);
     for expected in [
         install.join(".pnp.cjs"),
         install.join(".pnp.data.json"),
@@ -185,7 +185,7 @@ fn control_discovery_follows_an_explicit_entry_outside_the_project() {
     std::fs::write(external.join(".pnp.data.json"), "{}").unwrap();
     std::fs::write(external.join("yarn.lock"), "lock").unwrap();
 
-    let paths = project_control_paths(&root, &root, Some(&entry));
+    let paths = project_control_paths(&root, &root, Some(&entry), &[]);
     assert!(paths.contains(&external.join(".pnp.cjs")));
     assert!(paths.contains(&external.join(".pnp.data.json")));
     assert!(paths.contains(&external.join("yarn.lock")));
@@ -212,6 +212,7 @@ fn materialized_build_keeps_the_probe_owned_control_snapshot() {
             &prepared.config_dir,
             &prepared.root,
             prepared.explicit_entry.as_deref(),
+            &prepared.config.typescript.inherited_configs,
         ),
         probed_identity.controls
     );

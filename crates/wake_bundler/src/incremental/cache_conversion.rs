@@ -203,7 +203,7 @@ fn dep_kind_to_u8(k: DependencyKind) -> u8 {
 }
 fn u8_to_dep_kind(v: u8) -> Option<DependencyKind> {
     match v {
-        0 => Some(DependencyKind::Import),
+        0 | 4 => Some(DependencyKind::Import),
         1 => Some(DependencyKind::ExportFrom),
         2 => Some(DependencyKind::DynamicImport),
         3 => Some(DependencyKind::Require),
@@ -214,7 +214,11 @@ fn u8_to_dep_kind(v: u8) -> Option<DependencyKind> {
 pub(super) fn parsed_dep_to_cached(d: &ParsedDep) -> CachedDep {
     CachedDep {
         specifier: d.specifier.clone(),
-        kind: dep_kind_to_u8(d.kind),
+        kind: if d.injected_polyfill {
+            4
+        } else {
+            dep_kind_to_u8(d.kind)
+        },
         lo: d.span.lo,
         hi: d.span.hi,
     }
@@ -222,6 +226,7 @@ pub(super) fn parsed_dep_to_cached(d: &ParsedDep) -> CachedDep {
 pub(super) fn cached_dep_to_parsed(d: &CachedDep) -> ParsedDep {
     ParsedDep {
         specifier: d.specifier.clone(),
+        injected_polyfill: d.kind == 4,
         kind: u8_to_dep_kind(d.kind)
             .expect("wake_cache schema validation must reject unknown dependency kinds"),
         span: Span::new(d.lo, d.hi),
@@ -253,6 +258,12 @@ pub(super) fn runtime_liveness_to_cached(
         values
     };
     CachedLiveness {
+        pure_exports: l.pure_exports.iter().copied().map(resolve).collect(),
+        discarded_calls: l
+            .discarded_calls
+            .iter()
+            .map(|(name, span)| (resolve(*name), span.lo, span.hi))
+            .collect(),
         decls: l
             .decls
             .iter()
@@ -272,6 +283,20 @@ pub(super) fn runtime_liveness_to_cached(
             .namespace_imports
             .iter()
             .map(|(local, spec)| (resolve(*local), spec.clone()))
+            .collect(),
+        namespace_members: {
+            let mut entries = l
+                .namespace_members
+                .iter()
+                .map(|(a, b)| (resolve(*a), resolve(*b)))
+                .collect::<Vec<_>>();
+            entries.sort_unstable();
+            entries
+        },
+        dynamic_members: l
+            .dynamic_members
+            .iter()
+            .map(|(a, b)| (a.clone(), resolve(*b)))
             .collect(),
         reexport_star: l.reexport_star.clone(),
         ns_reexports: l
@@ -298,6 +323,12 @@ pub(super) fn cached_liveness_to_runtime(
 ) -> ModuleLiveness {
     let intern = |name: &str| interner.intern(name);
     ModuleLiveness {
+        pure_exports: l.pure_exports.iter().map(|name| intern(name)).collect(),
+        discarded_calls: l
+            .discarded_calls
+            .iter()
+            .map(|(name, lo, hi)| (intern(name), Span::new(*lo, *hi)))
+            .collect(),
         decls: l
             .decls
             .iter()
@@ -317,6 +348,16 @@ pub(super) fn cached_liveness_to_runtime(
             .namespace_imports
             .iter()
             .map(|(local, spec)| (intern(local), spec.clone()))
+            .collect(),
+        namespace_members: l
+            .namespace_members
+            .iter()
+            .map(|(a, b)| (intern(a), intern(b)))
+            .collect(),
+        dynamic_members: l
+            .dynamic_members
+            .iter()
+            .map(|(a, b)| (a.clone(), intern(b)))
             .collect(),
         reexport_star: l.reexport_star.clone(),
         ns_reexports: l

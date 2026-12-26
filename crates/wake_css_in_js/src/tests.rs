@@ -89,7 +89,7 @@ fn distinguishes_empty_owned_styles_from_modules_without_a_style_slot() {
     assert!(empty_style.owns_style_slot);
 
     let runtime_only = run("import { createVar } from '@crab-dev/css';\n\
-         export const accent = createVar('accent');");
+         export const accent = createVar('tomato');");
     assert!(runtime_only.diagnostics.is_empty());
     assert!(runtime_only.css.is_empty());
     assert!(!runtime_only.owns_style_slot);
@@ -786,7 +786,7 @@ fn module_seed_is_stable_across_windows_path_spellings() {
 fn compiles_keyframes_global_style_and_dynamic_variable_contract() {
     let r = run(
         "import { css, keyframes, globalStyle, createVar } from '@crab-dev/css';\n\
-         const accent = createVar('accent');\n\
+         const accent = createVar('tomato');\n\
          const spin = keyframes`from { opacity: 0; } to { opacity: 1; }`;\n\
          globalStyle`:root { color-scheme: light dark; }`;\n\
          const box = css`color: ${accent}; animation: ${spin} 1s linear;`;",
@@ -805,17 +805,14 @@ fn compiles_keyframes_global_style_and_dynamic_variable_contract() {
 }
 
 #[test]
-fn assign_vars_keeps_only_the_needed_runtime_import() {
-    let r = run(
-        "import { css, createVar, assignVars } from '@crab-dev/css';\n\
-         const accent = createVar('accent');\n\
+fn inline_keys_need_no_runtime_import() {
+    let r = run("import { css, createVar } from '@crab-dev/css';\n\
+         const accent = createVar('tomato');\n\
          const box = css`color: ${accent};`;\n\
-         export const style = assignVars({ [accent]: 'tomato' });",
-    );
+         export const style = { [accent]: 'tomato' };");
     assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
     assert!(r.css.contains("var(--crab-css-accent_"), "{}", r.css);
-    // 一条 mixed import 无法部分删除；assignVars 是明确且必要的小 runtime。
-    assert!(r.removable_import_spans.is_empty());
+    assert_eq!(r.removable_import_spans.len(), 1);
 }
 
 #[test]
@@ -959,7 +956,7 @@ fn every_alias_of_a_static_css_value_is_exported() {
     let it = Interner::new();
     let source = "import { css, createVar } from '@crab-dev/css';\n\
         const box = css`color: red;`;\n\
-        const accent = createVar('accent');\n\
+        const accent = createVar('tomato');\n\
         export { box as first, box as second, accent as a, accent as b };";
     let parsed = parse(source, &it, SourceType::TypeScript);
     let exports = parsed
@@ -1228,4 +1225,127 @@ export default token;"#;
     ] {
         assert!(bundled(&invalid).replacements.is_empty(), "{invalid}");
     }
+}
+
+#[test]
+fn five_api_variables_helpers_and_selectors() {
+    let result = run(r#"
+        import { css, createVar } from '@crab-dev/css';
+        const unit = 4;
+        function space(n = 2) { return `${n * unit}px`; }
+        const pad = (n: number) => `padding: ${space(n)};`;
+        const primary = createVar('red');
+        const theme = { nested: { accent: createVar(primary), opacity: createVar(0) } };
+        const icon = css`width: ${space()};`;
+        const button = css`${pad(3)} & ${icon} { color: ${theme.nested.accent}; opacity: ${theme.nested.opacity}; }`;
+    "#);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    for expected in [
+        "width: 8px",
+        "padding: 12px",
+        " .icon_",
+        ", var(--crab-css-primary_",
+        ", red))",
+        ", 0)",
+    ] {
+        assert!(
+            result.css.contains(expected),
+            "missing {expected} in {}",
+            result.css
+        );
+    }
+    assert_eq!(
+        result
+            .replacements
+            .values()
+            .filter(|s| s.starts_with("\"--crab-css-"))
+            .count(),
+        3
+    );
+    assert_eq!(result.removable_import_spans.len(), 1);
+}
+
+#[test]
+fn helpers_reject_unknown_effects_cycles_and_shadowed_or_dynamic_inputs() {
+    for declarations in [
+        "function size(n) { sideEffect(); return n; }",
+        "const size = n => Math.random() * n;",
+        "const size = n => size(n);",
+        "function size(n) {return n;} size = other;",
+        "const size = async n => n;",
+        "const size = n => window.innerWidth;",
+        "const size = n => n; let dynamic = 3;",
+    ] {
+        let arg = if declarations.contains("dynamic") {
+            "dynamic"
+        } else {
+            "3"
+        };
+        let result = run(&format!(
+            "{IMPORT}{declarations} const a = css`width: ${{size({arg})}}px;`;"
+        ));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("CRAB_CSS_STATIC_VALUE")),
+            "{declarations}"
+        );
+    }
+    let shadowed = run(&format!(
+        "{IMPORT} const size = n=>n; function render(size){{return css`width: ${{size(3)}}px;`}}"
+    ));
+    assert!(!shadowed.diagnostics.is_empty());
+}
+
+#[test]
+fn variables_keep_fallbacks_out_of_js_and_handle_no_default() {
+    let result = run(
+        "import {createVar,css} from '@crab-dev/css'; const v=createVar(); const a=css`color: ${v};`;",
+    );
+    let key = result
+        .replacements
+        .values()
+        .find(|v| v.starts_with(r#""--"#))
+        .unwrap()
+        .trim_matches('"');
+    assert!(result.css.contains(&format!("var({key})")));
+    assert!(!result.css.contains(":root"));
+    for input in ["sideEffect()", "true", "1 / 0", "{}", "null"] {
+        let result = run(&format!(
+            "import {{createVar}} from '@crab-dev/css'; const v=createVar({input});"
+        ));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("CRAB_CSS_STATIC_VALUE")),
+            "{input}"
+        );
+        assert!(result.replacements.is_empty());
+    }
+}
+
+#[test]
+fn multiple_class_selectors_and_explicit_dots() {
+    let r = run(
+        "import {css,globalStyle} from '@crab-dev/css'; const x=css`color:red;`;const y=css`color:blue;`;globalStyle`${x}, .${y} { color: green; }`;",
+    );
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    assert_eq!(r.css.matches(".x_").count(), 2, "{}", r.css);
+    assert_eq!(r.css.matches(".y_").count(), 2, "{}", r.css);
+    assert!(!r.css.contains("..y_"));
+}
+
+#[test]
+fn helper_defaults_use_lexical_bindings_and_reject_tdz() {
+    let good = run(
+        "import {css} from '@crab-dev/css'; const tone = function (mode = 'light') {return mode === 'dark' ? 'white' : 'black'}; const a=css`color: ${tone()}; background: ${tone('dark')};`;",
+    );
+    assert!(good.diagnostics.is_empty(), "{:?}", good.diagnostics);
+    assert!(good.css.contains("color: black") && good.css.contains("background: white"));
+    let bad = run(
+        "import {css} from '@crab-dev/css';const y=1;const f=(x=y,y=2)=>x;const a=css`opacity:${f()};`;",
+    );
+    assert!(!bad.diagnostics.is_empty());
 }

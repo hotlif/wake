@@ -4,8 +4,11 @@ use wake_ecma_parser::parse;
 use wake_ecma_semantic::{DeclKind, ScopeKind, SemanticModel, analyze};
 
 fn analyze_src(src: &str) -> (SemanticModel, Interner) {
+    analyze_goal(src, SourceType::Module)
+}
+fn analyze_goal(src: &str, goal: SourceType) -> (SemanticModel, Interner) {
     let interner = Interner::new();
-    let out = parse(src, &interner, SourceType::Module);
+    let out = parse(src, &interner, goal);
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
     let model = out.module.with_ast(|program| analyze(program, &interner));
     (model, interner)
@@ -463,8 +466,9 @@ fn function_params_and_closures() {
 
 #[test]
 fn parameters_and_var_function_redeclarations_share_one_binding_without_parameter_expressions() {
-    let (model, interner) = analyze_src(
+    let (model, interner) = analyze_goal(
         "function f(value) { var value; return value; } function g({ item }) { var item; return item; } function h(value) { function value() {} return value; } var mixed; function mixed() {} mixed;",
+        SourceType::Script,
     );
     for name in ["value", "item", "mixed"] {
         let name = interner.intern(name);

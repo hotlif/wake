@@ -13,6 +13,7 @@ use wake_lint_core::{
 use wake_resolver::ResolveOptions;
 
 pub(in crate::lint) struct Project<'a> {
+    pub script: Option<Arc<wake_common::ScriptOptions>>,
     pub root: &'a Path,
     pub documents: &'a BTreeMap<String, Arc<LintDocument>>,
     pub resolve: &'a ResolveOptions,
@@ -48,8 +49,9 @@ struct Prepared {
 
 impl Prepared {
     fn new(mut task: FileTask) -> Result<Self, WakeError> {
-        let module = enabled(&task.config, &task.path);
-        let typed = type_service::enabled(&task.config, &task.path);
+        let ordinary = task.config.processor_for(&task.path).is_none();
+        let module = ordinary && enabled(&task.config, &task.path);
+        let typed = ordinary && type_service::enabled(&task.config, &task.path);
         let active_extension = task.config.has_active_extensions(&task.path);
         if active_extension
             && (task.config.processor_for(&task.path).is_some()
@@ -116,7 +118,13 @@ impl Prepared {
         graph: Arc<ModuleGraph>,
         id: Option<ModuleId>,
         typed: Option<TypedSource>,
+        native: Vec<wake_common::Diagnostic>,
     ) -> Result<CompletedFile, WakeError> {
+        // A mixed project can also contain virtual sources. Keep their
+        // original mapping and single-file rule validation.
+        if self.task.config.processor_for(&self.task.path).is_some() {
+            return self.task.run();
+        }
         let language = source_type(&self.task.path)?;
         let entries = self
             .task
@@ -155,6 +163,9 @@ impl Prepared {
                 analysis_failure(error, &self.task.path, self.task.fix != LintFixMode::Off)
             })?
         };
+        if result.parse_diagnostics.is_empty() {
+            result.parse_diagnostics.extend(native);
+        }
         if let Some(baseline) = &mut self.task.baseline {
             baseline.apply(&self.text, &mut result)?;
         }
@@ -208,7 +219,13 @@ pub(in crate::lint) fn analyze(
             break;
         }
         for file in batch.run_window(jobs, cancellation)? {
-            let file = file?;
+            let mut file = file?;
+            if project.script.is_some()
+                && file.task.config.processor_for(&file.task.path).is_none()
+                && source_type(&file.task.path)?.is_typescript()
+            {
+                file.module = true;
+            }
             if file.text.len() > ModuleGraph::MAX_SOURCE_BYTES.saturating_sub(final_bytes) {
                 return Err(analysis(
                     "Module final selected source byte budget exceeded",
@@ -283,6 +300,31 @@ pub(in crate::lint) fn analyze(
     };
     let mut typed = typed.into_iter();
     let graph = Arc::new(ready.graph);
+    let mut native = wake_common::FxHashMap::default();
+    if let Some(script) = project.script {
+        let layers = graph
+            .typescript_layers()
+            .map_err(|e| analysis(&e.to_string()))?;
+        for layer in layers {
+            let mut layer = layer.into_iter();
+            loop {
+                let jobs: Vec<_> = layer
+                    .by_ref()
+                    .take(batch.batch_size())
+                    .map(|group| {
+                        let check = group.prepare(&native, script.clone());
+                        move || Ok(check())
+                    })
+                    .collect();
+                if jobs.is_empty() {
+                    break;
+                }
+                for result in batch.run_window(jobs, cancellation)? {
+                    native.extend(result?);
+                }
+            }
+        }
+    }
     let mut selected = ready.selected.into_iter();
     let mut prepared = prepared.into_iter();
     let mut completed = Vec::new();
@@ -301,7 +343,11 @@ pub(in crate::lint) fn analyze(
                 let typed = file
                     .typed
                     .then(|| typed.next().expect("each typed input was analyzed"));
-                move || file.finish(graph, id, typed)
+                let diagnostics = id
+                    .and_then(|key| native.remove(&key))
+                    .map(|result| result.diagnostics)
+                    .unwrap_or_default();
+                move || file.finish(graph, id, typed, diagnostics)
             })
             .collect();
         if jobs.is_empty() {

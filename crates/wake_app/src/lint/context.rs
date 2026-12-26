@@ -149,9 +149,7 @@ impl LintContext {
             }
         }
         let lint = if validate_configuration {
-            wake_config::load(&options.root)
-                .map_err(|e| failure(e.to_string()))?
-                .lint
+            super::load_lint_config(&options.root)?.lint
         } else {
             wake_config::load(&options.root)
                 .map(|config| config.lint)
@@ -369,6 +367,7 @@ impl LintCheck {
             Some(&inner.options.root),
             None,
             &mut dependencies,
+            super::SourceCheck::Lint,
         );
         let mut state = lock(&inner.state);
         if state.closed || state.generation != generation {

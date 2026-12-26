@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-pub(super) const SCHEMA_ID: u32 = 17;
+pub(super) const SCHEMA_ID: u32 = 26;
 pub(super) const MAX_BYTES: usize = 512 * 1024;
 const MIN_BASE: usize = 1024 * 1024;
 

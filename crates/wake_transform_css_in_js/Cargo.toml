@@ -1,0 +1,20 @@
+[package]
+name = "wake_transform_css_in_js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Crab CSS module transform for application and library builds"
+
+[lints]
+workspace = true
+
+[dependencies]
+wake_common.workspace = true
+wake_ecma_ast.workspace = true
+wake_css_in_js.workspace = true
+wake_transform.workspace = true
+
+[dev-dependencies]
+wake_ecma_parser.workspace = true
