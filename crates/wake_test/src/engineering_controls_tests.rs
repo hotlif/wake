@@ -326,11 +326,11 @@ fn never_settling_lifecycle_times_out_and_teardown_still_runs() {
     );
     fs::write(
         directory.path().join("setup.ts"),
-        "export default () => new Promise(() => {})",
+        "export default () => { globalThis.setupStarted = true; return new Promise(() => {}) }",
     )
     .unwrap();
     let marker = serde_json::to_string(&normalize_path(&directory.path().join("closed"))).unwrap();
-    fs::write(directory.path().join("teardown.ts"), format!("import {{writeFileSync}} from 'node:fs'; export default () => writeFileSync({marker}, 'yes')")).unwrap();
+    fs::write(directory.path().join("teardown.ts"), format!("import {{writeFileSync}} from 'node:fs'; export default () => writeFileSync({marker}, String(globalThis.setupStarted))")).unwrap();
     let result = run_tests(options(directory.path())).unwrap();
     assert!(!result.success);
     assert_eq!(result.counts.tests.total, 0);
@@ -342,7 +342,13 @@ fn never_settling_lifecycle_times_out_and_teardown_still_runs() {
                 && (item.message.contains("timeout") || item.message.contains("deadline"))),
         "{result:#?}"
     );
-    assert!(directory.path().join("closed").is_file());
+    assert_eq!(
+        fs::read_to_string(directory.path().join("closed"))
+            .ok()
+            .as_deref(),
+        Some("true"),
+        "{result:#?}"
+    );
 }
 
 #[test]

@@ -100,9 +100,8 @@ test('auto shares preserve one AOT + JSX graph across host, missing, partial and
       await write(join(dir, name, 'index.js'), code)
     }
     await pkg(context, "import { createContext } from '@crab-dev/aot-dom'; export const Theme = createContext('wrong')")
-    await pkg('@crab-dev/css', 'export const defineTokens = value => value')
-    await pkg('@crab-dev/rc-token-global', "import {defineTokens} from '@crab-dev/css';export default defineTokens({size:{md:'8px'}})")
-    await pkg('@crab-dev/rc-token-semantic', "import {defineTokens} from '@crab-dev/css';import palette from '@crab-dev/rc-token-global';export default defineTokens({gap:palette.size.md})")
+    await pkg('@crab-dev/rc-token-global', "export default {size:{md:'8px'}}")
+    await pkg('@crab-dev/rc-token-semantic', "import palette from '@crab-dev/rc-token-global';export default {gap:palette.size.md}")
     await pkg(button, `import { useContextReader } from '@crab-dev/aot-dom'
 import { jsx } from '@crab-dev/aot-dom/jsx-runtime'
 import { Theme } from '@crab-dev/rc-config-provider'

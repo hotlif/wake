@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "linux"))]
+use std::sync::{MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -450,6 +452,7 @@ impl<'a> ExactOutput<'a> {
 pub(super) struct RecordingFileSystem {
     inner: Arc<dyn FileSystem>,
     inputs: Arc<Mutex<ReadLog>>,
+    reads: Arc<wake_dataflow_engine::worker::flow::Inbox<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -483,59 +486,39 @@ struct ReadLog {
 // hashing, deduplication and scheduling metadata opens move off that lock.
 #[cfg(windows)]
 struct InputWorker {
-    send: Option<std::sync::mpsc::SyncSender<Vec<PathBuf>>>,
     pending: Vec<PathBuf>,
-    job: Option<thread::JoinHandle<RecordedInputs>>,
+    tail: Option<wake_dataflow_engine::worker::flow::Flow<RecordedInputs>>,
 }
 
 #[cfg(windows)]
 impl InputWorker {
-    fn start(inputs: &mut RecordedInputs) -> Option<Self> {
-        use std::sync::mpsc::sync_channel;
-        let (init, first) = sync_channel::<RecordedInputs>(1);
-        let (send, batches) = sync_channel::<Vec<PathBuf>>(8);
-        let job = thread::Builder::new()
-            .name("wake-input-log".into())
-            .spawn(move || {
-                let mut recorded = first.recv().expect("initial input records");
-                for batch in batches {
-                    for path in batch {
-                        recorded.insert(path);
-                    }
-                }
-                recorded
-            })
-            .ok()?;
-        // On spawn failure the caller still owns every record and pin.
-        init.send(std::mem::take(inputs))
-            .expect("running input collector");
-        Some(Self {
-            send: Some(send),
+    fn start(inputs: &mut RecordedInputs) -> Self {
+        let first = std::mem::take(inputs);
+        Self {
             pending: Vec::new(),
-            job: Some(job),
-        })
+            tail: Some(wake_dataflow_engine::global_executor().start(move || first)),
+        }
     }
 
     fn push(&mut self, path: PathBuf) {
         self.pending.push(path);
-        // Forward a complete preopen run while compilation is still in progress.
         if self.pending.len() == ntfs::PREOPEN_RUN {
-            self.send
-                .as_ref()
-                .unwrap()
-                .send(std::mem::take(&mut self.pending))
-                .expect("running input collector");
+            let batch = std::mem::take(&mut self.pending);
+            let previous = self.tail.take().unwrap();
+            self.tail = Some(previous.then(
+                wake_dataflow_engine::global_executor(),
+                move |mut recorded| {
+                    for path in batch {
+                        recorded.insert(path);
+                    }
+                    recorded
+                },
+            ));
         }
     }
 
     fn finish(mut self) -> RecordedInputs {
-        drop(self.send.take());
-        let mut recorded = self
-            .job
-            .take()
-            .unwrap()
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let mut recorded = self.tail.take().unwrap().finish();
         for path in self.pending.drain(..) {
             recorded.insert(path);
         }
@@ -546,9 +529,8 @@ impl InputWorker {
 #[cfg(windows)]
 impl Drop for InputWorker {
     fn drop(&mut self) {
-        drop(self.send.take());
-        if let Some(job) = self.job.take() {
-            let _ = job.join();
+        if let Some(job) = self.tail.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.finish()));
         }
     }
 }
@@ -568,19 +550,18 @@ impl RecordingFileSystem {
         Self {
             inner,
             inputs: Arc::default(),
+            reads: Arc::default(),
         }
     }
 
+    fn read_log(&self) -> std::sync::MutexGuard<'_, ReadLog> {
+        let mut log = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+        self.drain_reads(&mut log);
+        log
+    }
+
     pub(super) fn inputs(&self) -> Vec<PathBuf> {
-        let paths = self
-            .inputs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .finish()
-            .paths
-            .iter()
-            .cloned()
-            .collect();
+        let paths = self.read_log().finish().paths.iter().cloned().collect();
         Self::ordered(paths)
     }
 
@@ -588,7 +569,7 @@ impl RecordingFileSystem {
     /// reads have joined and later diagnostic reads do not affect the payload.
     pub(super) fn take_inputs(&self) -> Vec<PathBuf> {
         let paths = {
-            let mut log = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+            let mut log = self.read_log();
             std::mem::take(&mut log.finish().paths)
         };
         Self::ordered(paths.into_iter().collect())
@@ -606,42 +587,38 @@ impl RecordingFileSystem {
     }
 
     fn record(&self, path: &Path) {
-        let owned = path.to_path_buf();
-        let mut inputs = self
-            .inputs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.reads.send(path.to_path_buf());
+        // Windows can preopen pins early, but contended producers never wait.
         #[cfg(windows)]
-        if let Some(worker) = &mut inputs.worker {
-            worker.push(owned);
-            return;
+        if let Ok(mut log) = self.inputs.try_lock() {
+            self.drain_reads(&mut log);
         }
-        inputs.recorded.insert(owned);
-        #[cfg(windows)]
-        if inputs.recorded.paths.len() == 1024 && inputs.recorded.preopen.is_some() {
-            inputs.worker = InputWorker::start(&mut inputs.recorded);
+    }
+
+    fn drain_reads(&self, inputs: &mut ReadLog) {
+        for owned in self.reads.drain() {
+            #[cfg(windows)]
+            if let Some(worker) = &mut inputs.worker {
+                worker.push(owned);
+                continue;
+            }
+            inputs.recorded.insert(owned);
+            #[cfg(windows)]
+            if inputs.recorded.paths.len() == 1024 && inputs.recorded.preopen.is_some() {
+                inputs.worker = Some(InputWorker::start(&mut inputs.recorded));
+            }
         }
     }
 
     #[cfg(windows)]
     pub(super) fn prepare_pins(&self, root: &Path, batch_size: usize) {
-        self.inputs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .finish()
-            .preopen = ntfs::Preopen::new(root, batch_size);
+        self.read_log().finish().preopen = ntfs::Preopen::new(root, batch_size);
     }
 
     pub(super) fn take_pins(&self) -> PreparedPins {
         #[cfg(windows)]
         {
-            let preopen = self
-                .inputs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .finish()
-                .preopen
-                .take();
+            let preopen = self.read_log().finish().preopen.take();
             if let Some(preopen) = preopen {
                 return preopen.finish();
             }
@@ -684,8 +661,10 @@ impl FileSystem for RecordingFileSystem {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 static OUTPUT_COMMIT: Mutex<()> = Mutex::new(());
 pub(super) const OUTPUT_COMMIT_LOCK_FILE: &str = ".wake-output.lock";
+#[cfg(not(target_os = "linux"))]
 pub(super) const OUTPUT_COMMIT_LOCK_NAMESPACE: &str = "wake-output-publication-v1";
 const OUTPUT_COMMIT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_COMMIT_LOCK_RETRY: Duration = Duration::from_millis(10);
@@ -698,13 +677,15 @@ const OUTPUT_COMMIT_MUTEX_NAME: &str = "Global\\wake-output-publication-v1";
 
 /// The commit guard shared by every overlapping directory and exact-file publication.
 ///
-/// The process mutex makes thread semantics independent from operating-system lock quirks. The OS
+/// Linux flock excludes separately opened descriptors even in the same process.
+/// Other platforms keep an additional guard for platform-specific lock semantics. The OS
 /// lock has one environment-independent name for the whole machine/OS namespace, so nested and
 /// cross-project output scopes cannot select different lock inodes. Unix uses one fixed `/tmp`
 /// advisory-lock file; Windows uses a named mutex and treats an abandoned owner as acquisition.
 /// Exact outputs may never target the retained `.wake-output.lock` migration namespace, and Unix
 /// output scopes are revalidated against the live global lock inode.
 pub(super) struct OutputCommitLock {
+    #[cfg(not(target_os = "linux"))]
     _process: MutexGuard<'static, ()>,
     _os: OsOutputCommitLock,
     lock_paths: Vec<PathBuf>,
@@ -792,6 +773,7 @@ fn open_unix_output_commit_lock(path: &Path) -> std::io::Result<File> {
 pub(super) fn acquire_output_commit_lock(product: &str) -> Result<OutputCommitLock, WakeError> {
     let _progress = wake_common::progress::phase("publish-lock", || product.to_owned());
     let started = Instant::now();
+    #[cfg(not(target_os = "linux"))]
     let process = loop {
         match OUTPUT_COMMIT.try_lock() {
             Ok(process) => break process,
@@ -869,6 +851,7 @@ pub(super) fn acquire_output_commit_lock(product: &str) -> Result<OutputCommitLo
             .at(&path));
         }
         Ok(OutputCommitLock {
+            #[cfg(not(target_os = "linux"))]
             _process: process,
             _os: OsOutputCommitLock { _file: file },
             lock_paths: vec![path],
@@ -961,22 +944,30 @@ impl PathIdentity {
 
 // Only absolute lexical paths are invariant for the transaction. A relative input must
 // still resolve against the current working directory at each checkpoint.
-struct ProtectedInput<'a> {
-    path: &'a Path,
+#[derive(Clone)]
+struct ProtectedInput(Arc<InputRecord>);
+impl std::ops::Deref for ProtectedInput {
+    type Target = InputRecord;
+    fn deref(&self) -> &InputRecord {
+        &self.0
+    }
+}
+struct InputRecord {
+    path: PathBuf,
     absolute: std::sync::OnceLock<Option<(PathBuf, Arc<str>)>>,
     // A live handle pins an ID, but never proves that the path still names that file.
     #[cfg(windows)]
     pin: std::sync::OnceLock<ntfs::Pin>,
 }
 
-impl<'a> ProtectedInput<'a> {
-    fn new(path: &'a Path) -> Self {
-        Self {
-            path,
+impl ProtectedInput {
+    fn new(path: &Path) -> Self {
+        Self(Arc::new(InputRecord {
+            path: path.to_owned(),
             absolute: std::sync::OnceLock::new(),
             #[cfg(windows)]
             pin: std::sync::OnceLock::new(),
-        }
+        }))
     }
 
     // Normalize on the first lookup worker. Only lexical work is shared
@@ -985,7 +976,7 @@ impl<'a> ProtectedInput<'a> {
         self.absolute
             .get_or_init(|| {
                 self.path.is_absolute().then(|| {
-                    let normalized = normalize_path(self.path);
+                    let normalized = normalize_path(&self.path);
                     let key = Arc::from(path_key(&normalized));
                     (normalized, key)
                 })
@@ -996,9 +987,9 @@ impl<'a> ProtectedInput<'a> {
     fn identify(&self, batch: Option<&mut InputBatch>) -> Result<PathIdentity, WakeError> {
         match self.absolute() {
             Some((absolute, key)) => {
-                identify_normalized(self.path, absolute, key.clone(), true, batch)
+                identify_normalized(&self.path, absolute, key.clone(), true, batch)
             }
-            None => identify_path(self.path, true),
+            None => identify_path(&self.path, true),
         }
     }
 }
@@ -1026,7 +1017,7 @@ pub(super) struct PreparedPins {
 
 impl PreparedPins {
     #[cfg(windows)]
-    fn attach(mut self, inputs: &[ProtectedInput<'_>]) {
+    fn attach(mut self, inputs: &[ProtectedInput]) {
         for input in inputs {
             if let Some(file) = self.files.remove(input.path.as_os_str()) {
                 input.pin.get_or_init(|| ntfs::Pin::new(Arc::new(file)));
@@ -1035,7 +1026,7 @@ impl PreparedPins {
     }
 
     #[cfg(not(windows))]
-    fn attach(self, _: &[ProtectedInput<'_>]) {}
+    fn attach(self, _: &[ProtectedInput]) {}
 }
 
 pub(super) struct BundleInputs<'a> {
@@ -1096,8 +1087,8 @@ fn publish_exact_outputs_inner(
         .map(|path| ProtectedInput::new(path))
         .collect();
     pins.attach(&inputs);
-    let (_commit, mut staged) = thread::scope(|scope| {
-        let checks = InputChecks::new(scope, &inputs);
+    let (_commit, mut staged) = {
+        let checks = InputChecks::new(&inputs);
         checks.validate(candidates)?;
         validate_exact_output_lock_names(candidates)?;
         let commit = acquire_output_commit_lock("exact-file")?;
@@ -1119,31 +1110,36 @@ fn publish_exact_outputs_inner(
         validate_exact_output_commit_scope(candidates, commit.lock_paths())?;
 
         let mut staged = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            let parent = candidate.path.parent().expect("validated parent");
-            let mut temporary = tempfile::Builder::new()
-                .prefix(".wake-exact-stage-")
-                .tempfile_in(parent)
-                .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(parent))?;
-            temporary
-                .write_all(candidate.bytes)
-                .and_then(|()| temporary.flush())
-                .and_then(|()| temporary.as_file().sync_all())
-                .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(candidate.path))?;
-            staged.push(StagedOutput {
-                path: candidate.path.to_path_buf(),
-                staged: Some(temporary),
-                backup: None,
-                installed: false,
-            });
+        let io = wake_dataflow_engine::worker::flow::writers();
+        for group in candidates.chunks(io.num_threads()) {
+            let mut jobs = Vec::with_capacity(group.len());
+            for candidate in group {
+                let path = candidate.path.to_owned();
+                let bytes = candidate.bytes.to_vec();
+                jobs.push(io.start(move || {
+                    let temporary =
+                        super::prepare_output_file(&path, &bytes, ".wake-exact-stage-")?;
+                    Ok::<_, WakeError>(StagedOutput {
+                        path,
+                        staged: Some(temporary),
+                        backup: None,
+                        installed: false,
+                    })
+                }));
+            }
+            let mut results = Vec::with_capacity(group.len());
+            wake_dataflow_engine::worker::flow::ordered(jobs, |result| results.push(result));
+            for result in results {
+                staged.push(result?);
+            }
         }
         after_staging();
         // Staging can take time and external non-Wake actors are outside the commit lock protocol, so
         // repeat both identity checks immediately before the first destination mutation.
         checks.validate(candidates)?;
         validate_exact_output_commit_scope(candidates, commit.lock_paths())?;
-        Ok::<_, WakeError>((commit, staged))
-    })?;
+        (commit, staged)
+    };
 
     // Release any Windows input pins before replacing destinations.
     #[cfg(windows)]
@@ -1299,7 +1295,7 @@ fn rollback_exact_outputs(
 #[cfg(test)]
 thread_local! {
     static INPUT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static INPUT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INPUT_PARTITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn input_workers(len: usize) -> usize {
@@ -1313,7 +1309,7 @@ fn input_workers(len: usize) -> usize {
     workers.min(thread::available_parallelism().map_or(1, usize::from))
 }
 
-fn identify_batch(paths: &[ProtectedInput<'_>]) -> Result<Vec<PathIdentity>, WakeError> {
+fn identify_batch(paths: &[ProtectedInput]) -> Result<Vec<PathIdentity>, WakeError> {
     let mut lookup = (paths.len() > 1).then(InputBatch::default);
     #[cfg(windows)]
     if paths.len() >= ntfs::MIN_GROUP {
@@ -1325,145 +1321,67 @@ fn identify_batch(paths: &[ProtectedInput<'_>]) -> Result<Vec<PathIdentity>, Wak
         .collect()
 }
 
-enum InputTask {
-    Check,
-    Release(Vec<PathIdentity>),
+// Reuse immutable partitions across the four checkpoints, never a
+// filesystem result. No per-transaction thread waits for the next pass.
+struct InputChecks {
+    partitions: Vec<Arc<[ProtectedInput]>>,
 }
 
-// One scoped worker per non-local partition for the entire transaction. A worker
-// never touches the commit lock or runs application callbacks. A single reply
-// fits even when an earlier partition fails and the caller starts unwinding.
-struct InputPartition {
-    request: std::sync::mpsc::SyncSender<InputTask>,
-    result: std::sync::mpsc::Receiver<Result<Vec<PathIdentity>, WakeError>>,
-}
-
-impl InputPartition {
-    fn start<'scope>(
-        scope: &'scope thread::Scope<'scope, '_>,
-        paths: &'scope [ProtectedInput<'scope>],
-    ) -> Option<Self> {
-        use std::sync::mpsc::sync_channel;
-
-        let (request, work) = sync_channel(1);
-        let (reply, result) = sync_channel(1);
+impl InputChecks {
+    fn new(paths: &[ProtectedInput]) -> Self {
+        let width = paths.len().div_ceil(input_workers(paths.len())).max(1);
+        let partitions: Vec<_> = paths.chunks(width).map(Arc::from).collect();
         #[cfg(test)]
-        INPUT_SPAWNS.set(INPUT_SPAWNS.get() + 1);
-        thread::Builder::new()
-            .name("wake-output-check".into())
-            .spawn_scoped(scope, move || {
-                for task in work {
-                    let batch = match task {
-                        InputTask::Check => identify_batch(paths),
-                        InputTask::Release(handles) => {
-                            drop(handles);
-                            Ok(Vec::new())
-                        }
-                    };
-                    if reply.send(batch).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok()?;
-        Some(Self { request, result })
-    }
-}
-
-struct InputChecks<'a> {
-    local: &'a [ProtectedInput<'a>],
-    workers: Vec<InputPartition>,
-}
-
-impl<'a> InputChecks<'a> {
-    fn new(scope: &'a thread::Scope<'a, '_>, paths: &'a [ProtectedInput<'a>]) -> Self {
-        let count = input_workers(paths.len());
-        let mut workers = Vec::with_capacity(count - 1);
-        let mut local = paths;
-        // Assign from the end so a failed spawn leaves a contiguous prefix
-        // on the caller. Restore input order before looking at results.
-        if count > 1 {
-            for chunk in paths.chunks(paths.len().div_ceil(count)).skip(1).rev() {
-                let Some(worker) = InputPartition::start(scope, chunk) else {
-                    break;
-                };
-                workers.push(worker);
-                local = &local[..local.len() - chunk.len()];
-            }
-            workers.reverse();
-        }
-        Self { local, workers }
+        INPUT_PARTITIONS.set(partitions.len());
+        Self { partitions }
     }
 
     fn identify(&self) -> Result<Vec<Vec<PathIdentity>>, WakeError> {
         #[cfg(test)]
         INPUT_PASSES.set(INPUT_PASSES.get() + 1);
-        for worker in &self.workers {
-            worker
-                .request
-                .send(InputTask::Check)
-                .expect("running input worker");
+        if self.partitions.len() == 1 {
+            return identify_batch(&self.partitions[0]).map(|batch| vec![batch]);
         }
-        let mut inputs = Vec::with_capacity(1 + self.workers.len());
-        inputs.push(identify_batch(self.local)?);
-        for worker in &self.workers {
-            inputs.push(worker.result.recv().expect("input check result")?);
-        }
-        Ok(inputs)
+        wake_dataflow_engine::worker::flow::readers()
+            .fan_out(|submit| {
+                for paths in &self.partitions {
+                    let paths = paths.clone();
+                    submit(move || identify_batch(&paths));
+                }
+            })
+            .into_iter()
+            .collect()
     }
 
     fn validate(&self, candidates: &[ExactOutput<'_>]) -> Result<(), WakeError> {
         let inputs = self.identify()?;
         compare_exact_outputs(candidates, &inputs)?;
-        // Retain every handle through comparison, then close each partition
-        // on its original thread before staging or rechecking any paths.
-        let mut batches = inputs.into_iter();
-        let local = batches.next();
-        for (worker, batch) in self.workers.iter().zip(batches) {
-            worker
-                .request
-                .send(InputTask::Release(batch))
-                .expect("running input worker");
-        }
-        drop(local);
-        for worker in &self.workers {
-            worker
-                .result
-                .recv()
-                .expect("input release acknowledgement")?;
+        if inputs.len() > 1 {
+            wake_dataflow_engine::worker::flow::readers().fan_out(|submit| {
+                for batch in inputs {
+                    submit(move || drop(batch));
+                }
+            });
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
-fn identify_inputs(paths: &[ProtectedInput<'_>]) -> Result<Vec<Vec<PathIdentity>>, WakeError> {
-    thread::scope(|scope| InputChecks::new(scope, paths).identify())
+fn identify_inputs(paths: &[ProtectedInput]) -> Result<Vec<Vec<PathIdentity>>, WakeError> {
+    InputChecks::new(paths).identify()
 }
 
-// The directory fast path keeps a strong reference beyond the validation
-// batches. Release those last references in parallel as well, under the lock.
 #[cfg(windows)]
-fn release_input_pins(mut inputs: Vec<ProtectedInput<'_>>) {
-    let workers = input_workers(inputs.len());
-    if workers > 1 {
-        let batch_size = inputs.len().div_ceil(workers);
-        // Each worker releases the normalized names with their handles. If a
-        // thread cannot start, the owning vector still drops that whole chunk.
-        thread::scope(|scope| {
-            let release = |batch: &mut [ProtectedInput<'_>]| {
-                for input in batch {
-                    drop(input.pin.take());
-                    drop(input.absolute.take());
-                }
-            };
-            let (first, rest) = inputs.split_at_mut(batch_size);
-            for batch in rest.chunks_mut(batch_size) {
-                let _ = thread::Builder::new().spawn_scoped(scope, move || release(batch));
-            }
-            release(first);
-        });
-    }
+fn release_input_pins(inputs: Vec<ProtectedInput>) {
+    let size = inputs.len().div_ceil(input_workers(inputs.len())).max(1);
+    let mut inputs = inputs.into_iter();
+    wake_dataflow_engine::worker::flow::readers().fan_out(|submit| {
+        while inputs.len() != 0 {
+            let batch = inputs.by_ref().take(size).collect::<Vec<_>>();
+            submit(move || drop(batch));
+        }
+    });
 }
 
 fn compare_exact_outputs(
@@ -2229,7 +2147,11 @@ mod tests {
         assert!(super::ntfs::STATUS_QUERIES.get() >= checked + 31);
         // Read order and sorted publication order can differ. Simulate a
         // partial preopen batch with its only gap at the front of this group.
-        let first = inputs[0].pin.take().unwrap();
+        let first = std::sync::Arc::get_mut(&mut inputs[0].0)
+            .unwrap()
+            .pin
+            .take()
+            .unwrap();
         let sibling = inputs[2].pin.get().unwrap().file.as_raw_handle();
         let checked = super::identify_inputs(&inputs).unwrap();
         let handle = |index: usize| checked[0][index].file.as_ref().unwrap().as_raw_handle();
@@ -2244,16 +2166,14 @@ mod tests {
             &checked[0][1],
         ));
         let candidate = [ExactOutput::write(&output, b"new")];
-        let error = std::thread::scope(|scope| {
-            super::InputChecks::new(scope, &inputs).validate(&candidate)
-        })
-        .unwrap_err();
+        let error = super::InputChecks::new(&inputs)
+            .validate(&candidate)
+            .unwrap_err();
         assert_eq!(error.code, "WAKE_OUTPUT_COLLISION");
         std::fs::rename(&paths[0], root.join("gone")).unwrap();
-        let error = std::thread::scope(|scope| {
-            super::InputChecks::new(scope, &inputs).validate(&candidate)
-        })
-        .unwrap_err();
+        let error = super::InputChecks::new(&inputs)
+            .validate(&candidate)
+            .unwrap_err();
         assert_eq!(error.path.as_deref(), paths[0].to_str());
         assert_eq!(std::fs::read(output).unwrap(), b"old");
     }
@@ -2448,18 +2368,18 @@ mod tests {
     }
 
     #[test]
-    fn exact_output_reuses_workers_but_revalidates_all_four_times() {
+    fn exact_output_reuses_partitions_but_revalidates_all_four_times() {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("source.js");
         let output = fixture.path().join("out.js");
         std::fs::write(&source, "input").unwrap();
         for count in [1, 513] {
             super::INPUT_PASSES.set(0);
-            super::INPUT_SPAWNS.set(0);
+            super::INPUT_PARTITIONS.set(0);
             let inputs = vec![source.clone(); count];
             publish_exact_outputs(&[ExactOutput::write(&output, b"result")], &inputs).unwrap();
             assert_eq!(super::INPUT_PASSES.get(), 4);
-            assert_eq!(super::INPUT_SPAWNS.get(), super::input_workers(count) - 1);
+            assert_eq!(super::INPUT_PARTITIONS.get(), super::input_workers(count));
             assert_eq!(std::fs::read(&output).unwrap(), b"result");
         }
     }

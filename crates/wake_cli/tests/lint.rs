@@ -199,7 +199,7 @@ fn lint_hooks_emit_source_diagnostics_and_analysis_failure_exit_two() {
     let path = root.path().join("app.tsx");
     std::fs::write(
         &path,
-        "import {useState as h} from '@crab-dev/aot-dom'; function App(x) { if(x) h(0); }",
+        "import {useState as h} from '@crab-dev/aot-dom'; export function App(x) { if(x) h(0); }",
     )
     .unwrap();
     let run = || {
@@ -645,4 +645,245 @@ fn missing_stdin_filename_and_invalid_rules_are_usage_errors() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn format_is_isolated_and_check_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.tsx");
+    let source = "debugger;\nexport const el = <Box></Box>;  ";
+    std::fs::write(&path, source).unwrap();
+    std::fs::write(
+        dir.path().join("wake.config.toml"),
+        "[lint.rules]\n'aot-dom/self-closing-comp'='error'",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wake"))
+            .current_dir(dir.path())
+            .args(args)
+            .arg("app.tsx")
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    assert_eq!(run(&["fmt", "--check"]), Some(1));
+    assert_eq!(run(&["check"]), Some(1));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    assert_eq!(run(&["fmt"]), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "debugger;\nexport const el = <Box></Box>;\n"
+    );
+    assert_eq!(run(&["fmt", "--check"]), Some(0));
+    assert_eq!(run(&["check"]), Some(1));
+}
+
+#[test]
+fn check_typescript_uses_project_imports_without_emitting_or_affecting_lint() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(
+        dir.join("model.ts"),
+        "export const value = 'text';\nexport type Count = number;\n",
+    )
+    .unwrap();
+    let source = "import { value } from './model.js';\nimport type { Count } from './model.js';\nexport const bad: number = value;\nexport const count: Count = 'wrong';\nexport const local: boolean = 1;\n";
+    std::fs::write(dir.join("entry.tsx"), source).unwrap();
+    let run = |mode: &str, expected: i32| {
+        let output = Command::new(env!("CARGO_BIN_EXE_wake"))
+            .current_dir(dir)
+            .args([mode, "entry.tsx", "--format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let result = run("check", 1);
+    assert_eq!(result["errorCount"], 3, "{result}");
+    assert_eq!(result["files"].as_array().unwrap().len(), 1);
+    let errors = result["files"][0]["diagnostics"].as_array().unwrap();
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|d| d["code"] == "TS2322")
+            .map(|d| d["location"]["line"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [3, 4, 5]
+    );
+    assert_eq!(run("lint", 0)["errorCount"], 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("entry.tsx")).unwrap(),
+        source
+    );
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"noCheck":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(run("check", 0)["errorCount"], 0);
+    std::fs::write(dir.join("entry.tsx"), "export enum Color { Red }\n").unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"erasableSyntaxOnly":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run("check", 1)["files"][0]["diagnostics"][0]["code"],
+        "TS1294"
+    );
+}
+
+#[test]
+fn check_preserves_processor_inputs_cycles_and_inherited_strictness() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    for (file, text) in [
+        (
+            "a.ts",
+            "import { b } from './b.js';\nexport const a: string = 'a';\nexport const wrong: boolean = b;\n",
+        ),
+        (
+            "b.ts",
+            "import { a } from './a.js';\nexport const b: number = 1;\nexport const wrong: number = a;\n",
+        ),
+        (
+            "c.ts",
+            "export function identity(value) { return value; }\nexport const title: string = null;\n",
+        ),
+        ("base.json", r#"{"compilerOptions":{"strict":true}}"#),
+        ("tsconfig.json", r#"{"extends":"./base.json"}"#),
+        ("readme.md", "Hello\n\n```js\ndebugger;\n```\n"),
+        (
+            "wake.config.toml",
+            "[lint]\nfiles=['**/*.ts','**/*.md']\n[lint.processors]\n'**/*.md'='markdown'\n",
+        ),
+    ] {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_wake"))
+        .current_dir(dir)
+        .args(["check", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 4);
+    assert_eq!(result["errorCount"], 5, "{result}");
+    for (i, code) in ["TS2322", "TS2322", "TS7006", "js/no-debugger"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(files[i]["diagnostics"][0]["code"], code, "{result}");
+    }
+}
+
+#[test]
+fn check_follows_erased_type_reexports_and_aliases() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"paths":{"@model/*":["./src/*"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/user.ts"),
+        "export interface User { name: string; }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("entry.ts"),"import type { Person } from '@model/index.js';\nexport const user: Person = { name: 42 };\n").unwrap();
+    for text in [
+        "export type { User as Person } from './user.js';",
+        "export { type User as Person } from './user.js';",
+        "import type { User } from './user.js'; export type { User as Person };",
+    ] {
+        std::fs::write(dir.join("src/index.ts"), text).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_wake"))
+            .current_dir(dir)
+            .args(["check", "entry.ts", "--format", "json"])
+            .output()
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            result["files"][0]["diagnostics"][0]["code"], "TS2322",
+            "{text} {result}"
+        );
+    }
+}
+
+#[test]
+fn check_type_stars_follow_aliases_and_respect_export_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    for (name, body) in [
+        (
+            "model.ts",
+            "export interface Box<T> { value: T; }\nexport const runtime = 1;",
+        ),
+        ("left.ts", "export type * from './model.js';"),
+        ("right.ts", "export type { Box } from './model.js';"),
+        ("other.ts", "export interface Box<T> { value: string; }"),
+        (
+            "entry.ts",
+            "import type { Box } from './api.js';\nexport const data: Box<number> = { value: 'wrong' };\n",
+        ),
+    ] {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+    let check = |api: &str, path: &str| {
+        std::fs::write(dir.join("api.ts"), api).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_wake"))
+            .current_dir(dir)
+            .args(["check", path, "--format", "json"])
+            .output()
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        result["files"][0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| {
+                d["code"]
+                    .as_str()
+                    .filter(|s| s.starts_with("TS"))
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        check("export type * from './left.js';", "entry.ts"),
+        ["TS2322"]
+    );
+    assert_eq!(
+        check(
+            "export type * from './left.js'; export type * from './right.js';",
+            "api.ts"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        check(
+            "export type * from './left.js'; export type * from './right.js';",
+            "entry.ts"
+        ),
+        ["TS2322"]
+    );
+    assert!(check("export type * as Models from './model.js';", "entry.ts").is_empty());
+    let conflict = "export type * from './left.js'; export type * from './other.js';";
+    assert_eq!(check(conflict, "api.ts"), ["TS2308"]);
+    assert_eq!(check(conflict, "entry.ts"), ["TS2322"]);
+    let reversed = "export type * from './other.js'; export type * from './left.js';";
+    assert_eq!(check(reversed, "api.ts"), ["TS2308"]);
+    assert!(check(reversed, "entry.ts").is_empty());
+    let mixed = "export type * from './left.js'; export * from './other.js';";
+    assert_eq!(check(mixed, "api.ts"), ["TS2308"]);
+    assert_eq!(check(mixed, "entry.ts"), ["TS2322"]);
+    let explicit = format!("{conflict} export type {{ Box }} from './other.js';");
+    assert!(check(&explicit, "api.ts").is_empty());
+    assert!(check(&explicit, "entry.ts").is_empty());
 }

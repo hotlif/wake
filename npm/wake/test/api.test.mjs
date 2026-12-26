@@ -81,6 +81,22 @@ export default { protocol: 'wake.lint.extension.v1', sdkMajor: 1, name: '@demo/w
   }
 })
 
+test('native lint preserves advice across ESM and CommonJS without fixing or failing CI', async () => {
+  const source = "import {Panel, Other} from './panel.js'; const effect = start(); export const view = <Panel/>;"
+  const options = { stdin: { filename: 'main.tsx', text: source }, maxWarnings: 0, fix: 'dry-run' }
+  const result = await esmApi.lint(options)
+  assert.deepEqual(await commonjs.lint(options), result)
+  assert.equal(result.exitCode, 0)
+  assert.equal(result.warningCount, 0)
+  const file = result.files[0]
+  assert.equal(file.changed, false)
+  assert.deepEqual(file.diagnostics.map(d => source.slice(d.start, d.end)), ['Other', 'effect'])
+  assert.ok(file.diagnostics.every(d => d.severity === 'note' && !d.fix && d.code === 'compiler/unused-binding'))
+  const config = (await esmApi.lint({ printConfig: 'main.tsx' })).config
+  assert.equal(config.rules['compiler/unused-binding'].source, 'preset:wake@1')
+  assert.equal(config.rules['compiler/unused-binding'].level, 'info')
+})
+
 test('native lint module graphs share catalog source overlays cache bypass and failures', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wake-native-lint-modules-'))
   let context
@@ -90,7 +106,8 @@ test('native lint module graphs share catalog source overlays cache bypass and f
     const rules = { 'import/no-cycle': 'error', 'import/no-unresolved': 'error' }
     const options = { root, paths: ['a.ts'], rules, cache: true }
     const catalog = (await esmApi.lint({ listRules: true })).catalog.rules.filter(rule => rule.analysis === 'module-graph')
-    assert.equal(catalog.length, 6)
+    assert.equal(catalog.length, 8)
+    assert.deepEqual(catalog.filter(rule => rule.id.startsWith('compiler/')).map(rule => rule.id), ['compiler/discarded-call', 'compiler/unused-export'])
     assert.ok(catalog.every(rule => rule.defaultLevel === 'off' && !rule.fixable))
     assert.equal(catalog.find(rule => rule.id === 'import/order').optionsSchema.properties.groups.type, 'array')
     const result = await esmApi.lint(options)
@@ -198,7 +215,7 @@ test('native lint undefined values and JSX roots use globals across disk and ove
   const root = await mkdtemp(join(tmpdir(), 'wake-native-undefined-'))
   const rules = { 'js/no-undef': 'error', 'aot-dom/jsx-no-undef': 'error' }
   try {
-    await writeFile(join(root, 'a.tsx'), 'const node=<External value={injected}/>;')
+    await writeFile(join(root, 'a.tsx'), 'export const node=<External value={injected}/>;')
     const cold = await esmApi.lint({ root, rules, cache: true })
     assert.deepEqual(cold.files[0].diagnostics.map(d => d.code), ['aot-dom/jsx-no-undef', 'js/no-undef'])
     const globals = { External: 'readonly', injected: 'writable' }
@@ -208,7 +225,7 @@ test('native lint undefined values and JSX roots use globals across disk and ove
       assert.equal(clean.result.errorCount, 0)
       assert.equal(clean.result.cache.misses, 1)
       assert.equal((await context.check()).result.cache.hits, 1)
-      context.updateDocument({ filename: 'a.tsx', version: 1, text: 'const node=<External/>; missing;' })
+      context.updateDocument({ filename: 'a.tsx', version: 1, text: 'export const node=<External/>; missing;' })
       const overlay = await context.check()
       assert.equal(overlay.result.cache.bypassed, 1)
       assert.deepEqual(overlay.result.files[0].diagnostics.map(d => d.code), ['js/no-undef'])
@@ -241,7 +258,7 @@ test('native lint unused binding filters and JSX usage are shared by CJS ESM and
   const root = await mkdtemp(join(tmpdir(), 'wake-native-unused-'))
   try {
     await writeFile(join(root, 'a.tsx'), "import { Component, Other } from 'ui'; export const node=<Component/>; const _ignored=1;")
-    const rules = { 'js/no-unused-vars': { level: 'error', options: { vars_ignore_pattern: '^_' } } }
+    const rules = { 'aot-dom/jsx-uses-vars': 'off', 'js/no-unused-vars': { level: 'error', options: { vars_ignore_pattern: '^_' } } }
     const cold = await esmApi.lint({ root, rules, cache: true })
     assert.equal(cold.errorCount, 2)
     const jsxRules = { ...rules, 'aot-dom/jsx-uses-vars': 'warn' }
@@ -432,7 +449,7 @@ test('native lint checks Hooks identities and propagates analysis limits', async
   try {
     const catalog = (await esmApi.lint({ listRules: true })).catalog
     assert.equal(catalog.rules.find((r) => r.id === 'aot-dom/rules-of-hooks').analysis, 'scope-control-flow')
-    const text = "import {useState as h} from '@crab-dev/aot-dom'; function App(x) { if(x) h(0); }"
+    const text = "import {useState as h} from '@crab-dev/aot-dom'; export function App(x) { if(x) h(0); }"
     const options = { root, stdin: { filename: 'app.tsx', text }, rules }
     const result = await esmApi.lint(options)
     assert.deepEqual(result.files[0].diagnostics.map((d) => d.messageId), ['conditional'])
@@ -447,7 +464,7 @@ test('native lint checks original Hook dependencies and custom effect aliases', 
   const root = await mkdtemp(join(tmpdir(), 'wake-lint-dependencies-'))
   try {
     const rules = { 'aot-dom/exhaustive-deps': { level: 'error', options: { additional_effect_hooks: '^useObserve$' } } }
-    const text = "import {useLayoutEffect, useState} from '@crab-dev/aot-dom'; import {useObserve as observe} from 'store'; function App(props) { const [value,set] = useState(0); useLayoutEffect(() => { set(1); consume(props.name); }, []); observe(() => consume(value), []); }"
+    const text = "import {useLayoutEffect, useState} from '@crab-dev/aot-dom'; import {useObserve as observe} from 'store'; export function App(props) { const [value,set] = useState(0); useLayoutEffect(() => { set(1); consume(props.name); }, []); observe(() => consume(value), []); }"
     const options = { root, rules, stdin: { filename: 'app.tsx', text } }
     const result = await esmApi.lint(options)
     assert.equal(result.errorCount, 2)
@@ -473,7 +490,7 @@ test('native lint exposes the accessibility catalog and checks original JSX valu
   }
   const result = await esmApi.lint({
     root: fileURLToPath(new URL('../../../', import.meta.url)),
-    stdin: { filename: 'virtual.tsx', text: 'const el=<><img/><a/><label/><div aria-labl="x" aria-hidden="bad" role="unknown"/><div role="button" onClick={run}/></>;' },
+    stdin: { filename: 'virtual.tsx', text: 'export const el=<><img/><a/><label/><div aria-labl="x" aria-hidden="bad" role="unknown"/><div role="button" onClick={run}/></>;' },
     rules: Object.fromEntries(catalog.map((rule) => [rule.id, 'error'])),
   })
   assert.deepEqual([...new Set(result.files[0].diagnostics.map((diagnostic) => diagnostic.code))].sort(), catalog.map((rule) => rule.id).sort())
@@ -520,7 +537,7 @@ test('native lint distinguishes original type imports from ambient and generic b
   const text = "import { Used, Shared, Generic, Runtime } from 'pkg'; let used: Used; type Local<Generic> = Generic; declare namespace N { interface Shared {} } declare namespace N { const value: Shared; } const value = Runtime;"
   const result = await esmApi.lint({
     root: fileURLToPath(new URL('../../../', import.meta.url)),
-    stdin: { filename: 'type-imports.ts', text }, rules: { [id]: 'error' },
+    stdin: { filename: 'type-imports.ts', text }, rules: { 'compiler/unused-binding': 'off', [id]: 'error' },
   })
   assert.equal(result.errorCount, 1)
   assert.deepEqual(result.files[0].diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.messageId]), [[id, 'type']])
@@ -538,6 +555,7 @@ test('native lint checks declaration identity, ordering and shadow options', asy
     root: fileURLToPath(new URL('../../../', import.meta.url)),
     stdin: { filename: 'binding-rules.mjs', text: 'var repeated; var repeated; let outer; {let outer;} later; let later;' },
     rules: {
+      'compiler/unused-binding': 'off',
       'js/no-redeclare': 'error',
       'js/no-shadow': { level: 'error', options: { hoist: false } },
       'js/no-use-before-define': { level: 'error', options: { functions: false } },
@@ -1128,8 +1146,21 @@ test('reuses one real native test context across runs and watch control', async 
     assert.equal(second.success, true)
     assert.notEqual(first.runId, second.runId)
     completedRunIds.push(first.runId, second.runId)
+    // Watch schedules an initial run. Register before starting so even a
+    // synchronous event flush cannot race the assertions or stopWatch().
+    const options = { signal: AbortSignal.timeout(30_000) }
+    const initialRun = Promise.all([
+      once(context, 'runStart', options),
+      once(context, 'runComplete', options),
+    ])
     context.startWatch()
     assert.equal(context.watching, true)
+    const [[start], [result]] = await initialRun
+    assert.equal(start.watching, true)
+    assert.equal(result.runId, start.runId)
+    assert.equal(result.success, true)
+    assert.ok(!completedRunIds.includes(result.runId))
+    completedRunIds.push(result.runId)
     context.stopWatch()
     assert.equal(context.watching, false)
   } finally {
@@ -1137,7 +1168,7 @@ test('reuses one real native test context across runs and watch control', async 
     await rm(cwd, { recursive: true, force: true })
   }
   assert.deepEqual(events.map(([type]) => type), [
-    'start', 'complete', 'start', 'complete', 'closed',
+    'start', 'complete', 'start', 'complete', 'start', 'complete', 'closed',
   ])
   assert.deepEqual(
     events.filter(([type]) => type === 'start').map(([, runId]) => runId),

@@ -19,7 +19,7 @@ napi-derive.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wake_app.workspace = true
-wake_cli.workspace = true
+wake_cli = { workspace = true, features = ["dynamic-tls"] }
 wake_common.workspace = true
 wake_ecma_ast.workspace = true
 wake_ecma_codegen.workspace = true

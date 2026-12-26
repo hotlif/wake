@@ -7,16 +7,15 @@ status = "stable"
 
 # AOT DOM 与 TypeScript
 
-Wake 负责把 TSX 编译成浏览器代码，TypeScript 负责检查类型。下面把这两部分配置对齐。
+Wake 默认检查模块内的基础类型并生成浏览器代码。项目级类型检查请继续运行 `tsc --noEmit`。
 
 ## 配置 JSX
 
-Wake 处理 `.jsx` 和 `.tsx`，TSX 默认使用 `@crab-dev/aot-dom` 的 JSX 入口。Wake 配置负责生成代码，TypeScript 配置负责编辑器和独立检查，两者都要设置。
+Wake 处理 `.jsx` 和 `.tsx`，TSX 默认使用 `@crab-dev/aot-dom` 的 JSX 入口。标准 JSX 选项统一写在项目根目录的 `tsconfig.json`。
 
 ```toml title="wake.config.toml 中的 AOT DOM 配置"
 [aot_dom]
 enabled = true
-jsx_import_source = "@crab-dev/aot-dom"
 ```
 
 ```json title="tsconfig.json"

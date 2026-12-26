@@ -600,3 +600,76 @@ fn bundle_option_validation_is_owned_by_the_application_layer() {
         assert_eq!(error.code, "WAKE_CONFIG", "{external}");
     }
 }
+
+#[test]
+fn project_tsconfig_controls_type_diagnostics_and_classic_jsx() {
+    let fixture = Fixture::new("tsconfig-transform");
+    fixture.write(
+        "src/index.tsx",
+        "const value: string = 123; globalThis.view = <b>{value}</b>;",
+    );
+    let run = || {
+        bundle(
+            BundleOptions {
+                project: fixture.project(),
+                entry: Some("src/index.tsx".into()),
+                ..BundleOptions::default()
+            },
+            &CancellationToken::default(),
+        )
+    };
+    fixture.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"jsx":"react","jsxFactory":"h"}}"#,
+    );
+    let error = run().unwrap_err();
+    assert!(
+        error
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("TS2322")),
+        "{error:?}"
+    );
+    fixture.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"jsx":"react","jsxFactory":"h","noCheck":true}}"#,
+    );
+    let output = run().unwrap();
+    assert!(
+        output.code.contains("h(") && !output.code.contains("jsx-runtime"),
+        "{}",
+        output.code
+    );
+}
+
+#[test]
+fn browser_bundle_applies_auto_import_style_configuration() {
+    let fixture = Fixture::new("auto-import-style");
+    fixture.write("src/index.js", "import '../button/esm/index.mjs';");
+    fixture.write("button/package.json", r#"{"name":"@example/ui-button"}"#);
+    fixture.write("button/esm/index.mjs", "globalThis.button = true;");
+    fixture.write("button/dist/theme.css", ".button { color: rebeccapurple; }");
+    let run = || {
+        bundle(
+            BundleOptions {
+                project: fixture.project(),
+                entry: Some("src/index.js".into()),
+                ..BundleOptions::default()
+            },
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .code
+    };
+    assert!(!run().contains("rebeccapurple"));
+    fixture.write(
+        "wake.config.toml",
+        r#"[[transform.auto_import_style]]
+package = "@example/ui-*"
+style = "dist/theme.css"
+"#,
+    );
+    assert!(run().contains("rebeccapurple"));
+    fixture.write("wake.config.toml", "[transform]\nauto_import_style = []");
+    assert!(!run().contains("rebeccapurple"));
+}

@@ -854,3 +854,51 @@ fn watch_plan_revision_changes_only_when_the_snapshot_value_changes() {
     );
     assert_eq!(plan.read().unwrap().revision, WatchPlanRevision(1));
 }
+
+#[test]
+fn directory_writer_and_memory_result_publish_the_same_entry() {
+    let fixture = Fixture::new("shared-directory-output");
+    let options = BuildOptions {
+        project: fixture.project(),
+        write: true,
+        source_map: true,
+        ..Default::default()
+    };
+    let mut prepared = prepare_build(&options).unwrap();
+    let mut session = create_session(&mut prepared, &options, true).unwrap();
+    let cancel = CancellationToken::default();
+    let path = prepared.root.join("src/index.js");
+    for value in ["初始", "改变长度后的输出"] {
+        fixture.write("src/index.js", &format!("console.log('{value}');"));
+        let written = execute_context_session_build(
+            &prepared,
+            &options,
+            &mut session,
+            std::slice::from_ref(&path),
+            true,
+            &cancel,
+        )
+        .unwrap();
+        assert!(written.code.is_none());
+        let file = written
+            .files
+            .iter()
+            .find(|f| matches!(f.kind, OutputFileKind::Chunk))
+            .unwrap();
+        let js = std::fs::read_to_string(prepared.outdir.join(&file.path)).unwrap();
+        assert_eq!(js.len(), file.bytes);
+        let map = std::fs::read(prepared.outdir.join(format!("{}.map", file.path))).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&map).unwrap()["sources"].is_array());
+        let memory = build(
+            BuildOptions {
+                project: fixture.project(),
+                write: false,
+                source_map: true,
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(memory.code.as_deref(), Some(js.as_str()));
+    }
+}

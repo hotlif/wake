@@ -12,7 +12,7 @@ pub(super) type Plan = BTreeMap<String, SharedDescriptor>;
 
 fn preset(name: &str) -> bool {
     matches!(name, AOT | "dayjs" | "date-fns" | "lodash" | "lodash-es")
-        // Token contracts are compile-time inputs to defineTokens and css.
+        // Token contracts are compile-time inputs to CSS extraction.
         // Keep the whole palette/semantic closure available to the evaluator.
         || name.starts_with("@crab-dev/rc-") && !name.starts_with("@crab-dev/rc-token-")
             && name != "@crab-dev/rc-realm"

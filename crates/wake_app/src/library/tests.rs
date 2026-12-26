@@ -269,6 +269,8 @@ border = "1px solid $ref(color.primary)"
     let result = fixture.generate().unwrap();
     assert!(result.success);
     let generated = fs::read_to_string(fixture.path("generated/token.ts")).unwrap();
+    assert!(!generated.contains("@crab-dev/css"));
+    assert_eq!(generated.matches("as const").count(), 2);
     assert!(generated.contains("'color.text': '--button-color-text'"));
     assert!(
         generated.contains("'text': `var(${vars['color.text']}, var(--base-color-primary, red))`")

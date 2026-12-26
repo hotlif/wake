@@ -181,7 +181,9 @@ fn p1_forced_candidate_collisions_are_rejected_before_writing() {
         }
         let stage = tempfile::tempdir().unwrap();
         let error = cache_publication::Release::new(&output)
-            .and_then(|release| write_build_output(&output, stage.path(), Some(&release)))
+            .and_then(|release| {
+                write_build_output(&std::sync::Arc::new(output), stage.path(), Some(&release))
+            })
             .expect_err("same address with different bytes");
         assert_eq!(error.code, "WAKE_OUTPUT_COLLISION");
         assert!(bytes(stage.path()).is_empty());

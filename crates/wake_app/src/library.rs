@@ -417,8 +417,18 @@ fn generate_source(
         })
         .collect::<Vec<_>>()
         .join(",\n");
+    let suffix = if matches!(
+        Path::new(&config.build.output)
+            .extension()
+            .and_then(|s| s.to_str()),
+        Some("ts" | "mts" | "cts" | "tsx")
+    ) {
+        " as const"
+    } else {
+        ""
+    };
     Ok(format!(
-        "/**\n * THIS FILE IS AUTO-GENERATED. DO NOT MODIFY MANUALLY.\n */\n\nimport {{ defineTokens }} from '@crab-dev/css';\n\nexport const vars = defineTokens({{\n{vars_body}\n}});\n\nconst token = defineTokens({{\n{body}\n}});\n\nexport default token;\n"
+        "/**\n * THIS FILE IS AUTO-GENERATED. DO NOT MODIFY MANUALLY.\n */\n\nexport const vars = {{\n{vars_body}\n}}{suffix};\n\nconst token = {{\n{body}\n}}{suffix};\n\nexport default token;\n"
     ))
 }
 
@@ -603,7 +613,9 @@ pub fn build_library(
         .unwrap_or_else(|| PathBuf::from("src/index.ts"));
     let entry_path = absolute_from(&root, &entry);
 
-    let graph = LibraryGraph::scan(LibraryGraphOptions::new(&root, &entry_path))
+    let mut graph_options = LibraryGraphOptions::new(&root, &entry_path);
+    graph_options.jsx = library_jsx(&root, Some(&mut graph_options.resolve.alias))?;
+    let graph = LibraryGraph::scan(graph_options)
         .map_err(|error| WakeError::new("WAKE_LIBRARY_BUILD", error).at(&entry_path))?;
     cancellation.check()?;
     let esm = graph
@@ -906,3 +918,20 @@ fn path_to_slash(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests;
+
+fn library_jsx(
+    root: &Path,
+    aliases: Option<&mut Vec<(String, PathBuf)>>,
+) -> Result<wake_bundler::JsxOptions, WakeError> {
+    let ts = wake_config::load_typescript(root).map_err(|e| {
+        WakeError::new("WAKE_LIBRARY_BUILD", e.to_string()).at(&root.join("tsconfig.json"))
+    })?;
+    if let Some(aliases) = aliases {
+        aliases.extend(ts.paths);
+    }
+    Ok(wake_bundler::JsxOptions {
+        script: ts.script,
+        development: false,
+        import_source: ts.jsx_import_source,
+    })
+}
