@@ -435,10 +435,12 @@ fn dead_statement_cleanup_keeps_throwing_primitive_operators() {
 
 #[test]
 fn merges_safe_statement_runs_without_merging_using_or_directives() {
-    let (program, _) = optimize(
+    let mut program = lower_with_source_type(
         r#""use strict";let a=sideA();let b=sideB();first();second();using resource=open();using other=open2();"#,
-        TypedPassOptions::default(),
+        SourceType::Module,
     );
+    optimize_typed_program(&mut program, TypedPassOptions::default()).unwrap();
+    program.validate().unwrap();
     assert_eq!(
         count(&program, |node| matches!(
             node,
