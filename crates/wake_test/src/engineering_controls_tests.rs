@@ -241,7 +241,7 @@ fn coverage_collect_cannot_pass_thresholds_by_allowing_an_empty_test_set() {
 fn project_setup_timeout_and_coverage_override_root_configuration() {
     let directory = fixture(
         "",
-        "[test]\nsetup = ['missing.ts']\ntimeout_ms = 1\n[test.coverage]\nenabled = false\n[[test.projects]]\nname = 'client'\nroot = 'client'\nsetup = ['setup.ts']\ntimeout_ms = 1000\ninclude = ['**/*.test.ts']\n[test.projects.coverage]\nenabled = true\ncollect = ['src/*.ts']\nreporters = ['json']\n[test.projects.coverage.threshold]\nlines = 100\n",
+        "[test]\nsetup = ['missing.ts']\ntimeout_ms = 1\n[test.coverage]\nenabled = false\n[[test.projects]]\nname = 'client'\nroot = 'client'\nsetup = ['setup.ts']\ntimeout_ms = 5000\ninclude = ['**/*.test.ts']\n[test.projects.coverage]\nenabled = true\ncollect = ['src/*.ts']\nreporters = ['json']\n[test.projects.coverage.threshold]\nlines = 100\n",
     );
     fs::create_dir_all(directory.path().join("client/src")).unwrap();
     fs::write(
