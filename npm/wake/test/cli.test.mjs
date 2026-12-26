@@ -47,7 +47,7 @@ test('version and plain bundles ignore the Node API override and skip interactiv
   } finally {
     await rm(root, { recursive: true, force: true })
   }
-})
+}, matrixOptions)
 
 test('missing native CLI fails without falling back to the addon or PATH', () => {
   const result = spawnSync('node', [cli, '--version'], {
@@ -310,7 +310,7 @@ test('bundle parser errors use the Rust CLI usage exit code', () => {
   assert.equal(invalidPlatform.status, 2)
   assert.match(invalidPlatform.stderr, /WAKE_CONFIG/)
   assert.match(invalidPlatform.stderr, /browser, node/)
-})
+}, matrixOptions)
 
 test('library token generates the configured TypeScript file', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'wake-cli-token-'))
@@ -387,7 +387,7 @@ test('federation build emits a standalone container from project configuration',
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }
-})
+}, matrixOptions)
 
 test('federation init and lock use the shared native control-plane services', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'wake-cli-federation-'))
@@ -412,7 +412,7 @@ test('federation init and lock use the shared native control-plane services', as
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }
-})
+}, matrixOptions)
 
 for (const command of [
   'build', 'bundle', 'dev', 'lint', 'test', 'parse', 'tokenize',
