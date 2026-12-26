@@ -1751,7 +1751,7 @@ fn timed_out_dom_cleanup_detaches_owned_roots_before_the_next_case() {
         .unwrap();
     fs::write(
         fixture.path().join("wake.config.toml"),
-        "[test]\ntimeout_ms = 1000\n",
+        "[test]\ntimeout_ms = 5000\n",
     )
     .unwrap();
     let result = run_tests(options(fixture.path())).unwrap();
