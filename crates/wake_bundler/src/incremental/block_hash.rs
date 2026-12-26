@@ -240,7 +240,7 @@ fn word(bytes: &[u8], i: usize) -> u64 {
 
 fn contribution(bytes: &[u8], secret_start: usize) -> Lanes {
     let mut sums = [0u64; 8];
-    for (s, stripe) in bytes.chunks_exact(64).enumerate() {
+    for (s, stripe) in bytes.as_chunks::<64>().0.iter().enumerate() {
         let off = secret_start + 8 * s;
         let key = &SECRET[off..off + 64];
         for i in 0..8 {

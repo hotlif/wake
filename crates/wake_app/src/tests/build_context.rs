@@ -869,7 +869,7 @@ fn directory_writer_and_memory_result_publish_the_same_entry() {
     let cancel = CancellationToken::default();
     let path = prepared.root.join("src/index.js");
     for value in ["初始", "改变长度后的输出"] {
-        fixture.write("src/index.js", &format!("console.log('{value}');"));
+        fixture.write("src/index.js", format!("console.log('{value}');"));
         let written = execute_context_session_build(
             &prepared,
             &options,

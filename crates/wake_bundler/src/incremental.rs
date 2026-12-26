@@ -5140,25 +5140,15 @@ impl IncrementalBundler {
             let cache = &self.load_cache;
             // With no previous diagnostics or side outputs only changed
             // loaders and parsers can introduce any. Both inputs are ID ordered.
-            let count = if graph.replay_all {
-                next_id as usize
-            } else {
-                changed.len()
-            };
-            for index in 0..count {
-                let id = if graph.replay_all {
-                    index as u32
-                } else {
-                    changed[index]
-                };
+            let replay = |id: u32| {
                 let Some(rec) = modules.get(&id) else {
-                    continue;
+                    return;
                 };
                 if let Some(parsed) = &rec.parsed {
                     extend_module_diagnostics(&mut diagnostics, &parsed.diagnostics, &rec.path);
                 }
                 let Some(loaded) = cache.entries.get(&rec.path) else {
-                    continue;
+                    return;
                 };
                 extend_module_diagnostics(&mut diagnostics, &loaded.css_warnings, &rec.path);
                 collected_assets.extend(
@@ -5171,6 +5161,11 @@ impl IncrementalBundler {
                 if let Some(css) = &loaded.css {
                     collected_css.push((id, css.clone()));
                 }
+            };
+            if graph.replay_all {
+                (0..next_id).for_each(replay);
+            } else {
+                changed.iter().copied().for_each(replay);
             }
             static_edit = graph
                 .assembly
