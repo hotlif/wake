@@ -1,7 +1,38 @@
 import type { Cleanup } from '../types/index.js'
 import type { Measurements } from './scope.js'
 
+export interface HotSnapshot {
+  layout: string
+  movable?: Map<unknown, Element | null>
+  ids?: Map<string, Element | null>
+  refs: { current: unknown }[]
+  hosts: Map<Node, {
+    keyed: Map<unknown, Element | null>
+    named: Map<string, Element | null>
+    ordered: Element[]
+    offset: number
+    next: ChildNode | null
+    last: ChildNode
+  }>
+  selections: Map<HTMLSelectElement, string[]>
+  unused: Set<ChildNode>
+  boundary: object
+  values: unknown[]
+  ordered: HotSnapshot[]
+  cursor: number
+  keyed: Map<unknown, HotSnapshot>
+}
+
 export interface Root {
+  hotCells?: {
+    layout: string
+    boundary: object
+    key: unknown
+    values: unknown[]
+    cells: Signal<unknown>[]
+    refs: { current: unknown }[]
+    restoring?: HotSnapshot
+  }
   parent?: Root
   queued: number
   order: number
@@ -274,7 +305,7 @@ export function signalReader<T>(value: T) {
   const read = () => { track(source); return source.value }
   read[cell] = source
   // A debugger can inspect a paused render without subscribing its active observer.
-  if ((globalThis as { __WAKE_DEBUG_STATE__?: boolean }).__WAKE_DEBUG_STATE__) {
+  if (typeof globalThis !== 'undefined' && (globalThis as { __WAKE_DEBUG_STATE__?: boolean }).__WAKE_DEBUG_STATE__) {
     Object.defineProperty(read, 'value', { get: () => source.value })
   }
   return read
