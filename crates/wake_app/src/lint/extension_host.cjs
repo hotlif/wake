@@ -298,7 +298,7 @@ async function run(request, packages) {
     fields(setting, ['id', 'level', 'options'], 'rule setting')
     if (typeof setting.id !== 'string' || requested.has(setting.id)) fail(`invalid or duplicate requested rule: ${setting.id}`)
     requested.add(setting.id)
-    if (!['off', 'warn', 'error'].includes(setting.level)) fail(`${setting.id} has an invalid level`)
+    if (!['off', 'info', 'warn', 'error'].includes(setting.level)) fail(`${setting.id} has an invalid level`)
     object(setting.options, `${setting.id} options`)
     if (Object.keys(setting.options).length !== 0) fail(`${setting.id} options are unsupported by the manifest`)
     const selected = declaredRules.get(setting.id)

@@ -1,12 +1,20 @@
 use wake_lint_core::{LintOptions, RuleLevel, SourceType, lint_text};
 
 fn rules(source: &str) -> Vec<String> {
-    lint_text(source, SourceType::Tsx, &LintOptions::default())
-        .unwrap()
-        .diagnostics
-        .into_iter()
-        .map(|d| d.rule_id)
-        .collect()
+    lint_text(
+        source,
+        SourceType::Tsx,
+        &LintOptions {
+            recommended: false,
+            presets: vec!["recommended@1".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .diagnostics
+    .into_iter()
+    .map(|d| d.rule_id)
+    .collect()
 }
 
 #[test]

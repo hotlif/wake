@@ -50,7 +50,13 @@ fn parameters_control_only_their_documented_rule_behavior() {
             .iter()
             .map(|d| d.rule_id.as_str())
             .collect::<Vec<_>>(),
-        ["js/no-empty", "js/no-constant-condition", "js/eqeqeq"]
+        [
+            "js/no-empty",
+            "compiler/unreachable",
+            "js/no-constant-condition",
+            "js/eqeqeq",
+            "compiler/unreachable"
+        ]
     );
 }
 

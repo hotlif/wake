@@ -174,6 +174,7 @@ pub struct LintEffectiveRule {
 fn level_name(level: RuleLevel) -> &'static str {
     match level {
         RuleLevel::Off => "off",
+        RuleLevel::Info => "info",
         RuleLevel::Warn => "warn",
         RuleLevel::Error => "error",
     }
@@ -181,6 +182,20 @@ fn level_name(level: RuleLevel) -> &'static str {
 
 fn failure(message: impl Into<String>) -> WakeError {
     WakeError::new("WAKE_LINT_CONFIG", message)
+}
+
+// The build configuration loader also reads tsconfig and its inherited files.
+// Failures in those inputs belong to project analysis, including watch recovery.
+fn load_lint_config(root: &Path) -> Result<wake_config::Config, WakeError> {
+    use wake_config::ConfigError;
+    wake_config::load(root).map_err(|error| match &error {
+        ConfigError::Parse(path, _) | ConfigError::Io(path, _)
+            if path != &root.join(wake_config::CONFIG_FILE) =>
+        {
+            WakeError::new("WAKE_LINT_ANALYSIS", error.to_string())
+        }
+        _ => failure(error.to_string()),
+    })
 }
 
 fn analysis_failure(error: wake_lint_core::LintError, path: &str, fixing: bool) -> WakeError {
@@ -200,7 +215,7 @@ pub fn parse_lint_rule_argument(input: &str) -> Result<(String, serde_json::Valu
     if id.is_empty() {
         return Err(failure("--rule requires a rule ID"));
     }
-    let value = if matches!(value, "off" | "warn" | "error") {
+    let value = if matches!(value, "off" | "info" | "warn" | "error") {
         serde_json::Value::String(value.into())
     } else {
         serde_json::from_str(value)
@@ -236,6 +251,7 @@ pub fn parse_lint_environment_argument(input: &str) -> Result<String, WakeError>
 fn core_level(level: LintRuleLevel) -> RuleLevel {
     match level {
         LintRuleLevel::Off => RuleLevel::Off,
+        LintRuleLevel::Info => RuleLevel::Info,
         LintRuleLevel::Warn => RuleLevel::Warn,
         LintRuleLevel::Error => RuleLevel::Error,
     }
@@ -336,6 +352,7 @@ impl ConfiguredLint {
         base.presets = config.presets;
         base.report_unused_disable = match config.report_unused_disable {
             LintRuleLevel::Off => RuleLevel::Off,
+            LintRuleLevel::Info => RuleLevel::Info,
             LintRuleLevel::Warn => RuleLevel::Warn,
             LintRuleLevel::Error => RuleLevel::Error,
         };
@@ -1045,7 +1062,9 @@ fn present_result(
         .collect();
     diagnostics.extend(result.diagnostics.into_iter().map(|diagnostic| {
         let value = Diagnostic::new(
-            if diagnostic.level == RuleLevel::Error {
+            if diagnostic.level == RuleLevel::Info {
+                Severity::Note
+            } else if diagnostic.level == RuleLevel::Error {
                 Severity::Error
             } else {
                 Severity::Warning
@@ -1176,7 +1195,105 @@ fn lint_project_scheduled(
         expected_root,
         scheduler,
         &mut BTreeSet::new(),
+        SourceCheck::Lint,
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SourceCheck {
+    Lint,
+    Format,
+    FormatCheck,
+    Check,
+}
+
+/// Shared entry for read-only project checks and explicit formatting.
+pub fn check_sources(
+    root: PathBuf,
+    paths: Vec<String>,
+    mode: SourceCheck,
+    cancellation: &CancellationToken,
+) -> Result<LintProjectResult, WakeError> {
+    let options = LintProjectOptions {
+        root,
+        paths,
+        fix: if mode == SourceCheck::Format {
+            LintFixMode::Write
+        } else {
+            LintFixMode::Off
+        },
+        ..Default::default()
+    };
+    lint_project_observed(
+        options,
+        cancellation,
+        &BTreeMap::new(),
+        None,
+        None,
+        &mut BTreeSet::new(),
+        mode,
+    )
+}
+
+fn configure_checks(config: &mut wake_config::Lint, mode: SourceCheck) {
+    if mode == SourceCheck::Lint {
+        return;
+    }
+    let format_only = mode != SourceCheck::Check;
+    if format_only {
+        config.recommended = false;
+        config.presets.clear();
+        config.report_unused_disable = LintRuleLevel::Off;
+        config.rules.retain(|id, _| id.starts_with("style/"));
+        // Virtual processors have no reversible mapping for formatter edits.
+        config.ignore.extend(config.processors.keys().cloned());
+        config.extensions.clear();
+        config.types = None;
+    }
+    for entry in &mut config.overrides {
+        if format_only {
+            entry.rules.retain(|id, _| id.starts_with("style/"));
+        }
+        for (id, setting) in &mut entry.rules {
+            if id.starts_with("style/") {
+                style_error(setting);
+            }
+        }
+    }
+    for rule in wake_lint_core::RULES
+        .iter()
+        .filter(|r| r.id.starts_with("style/") && r.fixable)
+    {
+        let setting = config
+            .rules
+            .entry(rule.id.into())
+            .or_insert(LintRuleSetting::Level(LintRuleLevel::Error));
+        style_error(setting);
+    }
+    if !format_only && !config.processors.is_empty() {
+        // Markdown prose is masked with spaces before linting. Do not
+        // report formatting errors against those synthetic characters.
+        config.overrides.push(wake_config::LintOverride {
+            files: config.processors.keys().cloned().collect(),
+            rules: config
+                .rules
+                .keys()
+                .filter(|id| id.starts_with("style/"))
+                .map(|id| (id.clone(), LintRuleSetting::Level(LintRuleLevel::Off)))
+                .collect(),
+            ..Default::default()
+        });
+    }
+}
+
+fn style_error(setting: &mut LintRuleSetting) {
+    if matches!(setting.level(), LintRuleLevel::Off) {
+        return;
+    }
+    match setting {
+        LintRuleSetting::Level(level) => *level = LintRuleLevel::Error,
+        LintRuleSetting::Options(options) => options.level = LintRuleLevel::Error,
+    }
 }
 
 fn lint_project_observed(
@@ -1186,6 +1303,7 @@ fn lint_project_observed(
     expected_root: Option<&Path>,
     scheduler: Option<&execution::Scheduler>,
     dependencies: &mut BTreeSet<PathBuf>,
+    mode: SourceCheck,
 ) -> Result<LintProjectResult, WakeError> {
     dependencies.clear();
     cancellation.check()?;
@@ -1230,7 +1348,11 @@ fn lint_project_observed(
     if !root.is_dir() {
         return Err(failure("lint root must be a directory"));
     }
-    let config = wake_config::load(&root).map_err(|error| failure(error.to_string()))?;
+    let mut config = load_lint_config(&root)?;
+    configure_checks(&mut config.lint, mode);
+    let script = (mode == SourceCheck::Check
+        && (!config.typescript.script.no_check || config.typescript.script.erasable_syntax_only))
+        .then(|| Arc::new(config.typescript.script.clone()));
     if !config.lint.extensions.is_empty() && !options.allow_extensions {
         return Err(failure(
             "lint extensions require --allow-lint-extensions or allowExtensions: true",
@@ -1326,6 +1448,7 @@ fn lint_project_observed(
                 &batch,
                 cancellation,
                 modules::Project {
+                    script: script.clone(),
                     root: &root,
                     documents,
                     resolve: &resolve,
@@ -1379,7 +1502,10 @@ fn lint_project_observed(
             config.includes(relative)
                 && (selectors.is_empty()
                     || selectors.iter().any(|selector| selector.matches(relative)))
-                && modules::needs_project(&config, relative)
+                && (modules::needs_project(&config, relative)
+                    || (script.is_some()
+                        && config.processor_for(relative).is_none()
+                        && source_type(relative).is_ok_and(|ty| ty.is_typescript())))
         });
         let mut matched = vec![false; selectors.len()];
         let mut identities = HashSet::new();
@@ -1488,6 +1614,7 @@ fn lint_project_observed(
                     &batch,
                     cancellation,
                     modules::Project {
+                        script: script.clone(),
                         root: &root,
                         documents,
                         resolve: &resolve,

@@ -27,9 +27,9 @@ files = ["**/*.test.ts"]
 rules = { "js/no-debugger" = "off" }
 ```
 
-规则等级为 `off`、`warn`、`error`；参数使用 `{ level = "warn", options = { allow_null = true } }`。
+规则等级为 `off`、`info`、`warn`、`error`。参数使用 `{ level = "warn", options = { allow_null = true } }`。
 未知字段、规则、预设和参数类型均报错，包含 off 规则及未匹配的 override。
-`recommended = false` 从全部关闭开始。默认推荐启用：
+`recommended = false` 从全部关闭开始。默认使用 `wake@1` 预设，也可通过 `presets = ["wake"]` 显式选择。
 
 | 规则 | 默认等级 |
 | --- | --- |
@@ -39,13 +39,38 @@ rules = { "js/no-debugger" = "off" }
 | `js/no-dupe-keys` | error |
 | `js/eqeqeq` | warn |
 | `js/no-constant-condition` | warn |
+| `ts/ban-ts-comment` | warn |
+| `aot-dom/jsx-no-duplicate-props`、`aot-dom/rules-of-hooks` | error |
+| `aot-dom/jsx-uses-vars` | warn，供变量引用分析使用 |
+| `compiler/unused-binding`、`compiler/unreachable`、`compiler/dead-branch` | info |
+| `compiler/dynamic-namespace-access` | info |
+
+## 编译优化提示
+
+`info` 在 JSON 诊断中使用 `severity = "note"`，不占用警告额度，也不写入基线。
+编辑器可以淡化可能移除的源码。所有 `compiler/` 规则都不提供自动修复。
+`const unused = start()` 只标记绑定名，仍需保留可观察的初始化副作用。
+不可达语句和常量条件排除的分支会标出相应范围。动态命名空间访问可能保留更多导出，
+此时只说明原因。启用 `js/no-unused-vars` 或 `js/no-unreachable` 后由对应规则接管同类诊断。
+
+需要跨文件证据时，对项目文件显式开启下列规则。它们使用项目模块图，不适用于独立 stdin 输入。
+
+```toml
+[lint.rules]
+"compiler/unused-export" = "info"
+"compiler/discarded-call" = "info"
+```
+
+前者检查当前图中没有消费者读取的具名导出，后者检查可证明无副作用且未使用结果的直接导入调用。
+没有上游导入的模块按公开入口处理。动态导入保留所有导出，无法解析依赖时保守跳过。
+分析范围取决于项目输入，库的外部用户可能不在图内。实际优化结果仍取决于构建入口和配置。
 
 `no-empty` 允许含真实注释的空块，不检查函数体。重复 case 只比较已知字面量，不推断动态表达式。
 重复对象键允许 getter/setter 配对。常量条件只检查可证明恒定的表达式；这些规则不提供类型分析。
 
 ## JSX 与 Hook 规则
 
-以下 JSX 规则默认关闭，可在 `[lint.rules]` 显式启用，适用于 JSX/TSX 的原始标签：
+以下 JSX 规则的默认等级见上表，未列出的默认关闭。可在 `[lint.rules]` 显式启用，适用于 JSX/TSX 的原始标签：
 
 | 规则 | 检查范围 |
 | --- | --- |
@@ -215,11 +240,11 @@ never 保留同一行必须的分隔与可能连接相邻表达式的分号；�
 含 with 或未遮蔽的直接 eval 的文件保守跳过未使用检查。
 `js/no-duplicate-imports` 接受 `allow_separate_type_imports = false`（默认）；设为 true 时允许纯类型与
 值导入各保留一次。其他规则的参数见下表及 `--list-rules` 返回的 schema；未登记参数会报错。
-覆盖顺序为：默认关闭 → 默认 recommended（如启用） →
+覆盖顺序为：默认关闭 → 默认 wake@1（如启用） →
 `[lint].presets` 声明顺序 → `[lint.rules]` → 匹配的 overrides 声明顺序 → 请求 `rules`。
 每次整体替换该规则的等级与参数；使用等级简写会恢复该规则的默认参数。
 
-`presets = ["aot-dom@1", "style@1"]` 可启用版本化预设：recommended@1 是上述六条默认规则；
+`presets = ["aot-dom@1", "style@1"]` 可启用版本化预设：recommended@1 保留早期的六条 JS 规则；
 aot-dom@1 启用四条 JSX 规则、rules-of-hooks、no-state-mutation、no-stale-narrowing 和 no-implicit-snapshot。no-danger、self-closing-comp 与 no-implicit-snapshot 为 warn，其余为 error。
 style@1 启用 eol-last/warn。all@2 是三者并集。无版本号的别名指向当前版本。
 新规则不会静默加入旧版本预设。
