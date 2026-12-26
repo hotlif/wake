@@ -681,7 +681,11 @@ test('Federation declarations stay parser-owned, frozen, and bind without text r
   assert.match(tsdoc, /pub struct FrozenDeclarationGraph\b/)
   assert.match(tsdoc, /pub trait DeclarationFileSystem\b/)
   assert.match(tsdoc, /pub fn render_ambient_with\b/)
-  assert.match(tsdoc, /let facts = parse_declaration_facts\(&source, source_type\)/)
+  assert.match(
+    tsdoc,
+    /if is_declaration_file_path\(&path\)\s*\{\s*validate_declaration_module_allow_any\(&source, source_type\)\s*\}\s*else\s*\{\s*parse_declaration_facts\(&source, source_type\)/,
+    'declaration files require ambient validation and implementation files require parser facts',
+  )
   assert.match(tsdoc, /DeclarationImportUsage::RuntimeSideEffect/)
   assert.match(
     tsdoc,
