@@ -449,11 +449,13 @@ mod storage_tests {
     fn repeated_labels_and_stateless_code_share_storage_only() {
         let mut g = Graph::<u64>::new("reuse");
         let mut port = g.input();
-        for _ in 0..2048 {
+        // Keep the graph above the 1024-node block compilation threshold.
+        let pairs = if cfg!(miri) { 512 } else { 2048 };
+        for _ in 0..pairs {
             port = g.stage(port, Stage::new("inc", |v| v + 1));
             port = g.stage(port, Stage::new("double", |v| v * 2));
         }
-        assert_eq!(g.program.nodes.len(), 4097);
+        assert_eq!(g.program.nodes.len(), pairs * 2 + 1);
         assert_eq!(g.program.table.len(), 3);
         assert_eq!(g.labels.len(), 2);
         assert!(g.program.extra.is_empty());

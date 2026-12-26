@@ -46,7 +46,9 @@ type AnyValue = Arc<dyn Any + Send + Sync>;
 type Recompute = Arc<dyn Fn() -> (AnyValue, Hash64) + Send + Sync>;
 
 /// 分片数（2 的幂，便于按位取模）。
-const SHARD_COUNT: usize = 128;
+// Miri interprets every empty partition on each fork. Keep multiple shards
+// and exercise collisions without paying for the production capacity.
+const SHARD_COUNT: usize = if cfg!(miri) { 4 } else { 128 };
 /// A value fingerprinted on a worker, before the driver publishes a revision.
 /// The fingerprint must always travel with the exact value that produced it.
 pub struct PreparedInput<T> {

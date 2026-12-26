@@ -29,6 +29,7 @@ fn failed_owner_wakes_waiter_and_allows_retry() {
 fn concurrent_append_and_colliding_tasks_survive_fork() {
     let mut engine = Engine::new();
     let start = Arc::new(Barrier::new(8));
+    let per_worker = if cfg!(miri) { 4 } else { 128u64 };
     let handles = std::thread::scope(|s| {
         let engine = &engine;
         let jobs = (0..8u64)
@@ -37,9 +38,9 @@ fn concurrent_append_and_colliding_tasks_survive_fork() {
                 s.spawn(move || {
                     engine.enter(|| {
                         start.wait();
-                        (0..128u64)
+                        (0..per_worker)
                             .map(|i| {
-                                let n = 128 * worker + i;
+                                let n = per_worker * worker + i;
                                 let input = engine.new_input(n);
                                 let id = TaskId(n << 20);
                                 let out = query(id, move || *input.read() + 1);
