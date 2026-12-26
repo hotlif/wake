@@ -10,8 +10,8 @@ use std::{
 use wake_bundler::{BuildOptions, BuildRequest, BuildSession};
 use wake_common::MemoryFileSystem;
 fn source(n: usize, mode: &str) -> String {
-    let seed = if n % 2 == 0 { 1 } else { 2 };
-    let ty = if n % 2 == 0 {
+    let seed = if n.is_multiple_of(2) { 1 } else { 2 };
+    let ty = if n.is_multiple_of(2) {
         "number"
     } else {
         "number | string"

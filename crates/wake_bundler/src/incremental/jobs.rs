@@ -38,6 +38,10 @@ impl EmitLinkerData {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Direct is the per-module cold build path. Keep inputs inline to avoid a second allocation per job."
+)]
 enum OptimizerInputs {
     Direct {
         parsed: Option<Arc<ParsedModule>>,
