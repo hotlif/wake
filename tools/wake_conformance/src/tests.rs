@@ -33,3 +33,14 @@ fn rewriting_baseline_does_not_hide_lost_passes() {
     assert_eq!(base.lost_passes(&removed), ["x"]);
     assert!(make("fail:parse").lost_passes(&base).is_empty());
 }
+
+#[test]
+fn prior_pass_filter_is_babel_specific() {
+    assert!(!suites::in_scope("babel", "flow/expect-plugin/input.js"));
+    assert!(suites::in_scope(
+        "babel",
+        "es2022/nested-control-flow/input.js"
+    ));
+    assert!(suites::in_scope("babel", "jsx/errors/no-flow/input.js"));
+    assert!(suites::in_scope("typescript", "compiler/flow/input.ts"));
+}

@@ -67,6 +67,9 @@ fn digest(cases: &[Case]) -> String {
         ))
         .unwrap();
         hash.update(meta);
+        if let Some(rule) = c.required_diagnostic.or(c.option_error) {
+            hash.update(rule.as_bytes());
+        }
         hash.update(c.source.as_bytes());
     }
     crate::hex(hash)
@@ -188,7 +191,8 @@ fn main() {
             )),
             "check" => {
                 if let Some(dir) = &previous {
-                    let base = Baseline::read(&dir.join(format!("{name}.json")));
+                    let mut base = Baseline::read(&dir.join(format!("{name}.json")));
+                    base.results.retain(|id, _| suites::in_scope(name, id));
                     for id in base.lost_passes(&baseline) {
                         eprintln!("{name}/{id}: previously passed on base branch");
                         failed = true;
