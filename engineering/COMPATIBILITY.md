@@ -17,8 +17,7 @@
 - 从项目起点向上发现 `wake.config.toml` 或 `package.json`；
 - `root_dir` 改变项目根；
 - 内置 `@` 指向 `src`、`@@` 指向根，自定义 alias 叠加；
-- Browserslist、TypeScript 和 define 使用声明字段。JSX 转换由 `[aot_dom]` 配置。
-  默认启用，`jsx_import_source` 默认为 `@crab-dev/aot-dom`。未知的顶层配置键按常规忽略。
+- Browserslist 和 define 使用 TOML 声明字段。标准语言选项读取同目录的 `tsconfig.json`。缺省使用 `@crab-dev/aot-dom`。
 
 ## M2 — 扫描、入口与 HTML
 

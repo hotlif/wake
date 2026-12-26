@@ -17,7 +17,7 @@ Vue 和 AngularJS 尚无已验证的语法、组件模型、样式或运行时�
 ## Decision
 
 1. parser 继续拥有 JSX grammar、作用域、Span、props/spread、开发 source 信息、collision-free 本地名、
-   import 插入位置和依赖记录；`wake_ecma_transform` 拥有 React automatic-runtime 计划、runtime 路径、
+   import 插入位置和依赖记录；`wake_transform_jsx` 拥有 React automatic-runtime 计划、runtime 路径、
    固定候选 binding 顺序、实际 helper usage 以及最终调用 ABI 的 AST helper。
 2. 新增不发布的 `wake_compiler_core`，用同一个进程内 `Interner` 提供 `parse_module`、
    `optimize_module`、`emit_module` 三个纯 CPU
@@ -54,7 +54,7 @@ Vue 和 AngularJS 尚无已验证的语法、组件模型、样式或运行时�
 
 ## Evidence
 
-- `crates/wake_ecma_parser/src/jsx.rs` 与 `crates/wake_ecma_transform/src/lib.rs` 分别实现语法上下文和
+- `crates/wake_ecma_parser/src/jsx.rs` 与 `crates/wake_transform_jsx/src/lib.rs` 分别实现语法上下文和
   React automatic-runtime plan/call builder。
 - `crates/wake_compiler_core/src/lib.rs` 提供 owned 诊断/依赖事实、结构化 error kind 和 canonical
   `parse_module`/`optimize_module`/`emit_module` backend。
@@ -73,7 +73,7 @@ Rust 调用方可以在不创建 Bundle、Chunk 或文件系统 session 的情�
 ## Validation
 
 - `cargo test -p wake_ecma_parser --lib`
-- `cargo test -p wake_ecma_transform --lib`
+- `cargo test -p wake_transform_jsx --lib`
 - `cargo test -p wake_ecma_codegen --lib`
 - `cargo test -p wake_compiler_core -p wake_compiler`
 - `cargo test -p wake_bundler --lib`

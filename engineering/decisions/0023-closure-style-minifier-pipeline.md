@@ -233,7 +233,7 @@ Resolver 以两个互补缓存压缩 package-root 探测：`package_owners` 把�
   pre-lower、semantic-free owner、构建入口到 typed pipeline 的 owner/input 适配与诊断。
 - `crates/wake_bundler/src/incremental.rs`：one-shot/session 生命周期选择、terminal emission、CPU/I/O batching、
   exact relative prefetch、稳定持久缓存边界和 2k timing 诊断。
-- `crates/wake_turbo/src/engine.rs`：transient engine 冻结边界、single-flight 与 128 个 cache-padded shards。
+- `crates/wake_dataflow_engine/src/incremental/engine.rs`：transient engine 冻结边界、single-flight 与 128 个 cache-padded shards。
 - `crates/wake_resolver/src/lib.rs`：package owner 路径压缩、issuer/package roots 缓存及 cache clear。
 
 ## Consequences

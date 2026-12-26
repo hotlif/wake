@@ -6,7 +6,7 @@
 
 ## 1. 系统定位
 
-Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应用开发服务器、AOT DOM 组件文档系统和实验性的测试系统。工作区当前包含 42 个第一方 workspace crate。`deno_core`、`deno_v8` 等第三方 Rust 包来自 crates.io，JavaScript 包来自 npm registry。npm 主包通过五个平台包分发原生启动器、同时承载 CLI 与 Node-API 的动态库和内部 test host。系统 Chromium 不进入这些平台包。
+Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应用开发服务器、AOT DOM 组件文档系统和实验性的测试系统。工作区当前包含 51 个第一方 workspace crate。`deno_core`、`deno_v8` 等第三方 Rust 包来自 crates.io，JavaScript 包来自 npm registry。npm 主包通过五个平台包分发原生启动器、同时承载 CLI 与 Node-API 的动态库和内部 test host。系统 Chromium 不进入这些平台包。
 
 稳定入口不是各编译 crate 的任意组合，而是：
 
@@ -25,8 +25,17 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
   精确源码字节，并记录创建 AST `Atom` 的进程内 interner identity。
 - `wake_ecma_lexer`、`wake_ecma_parser`：词法、语法、依赖提取，以及必须借助 cover grammar/作用域上下文完成的 lowering 编排。
 - `wake_ecma_semantic`：独立的符号、作用域与引用分析；不通过 parser façade 暴露。
-- `wake_ecma_transform`：可复用 lowering 规则与 AST helper。
-- `wake_aot_dom` 根据原始 AST 与语义绑定规划状态读取、派生值和 DOM 绑定，比较内联与共享辅助代码的成本。
+- `wake_browserslist` 管理目标查询、语法和 API 兼容性数据。参见[数据更新](../crates/wake_browserslist/README.md)。
+- `wake_transform_ecma_polyfill` 用 Rust 分析模块中的 API 使用点，按目标缺口引入 [wake-polyfill](../npm/wake-polyfill/README.md) 的独立入口。
+- [`wake_transform_css_env`](../crates/wake_transform_css_env/README.md) 复用浏览器目标模型，在打包器完成资源改写或静态 CSS-in-JS 提取后，按目标浏览器降级样式。
+- [`wake_transform_css_polyfill`](../crates/wake_transform_css_polyfill/README.md) 在静态降级后分析样式，按目标及实际使用情况从 [`wake-css-polyfill`](../npm/wake-css-polyfill) 选取浏览器补丁。
+- `wake_transform_ecma_env` 使用目标特性位集合，按 ECMAScript 年份组织语法转换。参见[覆盖范围](../crates/wake_transform_ecma_env/README.md)。
+- `wake_transform` 定义单模块 Rust 转换接口和结构编辑。宿主借出已解析的程序与字符串表，转换按阶段返回借用计划或独立编辑。
+- `wake_transform::SyntaxTransform<Input>` 允许在解析过程中按语法单元转换，复用解析器的 arena。
+- `wake_transform_jsx` 负责保留 JSX、经典工厂调用和自动运行时调用。解析器管理导入和作用域。
+- `wake_typescript_checker` 使用语义绑定、保留的类型范围和导入签名检查赋值、泛型调用及分支。它返回独立的导出签名和诊断。模块解析与检查顺序由打包器管理，`noCheck` 可跳过检查。
+- `wake_transform_typescript` 在解析时生成枚举、命名空间、参数属性与模块赋值的 JavaScript 节点，判定内联类型导入导出能否擦除。
+- `wake_transform_aot_dom` 根据原始 AST 与语义绑定规划状态读取、派生值和 DOM 绑定，比较内联与共享辅助代码的成本。
   不读取文件、解析模块或决定分块位置。
 - `wake_ecma_minify`：拥有 `TypedProgram` 可变语法树、稳定节点/列表/名字/符号身份、当前树分析、
   可信编辑、显式 pass 固定点、typed module plan 和属性/标识符改名。Parser AST 只在入口降低一次。
@@ -46,6 +55,7 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
   按 issuer 的 Yarn PnP registry、virtual/unplugged 路径、STORE/DEFLATE zip 文件系统和结构失效缓存。
 - `wake_graph`：模块和绑定活跃性、Tree Shaking 所需图分析。
 - `wake_css`、`wake_css_in_js`、`wake_html`：非 JavaScript 内容和 HTML 外壳。
+- `wake_transform_css_in_js` 复用 `wake_css_in_js` 的静态求值，处理跨模块静态值、结构编辑和样式更新。宿主负责遍历模块图和发布资源。
 - `wake_css_language`：`@crab-dev/css` 模板发现、虚拟 CSS、宿主映射和无文件系统编辑分析；构建诊断仍由 `wake_css_in_js` 拥有。
 - `wake_scan`、`wake_tsdoc`：组件扫描、Demo/Props 类型和 JSDoc 提取。
 
@@ -58,7 +68,7 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
 - `wake_test_contract`：唯一可序列化测试 options、result、diagnostic 与 test-host protocol v3 的 owner；不拥有发现、调度、VM、DOM、浏览器或进程生命周期。
 - `wake_test`：Wake 原生的发现、调度、显式测试 API、`@crab-dev/wake/test/dom` 适配、mock、异步 clock、snapshot、coverage 规范化、watch 与结果构造；消费 `wake_test_contract`，仅保留 Jest 风格的熟悉书写形式，不兼容 Jest。
 - `wake_test_host`：唯一持久测试 session、IPC transport、取消、进程/浏览器崩溃隔离和关闭 owner；消费 `wake_test_contract` 并调用 `wake_test`，不拥有断言或组件挂载语义。
-- `wake_turbo`、`wake_turbo_macros`：红绿失效、single-flight、任务宏和工作窃取执行器。
+- `wake_dataflow_engine`、`wake_turbo_macros`：红绿失效、single-flight、任务宏和工作窃取执行器。
 - `wake_cache`：稳定派生 DTO 的有界、校验、事务式持久化；不保存源码快照、路径元数据、进程内
   `Atom` 或 AST 指针。
 - `wake_federation_contract`：Federation v1 配置、Manifest、lock reference、跨构建身份、共享策略、
@@ -124,7 +134,7 @@ libloading → wake_launcher (bin/wake)
 1. 编译核心不得依赖 CLI、Node、dev server 或 bundler；基础、AST、lexer、semantic、transform 与 parser 的允许出边由机器规则逐层限定。
 2. `wake_graph` 不读取文件、不解析路径、不写产物。
 3. `wake_cache` 只保存跨进程稳定数据，不保存 arena/Atom 句柄。
-4. `wake_turbo` 不认识 Web 构建领域对象。
+4. `wake_dataflow_engine` 不认识 Web 构建领域对象。
 5. CLI 和 Node 的配置、错误、构建、Docs 与服务生命周期经 `wake_app` 共享。显式 compiler/experimental API 可直达 compiler crates，禁止直接依赖 bundler。壳层之间仅允许 `wake_node` 为私有 C 入口依赖 `wake_cli`。`wake_launcher` 仅使用标准库和 `libloading`。其他 crate 不得依赖这三个壳层。
 6. `wake_ecma_vm` 是 Wake 对 `deno_core` 的唯一直接依赖者；它不读取文件、不解析包，也不认识 DOM 或测试框架。AST、Atom、V8 handle 和 DOM 节点不进入持久缓存或 IPC。
 7. `wake_js_runtime` 拥有 fast DOM 的创建与销毁，但项目解析、timer、network 和脚本求值仍分别经 Wake resolver、clock、host 与 module loader；私有 DOM 内核不得形成第二条执行路径。
@@ -406,6 +416,32 @@ CSS 与资源。底层 engine、setter 和 crate 内 unit test 可以留在 `wak
 integration test 与 benchmark 不得导入该实现类型或使用迁移构造器。`Bundler` 若继续存在，只能是委托给
 typed `BuildSession` 的兼容 façade。边界、缓存身份和移除条件以
 [ADR 0027](decisions/0027-build-session-ownership-and-lifetime.md) 为准，并由架构静态门禁防止旧入口回流。
+
+**递归发现和有序发布**
+
+保留模块图的会话在满足发现条件时，使用 `wake_dataflow_engine::worker::frontier`
+按路径分派任务。分片拥有已访问集合和待分派的键。流程完成后，当前执行线程把子键投递到对应分片。
+首个到达空闲分片的投递者处理该轮消息，其余投递者交出消息后返回。计算池和读取池按任务类型独立执行。
+分片不保存编译器对象，也不分配最终模块编号。
+
+```text
+入口或新发现的路径 ──▶ 去重与批量派发 ──▶ 读取 ──▶ 解析 ──▶ 解析依赖
+                          ▲                                │
+                          └──────── 可独立确认的子路径 ────┤
+                                                           ▼
+模块编号、诊断、缓存发布 ◀── BFS 顺序归并 ◀──────────── 完成消息
+```
+
+调度器按字节估算限制完成消息的积压。预算不足时，完成消息携带归还派发额度的续体，
+消费消息后恢复派发。已派发批次可以完成。这个预算不覆盖 AST 常驻量、已收取的乱序结果或整个进程的 RSS。
+`WAKE_TIMING=1` 输出该次发现的批次数、递归深度、最长批次链时间和消息计费峰值。
+最长链仅覆盖批次提交到生成后继键的区间，不含完整构建的链接和产物阶段。
+
+普通加载、递归发现与保留图刷新共用 `ModuleReads`。增量刷新对独立输入分组发布，
+同组仅在指纹发生变化时推进一次版本。发布结束后才允许查询。路径、输入句柄、解析模式、
+内容键和源文本都匹配时可以保留原有分析，加载产生的资源和诊断仍须重放。
+模块内容键和优化结果按页共享，候选快照写入时分离被修改的页。包身份合并、注入依赖、
+动态分块和全局活跃性仍由编译器负责。依赖形状变化时重新发现，不能直接套用旧的链接结果。
 
 一个需要多个编译视图的完整生产候选则只有 `BuildGeneration` 一个 owner。它创建 application session 和
 Federation transient children，并使已观察的文件事实只在该 generation 内共享；`wake_app` federation

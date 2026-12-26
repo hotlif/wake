@@ -3,7 +3,7 @@
 Wake 为 JavaScript、TypeScript 和 AOT DOM 项目提供编译、构建和开发服务器，也提供配套的样式、测试、
 组件包构建和文档站能力。可以使用 CLI，也可以通过带 TypeScript 类型的 Node.js API 集成到脚本。
 
-项目当前为 0.1.x Beta。CSS-in-JS、Wake Test、库构建和低层实验 API 有各自的实验性边界，
+项目当前为 Beta。CSS-in-JS、Wake Test、库构建和低层实验 API 有各自的实验性边界，
 团队项目请锁定版本，并验证自己的依赖、类型检查和生产构建。
 
 ## 从任务开始
@@ -22,7 +22,7 @@ Wake 为 JavaScript、TypeScript 和 AOT DOM 项目提供编译、构建和开�
 
 ```bash
 npm install @crab-dev/aot-dom
-npm install --save-dev --save-exact @crab-dev/wake@0.1.34
+npm install --save-dev --save-exact @crab-dev/wake
 npm install --save-dev typescript
 ```
 
@@ -33,8 +33,8 @@ npx wake dev .
 npx wake build --outdir dist
 ```
 
-开发成功重建后默认使用整页 Live Reload；生产输出交给自己的静态服务器。类型检查由 `tsc --noEmit`
-单独执行。npm node_modules 与 Yarn 4 PnP 的选择见[安装说明](docs/start/install.mdx)。
+独立应用默认尝试模块热替换，无法安全替换时回退到整页刷新（Live Reload）。生产输出交给自己的静态服务器。
+Wake 默认执行内置 TypeScript 检查，项目可保留 `tsc --noEmit` 做完整校验。npm node_modules 与 Yarn 4 PnP 的选择见[安装说明](docs/start/install.mdx)。
 
 ## 文档与源码贡献
 
