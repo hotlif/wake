@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use crate::index::AppendIndex;
+use arc_swap::ArcSwap;
 
 /// 抽象文件系统。`Send + Sync` 以便在工作窃取执行器的多线程间共享（`Arc<dyn FileSystem>`）。
 pub trait FileSystem: Send + Sync {
@@ -1002,7 +1003,7 @@ impl FileSystem for OsFileSystem {
 /// 路径以 [`normalize`] 规范化后作为键，因此 `a/./b` 与 `a/b` 等价。
 #[derive(Default)]
 pub struct MemoryFileSystem {
-    files: Mutex<FxHashMap<PathBuf, Vec<u8>>>,
+    files: AppendIndex<PathBuf, ArcSwap<Vec<u8>>>,
 }
 
 impl MemoryFileSystem {
@@ -1013,7 +1014,15 @@ impl MemoryFileSystem {
     /// 写入 / 覆盖一个文件。
     pub fn insert(&self, path: impl AsRef<Path>, contents: impl Into<Vec<u8>>) {
         let key = normalize(path.as_ref());
-        self.files.lock().unwrap().insert(key, contents.into());
+        let bytes = Arc::new(contents.into());
+        if let Some(slot) = self.files.get(&key) {
+            slot.store(bytes);
+        } else {
+            let (slot, inserted) = self.files.insert(key, ArcSwap::from(bytes.clone()));
+            if !inserted {
+                slot.store(bytes)
+            }
+        }
     }
 
     /// 便捷构造：从 `(路径, 内容)` 列表建立。
@@ -1048,10 +1057,8 @@ impl FileSystem for MemoryFileSystem {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let key = normalize(path);
         self.files
-            .lock()
-            .unwrap()
             .get(&key)
-            .cloned()
+            .map(|slot| slot.load().as_ref().clone())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{}", path.display())))
     }
 
@@ -1061,20 +1068,23 @@ impl FileSystem for MemoryFileSystem {
 
     fn is_file(&self, path: &Path) -> bool {
         let key = normalize(path);
-        self.files.lock().unwrap().contains_key(&key)
+        self.files.get(&key).is_some()
     }
 
     fn is_dir(&self, path: &Path) -> bool {
         let dir = normalize(path);
-        let files = self.files.lock().unwrap();
-        !files.contains_key(&dir) && files.keys().any(|key| key != &dir && key.starts_with(&dir))
+        let files = &self.files;
+        files.get(&dir).is_none()
+            && files
+                .iter()
+                .any(|(key, _)| key != &dir && key.starts_with(&dir))
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
         let dir = normalize(path);
-        let files = self.files.lock().unwrap();
+        let files = &self.files;
 
-        if files.contains_key(&dir) {
+        if files.get(&dir).is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
                 format!("{}", path.display()),
@@ -1083,7 +1093,7 @@ impl FileSystem for MemoryFileSystem {
 
         let mut directory_exists = false;
         let mut children = std::collections::BTreeSet::new();
-        for key in files.keys() {
+        for (key, _) in files.iter() {
             let Ok(relative) = key.strip_prefix(&dir) else {
                 continue;
             };
