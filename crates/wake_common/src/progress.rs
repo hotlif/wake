@@ -49,7 +49,8 @@ pub struct ProgressContext(
 
 #[derive(Clone)]
 struct Context {
-    build: Arc<Build>,
+    // Only active spans own a build. Queued callbacks may outlive the CLI request.
+    build: Weak<Build>,
     parent: Option<u64>,
     module: Option<Arc<str>>,
 }
@@ -151,19 +152,20 @@ fn start(
     } else {
         ProgressContext::current().0
     };
-    let (build, parent, module) = match context {
-        Some(context) => (context.build, context.parent, context.module),
-        None => (
-            Build::new(
-                shared_sampler(),
-                name,
-                detail.clone(),
-                Arc::new(Instant::now),
+    let (build, parent, module) =
+        match context.and_then(|ctx| Some((ctx.build.upgrade()?, ctx.parent, ctx.module))) {
+            Some(inherited) => inherited,
+            None => (
+                Build::new(
+                    shared_sampler(),
+                    name,
+                    detail.clone(),
+                    Arc::new(Instant::now),
+                ),
+                None,
+                None,
             ),
-            None,
-            None,
-        ),
-    };
+        };
     build.start(name, detail, kind, parent, module)
 }
 
@@ -425,7 +427,7 @@ impl Build {
         }
         let context = ProgressContext(
             Some(Context {
-                build: self.clone(),
+                build: Arc::downgrade(self),
                 parent: Some(id),
                 module,
             }),
@@ -705,6 +707,19 @@ mod tests {
     }
 
     #[test]
+    fn queued_context_does_not_delay_the_last_spans_summary() {
+        let f = Fixture::new();
+        let root = f
+            .build("entry.js")
+            .start("bundle", String::new(), Kind::Phase, None, None);
+        let queued = ProgressContext::current();
+        assert!(!f.text().contains("summary"));
+        drop(root);
+        assert!(f.text().contains("summary"));
+        assert!(queued.0.unwrap().build.upgrade().is_none());
+    }
+
+    #[test]
     fn context_crosses_threads_and_restores_after_unwinding() {
         let f = Fixture::new();
         let build = f.build("first.js");
@@ -715,13 +730,22 @@ mod tests {
             let _phase = other.start("scan", String::new(), Kind::Phase, None, None);
             panic!("controlled unwind");
         }));
-        assert_eq!(ProgressContext::current().0.unwrap().build.id, build.id);
+        assert_eq!(
+            ProgressContext::current()
+                .0
+                .unwrap()
+                .build
+                .upgrade()
+                .unwrap()
+                .id,
+            build.id
+        );
         let (ready, wait) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let _entered = context.enter();
             let inherited = ProgressContext::current().0.unwrap();
-            let _step = inherited.build.start(
+            let _step = inherited.build.upgrade().unwrap().start(
                 "fold",
                 "iteration=2".into(),
                 Kind::Step,
