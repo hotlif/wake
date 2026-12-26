@@ -1,0 +1,19 @@
+[package]
+name = "wake_transform_css_env"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Browser-targeted CSS compatibility transforms for Wake"
+
+[lints]
+workspace = true
+
+[dependencies]
+wake_browserslist.workspace = true
+lightningcss.workspace = true
+aho-corasick.workspace = true
+
+wake_common.workspace = true
+wake_css.workspace = true
