@@ -36,9 +36,7 @@ fn main() {
         "<!doctype html><style>{css}</style><div class=box><div class=inner><span class=active></span></div></div><script>{}</script>",
         out.bundle
     );
-    println!(
-        "{}",
-        r#"<script>
+    let probe = r#"<script>
 const box = document.querySelector('.box'), child = document.querySelector('span');
 function check(condition, name) {
   if (!condition) {
@@ -65,6 +63,6 @@ Promise.resolve().then(function () {
   check(!!window.__wake_css_viewport__ === !CSS.supports('height','1dvh'), 'native-unit');
   document.body.dataset.status = 'passed';
 });
-</script>"#
-    );
+</script>"#;
+    println!("{probe}");
 }
