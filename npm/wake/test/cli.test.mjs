@@ -76,7 +76,7 @@ test('progress reports native phases on stderr and preserves bundle output', asy
     assert.ok(!observed.stderr.includes('\x1b'))
     assert.equal(await readFile(join(root, 'plain.js'), 'utf8'), await readFile(join(root, 'progress.js'), 'utf8'))
   } finally { await rm(root, { recursive: true, force: true }) }
-})
+}, matrixOptions)
 
 test('lint globals override configuration by name and reject invalid assignments', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wake-cli-globals-'))
@@ -107,7 +107,7 @@ test('lint environments enable browser and Node globals from the CLI', async () 
     assert.equal(run(['lint', '--root', root, '--env', 'deno', 'a.js']).status, 2)
     assert.equal(run(['lint', '--list-rules', '--env', 'browser']).status, 2)
   } finally { await rm(root, { recursive: true, force: true }) }
-})
+}, matrixOptions)
 
 test('lint baseline commands generate, check, prune and reject incompatible modes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wake-cli-lint-baseline-'))
@@ -219,7 +219,7 @@ test('lint fix preview keeps files untouched and write publishes the final sourc
   } finally {
     await rm(root, { recursive: true, force: true })
   }
-})
+}, matrixOptions)
 
 test('parse auto emits clean JSON when stdout is piped', () => {
   const result = run(['parse', fixture])
@@ -257,30 +257,32 @@ test('test command exposes only the Wake dashed option contract', () => {
     assert.match(help.stdout, new RegExp(value))
   }
   assert.doesNotMatch(help.stdout, /testNamePattern|runInBand|--json\b|--init\b/)
+}, matrixOptions)
 
-  for (const args of [
-    ['test', '--testNamePattern', 'renders'],
-    ['test', '--runInBand'],
-    ['test', '--updateSnapshot'],
-    ['test', '--passWithNoTests'],
-    ['test', '--watchAll'],
-    ['test', '--config', 'wake.config.toml'],
-    ['test', '--init'],
-    ['test', '--json'],
-    ['test', '--randomize'],
-    ['test', '--root'],
-    ['test', '--workers', '0'],
-    ['test', '--serial', '--workers', '2'],
-    ['test', '--changed', '--related', 'src/button.tsx'],
-    ['test', '--changed-since'],
-    ['test', '--changed-since', 'main', '--changed'],
-    ['test', '--changed-since', 'main', '--related', 'src/button.tsx'],
-  ]) {
+for (const args of [
+  ['test', '--testNamePattern', 'renders'],
+  ['test', '--runInBand'],
+  ['test', '--updateSnapshot'],
+  ['test', '--passWithNoTests'],
+  ['test', '--watchAll'],
+  ['test', '--config', 'wake.config.toml'],
+  ['test', '--init'],
+  ['test', '--json'],
+  ['test', '--randomize'],
+  ['test', '--root'],
+  ['test', '--workers', '0'],
+  ['test', '--serial', '--workers', '2'],
+  ['test', '--changed', '--related', 'src/button.tsx'],
+  ['test', '--changed-since'],
+  ['test', '--changed-since', 'main', '--changed'],
+  ['test', '--changed-since', 'main', '--related', 'src/button.tsx'],
+]) {
+  test(`test rejects ${args.slice(1).join(' ')}`, () => {
     const result = run(args)
     assert.equal(result.status, 2, `${args.join(' ')}\n${result.stderr}`)
     assert.match(result.stderr, /WAKE_TEST_CONFIG/)
-  }
-}, matrixOptions)
+  }, matrixOptions)
+}
 
 test('validates the docs mode before starting a build', () => {
   const result = run(['docs', 'build', '.', '--mode', 'storybook'])
@@ -335,7 +337,7 @@ test('library build --modules preserves the package entry paths', async () => {
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }
-})
+}, matrixOptions)
 
 test('library build emits ESM, CommonJS, and declarations', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'wake-cli-library-'))
@@ -412,22 +414,21 @@ test('federation init and lock use the shared native control-plane services', as
   }
 })
 
-test('all commands have dedicated help from the native CLI', () => {
-  const commands = [
-    'build', 'bundle', 'dev', 'lint', 'test', 'parse', 'tokenize',
-    'library build', 'library token', 'library docgen',
-    'docs dev', 'docs build', 'docs test',
-    'federation build', 'federation init', 'federation lock',
-  ]
-  for (const command of commands) {
+for (const command of [
+  'build', 'bundle', 'dev', 'lint', 'test', 'parse', 'tokenize',
+  'library build', 'library token', 'library docgen',
+  'docs dev', 'docs build', 'docs test',
+  'federation build', 'federation init', 'federation lock',
+]) {
+  test(`native CLI has dedicated help for ${command}`, () => {
     const result = run([...command.split(' '), '--help'])
     assert.equal(result.status, 0, command)
     assert.ok(result.stdout.includes('Usage: wake ' + command), command)
     assert.equal(result.stderr, '')
-  }
-  assert.match(run(['lint', '--help']).stdout, /--generate-baseline/)
-  assert.match(run(['build', '--help']).stdout, /--watch/)
-}, matrixOptions)
+    if (command === 'lint') assert.match(result.stdout, /--generate-baseline/)
+    if (command === 'build') assert.match(result.stdout, /--watch/)
+  }, matrixOptions)
+}
 
 test('npm forwards compiler grammars, locations, and clean JSON', async () => {
   for (const file of ['../src/loader.ts', '../../../fixtures/aot-dom-ts-app/src/index.tsx']) {
