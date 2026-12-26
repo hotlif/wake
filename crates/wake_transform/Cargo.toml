@@ -1,0 +1,15 @@
+[package]
+name = "wake_transform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Shared Rust module transform contract and structural edits"
+
+[lints]
+workspace = true
+
+[dependencies]
+wake_common.workspace = true
+wake_ecma_ast.workspace = true
