@@ -1,4 +1,4 @@
-import { enqueueMicrotask } from './static.js'
+import { enqueueMicrotask } from './microtask.js'
 import type { Key, Child, Cleanup, TextCell } from '../types/index.js'
 import type { Root, Source, Observer } from './reactivity.js'
 type RowSlot = Source & { name: string; before: unknown }
