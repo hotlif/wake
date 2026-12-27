@@ -639,3 +639,16 @@ test('publication waits for exact platform bytes before dependent packages', asy
   lookup.mock.mockImplementation(async () => new Response(null, { status: 404 }))
   await assert.rejects(wait(), /not visible/)
 })
+
+test('post-publish verification tolerates a delayed registry update without reusing a cached 404', async t => {
+  let elapsed = 0
+  const urls = new Set()
+  t.mock.method(globalThis, 'fetch', async url => {
+    const stale = urls.has(url)
+    urls.add(url)
+    if (stale || elapsed < 90000) return new Response(null, { status: 404 })
+    return Response.json({ dist: { integrity: 'sha512-ok' } })
+  })
+  await waitForArchive('@crab-dev/wake-darwin-arm64', '0.6.0', 'sha512-ok', async ms => { elapsed += ms })
+  assert.ok(elapsed >= 90000 && elapsed <= 180000)
+})
