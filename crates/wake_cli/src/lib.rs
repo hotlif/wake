@@ -51,7 +51,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Report installed browser import versions for editor declarations.
+    /// List installed versions for editor declarations.
     DependencyVersions { names: Vec<String> },
     /// Apply style fixes or verify formatting with --check.
     Fmt {
