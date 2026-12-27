@@ -1,6 +1,6 @@
 {
   "name": "wake-polyfill",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "license": "MIT",
   "description": "Individual side-effect entries for Wake runtime compatibility",
   "type": "module",
