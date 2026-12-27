@@ -1,0 +1,16 @@
+[package]
+name = "wake_dependency_center"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Exact dependency requests and immutable content-addressed Wake resources"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+semver.workspace = true
+sha2.workspace = true

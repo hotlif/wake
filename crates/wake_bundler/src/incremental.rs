@@ -21,6 +21,7 @@
 
 mod analysis;
 mod block_hash;
+pub(crate) mod dependency_center;
 mod discovery;
 mod module_table;
 use module_table::ModuleTable;
@@ -36,6 +37,7 @@ mod cache_conversion;
 mod components;
 mod federation_factories;
 mod federation_runtime;
+mod intent;
 mod isolated_chunks;
 mod jobs;
 mod packing;
@@ -2928,6 +2930,7 @@ pub struct ParsedModule {
     /// Opaque compiler-owned parse result. The surrounding fields are the existing bundler view
     /// used by graph, CSS and semantic analysis; both views originate from this single parse.
     compiler: CompilerParsedModule,
+    intents: Option<Box<FxHashSet<String>>>,
     pub ast: Arc<ModuleAst>,
     /// 原始源文本（minify 简化器需要读取 span 对应的源码文本）。
     pub source: Arc<str>,
@@ -3760,6 +3763,7 @@ impl IncrementalBundler {
 
     pub(crate) fn enable_component_factories(&mut self) {
         self.component_factories = true;
+        self.jsx.intent = true;
         self.enable_code_splitting();
         self.enable_css_extraction();
     }
@@ -4099,6 +4103,7 @@ impl IncrementalBundler {
             script.development = None;
         }
         let next = JsxRuntimeOptions {
+            intent: self.component_factories,
             script,
             dev,
             import_source: import_source.into(),
@@ -4445,6 +4450,7 @@ impl IncrementalBundler {
     }
     fn load_options(&self) -> LoadOptions {
         LoadOptions {
+            dependency_resolver: Some((self.resolver.clone(), self.platform)),
             auto_import_style: self.auto_import_style.clone(),
             browser_polyfills: self.browser_polyfills(),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -4803,7 +4809,7 @@ impl IncrementalBundler {
                                     item.content_vc,
                                     compiler.clone(),
                                     st,
-                                    jsx.clone(),
+                                    jsx.for_path(path),
                                     target,
                                     file_name,
                                 );
@@ -5395,7 +5401,7 @@ impl IncrementalBundler {
                                                             cell,
                                                             compiler.clone(),
                                                             file.source_type,
-                                                            jsx.clone(),
+                                                            jsx.for_path(&path),
                                                             target,
                                                             name,
                                                         )
@@ -5569,7 +5575,7 @@ impl IncrementalBundler {
                     let st = layer[i].source_type;
                     let compiler = self.compiler.clone();
                     let interner = self.interner.clone();
-                    let jsx = self.jsx.clone();
+                    let jsx = self.jsx.for_path(&layer[i].path);
                     let css_in_js = self.css_in_js;
                     let target = self.module_target(&layer[i].path);
                     // dev runtime 的 `fileName`：统一正斜杠，避免 Windows 反斜杠进入产物。
@@ -7343,7 +7349,7 @@ impl IncrementalBundler {
                             rec.tracked_content(),
                             self.compiler.clone(),
                             rec.source_type,
-                            self.jsx.clone(),
+                            self.jsx.for_path(&rec.path),
                             self.module_target(&rec.path),
                             None,
                         )
@@ -7372,9 +7378,9 @@ impl IncrementalBundler {
         if let Some(live) = &live {
             live_ids.retain(|id| live.contains(id));
         }
-        if self.component_factories {
-            self.validate_component_modules(&modules, &live_ids, &mut diagnostics);
-        }
+        let immediate = self
+            .component_factories
+            .then(|| self.validate_component_modules(&modules, &live_ids, &mut diagnostics));
 
         // 3d. Final body identities and persistent hits. Every body is persisted together with
         // mapping facts, even for an unmapped request, so later map enablement never re-emits JS.
@@ -8289,12 +8295,22 @@ impl IncrementalBundler {
                     entry.file_name = chunk_filename(&entry.name, &entry.code, true, false);
                 }
                 BuildOutput {
-                    component_plan: self.component_factories.then(|| {
-                        crate::ComponentPlan::Shares(federation_factories::shared_requirements(
-                            &chunks,
-                            &modules,
-                            runtime_names_of,
-                        ))
+                    component_plan: immediate.map(|(edges, intents)| {
+                        crate::ComponentPlan::Shares {
+                            bindings: federation_factories::shared_requirements(
+                                &chunks,
+                                &modules,
+                                runtime_names_of,
+                            ),
+                            parallel: federation_factories::parallel_reads(g, &edges),
+                            intents: intents
+                                .into_iter()
+                                .filter_map(|(token, target)| {
+                                    let chunk = *g.module_chunk.get(&target?)?;
+                                    (chunk != 0).then_some((token, chunk))
+                                })
+                                .collect(),
+                        }
                     }),
                     hot: None,
                     browser_startup: delivery.as_mut().map(|d| std::mem::take(&mut d.startup)),
@@ -8692,7 +8708,7 @@ impl IncrementalBundler {
                         rec.tracked_content(),
                         self.compiler.clone(),
                         rec.source_type,
-                        self.jsx.clone(),
+                        self.jsx.for_path(&rec.path),
                         self.module_target(&rec.path),
                         self.jsx
                             .dev
@@ -9440,6 +9456,9 @@ fn content_key_with_pipeline_versions(
     // JSX 口径改变解析产出的依赖（`@crab-dev/aot-dom/jsx-runtime` ↔ `@crab-dev/aot-dom/jsx-dev-runtime`），
     // 必须参与主键，否则跨 dev/prod 复用摘要会带错依赖。
     seed ^= jsx.salt() ^ target_fingerprint;
+    if st.is_jsx() && jsx.annotates(path) {
+        seed ^= intent::VERSION;
+    }
     if css_in_js {
         // CSS marker imports change the liveness summary even though they do not change parsing.
         // Keep persistent summaries from CSS-enabled and CSS-disabled builds isolated.
@@ -9579,6 +9598,7 @@ fn collect_module_liveness_with_transforms(
 /// JSX 运行时口径（随 bundler 恒定，传入 parse 任务）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct JsxRuntimeOptions {
+    intent: bool,
     pub(crate) script: wake_common::ScriptOptions,
     pub(crate) dev: bool,
     /// Owned `jsxImportSource`; sessions never leak configuration strings to satisfy task bounds.
@@ -9588,6 +9608,7 @@ pub(crate) struct JsxRuntimeOptions {
 impl Default for JsxRuntimeOptions {
     fn default() -> Self {
         JsxRuntimeOptions {
+            intent: false,
             script: Default::default(),
             dev: false,
             import_source: Arc::from("@crab-dev/aot-dom"),
@@ -9596,6 +9617,15 @@ impl Default for JsxRuntimeOptions {
 }
 
 impl JsxRuntimeOptions {
+    fn annotates(&self, path: &Path) -> bool {
+        self.intent && !path.iter().any(|p| p == "node_modules")
+    }
+
+    fn for_path(&self, path: &Path) -> Self {
+        let mut options = self.clone();
+        options.intent = self.annotates(path);
+        options
+    }
     /// 参与 `content_key` 的盐。
     fn salt(&self) -> u64 {
         let mut h = self.script.cache_key() ^ if self.dev { 0x9E37_79B9_7F4A_7C15 } else { 0 };
@@ -10829,16 +10859,26 @@ fn parse_module(
     target: TargetEnv,
     file_name: Option<Arc<str>>,
 ) -> ParsedModule {
-    let compiler_module = match compiler.parse_bundled_module(
-        CompilerParseInput::new(source, source_type)
-            .with_script(jsx.script)
-            .with_target(target)
-            .with_jsx(
-                jsx.import_source.as_ref(),
-                jsx.dev,
-                file_name.as_deref().unwrap_or(""),
-            ),
-    ) {
+    let annotate = jsx.intent
+        && source_type.is_jsx()
+        && source.contains("onClick")
+        && source.contains("import(")
+        && !source.contains("data-wake-intent");
+    let pass = intent::Buttons::default();
+    let input = CompilerParseInput::new(source, source_type)
+        .with_script(jsx.script)
+        .with_target(target)
+        .with_jsx(
+            jsx.import_source.as_ref(),
+            jsx.dev,
+            file_name.as_deref().unwrap_or(""),
+        );
+    let result = if annotate {
+        compiler.parse_with_jsx_attributes(input, &pass)
+    } else {
+        compiler.parse_bundled_module(input)
+    };
+    let compiler_module = match result {
         Ok(module) => module,
         Err(error) => {
             // Turbo's parse task has an infallible cell shape. Retain a valid empty compiler
@@ -10856,6 +10896,7 @@ fn parse_module(
                 ))],
                 has_top_level_await: false,
                 compiler: placeholder,
+                intents: None,
             };
         }
     };
@@ -10897,6 +10938,7 @@ fn parse_module(
         diagnostics,
         has_top_level_await: compiler_module.has_top_level_await(),
         compiler: compiler_module,
+        intents: pass.finish(),
     }
 }
 

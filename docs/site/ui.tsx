@@ -13,7 +13,7 @@ function Header({ site, search, route, theme, mobileNavigation }: HeaderProps) {
       aria-current={bind(() => route.page?.slug === "/" ? "page" : undefined)}><WakeMark />{site.title}</a>
     <a className="wake-version" href={route.href("/start/support")}>Beta</a>
     <nav aria-label="主导航">
-      {chapters.map(link => <a key={link.slug} href={route.href(link.slug)}
+      {chapters.map(link => <a key={link.slug} lang={/^[A-Za-z ]+$/.test(link.label) ? "en" : undefined} href={route.href(link.slug)}
         aria-current={bind(() => route.page && route.page.slug !== "/" && chapterFor(route.page.slug) === link.label ? "true" : undefined)}>{link.label}</a>)}
     </nav>
     <button className="wake-search" type="button" aria-label="搜索文档" aria-haspopup="dialog"

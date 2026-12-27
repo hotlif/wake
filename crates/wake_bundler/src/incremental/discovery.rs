@@ -266,8 +266,14 @@ impl Discovery {
             let _progress = wake_common::progress::task("parse", || path_to_slash(path));
             let name = self.jsx.dev.then(|| Arc::<str>::from(path_to_slash(path)));
             let env = IncrementalBundler::target_for_path(self.target.clone(), path);
-            let (vc, parsed) =
-                parse_request(cell, self.compiler.clone(), st, self.jsx.clone(), env, name);
+            let (vc, parsed) = parse_request(
+                cell,
+                self.compiler.clone(),
+                st,
+                self.jsx.for_path(path),
+                env,
+                name,
+            );
             Box::new(analyze_scan(
                 Some(vc),
                 parsed,

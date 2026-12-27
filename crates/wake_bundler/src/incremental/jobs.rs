@@ -350,7 +350,7 @@ impl IncrementalBundler {
                 let cell = rec.tracked_content();
                 let source_type = rec.source_type;
                 let compiler = self.compiler.clone();
-                let jsx = self.jsx.clone();
+                let jsx = self.jsx.for_path(&rec.path);
                 let target = self.target.clone();
                 // dev runtime 的 `fileName`：统一正斜杠，避免 Windows 反斜杠进入产物。
                 let file_name = jsx.dev.then(|| Arc::<str>::from(path_to_slash(&rec.path)));

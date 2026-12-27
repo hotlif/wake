@@ -5,12 +5,6 @@
 @import "./home.css";
 @import "./compile.css";
 
-.wake-header nav a[aria-current], .wake-nav-chapters a[aria-current] {
-  background: var(--wake-nav-active);
-  color: var(--wake-nav-on-active);
-  font-weight: 700;
-}
-
 .wake-preview { min-height: 96px; display: grid; place-items: center; }
 
 @scope ([data-wake-default]) to ([data-wake-custom], [data-wake-demo]) {
@@ -71,14 +65,16 @@
   :is(.wake-feature-card, .wake-task-card, .wake-next-link):hover {
     border-color: var(--wake-accent);
   }
-  :is(.wake-feature-card, .wake-task-card, .wake-next-link) i { color: var(--wake-accent); font-style: normal; font-size: 18px; line-height: 1.5; }
+  :is(.wake-feature-card, .wake-task-card, .wake-next-link):hover :is(strong, i) { color: var(--wake-accent); }
+  :is(.wake-feature-card, .wake-task-card, .wake-next-link) i { color: var(--wake-site-muted); font-style: normal; font-size: 18px; line-height: 1.5; }
   :is(.wake-feature-card, .wake-task-card, .wake-next-link, .wake-compare-card) strong {
     display: block;
-    font-size: 17px;
+    font-size: 16px;
     line-height: 1.6;
   }
   :is(.wake-feature-copy, .wake-task-copy) small { display: block; color: var(--wake-accent); font-size: 14px; margin-bottom: 6px; }
   .wake-task-copy p, .wake-feature-copy p, .wake-next-link small, .wake-compare-card > div {
+    text-wrap: balance;
     display: block;
     margin: 7px 0 0;
     color: var(--wake-docs-text-soft);
@@ -109,12 +105,11 @@
     margin: 20px 0 28px;
     padding: 12px 18px;
     color: var(--wake-docs-text-soft);
-    border-radius: 0 8px 8px 0;
-    border-left: 3px solid var(--wake-accent);
+    border-radius: 8px;
     background: var(--wake-docs-surface-muted);
   }
-  .wake-callout-warning { border-color: #d97706; }
-  .wake-callout-success { border-color: #10b981; }
+  .wake-callout-warning { background: color-mix(in srgb, #d97706 9%, var(--wake-docs-surface)); }
+  .wake-callout-success { background: color-mix(in srgb, #10b981 9%, var(--wake-docs-surface)); }
   .wake-result-panel p, .wake-callout-prose p { margin: 0; }
   .wake-visual-figure { max-width: 680px; margin: 22px auto 40px; }
   .wake-visual-figure figcaption, .wake-metric-strip dd { margin: 7px 0 0; color: var(--wake-docs-text-faint); font-size: 14px; text-align: center; }

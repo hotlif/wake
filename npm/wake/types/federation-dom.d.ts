@@ -19,6 +19,7 @@ export interface IsolatedLifecycleContext<
   Props extends StructuredValue = StructuredValue,
   Slots extends Readonly<Record<string, Node>> = Readonly<Record<string, Node>>,
 > {
+  readonly signal: AbortSignal
   readonly host: HTMLElement
   readonly shadowRoot: ShadowRoot
   readonly mountRoot: HTMLElement
@@ -66,6 +67,8 @@ export interface IsolatedBridgeOptions<
   readonly shadowMode?: 'open'
   readonly nonce?: string
   readonly styleTimeoutMs?: number
+  /** Deadline per remote lifecycle hook in milliseconds. Defaults to 15000. */
+  readonly lifecycleTimeoutMs?: number
   readonly maxAssetSize?: number
   readonly loadStyle?: (
     style: Readonly<IsolatedStyle>,
@@ -98,7 +101,8 @@ export interface IsolatedBridgeController<
   unmount(): Promise<void>
 }
 
-export declare function createIsolatedBridge<
+/** Trusted same-page modules only. This API does not sandbox JavaScript. For micro-apps use @crab-dev/federation. */
+export declare function createTrustedDomBridge<
   Props extends StructuredValue = StructuredValue,
   Instance = unknown,
   Slots extends Readonly<Record<string, Node>> = Readonly<Record<string, Node>>,
@@ -112,7 +116,8 @@ export type FederatedIsolatedBridgeOptions<
   dev?: false | Readonly<{ eventTarget?: EventTarget }>
 }>
 
-export declare function createFederatedIsolatedBridge<
+/** Trusted same-page modules only. This API does not sandbox JavaScript. For micro-apps use @crab-dev/federation. */
+export declare function createTrustedContainerBridge<
   Props extends StructuredValue = StructuredValue,
   Instance = unknown,
   Slots extends Readonly<Record<string, Node>> = Readonly<Record<string, Node>>,

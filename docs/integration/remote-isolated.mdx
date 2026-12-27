@@ -1,151 +1,195 @@
 +++
 title = "隔离挂载远程组件"
-description = "让组件管理自己的挂载作用域，用数据和 DOM 事件与应用交互。"
+description = "使用沙箱 iframe 隔离微应用，通过 MessageChannel 通信并由宿主显示弹窗。"
 kind = "tutorial"
-status = "stable"
+status = "experimental"
 +++
-
-import { ResultPanel, Callout, NextActions, NextLink } from "../site/components.tsx"
 
 # 隔离挂载远程组件
 
-<ResultPanel>
-让 host 传入标题，由 remote 在自己的挂载作用域中展示卡片。点击卡片会发出 `selected` 事件，host 也可以更新标题或卸载组件。
-</ResultPanel>
+## 完成本页后
 
-## 开始之前
+你可以在独立执行环境中更新商品卡片，点击按钮后由宿主显示确认对话框，离开页面时销毁整个子文档。
 
-沿用[最小远程模块](/integration/federation)的两个项目、端口和 remotes 配置。本页是独立方案，不需要上一页的 host-rendered expose 和三项 AOT DOM shared 设置。
+宿主安装 `@crab-dev/federation`，由它引入 `@crab-dev/dependencies`。浏览器运行时无需安装 Wake 主包。普通应用无需安装。微应用使用实验性的沙箱入口。每次挂载创建一个没有 `src` 的 iframe。宿主通过 `srcdoc` 写入启动程序，浏览器为子文档分配不透明源。宿主校验资源后通过专属 MessageChannel 传递字节。组件在自己的文档内运行，可以使用独立的 AOT DOM 和 JSX。
 
-在 remote 安装包含类型声明的 AOT DOM 包：
+## 1. 发布微应用
 
-```bash title="remote 项目根"
-npm install --save-exact @crab-dev/aot-dom@0.4.3
-```
+在远程项目中声明一个独立作用域。
 
-在 remote 的 `tsconfig.json` 中设置 `compilerOptions.jsx = "preserve"` 和 `compilerOptions.jsxImportSource = "@crab-dev/aot-dom"`。host 只操作 DOM，不需要 AOT DOM。
+```toml title="wake.config.toml"
+[federation]
+enabled = true
+name = "catalog"
 
-## 1. 声明隔离入口
-
-在 remote 现有配置末尾增加：
-
-```toml title="remote/wake.config.toml"
-[federation.exposes."./Card"]
-entry = "src/Card.tsx"
+[federation.exposes.Card]
 mode = "isolated"
-scope = "catalog-aot-dom"
-shadow = "open"
+scope = "cards"
+entry = "src/card.ts"
 ```
 
-`isolated` 使用独立且非 default 的 scope，样式和挂载容器放在 open ShadowRoot 中。
-
-## 2. 实现三个生命周期
-
-| 方法 | 什么时候调用 | 本例做什么 |
-| --- | --- | --- |
-| mount | host 首次挂载时 | 创建挂载作用域，返回实例 |
-| update | host 传入新 props 时 | 用新标题再次渲染 |
-| unmount | host 移除组件时 | 清理挂载作用域 |
-
-```tsx title="remote/src/Card.tsx"
-import { mount, type Child } from "@crab-dev/aot-dom";
-import type { IsolatedLifecycle, IsolatedLifecycleContext } from "@crab-dev/wake/federation/dom";
-
-type Props = { title: string };
-
-function view(context: IsolatedLifecycleContext<Props>): Child {
-  return <button onClick={() => context.emit("selected", { title: context.props.title })}>
-    {context.props.title}
-  </button>;
+```json title="components.json"
+{
+  "publisher": "catalog-team",
+  "components": {
+    "./Card": {
+      "path": "catalog/Card",
+      "apiMajor": 1,
+      "adapter": "lifecycle",
+      "props": { "title": "string" },
+      "events": { "selected": { "title": "string" } }
+    }
+  }
 }
-
-type View = { dispose: () => void };
-const lifecycle: IsolatedLifecycle<Props, View> = {
-  mount(context) {
-    return { dispose: mount(context.mountRoot, view(context)) };
-  },
-  update(root, context) {
-    root.dispose();
-    root.dispose = mount(context.mountRoot, view(context));
-  },
-  unmount(root) {
-    root.dispose();
-  },
-};
-
-export default lifecycle;
 ```
 
-`context.emit()` 发出 DOM 事件。数据通过 props 进入组件，交互结果通过事件返回 host。
+```ts title="src/card.ts"
+import type { ComponentLifecycle } from '@crab-dev/federation'
 
-## 3. 在 host 挂载和更新
+export default {
+  mount(ctx) {
+    const button = document.createElement('button')
+    button.textContent = ctx.props.title
+    button.onclick = async () => {
+      const title = button.textContent ?? ''
+      if (await ctx.ui('dialog', title).catch(() => false)) {
+        ctx.emit('selected', { title })
+      }
+    }
+    ctx.mountRoot.append(button)
+    return button
+  },
+  update(button, ctx) { button.textContent = ctx.props.title },
+  unmount(button) { button.remove() },
+} satisfies ComponentLifecycle<{ title: string }, HTMLButtonElement>
+```
 
-桥接器使用 Wake 已初始化的页面运行时，先连接 ShadowRoot 和样式，再加载远程代码。保持下面的调用顺序：
+```bash
+wake federation build --components components.json
+```
 
-```ts title="host/src/entry.ts"
-import { getFederationRuntime } from "@crab-dev/wake/federation";
-import { createFederatedIsolatedBridge } from "@crab-dev/wake/federation/dom";
+将 `dist-federation` 中的描述和资源部署到 HTTPS 静态服务。跨源部署时允许宿主通过 CORS 读取资源，提供正确的 JS、CSS 和 JSON 类型。宿主通过受信任的发布流程获取 `wake-components.lock.json`。不要在运行时向待验证的地址索取信任凭证。
 
-async function start() {
-  const host = document.createElement("div");
-  const update = document.createElement("button");
-  const remove = document.createElement("button");
-  update.textContent = "更新标题";
-  remove.textContent = "卸载组件";
-  document.body.append(host, update, remove);
-  host.addEventListener("selected", event => {
-    console.log((event as CustomEvent).detail);
-  });
+### 按需加载依赖
 
-  const bridge = await createFederatedIsolatedBridge<{ title: string }>(
-    getFederationRuntime(), "catalog/Card",
-  );
-  await bridge.mount(host, { title: "远程卡片" });
-  update.onclick = () => {
-    void bridge.update({ title: "标题已更新" }).catch(console.error);
-  };
-  remove.onclick = () => {
-    update.disabled = true;
-    remove.disabled = true;
-    void bridge.unmount().then(() => host.remove()).catch(console.error);
-  };
+普通应用和微应用都可以直接使用 独立的 `@crab-dev/dependencies` 包。下面的函数只在首次调用时加载按钮模块。
+
+```ts
+import { get } from '@crab-dev/dependencies'
+
+export function loadButton() {
+  return get('@crab-dev/rc-button@1.0.0')
 }
-
-void start().catch(console.error);
 ```
 
-路由切换时也要等待 `bridge.unmount()` 完成，再移除 host 元素。组件的弹层应挂在 `context.portalRoot`；挂到 document.body 会离开这里的样式范围。
+构建时，Wake 从调用文件所在位置解析已安装的包。参数必须是包名字符串字面量。可以省略版本，例如 `get('@crab-dev/rc-button')`。需要编辑器补全时，在项目根目录运行 `yarn wake-dependency-types`，并让 TypeScript 包含生成的 `wake-dependencies.d.ts`。未安装、版本不匹配或使用版本范围都会导致构建失败。独立应用使用本地动态导入。微应用的共享依赖由宿主自动加载，无需在子应用注册中心。
 
-## 4. 启动并验证
+部署时先上传 `dependencies/`，再发布 `releases/<buildId>/` 和组件描述文件。组件描述直接指向所需的清单分片。旧版本仍在使用时，请保留它引用的依赖资源。
 
-remote 运行 `npx wake dev . --port 4174`。host 沿用最小示例中的 `wake-federation.d.ts` 和 TypeScript include，直接运行 `npx wake dev . --port 4173`。
+不同微应用可以使用不同版本。宿主对每个微应用单独授权，只有摘要、大小、类型和 MIME 一致的资源才会复用下载。即使包名和版本相同，构建内容不同也会分别获取。每个 iframe 独立执行，卸载后销毁实例。宿主可保留已验证的字节供下次挂载使用，调用 `runtime.dispose()` 可释放整个会话的缓存。普通应用的本地分块与沙箱资源格式不同，不能保证合并下载。
 
-打开 `http://127.0.0.1:4173/`，依次完成：
+### 与宿主共享资源
 
-1. 点击远程卡片，在控制台看到 selected 的标题数据。
-2. 点击“更新标题”，确认卡片文字改变。
-3. 点击“卸载组件”，确认卡片消失，旧实例已清理。
-4. 在两个项目分别运行 `npx tsc --noEmit`。
+默认由 Federation 创建并管理缓存。如果宿主也需要加载同一份已授权资源，可以从同一个 `@crab-dev/dependencies/runtime` 模块实例调用 `createDependencyCenter()`，再把返回值作为 `dependencies` 传入 `installFederationComponents({ locks, dependencies })`。宿主通过 `dependencies.preload(asset)` 预加载，或用 `dependencies.load(asset)` 获取独立的字节副本。宿主必须先验证资源来源与摘要的可信性。关闭时先调用 `runtime.dispose()`，最后由创建者调用 `dependencies.dispose()`。
 
-卸载后“更新标题”按钮应被禁用。刷新页面重新挂载后点击一次，宿主应只收到一次事件。需要把回调或 Context 对象直接交给组件时，改用[宿主渲染](/integration/remote-aot-dom)。
+清单缓存最多保留最近使用的 128 个分片。清单淘汰后，当前会话仍保留容器版本和页面摘要约束。更换发布版本需要新建会话。
 
-## 可以传哪些内容
+## 2. 宿主授权和挂载
 
-props 与事件 detail 支持有限数字、字符串、布尔值、null、稠密数组和普通数据对象。回调通过 DOM 事件表达；需要插入宿主内容时，使用 `bridge.mount(host, props, { slots })` 传入真实 DOM Node，remote 从 `context.slots` 取用。
+在页面中准备空的 `<div id="card"></div>`，由宿主设置高度。示例中的 `locks` 来自宿主构建时引入的锁文件。
 
-AOT DOM element、ref、函数、循环对象和 getter 不能作为结构化数据跨过这条边界。ShadowRoot 用于组织样式与界面，remote JavaScript 仍在当前页面执行。
+```ts title="host/src/card.ts"
+import { installFederationComponents } from '@crab-dev/federation'
+import locks from './wake-components.lock.json'
+
+const src = 'https://components.example.com/catalog/Card'
+const runtime = installFederationComponents({
+  locks: { [src]: locks['catalog/Card'] },
+  ui: { [src]: ['dialog'] },
+})
+const controller = new AbortController()
+const bridge = runtime.createBridge(src, {
+  signal: controller.signal,
+  emit(type, detail) {
+    console.log(type, detail)
+    return true
+  },
+  onRemount() { location.reload() },
+})
+await bridge.mount(document.querySelector('#card')!, { title: '选择商品' }, {
+  config: {}, slots: {},
+})
+await bridge.update({ title: '选择另一件商品' }, { config: {} })
+export const dispose = () => bridge.unmount()
+```
+
+地址标识获准的组件描述。iframe 不导航到该地址。每个宿主页面只安装一次运行时，重复挂载需要创建新的 bridge。运行时拒绝旧的同页工厂清单。升级时同时重新构建远程组件、锁文件和宿主。
+
+## 3. 授权边界
+
+- 弹窗、抽屉、通知、提示、气泡和加载提示按组件地址授权。宿主仅渲染纯文本，同时最多展示该实例的一个浮层。
+- 插槽只传递文本快照。函数、DOM 引用、宿主模块对象和宿主 CSP nonce 不会交给子应用。不要通过配置传递密钥。
+- 仅响应声明过的事件。业务鉴权仍由宿主和服务端负责。不要把任意窗口消息当作 Wake 指令。
+- iframe 仅允许脚本，禁用直接网络请求、外部脚本、嵌套框架和表单提交。宿主自身 CSP 也会影响子文档，需允许启动脚本及 blob 模块。不要通过放宽宿主全局策略解决兼容问题。
+- `loadRemote` 和 `createTrustedContainerBridge` 仅用于可信同页模块。单独声明 `mode = "isolated"` 不会把普通容器变成沙箱，必须使用上述组件发布和安装入口。
+
+## 4. 卸载
+
+关闭整个宿主时调用 `runtime.dispose()`，同步销毁所有实例、取消预加载并解除页面注册。再次安装会创建新的缓存。只卸载当前实例时，调用示例中的 `dispose()` 或 `controller.abort()`，立即撤销消息端口、移除宿主浮层并销毁 iframe。子应用的 `unmount` 和 `onDispose` 在页面退出时尽力执行。需要持久化的数据应提前保存。浏览器自行安排垃圾回收。沙箱没有独立 CPU 配额，无法撤销已经提交的服务端操作，也无法保证阻止所有自导航。
+
+## 验证
+
+检查宿主页面中的 iframe。它只有 `srcdoc`，没有 `src`，沙箱权限仅有 `allow-scripts`。从宿主读取 `iframe.contentDocument` 会得到 `null`。点击卡片按钮，确认弹窗出现在宿主文档中。调用 `dispose()` 后，iframe 和未关闭的弹窗都应消失。
 
 ## 常见错误
 
-| 错误 | 调整方式 |
+| 现象 | 检查项 |
 | --- | --- |
-| `FED_BRIDGE_PROPS` | 检查是否传入函数、AOT DOM 值或非普通数据对象；改用事件或 DOM slots |
-| `FED_BRIDGE_LIFECYCLE` | 确认 expose 为 isolated，且模块提供 mount、update、unmount |
-| 弹层没有组件样式 | 使用 portalRoot，检查弹层是否离开 ShadowRoot |
-| 卸载后仍有副作用 | 在 unmount 中释放组件自行创建的资源，并等待桥接器完成清理 |
+| 构建拒绝共享包 | 确认微应用依赖允许生成独立备用产物 |
+| 宿主拒绝旧清单 | 使用相同版本构建宿主、组件和发布锁 |
+| 启动超时 | 检查宿主 CSP、子文档启动程序和 blob 模块是否被拦截 |
+| 弹窗请求被拒绝 | 检查组件地址对应的授权及是否已有未关闭的浮层 |
 
 ## 下一步
 
-<NextActions>
-  <NextLink href="/integration/remote-delivery" title="开发更新与发布" description="理解重挂载和生产版本锁定。" />
-</NextActions>
+了解[发布与回滚流程](/integration/remote-delivery)，将组件锁文件纳入宿主发布流程。
+
+## 宿主和微应用共用依赖下载
+
+在宿主项目中创建 `host.json`，内容为 `{"host":{"entry":"src/app.ts","scope":"main"}}`。
+执行 `wake federation build . --components host.json --cache`，将生成目录完整部署到宿主同源的 `/local/`。
+在独立的启动脚本中由浏览器原生导入构建计划，保留它的相对资源路径。
+
+```js
+import { installFederationComponents } from '@crab-dev/federation'
+const host = (await import('/local/host.mjs')).default
+const runtime = installFederationComponents({ host, locks })
+await runtime.ready
+```
+
+`locks` 仍来自宿主批准的发布记录。只有宿主自己构建的计划可以传给 `host`，它拥有页面权限。
+启动脚本无需重复导入业务入口。普通 `wake build` 保留原有分块格式。
+
+符合共享规则的依赖在资源摘要一致时合并并发下载，命中内存缓存时直接复用字节。
+缓存淘汰后可能重新下载。每个 iframe 都独立执行模块，卸载时销毁自己的运行环境。
+宿主自行清理业务入口产生的全局副作用。部署时验证页面及子文档的 CSP 允许生成的样式和 Blob 模块。
+
+跨项目复用编译缓存时，将 `WAKE_DEPENDENCY_CACHE` 指向可信构建者独占写权限的绝对目录，并启用 `--cache`。
+
+## 高延迟网络下的加载
+
+单组件发布时，构建器把 JSON 转义后不超过 16 KiB 的清单写入锁记录的可选字段 `manifest`。
+宿主仍按组件描述中的 SHA-384 校验清单。多组件发布或超过预算时按原路径读取清单。
+宿主合并大量锁记录时，可以省略该字段来控制首屏体积。内联内容校验失败会拒绝加载。
+
+```ts
+const stop = runtime.prefetchOnIntent(link, [src])
+// 在导航链接移除时调用 stop()
+```
+
+鼠标悬停或键盘聚焦持续 80 毫秒后，宿主开始读取静态资源。移开鼠标并失去焦点后取消未被其他消费者使用的请求。
+路由器也可以调用 `runtime.prefetch([src], signal)`。预取不会创建 iframe 或执行微应用代码。
+隐藏页面、节省流量模式和 2G 网络跳过预取。3G 或估计下行低于 2 Mbps 时，每次预取最多并行读取两个资源。
+
+对于公开的不可变资源，可用 `createDependencyCenter({ persistent: true })` 创建依赖中心，再传入宿主。
+跨刷新复用取决于浏览器 HTTP 缓存和服务器响应头。缓存命中后仍校验资源，校验不通过时绕过缓存重试一次。

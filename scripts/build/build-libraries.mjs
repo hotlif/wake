@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '../..')
-const packages = ['css', 'aot-dom', 'wake']
+const packages = ['css', 'aot-dom', 'dependencies', 'wake']
+if (existsSync(join(root, 'npm/federation/package.json'))) packages.push('federation')
 const embedded = join(root, 'crates/wake_app/assets/federation-runtime.mjs')
 const args = process.argv.slice(2)
 const check = args.includes('--check')
 const requested = args.filter(arg => arg !== '--check')
-if (requested.some(name => !packages.includes(name))) throw new Error('Expected css, aot-dom or wake')
+if (requested.some(name => !packages.includes(name))) throw new Error('Unknown npm library')
 
 // Bootstrap from Rust. The npm CLI and its addon may both be missing or out of date.
 const run = (command, args) => execFileSync(command, args, { cwd: root, stdio: 'inherit' })

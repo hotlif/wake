@@ -25,7 +25,8 @@ fn package_root(path: &Path, subpath: &str) -> Result<PathBuf, WakeError> {
         .ok_or_else(|| invalid("invalid package entry"))
 }
 
-struct Planner<'a> {
+pub(super) struct Planner<'a> {
+    base: BundlerBuildOptions,
     prepared: &'a PreparedBuild,
     policy: &'a wire::Sharing,
     fs: Arc<dyn FileSystem>,
@@ -76,7 +77,7 @@ impl Planner<'_> {
             "default".into()
         } else {
             format!(
-                "peers-v2:{}",
+                "factory-peers:{}",
                 &digest_bytes(&serde_json::to_vec(&keys).unwrap()).0[..32]
             )
         })
@@ -161,7 +162,7 @@ impl Planner<'_> {
         };
         let variant = (&self.variant, key, &subpath, conditions);
         let build_variant = format!(
-            "wake-v2-{}",
+            "wake-factory-{}",
             &digest_bytes(&serde_json::to_vec(&variant).unwrap()).0[..32]
         );
         let package = PackageKey {
@@ -208,6 +209,7 @@ impl Planner<'_> {
                         specifier: sibling.into(),
                         require: false,
                         dynamic: false,
+                        target_uses_instance: false,
                     },
                     scope,
                     true,
@@ -218,101 +220,135 @@ impl Planner<'_> {
     }
 }
 
-pub(super) fn discover(
-    prepared: &PreparedBuild,
-    options: &BuildOptions,
-    entries: &[(PathBuf, String)],
-    policy: &wire::Sharing,
-    generation: &mut BuildGeneration,
-    cancellation: &CancellationToken,
-) -> Result<Plan, WakeError> {
-    let base = create_bundler_options(prepared, options, true)?;
-    let env =
-        ResolutionEnvironment::with_options(generation.file_system_view(), base.resolve.clone());
-    let mut planner = Planner {
-        prepared,
-        policy,
-        fs: env.file_system(),
-        resolver: env.resolver(),
-        variant: shared_build_variant(prepared, false)?,
-        plan: BTreeMap::new(),
-        roots: BTreeMap::new(),
-        metadata: BTreeMap::new(),
-        private: entries.iter().map(|(path, _)| path.clone()).collect(),
-    };
-    let mut consumers = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
-    for (path, scope) in entries {
+impl<'a> Planner<'a> {
+    pub(super) fn new(
+        prepared: &'a PreparedBuild,
+        options: &BuildOptions,
+        policy: &'a wire::Sharing,
+        generation: &BuildGeneration,
+    ) -> Result<Self, WakeError> {
+        let base = create_bundler_options(prepared, options, true)?;
+        let env = ResolutionEnvironment::with_options(
+            generation.file_system_view(),
+            base.resolve.clone(),
+        );
+        Ok(Self {
+            base,
+            prepared,
+            policy,
+            fs: env.file_system(),
+            resolver: env.resolver(),
+            variant: shared_build_variant(prepared, false)?,
+            plan: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+            private: BTreeSet::new(),
+        })
+    }
+
+    // Keep package metadata and the resolver for this filesystem generation.
+    // An entry's private modules and selected versions never cross into another entry.
+    pub(super) fn discover(
+        &mut self,
+        path: &Path,
+        scope: &str,
+        generation: &mut BuildGeneration,
+        cancellation: &CancellationToken,
+    ) -> Result<Plan, WakeError> {
         cancellation.check()?;
-        let mut bundle = base.clone();
+        self.roots.clear();
+        self.private.clear();
+        self.plan.clear();
+        self.private.insert(path.to_owned());
+        let prepared = self.prepared;
+        let policy = self.policy;
+        let mut consumers = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+        let mut bundle = self.base.clone();
         bundle.federation.entry_export = Some(FederationEntryExport::ComponentDiscovery);
-        bundle.federation.shared =
-            vec![(wire::INSTANCE.into(), wire::INSTANCE.into(), scope.clone())];
+        bundle.federation.shared = vec![(
+            wire::INSTANCE.into(),
+            wire::INSTANCE.into(),
+            scope.to_owned(),
+        )];
         bundle.persistent_cache = None;
         let output = generation.build_once(bundle, BuildRequest::new(path));
-        ensure_output(
-            prepared,
-            &output,
-            "component discovery",
-            planner.fs.as_ref(),
-        )?;
+        ensure_output(prepared, &output, "component discovery", self.fs.as_ref())?;
         let Some(ComponentPlan::Dependencies(edges)) = output.component_plan else {
             return Err(invalid("component scan did not return dependencies"));
         };
         for edge in edges {
-            planner.consider(&edge, scope, false)?;
+            // Entries are already private. Propagate the same constraint from
+            // nested instance consumers, including barrels and lazy imports.
+            if edge.target_uses_instance {
+                self.private.insert(edge.target.clone());
+            }
+            self.consider(&edge, scope, false)?;
             consumers.entry(edge.target).or_default().push(edge.issuer);
         }
-    }
-    // A shared factory would otherwise close over a private store. Follow all
-    // reverse edges, including local re-exports and lazy dependencies. If one
-    // member must stay private, the other members must stay with it.
-    for unit in super::providers::groups(&planner.plan) {
-        if unit.len() > 1 {
-            for pair in unit.windows(2) {
-                consumers
-                    .entry(pair[0].source.clone())
-                    .or_default()
-                    .push(pair[1].source.clone());
-                consumers
-                    .entry(pair[1].source.clone())
-                    .or_default()
-                    .push(pair[0].source.clone());
+        // A shared factory would otherwise close over a private store. Follow all
+        // reverse edges, including local re-exports and lazy dependencies. If one
+        // member must stay private, the other members must stay with it.
+        for unit in super::providers::groups(&self.plan) {
+            if unit.len() > 1 {
+                for pair in unit.windows(2) {
+                    consumers
+                        .entry(pair[0].source.clone())
+                        .or_default()
+                        .push(pair[1].source.clone());
+                    consumers
+                        .entry(pair[1].source.clone())
+                        .or_default()
+                        .push(pair[0].source.clone());
+                }
             }
         }
-    }
-    let mut pending: Vec<_> = planner.private.iter().cloned().collect();
-    while let Some(path) = pending.pop() {
-        for parent in consumers.remove(&path).unwrap_or_default() {
-            if planner.private.insert(parent.clone()) {
-                pending.push(parent);
+        let mut pending: Vec<_> = self.private.iter().cloned().collect();
+        while let Some(path) = pending.pop() {
+            for parent in consumers.remove(&path).unwrap_or_default() {
+                if self.private.insert(parent.clone()) {
+                    pending.push(parent);
+                }
             }
         }
-    }
-    for (key, d) in &planner.plan {
-        if planner.private.contains(&d.source)
-            && (prepared.config.federation.shared.contains_key(key)
-                || policy
-                    .include
-                    .iter()
-                    .any(|v| v == key || v == &d.package.name))
-        {
-            return Err(invalid(format!(
-                "shared provider {key} depends on a private module"
-            )));
+        for (key, d) in &self.plan {
+            if self.private.contains(&d.source)
+                && (prepared.config.federation.shared.contains_key(key)
+                    || policy
+                        .include
+                        .iter()
+                        .any(|v| v == key || v == &d.package.name))
+            {
+                return Err(invalid(format!(
+                    "shared provider {key} depends on a private module"
+                )));
+            }
         }
-    }
-    planner
-        .plan
-        .retain(|_, d| !planner.private.contains(&d.source));
-    let mut counts = BTreeMap::<String, usize>::new();
-    for d in planner.plan.values() {
-        *counts.entry(d.package.name.clone()).or_default() += 1;
-    }
-    for (i, d) in planner.plan.values_mut().enumerate() {
-        d.export_name = format!("s{i}");
-        if counts[&d.package.name] > 1 && d.config.coherence_group.is_none() {
-            d.config.coherence_group = Some(d.package.name.clone());
+        self.plan.retain(|_, d| !self.private.contains(&d.source));
+        // Only split distinct leaf entries. Barrels and linked subpaths may
+        // share private module state, even if their exports look independent.
+        let issuers: BTreeSet<_> = consumers.values().flatten().collect();
+        let mut packages = BTreeMap::new();
+        let mut sources = BTreeSet::new();
+        for d in self.plan.values() {
+            let (count, linked) = packages.entry(d.package.name.clone()).or_insert((0, false));
+            *count += 1;
+            *linked |= issuers.contains(&d.source) || !sources.insert(&d.source);
         }
+        // Names are local to one coherence group. Unrelated imports must not
+        // change the bytes of an otherwise identical provider.
+        let mut positions = BTreeMap::new();
+        for d in self.plan.values_mut() {
+            if matches!(packages[&d.package.name], (2.., true))
+                && d.config.coherence_group.is_none()
+            {
+                d.config.coherence_group = Some(d.package.name.clone());
+            }
+            let position = positions
+                .entry(d.config.coherence_group.clone())
+                .or_insert(0usize);
+            d.export_name = format!("s{position}");
+            *position += 1;
+        }
+        Ok(std::mem::take(&mut self.plan))
     }
-    Ok(planner.plan)
 }

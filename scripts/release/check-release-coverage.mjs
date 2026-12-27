@@ -352,9 +352,20 @@ for (const marker of [
 const wakeManifest = packages.find(pkg => pkg.manifest.name === '@crab-dev/wake')?.manifest
 if (
   wakeManifest?.scripts?.['test:federation']
-  !== 'node --test test/federation.test.mjs test/federation-dom.test.mjs test/federation-components.test.mjs'
+  !== 'node --test test/federation.test.mjs test/federation-dom.test.mjs'
 ) {
   throw new Error('@crab-dev/wake test:federation must own the source-tree Federation runtime gate')
+}
+const sandbox = packages.find(pkg => pkg.manifest.name === '@crab-dev/federation')?.manifest
+if (sandbox) {
+  for (const gate of ['test', 'typecheck', 'test:browser']) {
+    if (!sandbox.scripts?.[gate] || !workflow.includes(`corepack yarn workspace ${sandbox.name} ${gate}\n`)) {
+      throw new Error(`Missing sandbox release gate ${gate}`)
+    }
+  }
+  for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+    if (wakeManifest[field]?.[sandbox.name]) throw new Error('Wake must not require the sandbox runtime')
+  }
 }
 for (const marker of [
   'publicPackageFiles(packageManifest)',

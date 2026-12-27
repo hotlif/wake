@@ -22,7 +22,7 @@
     "docs:build": "node scripts/build/build-libraries.mjs && cargo run -q --locked -p wake_cli -- docs build . && node scripts/architecture/check-docs-runtime.mjs docs-dist",
     "docs:check": "node scripts/architecture/check-docs.mjs && node --test crates/wake_docs/runtime/search.test.mjs scripts/architecture/check-docs-runtime.test.mjs",
     "docs:ui:test": "node scripts/architecture/test-docs-ui.mjs",
-    "architecture:check": "node scripts/architecture/check-skills.mjs && node scripts/architecture/check-architecture.mjs",
+    "architecture:check": "node scripts/architecture/check-skills.mjs && node scripts/architecture/check-architecture.mjs && yarn node scripts/architecture/check-runtime-boundaries.mjs",
     "architecture:test": "node npm/wake/test/run.mjs --root scripts/architecture check-architecture.test.mjs --serial",
     "lock:check": "node scripts/conformance/check-yarn-lock.mjs",
     "pnp:conformance:check": "node scripts/conformance/check-pnp-conformance.mjs",

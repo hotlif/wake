@@ -5,6 +5,7 @@ const nativeRules = new Set([
   'js/no-debugger', 'js/eqeqeq', 'js/no-empty', 'js/no-duplicate-case', 'js/no-dupe-keys',
   'js/no-constant-condition', 'js/no-unused-vars', 'js/no-undef', 'js/no-redeclare',
   'js/no-shadow', 'js/no-use-before-define', 'js/no-unreachable', 'js/consistent-return',
+  'js/no-shared-mutable-state', 'js/no-unmanaged-resources',
   'js/no-fallthrough', 'js/no-unsafe-finally', 'js/no-cond-assign', 'js/no-self-assign',
   'js/no-self-compare', 'js/no-constant-binary-expression', 'js/no-duplicate-imports', 'js/no-async-promise-executor',
   'js/no-promise-executor-return', 'js/no-sparse-arrays', 'js/valid-typeof', 'js/use-isnan',

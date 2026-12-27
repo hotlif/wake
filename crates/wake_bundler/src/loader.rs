@@ -21,6 +21,10 @@ use crate::path_to_slash;
 
 /// 加载选项（prod/dev 差异，WAKE-COMPATIBILITY §M3）。
 pub(crate) struct LoadOptions {
+    pub dependency_resolver: Option<(
+        std::sync::Arc<wake_resolver::Resolver>,
+        crate::BuildPlatform,
+    )>,
     pub browser_polyfills: Option<bool>,
     pub auto_import_style: crate::AutoImportStyle,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -40,6 +44,7 @@ pub(crate) struct LoadOptions {
 impl Default for LoadOptions {
     fn default() -> LoadOptions {
         LoadOptions {
+            dependency_resolver: None,
             browser_polyfills: None,
             auto_import_style: Default::default(),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -188,6 +193,15 @@ pub(crate) fn load_source(
                     wake_transform_ecma_polyfill::browser_entry(module, &source, split)
             {
                 source = guarded;
+            }
+            if let Some((resolver, platform)) = &opts.dependency_resolver {
+                crate::incremental::dependency_center::lower(
+                    &mut source,
+                    path,
+                    source_type_for(path),
+                    resolver,
+                    *platform,
+                )?;
             }
             opts.auto_import_style.transform(fs, path, &mut source);
             Ok(Loaded {

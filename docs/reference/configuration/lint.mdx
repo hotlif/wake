@@ -262,6 +262,8 @@ style@1 启用 eol-last/warn。all@2 是三者并集。无版本号的别名指�
 | `js/no-unused-vars` | 检查未读取、未导出的原始值绑定与类型声明；写入不算使用。参数见下文；不提供删除修复 |
 | `aot-dom/jsx-uses-vars` | 将开标签组件根的已解析符号标记为使用，供 no-unused-vars 消费；无独立诊断或修复 |
 | `js/prefer-const` | 检查初始化后无写入的 let，以及同一作用域内作为独立语句的一次延后赋值；包含 for-in/of 的逐次绑定。`destructuring = "any"`（默认）或 `"all"`，`ignore_read_before_assign = false`。仅当整条声明均可转换且已有初始化器/迭代绑定时安全替换 let；混合声明和延后赋值只报告。动态 with/直接全局 eval 的文件保守跳过 |
+| `js/no-shared-mutable-state` | 默认关闭。用于共享包，提示模块顶层的 let、var 和全局 Map、Set、WeakMap、WeakSet 实例。 |
+| `js/no-unmanaged-resources` | 默认关闭。提示全局计时器、未传选项的全局事件注册和 fetch 调用。排除同名局部绑定，不推断清理逻辑。 |
 | `js/no-console` | 检查全局 console 成员访问，排除同名局部绑定；无修复 |
 | `js/no-undef` | 检查原始值读取和写入的未定义名称；标准与显式 globals 有效。默认允许直接 `typeof missing`，`typeof = true` 参数启用该检查；成员访问基对象仍检查。类型引用、类型查询和 JSX 标签由各自规则处理；无修复 |
 | `aot-dom/jsx-no-undef` | 检查开标签组件根名称（含 `UI.Panel` 的 UI）；不检查属性名、成员尾部、原生标签或闭标签；使用同一作用域和 globals；无修复 |

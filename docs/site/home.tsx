@@ -10,33 +10,48 @@ const workflows = [
 ];
 
 function Waves() {
-  return <svg className="wake-waves" viewBox="0 0 600 450" preserveAspectRatio="none" fill="none" stroke="currentColor" aria-hidden="true">
-    {Array.from({ length: 26 }, (_, i) =>
-      <path key={i} d={`M-10 ${60+i*14} C120 ${32+i*17}, 135 ${510-i*10}, 310 ${323-i*4} S480 ${135+i*16}, 610 ${42+i*13}`} />)}
-    <path strokeWidth="1.5" d="M26 26h10m-5-5v10M564 26h10m-5-5v10M26 424h10m-5-5v10M564 424h10m-5-5v10" />
+  return <svg className="wake-waves" viewBox="0 0 1440 620" preserveAspectRatio="none" fill="none" stroke="currentColor" aria-hidden="true">
+    {Array.from({ length: 37 }, (_, i) =>
+      <path key={i} d={`M-40 ${532 + i * 4} C320 ${740 - i * 4}, 490 ${458 + i * 7}, 770 ${520 - i * 6} S1170 ${595 - i * 11}, 1490 ${80 + i * 8}`} />)}
   </svg>;
+}
+
+function Highlights() {
+  const features = [
+    { title: "Rust 原生编译", description: "从 TypeScript、JSX 到优化后的 JavaScript。", href: "/app/production-build", path: "M12 2 2 7l10 5 10-5-10-5ZM2 12l10 5 10-5M2 17l10 5 10-5" },
+    { title: "增量构建", description: "复用未变更的模块，缩短每次修改后的等待。", href: "/app/performance", path: "m14 2-11 12h8l-1 8 11-13h-8l1-7Z" },
+    { title: "AOT DOM", description: "编译时分析组件，运行时直接更新 DOM。", href: "/app/aot-dom-intro", path: "m12 2 9 5v10l-9 5-9-5V7l9-5ZM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5" },
+  ];
+  return <div className="wake-highlights">
+    {features.map(item => <a key={item.title} href={item.href}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true"><path d={item.path} /></svg>
+      <strong>{item.title}<ArrowRight /></strong>
+      <span>{item.description}</span>
+    </a>)}
+  </div>;
 }
 
 export function HomeLead({ children }: { children: readonly [DOMChild, DOMChild, DOMChild] }) {
   const [current, select] = useCell(0);
-  return <section className="wake-hero">
+  return <><section className="wake-hero">
+    <Waves />
     <div className="wake-hero-copy">
-      <span className="wake-kicker">由 Rust 驱动</span>
+      <span className="wake-kicker">Rust 驱动</span>
       <div className="wake-title" aria-hidden="true">Wake</div>
       <p className="wake-tagline">一体化前端开发工具链</p>
-      <p className="wake-summary">用 JavaScript 和 TypeScript 构建 Web 应用。保存代码即可预览变化，用同一套工具测试组件、打包并发布应用。</p>
+      <p className="wake-summary">用 TypeScript 和 AOT DOM 构建 Web 应用。开发、测试、打包，一套工具完成。</p>
       <div className="wake-actions">
         <a className="wake-button wake-button-primary" href="/start/install">快速开始 <ArrowRight /></a>
         <a className="wake-button" href="/start/next-steps">阅读文档</a>
       </div>
       <div className="wake-shortcuts">
-        <a href="/app/project-structure">计数器项目文件</a>
+        <a href="/app/project-structure">示例项目</a>
         <a href="/start/existing-project">接入已有项目</a>
+        <a href="/start/benchmark">性能实测</a>
       </div>
     </div>
     <div className="wake-workflow" role="group" aria-label="工作流示例">
-      <Waves />
-      <span className="wake-example-label">计数器项目节选</span>
+      <span className="wake-example-label" aria-hidden="true"><i /><i /><i /></span>
       <div className="wake-switch">
         {workflows.map(({ label }, index) =>
           <button key={label} type="button" aria-pressed={bind(() => current() === index)}
@@ -53,7 +68,7 @@ export function HomeLead({ children }: { children: readonly [DOMChild, DOMChild,
           </a>
         </div>)}
     </div>
-  </section>;
+  </section><Highlights /></>;
 }
 
 export function Topic({ icon, title, children }: { icon: FeatureIconName; title: string; children: DOMChild }) {

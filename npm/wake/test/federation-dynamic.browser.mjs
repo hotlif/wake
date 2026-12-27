@@ -49,19 +49,19 @@ const sources = {
 
 async function exercise() {
   const { getFederationRuntime } = await import('/federation.mjs')
-  const { createFederatedIsolatedBridge } = await import('/federation-dom.mjs')
+  const { createTrustedContainerBridge } = await import('/federation-dom.mjs')
   const runtime = getFederationRuntime({ nonce: 'wake' })
   const lock = await (await fetch('/lock.json')).json()
   runtime.registerRemote({
     name: 'catalog', mode: 'production', manifestUrl: location.origin + '/wake-federation.json', lock, assetPreflight: 'verified-get',
   })
   const mounts = await Promise.all(Array.from({ length: 6 }, async () => {
-    const bridge = await createFederatedIsolatedBridge(runtime, 'catalog/demo')
+    const bridge = await createTrustedContainerBridge(runtime, 'catalog/demo')
     const host = document.createElement('div')
     document.body.append(host)
     const instance = await bridge.mount(host)
     return {
-      bridge, instance, ready: performance.now(), label: host.shadowRoot.querySelector('button').textContent,
+      bridge, host, instance, ready: performance.now(), label: host.shadowRoot.querySelector('button').textContent,
       styles: [...host.shadowRoot.querySelectorAll('link')].map(link => link.integrity),
     }
   }))
@@ -73,10 +73,11 @@ async function exercise() {
   const installed = document.scripts.length !== scripts
   const nested = (await mounts[1].instance.more()).value
   await Promise.all(mounts.map(m => m.bridge.unmount()))
+  if (mounts.some(m => m.bridge.shadowRoot !== undefined)) throw Error("Disposed bridge retained a root")
   return {
     timing, failure, installed, nested, base: mounts[0].instance.base,
     ready: Math.min(...mounts.map(m => m.ready)), allReady: Math.max(...mounts.map(m => m.ready)),
-    roots: mounts.map(m => [m.label, m.instance.color, m.styles, m.bridge.shadowRoot.childNodes.length]),
+    roots: mounts.map(m => [m.label, m.instance.color, m.styles, m.host.shadowRoot.childNodes.length]),
   }
 }
 

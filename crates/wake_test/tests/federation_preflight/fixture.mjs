@@ -25,7 +25,7 @@ async (sources) => {
       integrity: await integrity('{}'), size: 2, format: 'declaration-bundle',
     }
     const manifest = {
-      schemaVersion: 'wake.federation.manifest.v1',
+      schemaVersion: 'wake.federation.manifest.v1', execution: 'container',
       runtimeAbi: 'wake.federation.v1',
       name: 'catalog', buildId, browserTarget: 'chrome >= 120',
       remoteEntry: byName['container.mjs'],

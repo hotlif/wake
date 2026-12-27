@@ -237,7 +237,7 @@ import {
   type FederationDevUpdate,
 } from '@crab-dev/wake/federation'
 import {
-  createFederatedIsolatedBridge,
+  createTrustedContainerBridge,
   type IsolatedBridgeController,
 } from '@crab-dev/wake/federation/dom'
 
@@ -263,7 +263,7 @@ const update: FederationDevUpdate = {
   action: 'isolated-remount',
 }
 runtime.applyDevUpdate(update)
-const bridge: Promise<IsolatedBridgeController> = createFederatedIsolatedBridge(
+const bridge: Promise<IsolatedBridgeController> = createTrustedContainerBridge(
   runtime,
   'catalog/Button',
 )
@@ -378,11 +378,11 @@ run(process.execPath, ['--input-type=module', '-e', [
 ].join(';')], project)
 run(process.execPath, ['--input-type=module', '-e', [
   "import {FEDERATION_RUNTIME_ABI,createFederationRuntime} from '@crab-dev/wake/federation'",
-  "import {createFederatedIsolatedBridge,createHostRenderedLazyFactory} from '@crab-dev/wake/federation/dom'",
+  "import {createTrustedContainerBridge,createHostRenderedLazyFactory} from '@crab-dev/wake/federation/dom'",
   "const runtime=createFederationRuntime({global:{},transport:{fetchManifest(){},loadScript(){}}})",
   "const lazy=createHostRenderedLazyFactory(async()=>({default:'federated'}))",
   "const loaded=await lazy()",
-  "if(FEDERATION_RUNTIME_ABI!=='wake.federation.v1'||runtime.runtimeAbi!==FEDERATION_RUNTIME_ABI||loaded.default!=='federated'||typeof createFederatedIsolatedBridge!=='function')process.exit(1)",
+  "if(FEDERATION_RUNTIME_ABI!=='wake.federation.v1'||runtime.runtimeAbi!==FEDERATION_RUNTIME_ABI||loaded.default!=='federated'||typeof createTrustedContainerBridge!=='function')process.exit(1)",
 ].join(';')], project)
 run(npmCommand, ['run', 'typecheck'], project)
 run(npmCommand, ['run', 'wake-build'], project)

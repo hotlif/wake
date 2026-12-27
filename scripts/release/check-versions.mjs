@@ -28,6 +28,8 @@ const publishedDirectories = [
   'npm/wake',
   'npm/wake-lint-sdk',
   'npm/wake-polyfill',
+  'npm/dependencies',
+  'npm/federation',
   ...platformDirectories,
   'npm/wake-core',
   ...platformDirectories.map(dir => dir.replace('/wake-', '/wake-core-')),

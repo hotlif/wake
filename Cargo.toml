@@ -97,6 +97,7 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 crossterm = "0.29.0"
 arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 base64 = "=0.23.1"
+semver = "=1.0.28"
 sha2 = "=0.11.3"
 ring = "=0.17.14"
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
@@ -122,6 +123,7 @@ wake_transform = { path = "crates/wake_transform" }
 wake_transform_auto_import_style = { path = "crates/wake_transform_auto_import_style" }
 wake_transform_css_in_js = { path = "crates/wake_transform_css_in_js" }
 wake_transform_aot_dom = { path = "crates/wake_transform_aot_dom" }
+wake_dependency_center = { path = "crates/wake_dependency_center" }
 wake_common = { path = "crates/wake_common" }
 wake_compiler_core = { path = "crates/wake_compiler_core" }
 wake_config = { path = "crates/wake_config" }

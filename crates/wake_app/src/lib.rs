@@ -1257,6 +1257,23 @@ fn valid_package_part(value: &str) -> bool {
     !value.is_empty() && value != "." && value != ".." && !value.starts_with('.')
 }
 
+/// Resolve a workspace's direct imports for the editor without building any modules.
+pub fn dependency_versions(
+    issuer: &Path,
+    names: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, WakeError> {
+    let config = wake_config::load(issuer)
+        .map_err(|error| WakeError::new("WAKE_CONFIG", error.to_string()))?;
+    let resolver = wake_resolver::Resolver::with_options(
+        Arc::new(OsFileSystem),
+        ResolveOptions {
+            alias: config.resolver_aliases(&config.resolved_root(issuer)),
+            ..ResolveOptions::default()
+        },
+    );
+    Ok(wake_bundler::dependency_versions(&resolver, issuer, names))
+}
+
 fn prepare_build(options: &BuildOptions) -> Result<PreparedBuild, WakeError> {
     let _progress = wake_common::progress::phase("prepare", String::new);
     materialize_build_probe(probe_build_candidate(options)?)

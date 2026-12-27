@@ -51,8 +51,11 @@ function pendingVersion() {
   return true
 }
 
-export async function registryHasArchive(name, version, integrity) {
-  const response = await fetch(`${registry}/${encodeURIComponent(name)}/${version}`, { signal: AbortSignal.timeout(15000) })
+export async function registryHasArchive(name, version, integrity, probe) {
+  const url = new URL(`${registry}/${encodeURIComponent(name)}/${version}`)
+  // Do not reuse a negative lookup made just before npm accepted the upload.
+  if (probe) url.searchParams.set('verify', probe)
+  const response = await fetch(url.href, { signal: AbortSignal.timeout(15000) })
   if (response.status === 404) return false
   if (!response.ok) throw new Error(`Registry lookup for ${name}@${version} returned ${response.status}`)
   if ((await response.json()).dist?.integrity !== integrity) {
@@ -64,9 +67,11 @@ export async function registryHasArchive(name, version, integrity) {
 // Optional native dependencies can otherwise be silently omitted by a clean
 // install during registry propagation. Only a missing version is retryable.
 export async function waitForArchive(name, version, integrity, pause = delay) {
-  for (const ms of [0, 1000, 2000, 4000, 8000, 16000, 30000]) {
+  const start = Date.now()
+  const delays = [0, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000]
+  for (const [attempt, ms] of delays.entries()) {
     if (ms) await pause(ms)
-    if (await registryHasArchive(name, version, integrity)) return
+    if (await registryHasArchive(name, version, integrity, `${start}-${attempt}`)) return
   }
   throw new Error(`Published archive ${name}@${version} is not visible in the registry`)
 }
@@ -74,7 +79,7 @@ export async function waitForArchive(name, version, integrity, pause = delay) {
 export function publicationOrder(main) {
   const native = Object.keys(main.optionalDependencies)
   const addons = native.map(name => name.replace('/wake-', '/wake-core-'))
-  return [...native, ...addons, '@crab-dev/wake-core', 'wake-polyfill', '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name]
+  return [...native, ...addons, '@crab-dev/wake-core', 'wake-polyfill', '@crab-dev/dependencies', '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name, '@crab-dev/federation']
 }
 
 export function archiveName(name, version) {

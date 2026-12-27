@@ -28,6 +28,8 @@ const allPackageDirs = [
   wakePackageDir,
   sdkPackageDir,
   'npm/wake-polyfill',
+  'npm/dependencies',
+  'npm/federation',
   ...platformDirectories,
   'npm/wake-core',
   ...platformDirectories.map(dir => dir.replace('/wake-', '/wake-core-')),
@@ -101,7 +103,8 @@ for (const { directory, value: packageManifest } of manifests) {
   const isSdk = directory === sdkPackageDir
   const core = directory === 'npm/wake-core'
   const addon = directory.startsWith('npm/wake-core-')
-  const isJavaScript = isWake || isCss || isPolyfill || isSdk || isDom || core
+  const sandbox = directory === 'npm/federation'
+  const isJavaScript = directory === 'npm/dependencies' || sandbox || isWake || isCss || isPolyfill || isSdk || isDom || core
   const nativeVerification = isJavaScript || addon
     ? undefined
     : verifyNativePackage(resolve(root, directory))
@@ -150,6 +153,18 @@ for (const { directory, value: packageManifest } of manifests) {
       if (!files.includes(required)) {
         throw new Error(`The main package tarball is missing public target ${required}`)
       }
+    }
+  }
+  if (directory === 'npm/dependencies') {
+    for (const file of [...publicPackageFiles(packageManifest), 'generate-types.mjs', 'dist/range.mjs']) assert.ok(files.includes(file), file)
+  }
+  if (sandbox) {
+    assert.ok(files.includes('dist/bridge-values.mjs'))
+    assert.equal(packageManifest.peerDependencies?.[rootManifest.name], undefined)
+    assert.equal(packageManifest.dependencies['@crab-dev/dependencies'], rootManifest.version)
+    for (const file of publicPackageFiles(packageManifest)) assert.ok(files.includes(file), file)
+    for (const name of ['component-loader', 'component-contract', 'frame']) {
+      assert.ok(files.includes('dist/federation-' + name + '.mjs'))
     }
   }
   if (isDom) {

@@ -8,7 +8,7 @@ export function DefaultHeader({ site, theme, search, mobileNavigation }: UI.Head
     <button type="button" className="mobile-menu icon-button" aria-haspopup="dialog" aria-expanded={bind(() => mobileNavigation.open)} aria-controls="wake-docs-drawer" onClick={() => mobileNavigation.setOpen(true)} aria-label={text('Open navigation', '打开导航')}>☰</button>
     <Logo />
     <div className="topbar-actions">
-      <button type="button" className="search-trigger" aria-haspopup="dialog" aria-expanded={bind(() => search.open)} aria-controls="wake-search-dialog" aria-keyshortcuts="Control+K Meta+K" onClick={() => search.setOpen(true)}><span>⌕ {text('Search', '搜索')}</span><kbd>{search.shortcut}</kbd></button>
+      <button type="button" className="search-trigger" aria-haspopup="dialog" aria-expanded={bind(() => search.open)} aria-controls="wake-search-dialog" aria-keyshortcuts="Control+K Meta+K" onClick={() => search.setOpen(true)}><span><span className="search-icon" aria-hidden="true" />{text('Search', '搜索')}</span><kbd>{search.shortcut}</kbd></button>
       {site.repositoryUrl && <a className="icon-link" href={site.repositoryUrl} target="_blank" rel="noreferrer" aria-label={text('Repository', '代码仓库')}>↗</a>}
       {bind(() => <ThemeButton theme={theme.theme} setTheme={theme.setTheme} />, () => [theme.theme])}
     </div>

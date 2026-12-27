@@ -467,15 +467,14 @@ function manifestAssetRecords(manifest) {
 function immutableManifestSignature(manifest) {
   return JSON.stringify({
     schemaVersion: manifest.schemaVersion,
+    execution: manifest.execution,
     runtimeAbi: manifest.runtimeAbi,
     name: manifest.name,
     buildId: manifest.buildId,
     browserTarget: manifest.browserTarget,
     remoteEntry: manifest.remoteEntry,
     remoteEntrySourceMap: manifest.remoteEntrySourceMap,
-    exposes: Object.fromEntries(
-      Object.entries(manifest.exposes).sort(([left], [right]) => left.localeCompare(right)),
-    ),
+    exposes: Object.entries(manifest.exposes).sort(([left], [right]) => left.localeCompare(right)),
     shared: manifest.shared,
     types: manifest.types,
   })
@@ -938,12 +937,20 @@ function assertBrowserGlobal(targetGlobal: typeof globalThis): asserts targetGlo
   }
 }
 
+function abortReason(signal) {
+  return signal.reason ?? new DOMException('Operation aborted', 'AbortError')
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortReason(signal)
+}
+
 function waitWithSignal(promise, signal) {
   if (signal === undefined) return promise
   return new Promise((resolve, reject) => {
     const onAbort = () => {
       signal.removeEventListener('abort', onAbort)
-      reject(signal.reason)
+      reject(abortReason(signal))
     }
     signal.addEventListener('abort', onAbort, { once: true })
     void promise.then(
@@ -1017,7 +1024,7 @@ function createAssetPreflightQueue(preflight) {
 
   return async (asset, context, startup, small = false) => {
     const { signal } = context
-    signal?.throwIfAborted()
+    throwIfAborted(signal)
     const key = preflightKey(asset, context)
     let entry = entries.get(key)
     if (entry === true) return
@@ -1061,7 +1068,7 @@ function createAssetPreflightQueue(preflight) {
         startupQueue.delete(entry)
         demandQueue.delete(entry)
         entry.controller.abort()
-        entry.reject(entry.controller.signal.reason)
+        entry.reject(abortReason(entry.controller.signal))
       }
     }
   }
@@ -1296,7 +1303,7 @@ function createBrowserTransport(targetGlobal, options) {
       }
       targetGlobal.URL.revokeObjectURL(url)
     }
-    context.signal?.throwIfAborted()
+    throwIfAborted(context.signal)
     return load(asset.url)
   }
 
@@ -1526,16 +1533,12 @@ function validateShareEntries(value, path) {
   })
 }
 
-function normalizeManifest(rawManifest, remote) {
+function validateManifestHeader(rawManifest, execution) {
   if (!isRecord(rawManifest)) {
     fail(FEDERATION_ERROR_CODES.MANIFEST_SCHEMA, 'Federation manifest must be an object', {
       phase: 'manifest-validate', retryable: false,
     })
   }
-  assertKnownFields(rawManifest, 'manifest', [
-    'schemaVersion', 'runtimeAbi', 'name', 'buildId', 'browserTarget', 'remoteEntry',
-    'remoteEntrySourceMap', 'exposes', 'shared', 'types', 'development',
-  ])
   if (rawManifest.schemaVersion !== FEDERATION_MANIFEST_SCHEMA) {
     fail(FEDERATION_ERROR_CODES.MANIFEST_SCHEMA, 'Unsupported federation manifest schema', {
       phase: 'manifest-validate', retryable: false,
@@ -1548,6 +1551,20 @@ function normalizeManifest(rawManifest, remote) {
       details: { expected: FEDERATION_RUNTIME_ABI, actual: rawManifest.runtimeAbi },
     })
   }
+  if (rawManifest.execution !== execution) {
+    fail(FEDERATION_ERROR_CODES.MANIFEST_SCHEMA, 'Unexpected federation execution mode', {
+      phase: 'manifest-validate', retryable: false,
+      details: { expected: execution, actual: rawManifest.execution },
+    })
+  }
+}
+
+function normalizeManifest(rawManifest, remote) {
+  validateManifestHeader(rawManifest, 'container')
+  assertKnownFields(rawManifest, 'manifest', [
+    'schemaVersion', 'execution', 'runtimeAbi', 'name', 'buildId', 'browserTarget', 'remoteEntry',
+    'remoteEntrySourceMap', 'exposes', 'shared', 'types', 'development',
+  ])
   if (rawManifest.name !== remote.name) {
     fail(FEDERATION_ERROR_CODES.MANIFEST_SCHEMA, 'Manifest name does not match the registered remote', {
       phase: 'manifest-validate', retryable: false,
@@ -1976,6 +1993,7 @@ function normalizeManifest(rawManifest, remote) {
   }
   return Object.freeze({
     schemaVersion: FEDERATION_MANIFEST_SCHEMA,
+    execution: 'container',
     runtimeAbi: FEDERATION_RUNTIME_ABI,
     name: remote.name,
     buildId,
@@ -2566,9 +2584,9 @@ export class FederationRuntime {
     const parsed = parseRemoteSpecifier(specifier)
     const remote = this.#remote(parsed.remote)
     const revision = remote.revision
-    signal?.throwIfAborted()
+    throwIfAborted(signal)
     const manifest = await waitWithSignal(this.#manifest(remote), signal)
-    signal?.throwIfAborted()
+    throwIfAborted(signal)
     this.#assertRevision(remote, revision)
     const expose = manifest.exposes[parsed.expose]
     if (expose === undefined) this.#unknownExpose(remote, parsed.expose)
@@ -2598,7 +2616,7 @@ export class FederationRuntime {
     let released = false
     try {
       await waitWithSignal(this.#hydrateIsolatedStyleTarget(bucket, target), signal)
-      signal?.throwIfAborted()
+      throwIfAborted(signal)
       this.#assertRevision(remote, revision)
     } catch (error) {
       stopPreflights?.()
@@ -2886,7 +2904,7 @@ export class FederationRuntime {
   async loadRemote(specifier, requesterContext) {
     const parsed = parseRemoteSpecifier(specifier)
     const evaluationKey = `${parsed.remote}/${parsed.expose.slice(2)}`
-    const requester = this.#requesterEvaluationKey(requesterContext) ?? this.evaluationStack.at(-1)
+    const requester = this.#requesterEvaluationKey(requesterContext) ?? this.evaluationStack[this.evaluationStack.length - 1]
     if (requester !== undefined) this.#recordEvaluationEdge(requester, evaluationKey)
     const remote = this.#remote(parsed.remote)
     const revision = remote.revision
@@ -3298,7 +3316,7 @@ export class FederationRuntime {
     const abort = () => controller?.abort(parentSignal.reason)
     let timer
     try {
-      parentSignal?.throwIfAborted()
+      throwIfAborted(parentSignal)
       parentSignal?.addEventListener('abort', abort, { once: true })
       return await waitWithSignal(Promise.race([
         operation(controller?.signal),
@@ -4064,7 +4082,7 @@ export class FederationRuntime {
 
   async #loadPreparedAsset(method, asset, remote, context) {
     if (typeof this.transport.preflightAsset === 'function') await this.#preflight(asset, remote, context)
-    context.signal?.throwIfAborted()
+    throwIfAborted(context.signal)
     if (this.#usesVerifiedGet(asset, remote)) context.assetPreflight = 'verified-get'
     return this.transport[method](asset, context)
   }
@@ -4139,10 +4157,9 @@ export const getFederationBroker = getFederationRuntime
 export {
   manifestAssetRecords as __manifestAssetRecords,
   createAssetPreflightQueue as __createAssetPreflightQueue,
-  readBoundedResponseBytes as __readBoundedResponseBytes,
-  satisfiesRange as __satisfiesRange,
-  sha384Digest as __sha384Digest,
-  verifyIntegrity as __verifyIntegrity,
+  validateManifestHeader as __validateManifestHeader,
+  throwIfAborted as __throwIfAborted,
+  abortReason as __abortReason,
   waitWithSignal as __waitWithSignal,
   diagnoseNativeAssetFailure as __diagnoseFederatedAssetFailure,
   FEDERATION_DEV_LEASE_SCHEMA,

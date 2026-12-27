@@ -27,7 +27,7 @@ impl IncrementalBundler {
                         rec.tracked_content(),
                         self.compiler.clone(),
                         rec.source_type,
-                        self.jsx.clone(),
+                        self.jsx.for_path(&rec.path),
                         self.target.clone(),
                         self.jsx.dev.then(|| Arc::from(path_to_slash(&rec.path))),
                     )
@@ -101,7 +101,7 @@ impl IncrementalBundler {
                             &src,
                             &self.compiler,
                             ty,
-                            self.jsx.clone(),
+                            self.jsx.for_path(&path),
                             self.target.clone(),
                             None,
                         ))

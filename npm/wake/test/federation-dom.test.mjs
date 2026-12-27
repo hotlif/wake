@@ -7,9 +7,9 @@ import {
   FederationError,
 } from '../dist/federation.mjs'
 import {
-  createFederatedIsolatedBridge,
+  createTrustedContainerBridge,
   createHostRenderedLazyFactory,
-  createIsolatedBridge,
+  createTrustedDomBridge,
 } from '../dist/federation-dom.mjs'
 
 class FakeCustomEvent {
@@ -138,7 +138,7 @@ test('isolated bridge mounts into an open ShadowRoot with styles and a portal ro
       assert.equal(instance.root, context.mountRoot)
     },
   }
-  const bridge = createIsolatedBridge({
+  const bridge = createTrustedDomBridge({
     load: async () => ({ default: lifecycle }),
     styles: [
       { cssText: ':host { color: red; }' },
@@ -169,7 +169,7 @@ test('isolated bridge rejects mount functions and refs before calling the remote
   const document = new FakeDocument()
   const host = new FakeHost(document)
   let loaded = false
-  const bridge = createIsolatedBridge({
+  const bridge = createTrustedDomBridge({
     load() {
       loaded = true
       return { mount() {}, update() {}, unmount() {} }
@@ -182,7 +182,7 @@ test('isolated bridge rejects mount functions and refs before calling the remote
   assert.equal(bridge.status, 'failed')
   assert.equal(loaded, false)
 
-  const refBridge = createIsolatedBridge({ load: () => ({ mount() {}, update() {}, unmount() {} }) })
+  const refBridge = createTrustedDomBridge({ load: () => ({ mount() {}, update() {}, unmount() {} }) })
   await assert.rejects(
     refBridge.mount(new FakeHost(document), { ref: { current: null } }),
     (error) => error.code === FEDERATION_ERROR_CODES.BRIDGE_PROPS,
@@ -201,7 +201,7 @@ test('isolated structured props and event details reject accessors without invok
       return 1
     },
   })
-  const bridge = createIsolatedBridge({
+  const bridge = createTrustedDomBridge({
     load() {
       loads += 1
       return { mount() {}, update() {}, unmount() {} }
@@ -217,7 +217,7 @@ test('isolated structured props and event details reject accessors without invok
 
   const sparse = []
   sparse.length = 1
-  const sparseBridge = createIsolatedBridge({ load: () => ({ mount() {}, update() {}, unmount() {} }) })
+  const sparseBridge = createTrustedDomBridge({ load: () => ({ mount() {}, update() {}, unmount() {} }) })
   await assert.rejects(
     sparseBridge.mount(new FakeHost(document), { sparse }),
     (error) => error.code === FEDERATION_ERROR_CODES.BRIDGE_PROPS,
@@ -231,7 +231,7 @@ test('isolated structured props and event details reject accessors without invok
       return 2
     },
   })
-  const eventBridge = createIsolatedBridge({
+  const eventBridge = createTrustedDomBridge({
     load: () => ({
       mount(context) { context.emit('unsafe', detail) },
       update() {},
@@ -269,7 +269,7 @@ test('isolated bridge accepts only own DOM Node slot values without invoking acc
   invalidSlots.push(accessorSlots)
 
   for (const slots of invalidSlots) {
-    const bridge = createIsolatedBridge({
+    const bridge = createTrustedDomBridge({
       load() {
         loads += 1
         return lifecycle
@@ -291,7 +291,7 @@ test('opted-in isolated bridge statelessly remounts only for its matching remote
   const mounted = []
   let loads = 0
   let unmounts = 0
-  const bridge = createIsolatedBridge({
+  const bridge = createTrustedDomBridge({
     dev: { remote: 'catalog', expose: './Button' },
     async load() {
       const load = ++loads
@@ -406,7 +406,7 @@ test('federated isolated bridge attaches the ShadowRoot before loading its remot
       return lifecycle
     },
   }
-  const bridge = await createFederatedIsolatedBridge(runtime, 'catalog/Button')
+  const bridge = await createTrustedContainerBridge(runtime, 'catalog/Button')
 
   assert.deepEqual(calls, ['describe'])
   assert.equal(moduleLoads, 0)
@@ -418,7 +418,7 @@ test('federated isolated bridge attaches the ShadowRoot before loading its remot
   assert.deepEqual(host.shadowRoot.children, [])
 
   await assert.rejects(
-    createFederatedIsolatedBridge({
+    createTrustedContainerBridge({
       describeRemote: async () => ({ mode: 'host-rendered', shadow: 'none' }),
       attachIsolatedStyleTarget: async () => () => {},
       loadRemote: async () => lifecycle,
@@ -445,7 +445,7 @@ test('unmount cancels a pending federated style attachment before loading module
       assert.fail('cancelled bridges must not load module code')
     },
   }
-  const bridge = await createFederatedIsolatedBridge(runtime, 'catalog/Button')
+  const bridge = await createTrustedContainerBridge(runtime, 'catalog/Button')
   const mount = bridge.mount(host, {})
   const rejection = assert.rejects(mount, { code: FEDERATION_ERROR_CODES.TIMEOUT })
   await started.promise
@@ -465,7 +465,7 @@ test('unmount cancels pending module acquisition and retires late asynchronous m
       started.resolve()
       await release.promise
     }
-    const bridge = await createFederatedIsolatedBridge({
+    const bridge = await createTrustedContainerBridge({
       async describeRemote() { return { mode: 'isolated', shadow: 'open' } },
       async attachIsolatedStyleTarget() { return () => calls.push('detach') },
       async loadRemote() {
@@ -518,7 +518,7 @@ test('federated isolated bridge does not load code when style target attachment 
       return { mount() {}, update() {}, unmount() {} }
     },
   }
-  const bridge = await createFederatedIsolatedBridge(runtime, 'catalog/Button')
+  const bridge = await createTrustedContainerBridge(runtime, 'catalog/Button')
 
   await assert.rejects(
     bridge.mount(host, {}),
@@ -569,7 +569,7 @@ test('federated development remount detaches the old style target before attachi
       }
     },
   }
-  const bridge = await createFederatedIsolatedBridge(runtime, 'catalog/Button')
+  const bridge = await createTrustedContainerBridge(runtime, 'catalog/Button')
   await bridge.mount(host, {})
 
   document.defaultView.dispatchEvent(new FakeCustomEvent(FEDERATION_ISOLATED_REMOUNT_EVENT, {
@@ -624,9 +624,63 @@ test('host-rendered adapter returns a component namespace with single-flight loa
 
 test('isolated bridge requires all three lifecycle methods', async () => {
   const document = new FakeDocument()
-  const bridge = createIsolatedBridge({ load: () => ({ mount() {} }) })
+  const bridge = createTrustedDomBridge({ load: () => ({ mount() {} }) })
   await assert.rejects(
     bridge.mount(new FakeHost(document), {}),
     (error) => error.code === FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE,
   )
+})
+
+test('concurrent mount never reports success for a different host', async () => {
+  const bridge = createTrustedDomBridge({ load: () => ({ mount() {}, update() {}, unmount() {} }) })
+  const doc = new FakeDocument()
+  const first = bridge.mount(new FakeHost(doc))
+  await assert.rejects(bridge.mount(new FakeHost(doc)), { code: FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE })
+  await first
+  await bridge.unmount()
+})
+
+test('unmount revokes old event senders immediately and bounds a hung update', async () => {
+  const started = Promise.withResolvers()
+  const host = new FakeHost(new FakeDocument())
+  let saved
+  const bridge = createTrustedDomBridge({ lifecycleTimeoutMs: 35, load: () => ({
+    mount(ctx) { saved = ctx },
+    update() { started.resolve(); return new Promise(() => {}) },
+    unmount() {},
+  }) })
+  await bridge.mount(host)
+  const update = bridge.update({}).catch(e => e)
+  await started.promise
+  const stop = bridge.unmount()
+  assert.equal(saved.emit('stale', 1), false)
+  assert.equal(saved.signal.aborted, true)
+  await stop
+  assert.equal((await update).code, FEDERATION_ERROR_CODES.TIMEOUT)
+  assert.equal(bridge.status, 'unmounted')
+  assert.deepEqual(host.shadowRoot.children, [])
+  assert.equal(host.events.length, 0)
+})
+
+test('a late remote mount after its deadline is disposed once', async () => {
+  const pending = Promise.withResolvers()
+  const disposed = []
+  const bridge = createTrustedDomBridge({ lifecycleTimeoutMs: 15, load: () => ({
+    mount() { return pending.promise }, update() {}, unmount(value) { disposed.push(value) },
+  }) })
+  const host = new FakeHost(new FakeDocument())
+  await assert.rejects(bridge.mount(host), { code: FEDERATION_ERROR_CODES.TIMEOUT })
+  assert.deepEqual(host.shadowRoot.children, [])
+  pending.resolve(42)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(disposed, [42])
+})
+
+test('retaining a disposed bridge does not retain shadow roots', async () => {
+  const bridge = createTrustedDomBridge({ load: () => ({ mount: () => ({}), update() {}, unmount() {} }) })
+  await bridge.mount(new FakeHost(new FakeDocument()))
+  await bridge.unmount()
+  for (const key of ['shadowRoot', 'mountRoot', 'portalRoot']) assert.equal(bridge[key], undefined)
+  await bridge.unmount()
+  await assert.rejects(bridge.mount(new FakeHost(new FakeDocument())))
 })

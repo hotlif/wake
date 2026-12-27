@@ -43,7 +43,7 @@ npx wake federation init .
 | 隔离组件重新出现，内部状态重置 | `isolated-remount` | 旧实例的副作用是否已清理 |
 | 整个页面重新加载 | `full-reload` | 应用状态是否能正常初始化 |
 
-`createFederatedIsolatedBridge` 默认接收开发重挂载事件；传入 `{ dev: false }` 可以关闭桥接器的自动重挂载。Wake 根据实际变化选择更新方式，不保证每次修改都保留组件状态。
+沙箱微应用使用独立的[构建与锁定流程](/integration/remote-isolated)。开发宿主调用 `replaceDevelopment` 提交整组可信锁，通过 `onRemount` 创建新实例。生产环境切换构建需要刷新页面。
 
 ## 发布时，按这个顺序
 

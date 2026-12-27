@@ -26,6 +26,16 @@ pub use manifest::{
     TypeArtifact, TypeArtifactFormat,
 };
 
+/// Shared wire discriminator. A container owns its namespace, a sandbox owns
+/// a fresh opaque browser realm for each mount. Reject old same-page factory hosts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Execution {
+    #[default]
+    Container,
+    Sandbox,
+}
+
 pub const FEDERATION_SCHEMA_VERSION: &str = "wake.federation.manifest.v1";
 pub const FEDERATION_RUNTIME_ABI: &str = "wake.federation.v1";
 pub const FEDERATION_LOCK_SCHEMA_VERSION: &str = "wake.federation.lock.v1";

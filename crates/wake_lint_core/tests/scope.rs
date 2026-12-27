@@ -118,3 +118,66 @@ fn globals_use_lexical_identity_in_classes_catches_and_hoisted_scopes() {
         assert!(diagnostic.fix.is_none());
     }
 }
+
+#[test]
+fn unmanaged_resources_are_opt_in_and_respect_shadowing() {
+    let source = r#"
+        window.addEventListener('resize', handler);
+        setTimeout(handler, 5);
+        globalThis.setInterval(handler, 10);
+        document.addEventListener('click', handler);
+        fetch('/data');
+        fetch('/data', { signal });
+        function local(window, setTimeout) {
+            window.addEventListener('click', handler);
+            setTimeout(handler, 10);
+        }
+        ctx.interval(handler, 1);
+    "#;
+    let rule = "js/no-unmanaged-resources";
+    for (level, expected) in [("warn", 5), ("off", 0)] {
+        let options: LintOptions = serde_json::from_value(serde_json::json!({
+            "recommended": false, "rules": { (rule): level }
+        }))
+        .unwrap();
+        let result = lint_text(source, SourceType::Module, &options).unwrap();
+        assert!(result.parse_diagnostics.is_empty());
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| d.rule_id == rule)
+                .count(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn shared_state_only_flags_module_bindings_and_global_collections() {
+    let source = r#"
+        export let count = 0;
+        const store = new Map();
+        export const index = new WeakMap();
+        const Set = class {};
+        const custom = new Set();
+        function create() { let n = 0; return new Map(); }
+    "#;
+    let rule = "js/no-shared-mutable-state";
+    for (level, expected) in [("warn", 3), ("off", 0)] {
+        let options: LintOptions = serde_json::from_value(serde_json::json!({
+            "recommended": false, "rules": { (rule): level }
+        }))
+        .unwrap();
+        let result = lint_text(source, SourceType::Module, &options).unwrap();
+        assert!(result.parse_diagnostics.is_empty());
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| d.rule_id == rule)
+                .count(),
+            expected
+        );
+    }
+}

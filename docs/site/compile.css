@@ -84,7 +84,6 @@
   .compile-preview {
     --digit-size: 18px;
     position: relative;
-    border-inline-start: 1px solid var(--line);
     display: grid;
   }
   .compile-preview .wake-sample {
@@ -238,7 +237,6 @@
   .wake-compile[data-step="3"] .compile-generated [data-line="4"],
   .wake-compile[data-step="4"] .compile-generated [data-line="5"] {
     background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 15%, transparent), transparent 98%);
-    box-shadow: inset 3px 0 var(--ink);
   }
   .compile-generated [data-line="5"], .wake-compile[data-phase="2"] .compile-morph [data-line="7"],
   .wake-compile[data-phase="3"] .compile-morph [data-line="5"] { --ink: var(--green); }

@@ -169,6 +169,7 @@ pub struct DevelopmentMetadata {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
+    pub execution: crate::Execution,
     pub schema_version: String,
     pub runtime_abi: String,
     pub name: ContainerName,
@@ -193,6 +194,7 @@ impl Manifest {
         remote_entry: Asset,
     ) -> Self {
         Self {
+            execution: crate::Execution::Container,
             schema_version: FEDERATION_SCHEMA_VERSION.to_owned(),
             runtime_abi: FEDERATION_RUNTIME_ABI.to_owned(),
             name,
@@ -210,6 +212,14 @@ impl Manifest {
     /// Validate all fail-closed v1 shape invariants in deterministic field order.
     pub fn validate(&self) -> Result<(), ValidationErrors> {
         let mut violations = Vec::new();
+        if self.execution != crate::Execution::Container {
+            violation(
+                &mut violations,
+                ErrorCode::ManifestSchema,
+                "execution",
+                "expected container",
+            );
+        }
         if self.schema_version != FEDERATION_SCHEMA_VERSION {
             violation(
                 &mut violations,

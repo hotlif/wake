@@ -23,23 +23,52 @@ pub(crate) fn check(
             .then_some(reference.span)
         })
         .collect();
-    ScopeVisitor {
+    let mut visitor = ScopeVisitor {
         interner,
         globals,
+        check_resources: levels["js/no-unmanaged-resources"] != RuleLevel::Off,
         levels,
         diagnostics,
+    };
+    if levels["js/no-shared-mutable-state"] != RuleLevel::Off {
+        visitor.check_shared_state(program);
     }
-    .visit_program(program);
+    visitor.visit_program(program);
 }
 
 struct ScopeVisitor<'a> {
     interner: &'a Interner,
     globals: FxHashSet<Span>,
+    check_resources: bool,
     levels: &'a BTreeMap<String, RuleLevel>,
     diagnostics: &'a mut Vec<LintDiagnostic>,
 }
 
 impl ScopeVisitor<'_> {
+    fn check_shared_state(&mut self, program: &Program<'_>) {
+        for statement in &program.body {
+            let declaration = match statement {
+                Statement::ExportNamed(export) => export.declaration.as_ref(),
+                other => Some(other),
+            };
+            let Some(Statement::VariableDeclaration(vars)) = declaration else {
+                continue;
+            };
+            for binding in &vars.declarations {
+                let collection = matches!(&binding.init, Some(Expression::New(new))
+                    if ["Map", "Set", "WeakMap", "WeakSet"].iter()
+                        .any(|name| self.is_global(&new.callee, name)));
+                if collection || matches!(vars.kind, VarKind::Var | VarKind::Let) {
+                    self.report(
+                        "js/no-shared-mutable-state",
+                        binding.span,
+                        "Shared modules reuse this state across mounts. Create instance data in mount() or mark the package private.",
+                    );
+                }
+            }
+        }
+    }
+
     fn is_nan(&self, expression: &Expression<'_>) -> bool {
         if self.is_global(expression, "NaN") {
             return true;
@@ -156,6 +185,37 @@ impl<'a> Visit<'a> for ScopeVisitor<'_> {
                     binary.span,
                     "Use Number.isNaN to test for NaN.",
                 );
+            }
+            Expression::Call(call) if self.check_resources => {
+                let method = match &call.callee {
+                    Expression::Identifier(id) if self.globals.contains(&id.span) => Some(id.name),
+                    Expression::Member(member)
+                        if ["window", "globalThis", "self", "document"]
+                            .iter()
+                            .any(|name| self.is_global(&member.object, name)) =>
+                    {
+                        match member.property {
+                            MemberProperty::Ident(id) => Some(id.name),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(name) = method {
+                    let message = match self.interner.resolve(name).as_str() {
+                        "setInterval" | "setTimeout" => "Clear this timer on disposal.",
+                        "addEventListener" if call.arguments.len() < 3 => {
+                            "Remove this global listener on disposal."
+                        }
+                        "fetch" if call.arguments.len() < 2 => {
+                            "Consider passing the instance abort signal to fetch."
+                        }
+                        _ => "",
+                    };
+                    if !message.is_empty() {
+                        self.report("js/no-unmanaged-resources", call.span, message);
+                    }
+                }
             }
             Expression::Member(member) if self.is_global(&member.object, "console") => {
                 self.report(

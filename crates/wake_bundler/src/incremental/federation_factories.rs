@@ -1,8 +1,8 @@
 //! Reuse the split emitter's typed factory bodies, including their original parameter
 //! names and placements. No graph runtime or evaluation is emitted into a registration.
 use super::*;
-use wake_ecma_ast::Expression;
 use wake_ecma_ast::visit::{Visit, walk_expression};
+use wake_ecma_ast::{ExportDefaultKind, Expression, Statement};
 use wake_federation_contract::component::INSTANCE;
 
 pub(super) fn discovery(modules: &ModuleTable, diagnostics: Vec<Diagnostic>) -> BuildOutput {
@@ -18,6 +18,10 @@ pub(super) fn discovery(modules: &ModuleTable, diagnostics: Vec<Diagnostic>) -> 
                 specifier: dep.request.specifier.clone(),
                 require: dep.request.kind == ModuleRequestKind::Require,
                 dynamic: dep.request.kind == ModuleRequestKind::DynamicImport,
+                target_uses_instance: target
+                    .shared_imports
+                    .iter()
+                    .any(|(_, key, _)| key == INSTANCE),
             });
         }
     }
@@ -43,7 +47,7 @@ pub(super) fn defer_dynamic_shares(data: &mut EmitLinkerData) {
 
 pub(super) fn registration(index: u32, entry: u32, entries: &str) -> (String, usize) {
     let mut source = format!(
-        "globalThis[Symbol.for(\"wake.federation.factories.v2\")](import.meta.url,{index},{entry},{{\n"
+        "globalThis[Symbol.for(\"wake.federation.factories.v1\")](import.meta.url,{index},{entry},{{\n"
     );
     let offset = source.len();
     source.push_str(entries);
@@ -91,6 +95,50 @@ pub(super) fn shared_requirements(
         .collect()
 }
 
+// Only the first executable expression can be proven here without a
+// control-flow walk. Never look through calls, functions or conditional arms.
+fn immediate_import<'a>(statement: &'a Statement<'a>) -> Option<&'a Expression<'a>> {
+    let expr = match statement {
+        Statement::Expression(expr) => Some(&expr.expression),
+        Statement::VariableDeclaration(decl) => decl.declarations.first()?.init.as_ref(),
+        Statement::ExportNamed(export) => immediate_import(export.declaration.as_ref()?),
+        Statement::ExportDefault(export) => match &export.declaration {
+            ExportDefaultKind::Expression(expr) => Some(expr),
+            _ => None,
+        },
+        _ => None,
+    }?;
+    Some(match expr {
+        Expression::Await(expr) => &expr.argument,
+        _ => expr,
+    })
+}
+
+pub(super) fn parallel_reads(
+    graph: &ChunkGraph,
+    edges: &FxHashMap<u32, u32>,
+) -> BTreeMap<u32, u32> {
+    if edges.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut hints = BTreeMap::new();
+    for chunk in &graph.chunks {
+        // A shared or multi-module chunk can be registered without running
+        // this module. Only a single entry or async root is unambiguous.
+        if let [id] = chunk.modules.as_slice()
+            && chunk.kind != ChunkKind::Shared
+            && let Some(target) = edges.get(id).and_then(|id| graph.module_chunk.get(id))
+            && graph
+                .chunk_dynamic_deps
+                .get(&chunk.id)
+                .is_some_and(|ids| ids.contains(target))
+        {
+            hints.insert(chunk.id, *target);
+        }
+    }
+    hints
+}
+
 #[derive(Default)]
 struct UnboundImport(Option<Span>);
 
@@ -115,7 +163,9 @@ impl IncrementalBundler {
         modules: &ModuleTable,
         ids: &[u32],
         diagnostics: &mut Vec<Diagnostic>,
-    ) {
+    ) -> (FxHashMap<u32, u32>, BTreeMap<String, Option<u32>>) {
+        let mut intents = BTreeMap::new();
+        let mut immediate = FxHashMap::default();
         for id in ids {
             let module = &modules[id];
             let reject = |message: &str| {
@@ -125,7 +175,7 @@ impl IncrementalBundler {
             };
             if !module.external_deps.is_empty() || !module.runtime_imports.is_empty() {
                 diagnostics.push(reject(
-                    "component factories cannot import external or v1 modules",
+                    "component factories cannot import external or container modules",
                 ));
             }
             for (request, key, scope) in &module.shared_imports {
@@ -148,15 +198,48 @@ impl IncrementalBundler {
                         module.tracked_content(),
                         self.compiler.clone(),
                         module.source_type,
-                        self.jsx.clone(),
+                        self.jsx.for_path(&module.path),
                         self.target.clone(),
                         None,
                     )
                     .1
                 })
             });
+            if let Some(keys) = &parsed.intents {
+                for dep in &module.dep_ids {
+                    if dep.request.kind == ModuleRequestKind::DynamicImport
+                        && keys.contains(&dep.request.specifier)
+                    {
+                        let token = intent::token(&dep.request.specifier);
+                        let target = intents.entry(token).or_insert(Some(dep.module_id));
+                        if *target != Some(dep.module_id) {
+                            *target = None;
+                        }
+                    }
+                }
+            }
             let mut scan = UnboundImport::default();
-            parsed.ast.with_ast(|program| scan.visit_program(program));
+            parsed.ast.with_ast(|program| {
+                scan.visit_program(program);
+                if !module.dep_ids.is_empty()
+                    && module.shared_imports.is_empty()
+                    && let Some(Expression::Import(import)) =
+                        program.body.first().and_then(immediate_import)
+                    && import.options.is_none()
+                    && let Expression::StringLiteral(literal) = import.source
+                    && let Some(spec) = self.compiler.interner().resolve_js(literal.value).as_str()
+                    && module
+                        .dep_ids
+                        .iter()
+                        .all(|dep| dep.request.kind == ModuleRequestKind::DynamicImport)
+                    && let Some(dep) = module
+                        .dep_ids
+                        .iter()
+                        .find(|dep| dep.request.specifier == spec)
+                {
+                    immediate.insert(*id, dep.module_id);
+                }
+            });
             if let Some(span) = scan.0 {
                 diagnostics.push(
                     reject("component imports require a literal private target")
@@ -164,5 +247,6 @@ impl IncrementalBundler {
                 );
             }
         }
+        (immediate, intents)
     }
 }

@@ -670,6 +670,7 @@ fn federation_component_packs_follow_scope_and_effective_order() {
         let lock: serde_json::Value =
             serde_json::from_str(&read("wake-components.lock.json")).unwrap();
         assert_eq!(lock["A"]["descriptor"], read("A"));
+        assert!(lock["A"].get("manifest").is_none());
         let id = lock["A"]["buildId"].as_str().unwrap();
         let manifest: serde_json::Value =
             serde_json::from_str(&read(&format!("releases/{id}/manifest.json"))).unwrap();
@@ -722,9 +723,15 @@ fn federation_component_build_binds_split_factories_and_preserves_previous_gener
     let descriptor = read("orders/v1/Card");
     let desc: serde_json::Value = serde_json::from_str(&descriptor).unwrap();
     let dir = format!("releases/{}", desc["buildId"].as_str().unwrap());
+    let lock: serde_json::Value = serde_json::from_str(&read("wake-components.lock.json")).unwrap();
+    assert_eq!(
+        lock["orders/v1/Card"]["manifest"],
+        read(&format!("{dir}/manifest.json"))
+    );
     let manifest: serde_json::Value =
         serde_json::from_str(&read(&format!("{dir}/manifest.json"))).unwrap();
-    assert_eq!(manifest["runtimeAbi"], "wake.federation.v2");
+    assert_eq!(manifest["runtimeAbi"], "wake.federation.v1");
+    assert_eq!(manifest["execution"], "sandbox");
     let chunks = manifest["exposes"]["./Card"]["graph"].as_array().unwrap();
     assert_eq!(chunks.len(), 2);
     assert_eq!(chunks[0]["css"].as_array().unwrap().len(), 1);
@@ -733,7 +740,7 @@ fn federation_component_build_binds_split_factories_and_preserves_previous_gener
             "{dir}/{}",
             chunk["script"]["url"].as_str().unwrap()
         ));
-        assert!(script.contains("wake.federation.factories.v2"));
+        assert!(script.contains("wake.federation.factories.v1"));
         assert!(!script.contains("wake.federation.exposes.v1"));
         assert!(script.contains("sourceMappingURL="));
     }
@@ -759,6 +766,13 @@ fn federation_component_build_binds_split_factories_and_preserves_previous_gener
         r#"{"publisher":"acme","components":{"./Card":{"path":"../Card","apiMajor":1,"adapter":"lifecycle"}}}"#,
     );
     assert!(!build().status.success());
+    // A malformed publication must fail before reading or compiling any entry.
+    write("card.ts", "import './never-resolve';");
+    let rejected = build();
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("invalid or conflicting public component path")
+    );
     assert_eq!(read("orders/v1/Card"), next);
 }
 
@@ -922,4 +936,139 @@ fn federation_init_help_describes_the_stable_types_entry() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("stable TypeScript entry"), "{stdout}");
     assert!(stdout.contains("[ROOT]"), "{stdout}");
+}
+
+#[test]
+fn federation_component_rejects_a_host_only_dependency() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::create_dir_all(root.join("node_modules/widget")).unwrap();
+    let write = |name: &str, source: &str| std::fs::write(root.join(name), source).unwrap();
+    write(
+        "wake.config.toml",
+        r#"[federation]
+enabled=true
+name="demo"
+[federation.exposes.Card]
+mode="isolated"
+scope="card"
+entry="card.ts"
+[federation.shared.widget]
+scope="card"
+fallback=false
+"#,
+    );
+    write(
+        "components.json",
+        r#"{"publisher":"acme","components":{"./Card":{"path":"demo/Card","apiMajor":1,"adapter":"lifecycle"}}}"#,
+    );
+    write(
+        "node_modules/widget/package.json",
+        r#"{"name":"widget","version":"1.0.0","main":"index.js"}"#,
+    );
+    write("node_modules/widget/index.js", "export const value=1");
+    write(
+        "card.ts",
+        "import {value} from 'widget'; export default {mount(){return value},update(){},unmount(){}}",
+    );
+    let result = Command::new(env!("CARGO_BIN_EXE_wake"))
+        .args(["federation", "build"])
+        .arg(root)
+        .args(["--components", "components.json"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("sandbox requires a bundled fallback")
+    );
+    assert!(
+        !root
+            .join("dist-federation/wake-components.lock.json")
+            .exists()
+    );
+}
+
+#[test]
+fn dependency_center_exact_get_uses_local_lazy_graph() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let dir = root.join("node_modules/@acme/button");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"@acme/button","version":"1.2.3","main":"index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("index.js"), "export default 'LAZY_BUTTON_VALUE'").unwrap();
+    std::fs::write(root.join("wake.config.toml"), "").unwrap();
+    let build = |version: &str| {
+        std::fs::write(root.join("main.js"), format!("import {{get as load}} from '@crab-dev/dependencies';globalThis.load=()=>load('@acme/button{version}');globalThis.local=(load)=>load('local')")).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_wake"))
+            .current_dir(root)
+            .args(["build", "main.js", "--outdir", "dist"])
+            .output()
+            .unwrap()
+    };
+    assert!(build("").status.success());
+    let ok = build("@1.2.3");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let mut lazy = false;
+    fn scan(dir: &std::path::Path, lazy: &mut bool) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, lazy)
+            } else if path.extension().is_some_and(|x| x == "js") {
+                let code = std::fs::read_to_string(path).unwrap();
+                assert!(!code.contains("wake.federation") && !code.contains("MessageChannel"));
+                if code.contains("LAZY_BUTTON_VALUE") {
+                    assert!(!code.contains("globalThis.load"));
+                    *lazy = true;
+                }
+            }
+        }
+    }
+    scan(&root.join("dist"), &mut lazy);
+    assert!(lazy);
+    assert!(!build("@^1").status.success());
+    let bad = build("@1.2.4");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("1.2.4"));
+}
+
+#[test]
+fn dependency_versions_use_browser_import_conditions_without_executing_packages() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    for (name, condition) in [("visible", "import"), ("hidden", "require")] {
+        let dir = root.join("node_modules").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!(
+                r#"{{"name":"{name}","version":"1.0.0","exports":{{"{condition}":"./index.js"}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("index.js"), "throw Error('do not execute')").unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_wake"))
+        .current_dir(root)
+        .arg("dependency-versions")
+        .args(["visible", "hidden", "missing"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"visible": "1.0.0"})
+    );
 }
