@@ -11,8 +11,7 @@ description = "Portable Wake Federation artifact materialization shared by nativ
 workspace = true
 
 [dependencies]
+wake_dependency_center.workspace = true
 wake_bundler.workspace = true
 wake_federation_contract.workspace = true
 serde_json.workspace = true
-base64.workspace = true
-sha2.workspace = true

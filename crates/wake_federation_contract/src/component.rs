@@ -1,13 +1,11 @@
-//! Versioned URL component data. A v1 manifest cannot carry this execution contract.
+//! Factory execution payload of the Wake Federation manifest.
 use std::collections::BTreeMap;
 
 use crate::{Asset, ExposeKey, ExposeMode, PackageKey, ShadowMode};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA: &str = "wake.component.v1";
-pub const MANIFEST: &str = "wake.federation.manifest.v2";
-pub const ABI: &str = "wake.federation.v2";
-pub const INSTANCE: &str = "wake:federation/instance";
+pub const INSTANCE: &str = "@crab-dev/federation/instance";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -158,6 +156,9 @@ pub struct Descriptor {
 pub struct Approval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub descriptor: Option<String>,
+    /// Exact manifest bytes authenticated by the descriptor, for small releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<String>,
     pub publisher: String,
     pub api_major: u32,
     pub container: String,
@@ -168,6 +169,7 @@ pub struct Approval {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
+    pub execution: crate::Execution,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packs: Vec<EntryPack>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -219,6 +221,11 @@ pub struct Share {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Chunk {
+    /// Fetch hint only. Evaluation still requires the actual dynamic import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intents: BTreeMap<String, u32>,
     pub script: Asset,
     pub css: Vec<Asset>,
     pub shared: Vec<String>,

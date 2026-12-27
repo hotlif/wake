@@ -4,9 +4,6 @@
 
 pub mod component;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use wake_bundler::BuildOutput;
@@ -74,17 +71,7 @@ impl ProductionSourceMapMode {
     }
 }
 
-pub fn digest_bytes(bytes: &[u8]) -> (String, String) {
-    let digest = Sha384::digest(bytes);
-    let raw = digest.as_slice();
-    let mut hex = String::with_capacity(raw.len() * 2);
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for byte in raw {
-        hex.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        hex.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    (hex, format!("sha384-{}", BASE64.encode(raw)))
-}
+pub use wake_dependency_center::digest_bytes;
 
 pub fn short_hash(bytes: &[u8]) -> String {
     digest_bytes(bytes).0[..16].to_owned()

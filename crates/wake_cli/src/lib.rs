@@ -51,6 +51,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Report installed browser import versions for editor declarations.
+    DependencyVersions { names: Vec<String> },
     /// Apply style fixes or verify formatting with --check.
     Fmt {
         paths: Vec<String>,
@@ -542,7 +544,7 @@ enum FederationCommand {
         /// Publish source maps alongside remote assets.
         #[arg(long)]
         sourcemap: bool,
-        /// Build v2 URL components from this project-relative publication JSON.
+        /// Build URL components from this project-relative publication JSON.
         #[arg(long)]
         components: Option<PathBuf>,
     },
@@ -687,6 +689,15 @@ pub fn run(arguments: Vec<OsString>) -> u8 {
 
     let static_mode = || ensure_static_mode(cli.ui, raw_arguments);
     let result = match cli.command {
+        Command::DependencyVersions { names } => static_mode().and_then(|()| {
+            let root = std::env::current_dir().map_err(|_| EXIT_ERROR)?;
+            let versions = wake_app::dependency_versions(&root, &names).map_err(|error| {
+                eprintln!("{error}");
+                EXIT_ERROR
+            })?;
+            println!("{}", serde_json::to_string(&versions).map_err(|_| EXIT_ERROR)?);
+            Ok(())
+        }),
         Command::Fmt {
             paths,
             root,

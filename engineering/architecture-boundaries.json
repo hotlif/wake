@@ -104,6 +104,7 @@
     "wake_css_language",
     "wake_css_lsp",
     "wake_dataflow_engine",
+    "wake_dependency_center",
     "wake_dev_server",
     "wake_docs",
     "wake_ecma_ast",
@@ -164,7 +165,7 @@
       "wake_css", "wake_css_in_js", "wake_css_language", "wake_css_lsp", "wake_dev_server", "wake_docs", "wake_ecma_ast",
       "wake_ecma_codegen", "wake_ecma_lexer", "wake_ecma_minify", "wake_ecma_parser",
       "wake_ecma_semantic", "wake_transform_ecma_env", "wake_ecma_vm", "wake_federation_contract", "wake_graph", "wake_html",
-      "wake_js_runtime", "wake_lint_core", "wake_lint_lsp", "wake_dataflow_engine", "wake_resolver", "wake_scan", "wake_test", "wake_test_browser", "wake_test_contract", "wake_test_host", "wake_tsdoc", "wake_turbo_macros"
+      "wake_js_runtime", "wake_lint_core", "wake_lint_lsp", "wake_dependency_center", "wake_dataflow_engine", "wake_resolver", "wake_scan", "wake_test", "wake_test_browser", "wake_test_contract", "wake_test_host", "wake_tsdoc", "wake_turbo_macros"
     ]
   },
   "cargoTreeRules": [
@@ -217,8 +218,8 @@
       "id": "federation-build-is-portable-assembly",
       "description": "portable Federation assembly binds existing bundler outputs to the common contract",
       "from": ["wake_federation_build"],
-      "allowOnly": ["wake_bundler", "wake_federation_contract"],
-      "require": ["wake_bundler", "wake_federation_contract"],
+      "allowOnly": ["wake_bundler", "wake_dependency_center", "wake_federation_contract"],
+      "require": ["wake_bundler", "wake_dependency_center", "wake_federation_contract"],
       "decision": "engineering/decisions/0084-browser-preview-builds.md",
       "suggestion": "Keep publication, configuration discovery, network and session lifetimes in product callers."
     },

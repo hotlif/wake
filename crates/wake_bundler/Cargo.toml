@@ -10,6 +10,7 @@ description = "编排器：Scan/Link/Emit 三阶段，函数包装打包。DESIG
 workspace = true
 
 [dependencies]
+wake_dependency_center.workspace = true
 wake_transform_auto_import_style.workspace = true
 wake_transform.workspace = true
 wake_common.workspace = true

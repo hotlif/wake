@@ -36,6 +36,34 @@ pub(super) fn compile(
         .federation
         .shared
         .retain(|(key, _, _)| !unit.iter().any(|d| &d.share_key == key));
+    // Scope authorization stays on each graph edge. A provider's generated
+    // references use a local scope independent of the consuming application.
+    for (_, _, scope) in &mut bundle.federation.shared {
+        *scope = "provider".into();
+    }
+    bundle.federation.shared.push((
+        wire::INSTANCE.into(),
+        wire::INSTANCE.into(),
+        "provider".into(),
+    ));
+    // Share only the ordinary compiler's content/linker-keyed cache. Project
+    // assembly, manifests, paths and trust decisions are always regenerated.
+    if options.cache
+        && let Some(dir) = std::env::var_os("WAKE_DEPENDENCY_CACHE")
+    {
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(invalid(
+                "WAKE_DEPENDENCY_CACHE must be an absolute trusted directory",
+            ));
+        }
+        let keys = unit
+            .iter()
+            .map(|d| (&d.share_key, &d.package))
+            .collect::<Vec<_>>();
+        let key = digest_bytes(&serde_json::to_vec(&keys).unwrap()).0;
+        bundle.persistent_cache = Some(dir.join(format!("{key}.bin")));
+    }
     bundle.asset_inline_limit = usize::MAX;
     bundle.source_map = true;
     let fs = generation.file_system_view();
@@ -69,12 +97,6 @@ pub(super) fn compile(
         &format!("provider {}", unit[0].share_key),
         fs.as_ref(),
     )?;
-    if output.chunks.len() != 1 {
-        return Err(invalid(format!(
-            "provider {} requires a synchronous graph",
-            unit[0].share_key
-        )));
-    }
     Ok(output)
 }
 
@@ -116,6 +138,7 @@ pub(super) fn host(
     options: &BuildOptions,
     generation: &mut BuildGeneration,
     plan: &Plan,
+    (entry, scope): (&Path, &str),
     cancellation: &CancellationToken,
 ) -> Result<FederationArtifacts, WakeError> {
     let resolver = ResolutionEnvironment::with_options(
@@ -124,14 +147,49 @@ pub(super) fn host(
     )
     .resolver();
     let mut result = FederationArtifacts::default();
+    let mut assembly = Assembly::default();
+    let mut shared = BTreeMap::new();
+    let entry_output = entry_factories(prepared, options, generation, plan, entry, scope)?;
+    ensure_output(
+        prepared,
+        &entry_output,
+        "host entry",
+        generation.file_system_view().as_ref(),
+    )?;
+    result.module_count += entry_output.module_count;
+    result.updated_module_count += entry_output.updated_module_count;
+    result.cached_module_count += entry_output.cached_module_count;
+    let graph = assembly
+        .graph(Graph::Component(0), &entry_output, options.source_map)
+        .map_err(artifact)?;
     let mut source = String::from("const source=Object.freeze({});\nexport const providers=[\n");
-    for unit in groups(plan) {
+    for (index, unit) in groups(plan).into_iter().enumerate() {
         cancellation.check()?;
         let output = compile(prepared, options, generation, plan, &unit)?;
         result.module_count += output.module_count;
         result.updated_module_count += output.updated_module_count;
         result.cached_module_count += output.cached_module_count;
-        let Some(wake_bundler::ComponentPlan::Shares(shares)) = output.component_plan else {
+        let mut fallback = assembly
+            .graph(
+                Graph::Provider { variant: 0, index },
+                &output,
+                options.source_map,
+            )
+            .map_err(artifact)?;
+        // Host descriptors live at the output root, unlike release manifests.
+        for chunk in &mut fallback {
+            for asset in std::iter::once(&mut chunk.script).chain(&mut chunk.css) {
+                asset.url = asset
+                    .url
+                    .strip_prefix("../../")
+                    .ok_or_else(|| invalid("invalid provider path"))?
+                    .to_owned();
+            }
+        }
+        let Some(wake_bundler::ComponentPlan::Shares {
+            bindings: shares, ..
+        }) = output.component_plan
+        else {
             return Err(invalid("expected provider graph"));
         };
         let css = output.chunks[0]
@@ -147,6 +205,7 @@ pub(super) fn host(
             })
             .collect::<Result<Vec<_>, _>>()?;
         for d in unit {
+            shared.insert(d.share_key.clone(), provider_descriptor(d, &fallback));
             let record = serde_json::json!({
                 "key":d.share_key, "scope":d.config.scope, "package":d.package,
                 "group":d.config.coherence_group, "requires":shares[&0], "css":css,
@@ -164,11 +223,46 @@ pub(super) fn host(
         bytes: source.into_bytes(),
         kind: OutputFileKind::FederationShared,
     });
-    let types = "export declare const providers: readonly import('@crab-dev/wake/federation/components').ComponentProvider[];\n";
+    // Host provider tables are local build outputs, never a sandbox capability.
+    let types = r#"export declare const providers: readonly {
+  readonly key: string
+  readonly scope: string
+  readonly package: import('@crab-dev/wake/federation').FederationPackageIdentity
+  readonly group: string | null
+  readonly requires: readonly string[]
+  readonly css: readonly string[]
+  readonly namespace: true
+  readonly source: object
+  load(): Promise<unknown>
+}[]
+"#;
     result.files.push(GeneratedFile {
         path: "providers.d.mts".into(),
         bytes: types.as_bytes().to_vec(),
         kind: OutputFileKind::Declaration,
     });
+    let descriptor = serde_json::json!({ "scope": scope, "graph": graph, "shared": shared });
+    let data = serde_json::to_string(&descriptor.to_string()).unwrap();
+    result.files.push(GeneratedFile {
+        path: "host.mjs".into(),
+        bytes: format!("export default {{base:import.meta.url,plan:JSON.parse({data})}};\n")
+            .into_bytes(),
+        kind: OutputFileKind::FederationShared,
+    });
+    result.files.push(GeneratedFile {
+        path: "host.d.mts".into(),
+        bytes: b"declare const host: { readonly base: string; readonly plan: unknown };\nexport default host;\n".to_vec(),
+        kind: OutputFileKind::Declaration,
+    });
+    for (path, bytes) in assembly.finish_host(options.source_map).map_err(artifact)? {
+        let kind = if path.ends_with(".css") {
+            OutputFileKind::Css
+        } else if path.ends_with(".map") {
+            OutputFileKind::SourceMap
+        } else {
+            OutputFileKind::FederationChunk
+        };
+        result.files.push(GeneratedFile { path, bytes, kind });
+    }
     Ok(result)
 }

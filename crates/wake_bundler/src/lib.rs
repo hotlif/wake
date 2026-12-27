@@ -21,6 +21,7 @@ mod hot;
 mod incremental;
 pub use hot::HotSnapshot;
 pub use incremental::DeferredChunk;
+pub use incremental::dependency_center::dependency_versions;
 pub mod library;
 mod loader;
 mod resource_refs;
@@ -143,12 +144,18 @@ pub struct ComponentDependency {
     pub target: std::path::PathBuf,
     pub require: bool,
     pub dynamic: bool,
+    /// Wake binds the instance subpath before normal file resolution.
+    pub target_uses_instance: bool,
 }
 
 #[derive(Clone)]
 pub enum ComponentPlan {
     Dependencies(Vec<ComponentDependency>),
-    Shares(std::collections::BTreeMap<u32, Vec<String>>),
+    Shares {
+        bindings: std::collections::BTreeMap<u32, Vec<String>>,
+        parallel: std::collections::BTreeMap<u32, u32>,
+        intents: std::collections::BTreeMap<String, u32>,
+    },
 }
 
 /// 打包产物。

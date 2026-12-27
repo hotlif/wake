@@ -4527,6 +4527,7 @@ dependencies = [
  "wake_css",
  "wake_css_in_js",
  "wake_dataflow_engine",
+ "wake_dependency_center",
  "wake_ecma_ast",
  "wake_ecma_codegen",
  "wake_ecma_minify",
@@ -4714,6 +4715,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wake_dependency_center"
+version = "0.4.3"
+dependencies = [
+ "base64 0.23.1",
+ "semver",
+ "sha2",
+]
+
+[[package]]
 name = "wake_dev_server"
 version = "0.5.0"
 dependencies = [
@@ -4846,10 +4856,9 @@ dependencies = [
 name = "wake_federation_build"
 version = "0.5.0"
 dependencies = [
- "base64 0.23.1",
  "serde_json",
- "sha2",
  "wake_bundler",
+ "wake_dependency_center",
  "wake_federation_contract",
 ]
 
