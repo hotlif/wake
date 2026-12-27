@@ -1,6 +1,6 @@
 {
   "name": "@crab-dev/dependencies",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Lazy package imports and verified dependency transfers for Wake",
   "license": "MIT",
   "type": "module",
