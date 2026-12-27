@@ -51,6 +51,14 @@ jobs:
       - run: node --test npm/aot-dom/bench/production-budget.test.mjs scripts/conformance/check-aot-dom-peers.test.mjs
       - name: Check AOT DOM production sizes and runtime dependencies
         run: node npm/aot-dom/bench/production.mjs ./target/debug/wake
+      - name: Verify sandboxed micro-apps
+        if: hashFiles('npm/federation/package.json') != ''
+        run: |
+          corepack yarn workspace @crab-dev/dependencies typecheck
+          corepack yarn workspace @crab-dev/dependencies test
+          corepack yarn workspace @crab-dev/federation typecheck
+          corepack yarn workspace @crab-dev/federation test
+          WAKE_CLI="$PWD/target/debug/wake" WAKE_SYSTEM_BROWSER_PATH=/usr/bin/google-chrome corepack yarn workspace @crab-dev/federation test:browser
       - run: git diff --exit-code -- crates/wake_app/assets/federation-runtime.mjs
       - uses: actions/upload-artifact@v7
         with:
@@ -59,6 +67,8 @@ jobs:
             npm/css/dist
             npm/aot-dom/dist
             npm/wake/dist
+            npm/dependencies/dist
+            npm/federation/dist
             npm/wake-core/dist
           if-no-files-found: error
       - run: corepack yarn pnp:conformance:check
@@ -153,7 +163,7 @@ jobs:
           path: npm/wake/dist/browser
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/${{ matrix.package_dir }},npm/wake-core
+          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/dependencies,npm/federation,npm/${{ matrix.package_dir }},npm/wake-core
       - if: matrix.platform == 'win32-x64-msvc'
         run: corepack yarn workspace @crab-dev/wake test
       - if: matrix.platform == 'win32-x64-msvc'

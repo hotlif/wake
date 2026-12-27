@@ -367,6 +367,23 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@crab-dev/dependencies@npm:0.5.0, @crab-dev/dependencies@workspace:npm/dependencies":
+  version: 0.0.0-use.local
+  resolution: "@crab-dev/dependencies@workspace:npm/dependencies"
+  bin:
+    wake-dependency-types: ./generate-types.mjs
+  languageName: unknown
+  linkType: soft
+
+"@crab-dev/federation@workspace:npm/federation":
+  version: 0.0.0-use.local
+  resolution: "@crab-dev/federation@workspace:npm/federation"
+  dependencies:
+    "@crab-dev/dependencies": "npm:0.5.0"
+    "@types/node": "npm:^26.6.12"
+  languageName: unknown
+  linkType: soft
+
 "@crab-dev/wake-core-darwin-arm64@npm:0.5.0, @crab-dev/wake-core-darwin-arm64@workspace:npm/wake-core-darwin-arm64":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-core-darwin-arm64@workspace:npm/wake-core-darwin-arm64"

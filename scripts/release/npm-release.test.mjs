@@ -405,9 +405,13 @@ test('npm release consumes successful canary CI and only uses the tested checkou
   assert.equal(workflow.jobs.verify.if, "needs.prepare-release.outputs.build == 'true'")
   const { publish, tag } = workflow.jobs
   const typechecks = workflow.jobs.verify.steps
-    .map(step => step.run)
+    .flatMap(step => step.run?.split('\n') ?? [])
     .filter(command => command?.startsWith('corepack yarn ') && command.includes('typecheck'))
-  assert.deepEqual(typechecks, ['corepack yarn npm:typecheck'])
+  assert.deepEqual(typechecks, [
+    'corepack yarn workspace @crab-dev/dependencies typecheck',
+    'corepack yarn workspace @crab-dev/federation typecheck',
+    'corepack yarn npm:typecheck',
+  ])
   assert.equal(publish.if, "github.event_name == 'workflow_run'")
   assert.deepEqual(publish.needs, ['verify', 'audit-tarballs', 'prepublish-smoke', 'macos-validation'])
   assert.ok(publish.steps.some(step => step.run === 'node scripts/release/npm-release.mjs publish'))
@@ -428,7 +432,7 @@ test('Changesets and the publisher cover exactly the public Wake npm packages', 
   assert.deepEqual(order.toSorted(), names)
   assert.equal(archiveName('wake-polyfill', '1.2.3'), 'wake-polyfill-1.2.3.tgz')
   assert.equal(archiveName(main.name, '1.2.3'), 'crab-dev-wake-1.2.3.tgz')
-  assert.deepEqual(order.slice(-4), ['@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name])
+  assert.deepEqual(order.slice(-6), ['@crab-dev/dependencies', '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name, '@crab-dev/federation'])
 })
 
 test('the build-only entry installs only version-matched addons, never the browser or test runtime', () => {
