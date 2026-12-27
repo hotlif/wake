@@ -225,6 +225,7 @@ export interface FederationTypeArtifact {
 
 export interface FederationManifest {
   readonly schemaVersion: 'wake.federation.manifest.v1'
+  readonly execution: 'container'
   readonly runtimeAbi: 'wake.federation.v1'
   readonly name: string
   readonly buildId: string

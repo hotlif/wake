@@ -3,7 +3,7 @@ import { readFile, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { brotliCompress, constants, gzip } from 'node:zlib'
-import { __manifestAssetRecords } from './federation.js'
+import { __manifestAssetRecords, __validateManifestHeader } from './federation.js'
 import type { FederationDeliveryFile } from '../types/federation-delivery.js'
 import type { FederationAsset, FederationManifestWire } from '../types/federation.js'
 
@@ -39,8 +39,8 @@ export async function prepareFederationDelivery(outputDir: string): Promise<Read
   const bytes = await readOutput(root, 'wake-federation.json')
   const manifestText = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
   const manifest: FederationManifestWire = JSON.parse(manifestText)
-  if (manifest.schemaVersion !== 'wake.federation.manifest.v1' || manifest.runtimeAbi !== 'wake.federation.v1' ||
-      manifest.development || !manifest.remoteEntry || !manifest.buildId) {
+  __validateManifestHeader(manifest, 'container')
+  if (manifest.development || !manifest.remoteEntry || !manifest.buildId) {
     throw new Error('Expected a Wake production v1 manifest')
   }
   const hasExposes = Object.keys(manifest.exposes).length !== 0

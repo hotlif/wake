@@ -103,6 +103,7 @@ function domRequirements(scope = 'default', owner = null) {
 function manifest(name, buildId, options = {}) {
   return {
     schemaVersion: 'wake.federation.manifest.v1',
+    execution: 'container',
     runtimeAbi: 'wake.federation.v1',
     name,
     buildId,
@@ -242,7 +243,19 @@ function streamedResponse(chunks, options = {}) {
   }
 }
 
-test('v1 loadRemote deliberately shares an evaluated store for the same expose', async () => {
+test('container manifests require an explicit matching execution mode before loading scripts', async () => {
+  const url = 'https://cdn.test/orders/manifest.json'
+  for (const kind of [undefined, 'factory']) {
+    const raw = manifest('orders', 'b1')
+    if (kind === undefined) delete raw.execution
+    else raw.execution = kind
+    const { runtime } = createHarness(new Map([[url, raw]]), new Map())
+    runtime.registerRemote({ name: 'orders', manifestUrl: url })
+    await assert.rejects(runtime.loadRemote('orders/Button'), { code: FEDERATION_ERROR_CODES.MANIFEST_SCHEMA })
+  }
+})
+
+test('container loadRemote deliberately shares an evaluated store for the same expose', async () => {
   const url = 'https://cdn.test/orders/manifest.json'
   const { runtime } = createHarness(new Map([[url, manifest('orders', 'b1')]]), new Map([
     ['orders:b1', { init() {}, get: () => () => ({ drafts: new Map() }) }],

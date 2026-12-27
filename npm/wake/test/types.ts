@@ -31,31 +31,6 @@ import {
 } from '@crab-dev/wake'
 import * as wakeContract from '@crab-dev/wake'
 import { prepareFederationDelivery, selectFederationResponse } from '@crab-dev/wake/federation/delivery'
-import { installFederationComponents, type ComponentLifecycle } from '@crab-dev/wake/federation/components'
-import { onDispose, signal } from 'wake:federation/instance'
-
-signal.throwIfAborted()
-onDispose(async () => {})
-// @ts-expect-error Cleanup requires a callable.
-onDispose(42)
-
-const runtime = installFederationComponents({ locks: {}, sharedStyles: true })
-void runtime.preloadMany(['https://cdn.test/Card'] as const)
-const bridge = runtime.createBridge('https://cdn.test/Card', {
-  signal: new AbortController().signal, emit: () => true, onRemount() {},
-})
-void bridge.update({ id: '42' }, { config: { nonce: null } })
-// @ts-expect-error Props cannot contain functions.
-void bridge.update({ open() {} }, { config: {} })
-const lifecycle: ComponentLifecycle<{ id: string }, HTMLElement> = {
-  mount({ mountRoot, signal, config, props }) {
-    if (!signal.aborted && config.nonce === null) mountRoot.textContent = props.id
-    return mountRoot
-  },
-  update(instance, { props }) { instance.textContent = props.id },
-  unmount(instance) { instance.remove() },
-}
-void lifecycle
 void buildFederation({ components: 'publish.json' })
 
 void build({ define: { __EDITOR_TYPES__: JSON.stringify({}) } })
@@ -143,7 +118,7 @@ import {
   type HostSharedProvider,
   type SharedRequest,
 } from '@crab-dev/wake/federation'
-import { createFederatedIsolatedBridge } from '@crab-dev/wake/federation/dom'
+import { createTrustedContainerBridge } from '@crab-dev/wake/federation/dom'
 
 const outputFileKinds: Record<OutputFileKind, true> = {
   asset: true,
@@ -392,7 +367,7 @@ async function api() {
   detachIsolatedStyles()
   const remoteDescriptor = await federationRuntime.describeRemote('catalog/Button')
   const descriptorShadow: 'open' | 'none' = remoteDescriptor.shadow
-  const isolatedBridge = await createFederatedIsolatedBridge(federationRuntime, 'catalog/Button', {
+  const isolatedBridge = await createTrustedContainerBridge(federationRuntime, 'catalog/Button', {
     dev: { eventTarget: new EventTarget() },
   })
   isolatedBridge.status.toUpperCase()

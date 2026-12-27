@@ -1,0 +1,44 @@
+{
+  "name": "@crab-dev/federation",
+  "version": "0.4.3",
+  "description": "Sandboxed Wake micro-apps with host-controlled UI",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./types/federation-components.d.ts",
+      "import": "./dist/federation-components.mjs",
+      "default": "./dist/federation-components.mjs"
+    },
+    "./instance": {
+      "types": "./types/federation-instance.d.ts",
+      "import": "./dist/federation-instance.mjs"
+    }
+  },
+  "files": [
+    "dist/*.mjs",
+    "types",
+    "README.md",
+    "LICENSE"
+  ],
+  "devDependencies": {
+    "@types/node": "^26.6.12"
+  },
+  "scripts": {
+    "build": "node ../../scripts/build/build-libraries.mjs federation",
+    "test": "node --test test/federation-components.test.mjs",
+    "typecheck": "yarn run -T pnpify tsc -p tsconfig.json && yarn run -T pnpify tsc -p test/tsconfig.json",
+    "test:browser": "node --test test/dependency-center.browser.mjs test/federation-components.browser.mjs test/federation-auto.browser.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hotlif/wake.git"
+  },
+  "dependencies": {
+    "@crab-dev/dependencies": "0.4.3"
+  }
+}

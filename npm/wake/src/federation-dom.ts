@@ -1,4 +1,5 @@
 import {
+  __abortReason, __throwIfAborted,
   __diagnoseFederatedAssetFailure,
   __preflightFederatedAsset,
   __waitWithSignal,
@@ -9,6 +10,36 @@ import {
 } from './federation.js'
 
 const DEFAULT_STYLE_TIMEOUT_MS = 15_000
+
+// A timed-out hook may still acquire an instance. Keep its original disposer
+// and context alive without giving it access to the next mount generation.
+function lifecycleDeadline(ms = 15_000) {
+  if (!Number.isSafeInteger(ms) || ms < 1 || ms > 2_147_483_647) {
+    throw bridgeError(FEDERATION_ERROR_CODES.CONFIG_INVALID, 'Invalid lifecycleTimeoutMs', { ms })
+  }
+  return function run(phase, invoke, late?) {
+    return new Promise((resolve, reject) => {
+      let expired = false
+      const timer = setTimeout(() => {
+        expired = true
+        reject(new FederationError(FEDERATION_ERROR_CODES.TIMEOUT, 'Remote lifecycle timed out', {
+          phase, retryable: false, details: { timeoutMs: ms },
+        }))
+      }, ms)
+      const fail = error => {
+        clearTimeout(timer)
+        reject(error)
+      }
+      try {
+        Promise.resolve(invoke()).then(value => {
+          clearTimeout(timer)
+          if (!expired) resolve(value)
+          else if (late) void Promise.resolve().then(() => late(value)).catch(() => {})
+        }, fail)
+      } catch (error) { fail(error) }
+    })
+  }
+}
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -258,15 +289,16 @@ function removeNodes(nodes) {
   for (const node of nodes.reverse()) node?.remove?.()
 }
 
-export function createIsolatedBridge(options) {
+export function createTrustedDomBridge(options) {
   if (!isRecord(options) || typeof options.load !== 'function') {
-    throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'createIsolatedBridge requires load()', {})
+    throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'createTrustedDomBridge requires load()', {})
   }
   if (options.shadowMode !== undefined && options.shadowMode !== 'open') {
     throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Federated isolated roots must use open Shadow DOM', {
       shadowMode: options.shadowMode,
     })
   }
+  const run = lifecycleDeadline(options.lifecycleTimeoutMs)
   const styles = normalizeStyles(options.styles)
   const dev = normalizeDevIdentity(options.dev)
   const loadStyle = options.loadStyle ?? defaultStyleLoader
@@ -283,6 +315,7 @@ export function createIsolatedBridge(options) {
   let ownedNodes = []
   let detachStyleTarget
   let mountController
+  let disposed = false
   let mountFlight = null
   let operationTail = Promise.resolve()
   let devEventTarget
@@ -311,14 +344,15 @@ export function createIsolatedBridge(options) {
     }))
   }
 
-  const context = () => Object.freeze({
+  const context = (signal = mountController.signal) => Object.freeze({
+    signal,
     host,
     shadowRoot,
     mountRoot,
     portalRoot,
     props: currentProps,
     slots: currentSlots,
-    emit: eventEmitter,
+    emit: (type, detail) => !signal.aborted && eventEmitter(type, detail),
   })
 
   const loadOneStyle = async (style, document) => {
@@ -363,20 +397,28 @@ export function createIsolatedBridge(options) {
     detach?.()
   }
 
+  function releaseReferences() {
+    host = shadowRoot = mountRoot = portalRoot = lifecycle = instance = undefined
+    currentProps = currentSlots = mountController = undefined
+    mountFlight = null
+  }
+
   const unmountMounted = async (removeListener) => {
     if (status !== 'mounted') return
     status = 'unmounting'
+    mountController.abort()
     try {
-      await lifecycle.unmount(instance, context())
+      await run('dom-bridge-unmount', () => lifecycle.unmount(instance, context()))
     } catch (cause) {
       if (cause instanceof FederationError) throw cause
       throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Isolated remote unmount() failed', {}, cause)
     } finally {
       removeNodes(ownedNodes)
       ownedNodes = []
-      releaseStyleTarget()
       status = 'unmounted'
       if (removeListener) removeDevListener()
+      releaseReferences()
+      releaseStyleTarget()
     }
   }
 
@@ -395,11 +437,13 @@ export function createIsolatedBridge(options) {
           !Number.isSafeInteger(update.generation) || update.generation <= lastDevGeneration) return
       lastDevGeneration = update.generation
       void enqueue(async () => {
-        if (status !== 'mounted') return
+        if (disposed || status !== 'mounted') return
         const remountHost = host
         const remountProps = currentProps
         const remountSlots = currentSlots
         await unmountMounted(false)
+        if (disposed) return
+        mountController = new AbortController()
         status = 'idle'
         return mountInto(remountHost, remountProps, { slots: remountSlots })
       }).catch((error) => {
@@ -416,8 +460,7 @@ export function createIsolatedBridge(options) {
     }
     status = 'mounting'
     host = target
-    if (options.attachStyleTarget !== undefined) mountController ??= new AbortController()
-    const signal = mountController?.signal
+    const signal = mountController.signal
     try {
       currentProps = cloneStructured(props)
       const document = target.ownerDocument ?? globalThis.document
@@ -430,13 +473,14 @@ export function createIsolatedBridge(options) {
         throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Existing ShadowRoot must be open', {})
       }
       if (options.attachStyleTarget !== undefined) {
-        signal.throwIfAborted()
-        const detach = await options.attachStyleTarget(shadowRoot, { signal })
+        __throwIfAborted(signal)
+        const detach = await run('dom-bridge-attach', () => options.attachStyleTarget(shadowRoot, { signal }),
+          lateDetach => lateDetach())
         if (typeof detach !== 'function') {
           throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Style target attachment must return detach()', {})
         }
         detachStyleTarget = detach
-        signal.throwIfAborted()
+        __throwIfAborted(signal)
       }
       mountRoot = document.createElement('div')
       mountRoot.setAttribute?.('data-wake-federation-root', '')
@@ -445,27 +489,33 @@ export function createIsolatedBridge(options) {
       shadowRoot.append(mountRoot, portalRoot)
       ownedNodes.push(mountRoot, portalRoot)
       for (const style of styles) await loadOneStyle(style, document)
-      signal?.throwIfAborted()
-      lifecycle = lifecycleFromNamespace(await __waitWithSignal(Promise.resolve(options.load()), signal))
-      signal?.throwIfAborted()
-      instance = await lifecycle.mount(context())
+      __throwIfAborted(signal)
+      lifecycle = lifecycleFromNamespace(await run('dom-bridge-load',
+        () => __waitWithSignal(Promise.resolve(options.load()), signal)))
+      __throwIfAborted(signal)
+      const remote = lifecycle
+      const initial = context()
+      instance = await run('dom-bridge-mount', () => remote.mount(initial),
+        value => remote.unmount(value, initial))
       // A remote mount can own resources even if its caller left during import().
       if (signal?.aborted) {
-        await lifecycle.unmount(instance, context())
-        throw signal.reason
+        await run('dom-bridge-unmount', () => lifecycle.unmount(instance, context()))
+        throw __abortReason(signal)
       }
       status = 'mounted'
       installDevListener(document)
       return instance
     } catch (cause) {
-      status = signal?.aborted ? 'unmounted' : 'failed'
+      if (status === 'mounted') await unmountMounted(true).catch(() => {})
+      status = signal.aborted ? 'unmounted' : 'failed'
+      mountController?.abort()
+      removeDevListener()
       removeNodes(ownedNodes)
       ownedNodes = []
+      releaseReferences()
       releaseStyleTarget()
       if (cause instanceof FederationError) throw cause
       throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Isolated remote mount() failed', {}, cause)
-    } finally {
-      mountController = undefined
     }
   }
 
@@ -484,11 +534,10 @@ export function createIsolatedBridge(options) {
     },
 
     mount(target, props = {}, mountOptions = {}) {
-      if (mountFlight !== null && (status === 'idle' || status === 'mounting')) return mountFlight
-      if (status !== 'idle') {
+      if (mountFlight !== null || status !== 'idle') {
         return Promise.reject(bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Bridge instances can only be mounted once', { status }))
       }
-      if (options.attachStyleTarget !== undefined) mountController = new AbortController()
+      mountController = new AbortController()
       mountFlight = enqueue(() => mountInto(target, props, mountOptions))
       return mountFlight
     },
@@ -496,13 +545,14 @@ export function createIsolatedBridge(options) {
     async update(props) {
       if (mountFlight !== null) await mountFlight
       return enqueue(async () => {
-        if (status !== 'mounted') {
+        if (status !== 'mounted' || mountController.signal.aborted) {
           throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'update() requires a mounted bridge', { status })
         }
         currentProps = cloneStructured(props)
         try {
-          return await lifecycle.update(instance, context())
+          return await run('dom-bridge-update', () => lifecycle.update(instance, context()))
         } catch (cause) {
+          if (cause?.code === FEDERATION_ERROR_CODES.TIMEOUT) await unmountMounted(true).catch(() => {})
           if (cause instanceof FederationError) throw cause
           throw bridgeError(FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE, 'Isolated remote update() failed', {}, cause)
         }
@@ -510,6 +560,8 @@ export function createIsolatedBridge(options) {
     },
 
     async unmount() {
+      if (status !== 'idle' || mountFlight !== null) disposed = true
+      removeDevListener()
       mountController?.abort(new FederationError(FEDERATION_ERROR_CODES.TIMEOUT, 'Isolated mount was cancelled', {
         phase: 'dom-bridge-style-target', retryable: true,
       }))
@@ -536,15 +588,14 @@ export function createIsolatedBridge(options) {
 }
 
 export { FEDERATION_ISOLATED_REMOUNT_EVENT }
-export { cloneStructured as __cloneStructured, normalizeSlots as __normalizeSlots }
 
-export async function createFederatedIsolatedBridge(runtime, specifier: string, options: { styles?: unknown; dev?: object | false; [key: string]: unknown } = {}) {
+export async function createTrustedContainerBridge(runtime, specifier: string, options: { styles?: unknown; dev?: object | false; [key: string]: unknown } = {}) {
   if (!isRecord(runtime) || typeof runtime.describeRemote !== 'function' || typeof runtime.loadRemote !== 'function' ||
       typeof runtime.attachIsolatedStyleTarget !== 'function' ||
       typeof specifier !== 'string' || !isRecord(options)) {
     throw bridgeError(
       FEDERATION_ERROR_CODES.BRIDGE_LIFECYCLE,
-      'createFederatedIsolatedBridge requires a federation runtime, specifier, and options object',
+      'createTrustedContainerBridge requires a federation runtime, specifier, and options object',
       {},
     )
   }
@@ -574,7 +625,7 @@ export async function createFederatedIsolatedBridge(runtime, specifier: string, 
         expose: descriptor.expose,
       }
     : undefined
-  return createIsolatedBridge({
+  return createTrustedDomBridge({
     ...bridgeOptions,
     styles: additionalStyles,
     attachStyleTarget: (root, options) => runtime.attachIsolatedStyleTarget(specifier, root, options),

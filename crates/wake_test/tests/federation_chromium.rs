@@ -973,7 +973,7 @@ dev_follow = true
         "src/main.ts",
         r#"import { createContext, mount, useContext } from '@crab-dev/aot-dom';
 import { jsx } from '@crab-dev/aot-dom/jsx-runtime';
-import { createFederatedIsolatedBridge } from '@crab-dev/wake/federation/dom';
+import { createTrustedContainerBridge } from '@crab-dev/wake/federation/dom';
 import { getFederationRuntime } from '@crab-dev/wake/federation';
 
 const runtime = getFederationRuntime();
@@ -1019,8 +1019,8 @@ async function run(): Promise<void> {
   modernBadge.id = 'modern-slot';
   modernBadge.textContent = 'modern-slot';
   const [legacyBridge, modernBridge] = await Promise.all([
-    createFederatedIsolatedBridge(runtime, 'legacy/Card'),
-    createFederatedIsolatedBridge(runtime, 'modern/Card'),
+    createTrustedContainerBridge(runtime, 'legacy/Card'),
+    createTrustedContainerBridge(runtime, 'modern/Card'),
   ]);
   const [legacyInstance, modernInstance] = await Promise.all([
     legacyBridge.mount(legacyHost, { label: 'legacy-card' }, { slots: { badge: legacyBadge } }),
@@ -1062,8 +1062,8 @@ async function run(): Promise<void> {
   await Promise.all([legacyBridge.unmount(), modernBridge.unmount()]);
   globalThis.__domFederationE2e = {
     ...result,
-    legacyUnmounted: legacyBridge.shadowRoot?.childNodes.length === 0,
-    modernUnmounted: modernBridge.shadowRoot?.childNodes.length === 0,
+    legacyUnmounted: legacyHost.shadowRoot?.childNodes.length === 0,
+    modernUnmounted: modernHost.shadowRoot?.childNodes.length === 0,
   };
   dispose();
 }
