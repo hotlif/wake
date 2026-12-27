@@ -26,7 +26,7 @@ function DefaultApiTable(state: UI.ApiTableProps) {
   return <section className="api-section" aria-labelledby={"api-" + symbol}>
     <div className="api-heading">
       <div><span className="eyebrow">{text("Props", "属性")}</span><h2 id={"api-" + symbol}>{symbol}</h2></div>
-      <div className="api-filter"><span aria-hidden="true">⌕</span><input aria-label={text("Filter properties", "筛选属性")} aria-describedby={statusId} placeholder={text("Filter by name or type…", "按名称或类型筛选…")} value={bind(() => state.filter)} onInput={(event) => setFilter(event.currentTarget.value)} /></div>
+      <div className="api-filter"><span className="search-icon" aria-hidden="true" /><input aria-label={text("Filter properties", "筛选属性")} aria-describedby={statusId} placeholder={text("Filter by name or type…", "按名称或类型筛选…")} value={bind(() => state.filter)} onInput={(event) => setFilter(event.currentTarget.value)} /></div>
     </div>
     {doc.description && <p>{doc.description}</p>}
     <p className="api-filter-status" id={statusId} role="status" aria-live="polite">{() => state.filter ? text(state.properties.length + " of " + doc.props.length + " properties", "找到 " + state.properties.length + " / " + doc.props.length + " 个属性") : text(doc.props.length + " properties", "共 " + doc.props.length + " 个属性")}</p>

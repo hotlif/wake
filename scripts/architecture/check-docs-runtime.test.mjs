@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 import { hasReactRuntime } from './check-docs-runtime.mjs'
 
@@ -29,4 +29,17 @@ test('docs reject React imports and bundled runtime signatures', () => {
     'import "react/jsx-dev-runtime"', 'Symbol.for("react.element")',
     "Symbol.for('react.transitional.element')", 'Symbol.for("react.portal")',
   ]) assert.equal(hasReactRuntime(code), true, code)
+})
+
+test('site and Docs styles keep navigation and highlights free of left accent bars', () => {
+  for (const directory of ['docs/site', 'crates/wake_docs/runtime']) {
+    const root = new URL('../../' + directory + '/', import.meta.url)
+    for (const file of readdirSync(root).filter(name => name.endsWith('.css'))) {
+      const css = readFileSync(new URL(file, root), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+      const source = directory + '/' + file
+      assert.doesNotMatch(css, /\bborder-(?:left|inline-start)(?:-width)?\s*:\s*(?!\s*(?:0|none)\s*[;}])/i, source)
+      assert.doesNotMatch(css, /\binset\s+[1-9][\d.]*px\s+0(?:px)?\s+(?!0\s+[1-9])/i, source)
+      assert.doesNotMatch(css, /(?:\.active|\[aria-current[^\]]*\])::before\s*\{[^}]*\bwidth:\s*[1-4]px\b/i, source)
+    }
+  }
 })

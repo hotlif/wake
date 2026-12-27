@@ -180,6 +180,16 @@ export function CodeBlock({ language, code, title, children }: { language: strin
 
 export function MdxPage({ meta, children }: { meta: PageMeta; children: DOMChild }) {
   useEffect(() => {
+    // Rebase only known docs pages. Leave assets, downloads and live demos alone.
+    if (siteConfig.basePath !== "/") {
+      const links = document.querySelectorAll<HTMLAnchorElement>('#wake-docs-content .mdx-content a[href^="/"]:not([download])');
+      for (const link of links) {
+        if (link.closest("[data-wake-demo]") || link.getAttribute("href")?.startsWith("//")) continue;
+        if (link.origin !== window.location.origin || routePathFromLocation(siteConfig.basePath, link.pathname)) continue;
+        const page = pageForPath(link.pathname);
+        if (page) link.setAttribute("href", docsHref(page.slug) + link.search + link.hash);
+      }
+    }
     updateDocumentMetadata(pageTitle(meta.title), meta.description || siteConfig.description);
     const ready = () => window.dispatchEvent(new CustomEvent("wake:page-ready", { detail: { slug: meta.slug, title: meta.title } }));
     ready();
