@@ -1,5 +1,6 @@
-use super::{ModuleRec, OutputAsset, hash8, portable};
+use super::{OutputAsset, hash8, portable};
 use crate::chunk::{ChunkGraph, ModuleEdges};
+use crate::incremental::ModuleTable;
 use crate::loader::{is_css_module_path, is_css_path};
 use std::collections::BTreeMap;
 
@@ -92,7 +93,7 @@ pub(super) fn sort_styles(
 /// preserved inside every chunk; cross-chunk order follows the JavaScript chunk dependency DAG,
 /// which the runtime resolves before loading the dependent chunk's own styles.
 pub(super) fn build_style_artifacts(
-    modules: &FxHashMap<u32, ModuleRec>,
+    modules: &ModuleTable,
     chunk_graph: Option<&ChunkGraph>,
     collected_css: &[(u32, String)],
     minify: bool,

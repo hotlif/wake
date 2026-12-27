@@ -51,7 +51,7 @@ fn node_commonjs_bundle_keeps_explicit_external_and_strict_entry_export() {
         .set_module_format(ModuleFormat::CommonJs)
         .set_external_packages(vec!["vscode".to_string()])
         .set_target_env(TargetEnv::new(vec![
-            wake_ecma_transform::BrowserTarget::new("node", "20"),
+            wake_transform_ecma_env::BrowserTarget::new("node", "20"),
         ]));
     let out = bundler.build(Path::new("src/index.ts"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);

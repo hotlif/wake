@@ -11,5 +11,4 @@ workspace = true
 [dependencies]
 tempfile.workspace = true
 wake_common.workspace = true
-wake_turbo.workspace = true
 xxhash-rust.workspace = true

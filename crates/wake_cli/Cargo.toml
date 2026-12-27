@@ -13,6 +13,11 @@ workspace = true
 name = "wake"
 path = "src/main.rs"
 
+[features]
+# Node loads the shared engine after process startup. Its allocator cannot
+# assume that the host still has spare static TLS slots.
+dynamic-tls = ["mimalloc/local_dynamic_tls"]
+
 [dependencies]
 wake_app.workspace = true
 wake_common.workspace = true

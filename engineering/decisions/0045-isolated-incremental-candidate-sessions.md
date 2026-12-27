@@ -42,7 +42,7 @@ page. The accepted filesystem and output must nevertheless survive failed candid
 
 ## Evidence
 
-- `crates/wake_turbo/src/engine.rs`: exclusive task-graph snapshot.
+- `crates/wake_dataflow_engine/src/incremental/engine.rs`: exclusive task-graph snapshot.
 - `crates/wake_bundler/src/session.rs`: typed candidate construction and related-build gate.
 - `crates/wake_dev_server/src/lib.rs`: candidate consumption and startup work-count regression.
 - `crates/wake_bundler/tests/performance_invariants.rs`: retained candidate isolation and reuse.
@@ -58,13 +58,13 @@ measurement rather than a fixed timing threshold in CI.
 
 ## Validation
 
-- `cargo test -p wake_turbo --lib`
-- `cargo test -p wake_turbo --test fork`
+- `cargo test -p wake_dataflow_engine --features incremental --lib`
+- `cargo test -p wake_dataflow_engine --features incremental --test fork`
 - `cargo test -p wake_bundler --test performance_invariants`
 - `cargo test -p wake_dev_server`
 - `cargo test -p wake_app --lib`
 - `cargo test -p wake_bundler --test one_shot --test minifier_acceptance`
-- `cargo clippy -p wake_turbo -p wake_bundler -p wake_dev_server -p wake_app --all-targets -- -D warnings`
+- `cargo clippy -p wake_dataflow_engine --features incremental -p wake_bundler -p wake_dev_server -p wake_app --all-targets -- -D warnings`
 - `corepack yarn architecture:test` and `corepack yarn architecture:check`
 
 ## Supersedes

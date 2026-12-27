@@ -3,7 +3,7 @@
 //! can share both byte request offsets and UTF-16 mapping columns.
 
 use super::*;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use wake_common::FxHashMap;
 
 type Output = (
@@ -14,7 +14,7 @@ type Output = (
 );
 
 // A layout captured without a map cannot satisfy a later mapped emission.
-type LayoutShard = Mutex<FxHashMap<(usize, bool, bool), Arc<Layout>>>;
+type LayoutShard = wake_common::index::Snapshot<FxHashMap<(usize, bool, bool), Arc<Layout>>>;
 
 /// Bounded by the lifetime of a prepared optimizer batch. The weak key pins only
 /// the allocation identity, never the optimizer's program or the interner.
@@ -136,8 +136,7 @@ impl OneShotEmitter {
     ) -> Option<Output> {
         let key = (Arc::as_ptr(ids).addr(), minify, want_map);
         let layout = self.layouts[(key.0 >> 5) % self.layouts.len()]
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
+            .load()
             .get(&key)?
             .clone();
         if !layout.parameters.ptr_eq(&Arc::downgrade(ids)) {
@@ -160,11 +159,8 @@ impl OneShotEmitter {
         };
         let key = (Arc::as_ptr(ids).addr(), minify, want_map);
         let shard = &self.layouts[(key.0 >> 5) % self.layouts.len()];
-        if shard
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .contains_key(&key)
-        {
+        let current = shard.load();
+        if current.contains_key(&key) {
             return codegen_finalized_typed_with_requests(program, minify, want_map);
         }
 
@@ -187,12 +183,13 @@ impl OneShotEmitter {
             generated_module_runtime_names(program.program(), program.plan()),
         );
         if let Some(layout) = capture.finish(&output) {
-            let mut layouts = shard.lock().unwrap_or_else(|err| err.into_inner());
+            let mut layouts = (*current).clone();
             if layouts.len() >= 16 {
                 layouts.retain(|_, value| value.parameters.strong_count() > 0);
             }
             if layouts.len() < 16 {
                 layouts.entry(key).or_insert_with(|| Arc::new(layout));
+                shard.publish(&current, layouts);
             }
         }
         output

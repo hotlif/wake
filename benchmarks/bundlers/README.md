@@ -126,3 +126,5 @@ node benchmarks/bundlers/run.mjs --suite bundle --warmups 1 --runs 6 --resource-
 node benchmarks/bundlers/run.mjs --suite next --warmups 1 --runs 6 --resource-runs 3
 node benchmarks/bundlers/docs.mjs <bundle-report.json> <next-report.json> [bundle-resources.json] [next-resources.json]
 ```
+
+[四工具 Babylon.js 生产构建基准](babylon/README.md)单独固定依赖，覆盖完整导出、按需导入、压缩以及同会话的连续更新。

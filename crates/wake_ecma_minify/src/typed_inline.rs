@@ -10,7 +10,9 @@ use std::fmt;
 use wake_ecma_ast::{UnaryOperator, VarKind};
 use wake_ecma_semantic::{DeclKind, SymbolId};
 
-use crate::typed_analysis::{NameAccess, TypedAnalysis, TypedEffectSummary};
+use crate::typed_analysis::{
+    NameAccess, PendingAnalysis, TypedAnalysis, TypedBindings, TypedEffectSummary,
+};
 use crate::typed_ir::{
     ChildRole, ClassContext, FunctionContext, IrNodeData, ListId, NameRole, NodeId, TypedIrError,
     TypedProgram,
@@ -211,17 +213,30 @@ pub fn run_typed_inline_fixed_point(
 }
 
 /// Inline the currently provable closed function declarations and remove their declarations.
+#[cfg(test)]
 pub fn inline_closed_functions(
     program: &mut TypedProgram,
     analysis: &TypedAnalysis,
 ) -> Result<TypedInlineStats, TypedInlineError> {
     ensure_current(program, analysis)?;
-    let plans = plan_closed_functions(program, analysis)?;
+    let nodes = program.preorder_validated()?;
+    inline_functions_in_order(program, analysis, &nodes)
+}
+
+pub(crate) fn inline_functions_in_order(
+    program: &mut TypedProgram,
+    analysis: &TypedAnalysis,
+    nodes: &[NodeId],
+) -> Result<TypedInlineStats, TypedInlineError> {
+    ensure_current(program, analysis)?;
+    let declarations = function_declarations(program, nodes);
+    let plans = plan_closed_functions(program, analysis, &declarations)?;
     let already_inlined = plans
         .iter()
         .map(|plan| plan.declaration)
         .collect::<BTreeSet<_>>();
-    let specializations = plan_primitive_call_specializations(program, analysis, &already_inlined)?;
+    let specializations =
+        plan_primitive_call_specializations(program, analysis, &already_inlined, &declarations)?;
     let mut stats = TypedInlineStats::default();
     for plan in plans {
         for call in &plan.calls {
@@ -275,32 +290,48 @@ pub fn inline_closed_functions(
 }
 
 /// Inline current single-use primitive locals and commit conservative DCE.
+#[cfg(test)]
 pub fn inline_single_use_and_dce(
     program: &mut TypedProgram,
     analysis: &TypedAnalysis,
 ) -> Result<TypedInlineStats, TypedInlineError> {
     ensure_current(program, analysis)?;
-    let plan = plan_locals_and_dce(program, analysis, true)?;
+    let nodes = program.preorder_validated()?;
+    inline_locals_in_order(program, analysis, &nodes)
+}
+
+pub(crate) fn inline_locals_in_order(
+    program: &mut TypedProgram,
+    analysis: &TypedAnalysis,
+    nodes: &[NodeId],
+) -> Result<TypedInlineStats, TypedInlineError> {
+    ensure_current(program, analysis)?;
+    let plan = plan_locals_and_dce(program, &LocalFacts::Solved(analysis), nodes)?;
     commit_local_plan(program, plan)
 }
 
-/// Remove analysis-proven dead declarations and expressions without performing value inlining.
+/// Remove dead bindings and project literal fields without general value inlining.
 ///
 /// This is used by readable tree-shaken builds after the module planner removes dead public
 /// bindings. It preserves readable source structure while still collecting newly orphaned local
 /// declarations and helper chains.
-pub fn eliminate_dead_code(
+pub(crate) fn eliminate_dead_code_in_order(
     program: &mut TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &PendingAnalysis,
+    nodes: &[NodeId],
 ) -> Result<TypedInlineStats, TypedInlineError> {
-    ensure_current(program, analysis)?;
-    let plan = plan_locals_and_dce(program, analysis, false)?;
+    ensure_current(program, &analysis.bindings)?;
+    let facts = LocalFacts::Readable {
+        pending: analysis,
+        reads: Default::default(),
+    };
+    let plan = plan_locals_and_dce(program, &facts, nodes)?;
     commit_local_plan(program, plan)
 }
 
 fn ensure_current(
     program: &TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &TypedBindings,
 ) -> Result<(), TypedInlineError> {
     if program.revision() != analysis.revision() {
         return Err(TypedInlineError::StaleAnalysis {
@@ -336,12 +367,9 @@ struct PrimitiveCallSpecialization {
     argument: NodeId,
 }
 
-fn plan_closed_functions(
-    program: &TypedProgram,
-    analysis: &TypedAnalysis,
-) -> Result<Vec<ClosedFunctionPlan>, TypedIrError> {
+fn function_declarations(program: &TypedProgram, nodes: &[NodeId]) -> Vec<NodeId> {
     let mut declarations = Vec::new();
-    for node in program.preorder_validated()? {
+    for &node in nodes {
         match program.node(node).expect("validated typed node").data() {
             IrNodeData::Function {
                 context: FunctionContext::Declaration,
@@ -398,6 +426,7 @@ fn plan_closed_functions(
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -426,8 +455,16 @@ fn plan_closed_functions(
         }
     }
 
+    declarations
+}
+
+fn plan_closed_functions(
+    program: &TypedProgram,
+    analysis: &TypedAnalysis,
+    declarations: &[NodeId],
+) -> Result<Vec<ClosedFunctionPlan>, TypedIrError> {
     let mut plans = Vec::new();
-    for declaration in declarations {
+    for &declaration in declarations {
         let IrNodeData::Function {
             name: Some(name),
             parameters,
@@ -588,9 +625,10 @@ fn plan_primitive_call_specializations(
     program: &TypedProgram,
     analysis: &TypedAnalysis,
     excluded: &BTreeSet<NodeId>,
+    declarations: &[NodeId],
 ) -> Result<Vec<PrimitiveCallSpecialization>, TypedIrError> {
     let mut plans = Vec::new();
-    for declaration in program.preorder_validated()? {
+    for &declaration in declarations {
         if excluded.contains(&declaration) || is_direct_export(program, declaration) {
             continue;
         }
@@ -785,6 +823,7 @@ fn specialization_body_is_observable(
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -949,6 +988,7 @@ fn primitive_profile(program: &TypedProgram, node: NodeId) -> Option<(PrimitiveK
         | IrNodeData::AssignmentExpression { .. }
         | IrNodeData::ConditionalExpression { .. }
         | IrNodeData::CallExpression { .. }
+        | IrNodeData::JsxElement { .. }
         | IrNodeData::NewExpression { .. }
         | IrNodeData::MemberExpression { .. }
         | IrNodeData::SequenceExpression { .. }
@@ -1020,18 +1060,167 @@ struct LocalPlan {
     remove_expressions: BTreeSet<NodeId>,
 }
 
+/// Readable DCE queries initialization only after a candidate passes the
+/// side-effect check. Cache the answer for this immutable planning pass alone.
+enum LocalFacts<'a> {
+    Solved(&'a TypedAnalysis),
+    Readable {
+        pending: &'a PendingAnalysis,
+        reads: std::cell::OnceCell<Vec<Option<bool>>>,
+    },
+}
+
+impl std::ops::Deref for LocalFacts<'_> {
+    type Target = TypedBindings;
+    fn deref(&self) -> &TypedBindings {
+        match self {
+            Self::Solved(a) => a,
+            Self::Readable { pending, .. } => &pending.bindings,
+        }
+    }
+}
+
+impl LocalFacts<'_> {
+    fn effect(&self, node: NodeId) -> Option<TypedEffectSummary> {
+        match self {
+            Self::Solved(a) => a.effect(node),
+            Self::Readable { pending, .. } => pending.effect(node),
+        }
+    }
+
+    fn initialized(&self, program: &TypedProgram, name: crate::typed_ir::NameId) -> bool {
+        match self {
+            Self::Solved(a) => a.read_is_definitely_initialized(name) == Some(true),
+            Self::Readable { pending, reads } => {
+                reads.get_or_init(|| pending.solve_reads(program).1)[name.index()] == Some(true)
+            }
+        }
+    }
+}
+
+fn literal_value(program: &TypedProgram, node: NodeId) -> bool {
+    matches!(
+        program.node(node).map(|n| n.data()),
+        Some(
+            IrNodeData::NumberLiteral { .. }
+                | IrNodeData::BooleanLiteral { .. }
+                | IrNodeData::StringLiteral { .. }
+                | IrNodeData::NullLiteral
+        )
+    )
+}
+
+// Fold only initializer reads. Replacing a write, delete or method receiver
+// with a literal would change reference semantics.
+fn projected_initializer(
+    program: &TypedProgram,
+    analysis: &LocalFacts<'_>,
+    read: NodeId,
+) -> Option<NodeId> {
+    use crate::typed_ir::PropertyKeyKind;
+    let IrNodeData::MemberExpression {
+        object,
+        property,
+        property_kind: PropertyKeyKind::Identifier,
+        ..
+    } = *program.node(read)?.data()
+    else {
+        return None;
+    };
+    let literal = match *program.node(object)?.data() {
+        IrNodeData::ObjectExpression { .. } => object,
+        IrNodeData::Identifier { name } => {
+            let IrNodeData::Name { name } = *program.node(name)?.data() else {
+                return None;
+            };
+            let symbol = analysis.name_use(name)?.symbol()?;
+            let facts = analysis.symbol(symbol)?;
+            if program.symbol(symbol)?.decl_kind() != DeclKind::Const
+                || facts.reads() != [name]
+                || !facts.writes().is_empty()
+                || facts.is_frozen()
+                || facts.escape().captured()
+            {
+                return None;
+            }
+            let [declaration] = facts.declarations() else {
+                return None;
+            };
+            let binding = parent_node(program, analysis.name_use(*declaration)?.node())?;
+            let declarator = parent_node(program, binding)?;
+            let IrNodeData::VariableDeclarator {
+                binding: target,
+                initializer: Some(init),
+            } = *program.node(declarator)?.data()
+            else {
+                return None;
+            };
+            if target != binding
+                || !matches!(
+                    program.node(init)?.data(),
+                    IrNodeData::ObjectExpression { .. }
+                )
+                || is_direct_export(program, parent_node(program, declarator)?)
+                || !analysis.initialized(program, name)
+            {
+                return None;
+            }
+            init
+        }
+        _ => return None,
+    };
+    let IrNodeData::ObjectExpression { members } = *program.node(literal)?.data() else {
+        return None;
+    };
+    let key = super::typed_passes::name_text(program, property)?;
+    let mut selected = None;
+    for &member in program.list(members)?.items() {
+        let IrNodeData::ObjectProperty {
+            key: field,
+            value,
+            kind: wake_ecma_ast::PropertyKind::Init,
+            method: false,
+            computed: false,
+            prototype_setter: false,
+            ..
+        } = *program.node(member)?.data()
+        else {
+            return None;
+        };
+        if field.kind != PropertyKeyKind::Identifier || !literal_value(program, value) {
+            return None;
+        }
+        if super::typed_passes::name_text(program, field.value)? == key {
+            selected = Some(value);
+        }
+    }
+    selected
+}
+
 fn plan_locals_and_dce(
     program: &TypedProgram,
-    analysis: &TypedAnalysis,
-    allow_inline: bool,
+    analysis: &LocalFacts<'_>,
+    nodes: &[NodeId],
 ) -> Result<LocalPlan, TypedIrError> {
+    let mut plan = LocalPlan::default();
     let mut variable_declarations = Vec::new();
     let mut function_declarations = Vec::new();
     let mut class_declarations = Vec::new();
     let mut expression_statements = Vec::new();
-    for node in program.preorder_validated()? {
+    for &node in nodes {
         match program.node(node).expect("validated typed node").data() {
             IrNodeData::VariableDeclaration { .. } => variable_declarations.push(node),
+            IrNodeData::VariableDeclarator {
+                initializer: Some(read),
+                ..
+            } => {
+                if let Some(initializer) = projected_initializer(program, analysis, *read) {
+                    plan.inlines.push(LocalInline {
+                        read_identifier: *read,
+                        initializer,
+                    });
+                }
+            }
             IrNodeData::Function {
                 context: FunctionContext::Declaration,
                 name: Some(_),
@@ -1092,6 +1281,7 @@ fn plan_locals_and_dce(
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -1120,12 +1310,11 @@ fn plan_locals_and_dce(
         }
     }
 
-    let mut plan = LocalPlan::default();
     let symbol_count = program.symbols().len();
     for index in 0..symbol_count {
-        if !allow_inline {
+        let LocalFacts::Solved(analysis) = analysis else {
             break;
-        }
+        };
         let symbol = u32::try_from(index).expect("typed symbol arena is u32 indexed");
         let Some(symbol_record) = program.symbol(symbol) else {
             continue;
@@ -1291,7 +1480,7 @@ fn plan_locals_and_dce(
         if !declaration_is_unread_and_removable(program, analysis, declaration) {
             continue;
         }
-        if class_evaluation_is_removable(program, analysis, declaration) {
+        if effect_is_removable(analysis.effect(declaration), program, analysis, declaration) {
             plan.remove_declarations.insert(declaration);
         } else {
             plan.preserve_class_evaluations.push(declaration);
@@ -1430,7 +1619,7 @@ fn commit_local_plan(
 
 fn declaration_is_unread_and_removable(
     program: &TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &LocalFacts<'_>,
     declaration: NodeId,
 ) -> bool {
     if !is_program_level_statement(program, declaration) || is_direct_export(program, declaration) {
@@ -1501,6 +1690,7 @@ fn declaration_is_unread_and_removable(
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -1546,7 +1736,7 @@ fn declaration_is_unread_and_removable(
 
 fn plan_dead_function_declarations(
     program: &TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &LocalFacts<'_>,
     declarations: &[NodeId],
 ) -> BTreeSet<NodeId> {
     let candidates = declarations
@@ -1630,21 +1820,63 @@ fn containing_candidate(
     None
 }
 
-fn class_evaluation_is_removable(
+/// A dead derived class still checks its base and reads its prototype. An
+/// identifier cannot capture the inner class binding like a heritage closure
+/// can. Only discard a whole body with no eager work or escaping decorators.
+fn only_heritage_is_observable(
     program: &TypedProgram,
-    analysis: &TypedAnalysis,
-    declaration: NodeId,
+    base: Option<NodeId>,
+    members: ListId,
+    decorators: ListId,
 ) -> bool {
-    let Some(IrNodeData::Class {
-        super_class,
-        context: ClassContext::Declaration,
-        ..
-    }) = program.node(declaration).map(|node| node.data())
-    else {
-        return false;
+    let empty = |id| program.list(id).is_some_and(|list| list.items().is_empty());
+    // Linking rewrites imported bases to namespace["Base"] or namespace.Base.
+    // Preserve that read, including getters. Arbitrary expressions may close
+    // over the inner class name and publish it during heritage evaluation.
+    let data = |id| program.node(id).map(|node| node.data());
+    let simple_base = match base.and_then(data) {
+        Some(IrNodeData::Identifier { .. }) => true,
+        Some(IrNodeData::MemberExpression {
+            object,
+            property,
+            property_kind,
+            ..
+        }) => {
+            matches!(data(*object), Some(IrNodeData::Identifier { .. }))
+                && (*property_kind == crate::typed_ir::PropertyKeyKind::Identifier
+                    || matches!(data(*property), Some(IrNodeData::StringLiteral { .. })))
+        }
+        _ => false,
     };
-    super_class.is_none()
-        && effect_is_removable(analysis.effect(declaration), program, analysis, declaration)
+    simple_base
+        && empty(decorators)
+        && program.list(members).is_some_and(|list| {
+            list.items().iter().all(
+                |member| match program.node(*member).map(|node| node.data()) {
+                    Some(
+                        IrNodeData::MethodDefinition {
+                            computed: false,
+                            decorators,
+                            ..
+                        }
+                        | IrNodeData::PropertyDefinition {
+                            computed: false,
+                            is_static: false,
+                            decorators,
+                            ..
+                        },
+                    ) => empty(*decorators),
+                    Some(IrNodeData::PropertyDefinition {
+                        computed: false,
+                        is_static: true,
+                        value,
+                        decorators,
+                        ..
+                    }) => empty(*decorators) && value.is_none_or(|id| literal_value(program, id)),
+                    _ => false,
+                },
+            )
+        })
 }
 
 fn preserve_class_evaluation(
@@ -1671,16 +1903,21 @@ fn preserve_class_evaluation(
     else {
         return Ok(false);
     };
+    let discard_body = only_heritage_is_observable(program, super_class, members, decorators);
     let name = name
         .map(|name| program.clone_detached_subtree(name))
         .transpose()?;
     let super_class = super_class
         .map(|super_class| program.clone_detached_subtree(super_class))
         .transpose()?;
-    let members = list_items(program, members)
-        .into_iter()
-        .map(|member| program.clone_detached_subtree(member))
-        .collect::<Result<Vec<_>, _>>()?;
+    let members = if discard_body {
+        Vec::new()
+    } else {
+        list_items(program, members)
+            .into_iter()
+            .map(|member| program.clone_detached_subtree(member))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let decorators = list_items(program, decorators)
         .into_iter()
         .map(|decorator| program.clone_detached_subtree(decorator))
@@ -1708,7 +1945,7 @@ fn preserve_class_evaluation(
 
 fn simple_unused_declarator(
     program: &TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &LocalFacts<'_>,
     declarator: NodeId,
 ) -> Option<(SymbolId, Option<NodeId>)> {
     let IrNodeData::VariableDeclarator {
@@ -1726,16 +1963,19 @@ fn simple_unused_declarator(
 fn effect_is_removable(
     effect: Option<TypedEffectSummary>,
     program: &TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &LocalFacts<'_>,
     root: NodeId,
 ) -> bool {
-    if matches!(
-        program.node(root).map(|node| node.data()),
-        Some(IrNodeData::Class {
-            super_class: Some(_),
-            ..
-        })
-    ) {
+    if let Some(IrNodeData::Class {
+        super_class: Some(base),
+        ..
+    }) = program.node(root).map(|node| node.data())
+        && !matches!(
+            program.node(*base).map(|node| node.data()),
+            Some(IrNodeData::NullLiteral)
+        )
+    {
+        // Literal null is explicitly allowed and never reads a prototype.
         // Evaluating even a primitive-looking heritage expression performs the class-constructor
         // check (`class extends 1 {}` throws), which is not represented by the child expression's
         // own effect summary.
@@ -1750,7 +1990,7 @@ fn effect_is_removable(
 /// Computed method keys and sibling initializers are still evaluated eagerly.
 fn reads_are_definitely_initialized(
     program: &TypedProgram,
-    analysis: &TypedAnalysis,
+    analysis: &LocalFacts<'_>,
     root: NodeId,
 ) -> bool {
     let Ok(nodes) = program.subtree_preorder_pruned(root, |node| {
@@ -1773,7 +2013,7 @@ fn reads_are_definitely_initialized(
         };
         !matches!(name_use.access(), NameAccess::Read | NameAccess::ReadWrite)
             || name_use.symbol().is_none()
-            || analysis.read_is_definitely_initialized(name_use.name()) == Some(true)
+            || analysis.initialized(program, name_use.name())
     })
 }
 

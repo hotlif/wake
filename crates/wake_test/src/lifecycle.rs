@@ -84,6 +84,62 @@ impl RunLifecycle {
         });
     }
 
+    fn compile_phase(
+        &mut self,
+        entry: &Path,
+        source: &str,
+        cancellation: &TestCancellationToken,
+    ) -> Result<CompiledCommonJsModuleGraph, String> {
+        let graph = compile_commonjs_module_graph_interruptible(entry, source, &|| {
+            cancellation.is_cancelled()
+        })
+        .map_err(|error| {
+            self.watch_paths
+                .extend(error.recovery_watch_paths().iter().cloned());
+            error.to_string()
+        })?
+        .ok_or_else(|| "Global lifecycle was cancelled".to_string())?;
+        self.watch_paths.extend(
+            graph
+                .module_graph()
+                .modules
+                .iter()
+                .flat_map(|module| module.watch_paths.iter())
+                .filter(|path| path.is_absolute())
+                .cloned(),
+        );
+        Ok(graph)
+    }
+
+    // Loading the test kernel and DOM is framework work. A short hook deadline
+    // must not interrupt it and leave teardown with a half-installed registry.
+    fn bootstrap(&mut self, cancellation: &TestCancellationToken) -> Result<(), String> {
+        let entry = self.root.join(".wake-test-global-bootstrap.ts");
+        let graph =
+            self.compile_phase(&entry, "import '@wake-internal/happy-dom';", cancellation)?;
+        let prelude = format!(
+            "{WAKE_TEST_RUNTIME}\nglobalThis.__wakeConfigureTest({});",
+            serde_json::json!({
+                "timeoutMs": self.config.timeout_ms,
+                "networkMode": if self.config.network.mode == wake_config::TestNetworkMode::Allow {"allow"} else {"deny"},
+                "networkAllowHosts": self.config.network.allow_hosts
+            })
+        );
+        let compiled = emit_commonjs_graph_script(&graph, &entry, &prelude, "");
+        let runtime = self.runtime.as_mut().expect("active lifecycle has a realm");
+        runtime.set_execution_timeout(Duration::from_secs(30));
+        let guard = RuntimeCancellationGuard::arm(runtime, cancellation);
+        let result = runtime.execute_compiled_commonjs_graph_and_read(&compiled, "''");
+        drop(guard);
+        if let Err(error) = result {
+            // Teardown may retry initialization after cancellation.
+            self.runtime = Some(JsRuntime::new());
+            return Err(error.to_string());
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
     fn invoke(
         &mut self,
         module: &str,
@@ -98,41 +154,14 @@ impl RunLifecycle {
         let entry = self
             .root
             .join(format!(".wake-test-global-{phase}-{index}.ts"));
-        let dom = if self.initialized {
-            ""
-        } else {
-            "import '@wake-internal/happy-dom';"
-        };
         let source = format!(
-            "{dom} import callback from {}; globalThis.__wakeLifecycleCallback = callback;",
+            "import callback from {}; globalThis.__wakeLifecycleCallback = callback;",
             serde_json::to_string(&normalize_path(&module_path)).unwrap()
         );
-        let graph = compile_commonjs_module_graph_interruptible(&entry, &source, &|| {
-            cancellation.is_cancelled()
-        })
-        .map_err(|error| {
-            self.watch_paths
-                .extend(error.recovery_watch_paths().iter().cloned());
-            error.to_string()
-        })?
-        .ok_or_else(|| "Global lifecycle was cancelled".to_string())?;
-        for module in &graph.module_graph().modules {
-            self.watch_paths.extend(
-                module
-                    .watch_paths
-                    .iter()
-                    .filter(|path| path.is_absolute())
-                    .cloned(),
-            );
+        let graph = self.compile_phase(&entry, &source, cancellation)?;
+        if !self.initialized {
+            self.bootstrap(cancellation)?;
         }
-        let prelude = if self.initialized {
-            String::new()
-        } else {
-            format!(
-                "{WAKE_TEST_RUNTIME}\nglobalThis.__wakeConfigureTest({});",
-                serde_json::json!({"timeoutMs": self.config.timeout_ms, "networkMode": if self.config.network.mode == wake_config::TestNetworkMode::Allow {"allow"} else {"deny"}, "networkAllowHosts": self.config.network.allow_hosts})
-            )
-        };
         let completion = r#"
             globalThis.__wakeLifecycleResult = undefined;
             Promise.resolve(globalThis.__wakeEntryModulePromise).then(() =>
@@ -142,11 +171,13 @@ impl RunLifecycle {
             });
         "#
         .replace("$TIMEOUT", &self.config.timeout_ms.max(1).to_string());
-        let compiled = emit_commonjs_graph_script(&graph, &entry, &prelude, &completion);
+        let compiled = emit_commonjs_graph_script(&graph, &entry, "", &completion);
         let runtime = self.runtime.as_mut().expect("active lifecycle has a realm");
-        runtime.set_execution_timeout(Duration::from_millis(self.config.timeout_ms.max(1)));
+        // The JS timer owns the hook deadline. Allow its finally block to pause
+        // timers before the VM watchdog forcibly terminates a stuck isolate.
+        let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
+        runtime.set_execution_timeout(timeout.saturating_add(Duration::from_millis(250)));
         let _guard = RuntimeCancellationGuard::arm(runtime, cancellation);
-        self.initialized = true;
         let message = match runtime
             .execute_compiled_commonjs_graph_and_read(&compiled, "globalThis.__wakeLifecycleResult")
         {

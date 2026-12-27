@@ -2,12 +2,12 @@
 //!
 //! One-time trusted edits and helper materialization run before a single ordered fixed point.
 //! Binding-sensitive stages share a [`TypedAnalysis`] while the program revision is unchanged and
-//! rebuild it after structural mutations. The final name pass writes only owned name occurrences.
+//! rebuild it after edits without a proven local update. The final name pass writes only owned name occurrences.
 
 use std::error::Error;
 use std::fmt;
 
-use crate::typed_analysis::TypedAnalysis;
+use crate::typed_analysis::{PendingAnalysis, TypedAnalysis, TypedBindings};
 use crate::typed_decorators::{
     DecoratorLoweringError, DecoratorLoweringReport, materialize_decorators,
 };
@@ -16,7 +16,8 @@ use crate::typed_edits::{
     retain_typed_dependencies,
 };
 use crate::typed_inline::{
-    TypedInlineError, eliminate_dead_code, inline_closed_functions, inline_single_use_and_dce,
+    TypedInlineError, eliminate_dead_code_in_order, inline_functions_in_order,
+    inline_locals_in_order,
 };
 use crate::typed_ir::{IrNodeData, TypedIrError, TypedProgram};
 use crate::typed_lowering::{RuntimeHelperReport, materialize_runtime_helpers};
@@ -24,6 +25,7 @@ use crate::typed_mangle::{TypedMangleError, TypedMangleStats, mangle_typed_progr
 use crate::typed_modules::{
     TypedModuleError, TypedModuleMode, TypedModuleOptions, TypedModulePlan,
     plan_owned_typed_modules, seal_typed_module_plan, try_plan_owned_trivial_bundled_module,
+    try_plan_readable_effects,
 };
 use crate::typed_passes::{
     BranchCandidates, StructuralPasses, TypedPassKind, TypedPassOptions, run_typed_pass,
@@ -214,41 +216,44 @@ fn run_typed_pipeline_impl(
         edit_count + helper_changes,
     );
 
-    // Exact graph liveness plus the parser/lowering allow-list can leave a module with only
-    // binding-free global effects. Once trusted edits and helper/decorator materialization are
-    // proven inert, the general module planner's semantic snapshot has no consumer: there are no
-    // declarations, requests, calls, scopes or names to resolve. Let the strict module-side proof
-    // consume this owner and seal the ordinary plan directly; rejection preserves the owner and
-    // falls through to the complete analysis-backed pipeline.
-    if options.minify
-        && !options.drop_console
+    // A failed proof leaves the original owner for the general planner.
+    // Readable and minified output have different transformation obligations.
+    if !options.drop_console
         && !options.drop_debugger
         && edit_count == 0
         && helper_changes == 0
         && let Some(module_options) = module_options
     {
         let planning_progress = wake_common::progress::step("module-plan-trivial", String::new);
-        let (planned, plan) = try_plan_owned_trivial_bundled_module(program, module_options)
-            .map_err(|error| {
-                module_error(
-                    OptimizationPass::BuildSemanticModel,
-                    0,
-                    "binding-free module syntax could not be planned structurally",
-                    error,
-                )
-            })?;
+        let planner = if options.minify {
+            try_plan_owned_trivial_bundled_module
+        } else {
+            try_plan_readable_effects
+        };
+        let (planned, plan) = planner(program, module_options).map_err(|error| {
+            module_error(
+                OptimizationPass::BuildSemanticModel,
+                0,
+                "binding-free module syntax could not be planned structurally",
+                error,
+            )
+        })?;
         drop(planning_progress);
         program = planned;
         if let Some(mut plan) = plan {
-            run_trivial_minifying_compaction(&mut program, &mut stats)?;
-            seal_typed_module_plan(&program, &mut plan).map_err(|error| {
-                module_error(
-                    OptimizationPass::MangleIdentifiers,
-                    0,
-                    "binding-free module plan could not be sealed",
-                    error,
-                )
-            })?;
+            if options.minify {
+                run_trivial_minifying_compaction(&mut program, &mut stats)?;
+            }
+            if plan.sealed_revision() != Some(program.revision()) {
+                seal_typed_module_plan(&program, &mut plan).map_err(|error| {
+                    module_error(
+                        OptimizationPass::MangleIdentifiers,
+                        0,
+                        "binding-free module plan could not be sealed",
+                        error,
+                    )
+                })?;
+            }
             let retained_dependencies = retain_typed_dependencies(&program, &edits.dependencies)
                 .map_err(|error| {
                     edit_error(
@@ -274,16 +279,9 @@ fn run_typed_pipeline_impl(
         }
     }
 
-    let semantic_progress =
-        wake_common::progress::step("semantic-rebuild", || "iteration=0".into());
-    let pending = TypedAnalysis::bind_validated(&program);
-    drop(semantic_progress);
-    stats.record(OptimizationPass::BuildSemanticModel, 0);
-    let mut module_plan_changed = false;
     let mut module_plan = if let Some(module_options) = module_options {
         let _progress = wake_common::progress::step("module-plan", String::new);
-        let pre_plan_revision = program.revision();
-        let (planned, plan) = plan_owned_typed_modules(program, &pending.bindings, module_options)
+        let (planned, plan, rebuilt) = plan_owned_typed_modules(program, None, module_options)
             .map_err(|error| {
                 module_error(
                     OptimizationPass::BuildSemanticModel,
@@ -292,8 +290,10 @@ fn run_typed_pipeline_impl(
                     error,
                 )
             })?;
+        if rebuilt {
+            stats.record(OptimizationPass::BuildSemanticModel, 0);
+        }
         program = planned;
-        module_plan_changed = program.revision() != pre_plan_revision;
         Some(plan)
     } else {
         None
@@ -321,44 +321,43 @@ fn run_typed_pipeline_impl(
         run_trivial_minifying_compaction(&mut program, &mut stats)?;
         None
     } else {
-        let analysis = if module_plan_changed {
-            drop(pending);
-            rebuild_for(
-                &program,
-                OptimizationPass::BuildSemanticModel,
-                0,
-                &mut stats,
-            )?
+        // Strict modules cannot contain legacy block function bindings. Fold
+        // first so that the first full binding pass sees the surviving nodes.
+        let state = if module_plan.is_some()
+            && matches!(
+                program.node(program.root()).map(|n| n.data()),
+                Some(IrNodeData::Program { strict: true, .. })
+            ) {
+            preserve_legacy = false;
+            RoundAnalysis::Unbound
         } else {
-            pending.finish(&program)
+            let pending = bind_revision(&program, 0, &mut stats);
+            preserve_legacy = pending.bindings.has_legacy_block_functions();
+            RoundAnalysis::Bound(pending)
         };
-        preserve_legacy = analysis.has_legacy_block_functions();
-        if preserve_legacy {
-            Some(analysis)
+        Some(if preserve_legacy {
+            state
         } else if options.minify {
-            Some(run_minifying_fixed_point(
-                &mut program,
-                options,
-                &mut stats,
-                analysis,
-            )?)
+            run_minifying_fixed_point(&mut program, options, &mut stats, state)?
         } else {
-            Some(run_readable_fixed_point(
+            run_readable_fixed_point(
                 &mut program,
                 options,
                 module_options.is_some_and(|options| !options.preserve_all_exports),
                 !edits.defines.is_empty(),
                 &mut stats,
-                analysis,
-            )?)
-        }
+                state,
+            )?
+        })
     };
-    let dynamic_scope_hazard = final_analysis.as_ref().is_some_and(|analysis| {
-        analysis
-            .scopes()
-            .iter()
-            .any(|scope| scope.is_frozen() || scope.contains_direct_eval() || scope.contains_with())
-    });
+    let dynamic_scope_hazard = final_analysis
+        .as_ref()
+        .and_then(RoundAnalysis::bindings)
+        .is_some_and(|bindings| {
+            bindings.scopes().iter().any(|scope| {
+                scope.is_frozen() || scope.contains_direct_eval() || scope.contains_with()
+            })
+        });
 
     // Compact bundled loader names must be selected on the typed symbol, before sealing the
     // plan. Never introduce a binding that captures source references or is visible to eval/with.
@@ -366,9 +365,9 @@ fn run_typed_pipeline_impl(
         let _progress = wake_common::progress::step("mangle-properties-slots-identifiers", || {
             format!("iteration={}", stats.iterations)
         });
-        let final_analysis = final_analysis
-            .as_ref()
-            .expect("non-trivial minify always retains a current semantic model");
+        let Some(RoundAnalysis::Solved(final_analysis)) = &final_analysis else {
+            unreachable!("non-trivial minify always retains a current semantic model");
+        };
         let reserved = options
             .reserved_names
             .iter()
@@ -408,14 +407,21 @@ fn run_typed_pipeline_impl(
         TypedMangleStats::default()
     };
 
-    program.validate().map_err(|error| {
-        ir_error(
-            OptimizationPass::MangleIdentifiers,
-            stats.iterations,
-            "final IR invariant failed",
-            error,
-        )
-    })?;
+    // The owned planner has already validated its output. This proof is
+    // local to this owner and expires on the first subsequent edit.
+    if module_plan
+        .as_ref()
+        .is_none_or(|plan| plan.prepared_revision() != program.revision())
+    {
+        program.validate().map_err(|error| {
+            ir_error(
+                OptimizationPass::MangleIdentifiers,
+                stats.iterations,
+                "final IR invariant failed",
+                error,
+            )
+        })?;
+    }
     if let Some(plan) = &mut module_plan {
         seal_typed_module_plan(&program, plan).map_err(|error| {
             module_error(
@@ -559,90 +565,58 @@ fn run_minifying_fixed_point(
     program: &mut TypedProgram,
     options: &TypedPipelineOptions,
     stats: &mut OptimizeStats,
-    mut analysis: TypedAnalysis,
-) -> Result<TypedAnalysis, TypedPipelineError> {
+    mut state: RoundAnalysis,
+) -> Result<RoundAnalysis, TypedPipelineError> {
     let pass_options = TypedPassOptions {
         drop_debugger: options.drop_debugger,
         drop_console: options.drop_console,
     };
     let mut last_changed = OptimizationPass::LatePeephole;
-    let mut analysis_current = true;
+
     for iteration in 1..=MAX_TYPED_PIPELINE_ITERATIONS {
         let _iteration_progress =
             wake_common::progress::step("optimize-iteration", || format!("iteration={iteration}"));
         let mut round_changes = 0usize;
-        let mut branches = BranchCandidates::default();
-        let primitive_changes = run_structural(
-            TypedPassKind::PrimitiveFolding,
-            OptimizationPass::ConstantPropagationAndFolding,
-            iteration,
-            stats,
-            &mut last_changed,
-            || branches.fold(program),
-        )?;
-        round_changes += primitive_changes;
-        let branch_changes = run_structural(
-            TypedPassKind::BranchSimplification,
-            OptimizationPass::SimplifyControlFlow,
-            iteration,
-            stats,
-            &mut last_changed,
-            || branches.simplify(program),
-        )?;
-        round_changes += branch_changes;
-        if primitive_changes + branch_changes != 0 {
-            analysis_current = false;
+        let mut passes = StructuralPasses::new(program);
+        round_changes += fold_and_simplify(&mut passes, iteration, stats, &mut last_changed)?;
+        let analysis = state.solve(passes.program(), iteration, stats);
+        if analysis.has_inline_candidates() {
+            let inline_progress = wake_common::progress::step("inline-closed-functions", || {
+                format!("iteration={iteration}")
+            });
+            let function_stats = passes
+                .with_preorder(|p, nodes| inline_functions_in_order(p, &analysis, nodes))
+                .map_err(|error| {
+                    inline_error(
+                        OptimizationPass::InlineClosedFunctions,
+                        iteration,
+                        "closed-function inline failed",
+                        error,
+                    )
+                })?;
+            drop(inline_progress);
+            let function_changes = function_stats.function_changes();
+            stats.record(OptimizationPass::InlineClosedFunctions, function_changes);
+            if function_changes != 0 {
+                round_changes += function_changes;
+                last_changed = OptimizationPass::InlineClosedFunctions;
+            }
         }
-
-        if !analysis_current {
-            analysis = rebuild_for(
-                program,
-                OptimizationPass::InlineClosedFunctions,
-                iteration,
-                stats,
-            )?;
-            analysis_current = true;
-        }
-        let inline_progress = wake_common::progress::step("inline-closed-functions", || {
-            format!("iteration={iteration}")
-        });
-        let function_stats = inline_closed_functions(program, &analysis).map_err(|error| {
-            inline_error(
-                OptimizationPass::InlineClosedFunctions,
-                iteration,
-                "closed-function inline failed",
-                error,
-            )
-        })?;
-        drop(inline_progress);
-        let function_changes = function_stats.function_changes();
-        stats.record(OptimizationPass::InlineClosedFunctions, function_changes);
-        if function_changes != 0 {
-            round_changes += function_changes;
-            last_changed = OptimizationPass::InlineClosedFunctions;
-            analysis_current = false;
-        }
-
-        if !analysis_current {
-            analysis = rebuild_for(
-                program,
-                OptimizationPass::InlineSingleUseVariables,
-                iteration,
-                stats,
-            )?;
-            analysis_current = true;
-        }
+        let mut analysis =
+            RoundAnalysis::Solved(analysis).solve(passes.program(), iteration, stats);
         let inline_progress = wake_common::progress::step("inline-single-use-and-dce", || {
             format!("iteration={iteration}")
         });
-        let local_stats = inline_single_use_and_dce(program, &analysis).map_err(|error| {
-            inline_error(
-                OptimizationPass::InlineSingleUseVariables,
-                iteration,
-                "single-use inline and DCE failed",
-                error,
-            )
-        })?;
+        let local_stats = passes
+            .with_preorder(|p, nodes| inline_locals_in_order(p, &analysis, nodes))
+            .map_err(|error| {
+                inline_error(
+                    OptimizationPass::InlineSingleUseVariables,
+                    iteration,
+                    "single-use inline and DCE failed",
+                    error,
+                )
+            })?;
         drop(inline_progress);
         let inline_changes = local_stats.inline_changes();
         let dce_changes = local_stats.dce_changes();
@@ -651,15 +625,12 @@ fn run_minifying_fixed_point(
         if inline_changes != 0 {
             round_changes += inline_changes;
             last_changed = OptimizationPass::InlineSingleUseVariables;
-            analysis_current = false;
         }
         if dce_changes != 0 {
             round_changes += dce_changes;
             last_changed = OptimizationPass::EliminateDeadCode;
-            analysis_current = false;
         }
 
-        let mut passes = StructuralPasses::new(program);
         for (typed, public) in [
             (
                 TypedPassKind::ConfiguredDrops,
@@ -677,19 +648,19 @@ fn run_minifying_fixed_point(
         ] {
             let changes =
                 run_structural(typed, public, iteration, stats, &mut last_changed, || {
-                    passes.run(pass_options, typed)
+                    passes.run_with_analysis(pass_options, typed, Some(&mut analysis))
                 })?;
             round_changes += changes;
-            if changes != 0 {
-                analysis_current = false;
-            }
         }
 
         stats.iterations = iteration;
         if round_changes == 0 {
-            debug_assert!(analysis_current);
-            return Ok(analysis);
+            let state = RoundAnalysis::Solved(analysis);
+            return Ok(RoundAnalysis::Solved(
+                state.solve(program, iteration, stats),
+            ));
         }
+        state = RoundAnalysis::Solved(analysis);
     }
     Err(TypedPipelineError::at(
         last_changed,
@@ -706,94 +677,79 @@ fn run_readable_fixed_point(
     eliminate_dead_bindings: bool,
     simplify_defines: bool,
     stats: &mut OptimizeStats,
-    mut analysis: TypedAnalysis,
-) -> Result<TypedAnalysis, TypedPipelineError> {
+    mut state: RoundAnalysis,
+) -> Result<RoundAnalysis, TypedPipelineError> {
     let pass_options = TypedPassOptions {
         drop_debugger: options.drop_debugger,
         drop_console: options.drop_console,
     };
     let mut last_changed = OptimizationPass::SimplifyControlFlow;
-    let mut analysis_current = true;
+
     for iteration in 1..=MAX_TYPED_PIPELINE_ITERATIONS {
         let _iteration_progress =
             wake_common::progress::step("optimize-iteration", || format!("iteration={iteration}"));
         let mut round_changes = 0usize;
-        let mut structural_passes = Vec::with_capacity(4);
+        let drops = options.drop_debugger || options.drop_console;
+        let mut passes = StructuralPasses::new(program);
         if simplify_defines {
-            structural_passes.extend([
-                (
-                    TypedPassKind::PrimitiveFolding,
-                    OptimizationPass::ConstantPropagationAndFolding,
-                ),
-                (
-                    TypedPassKind::BranchSimplification,
-                    OptimizationPass::SimplifyControlFlow,
-                ),
-            ]);
+            round_changes += fold_and_simplify(&mut passes, iteration, stats, &mut last_changed)?;
         }
-        if options.drop_debugger || options.drop_console {
-            structural_passes.push((
+        for (enabled, typed, public) in [
+            (
+                drops,
                 TypedPassKind::ConfiguredDrops,
                 OptimizationPass::EliminateDeadCode,
-            ));
-        }
-        if simplify_defines || options.drop_debugger || options.drop_console {
-            structural_passes.push((
+            ),
+            (
+                simplify_defines || drops,
                 TypedPassKind::DeadStatementCleanup,
                 OptimizationPass::EliminateDeadCode,
-            ));
-        }
-        for (typed, public) in structural_passes {
+            ),
+        ] {
+            if !enabled {
+                continue;
+            }
             let changes =
                 run_structural(typed, public, iteration, stats, &mut last_changed, || {
-                    run_typed_pass(program, pass_options, typed)
+                    passes.run(pass_options, typed)
                 })?;
             round_changes += changes;
-            if changes != 0 {
-                analysis_current = false;
-            }
         }
         if eliminate_dead_bindings {
-            if !analysis_current {
-                analysis = rebuild_for(
-                    program,
-                    OptimizationPass::EliminateDeadCode,
-                    iteration,
-                    stats,
-                )?;
-                analysis_current = true;
-            }
+            state = state.refresh(passes.program(), iteration, stats);
+            let RoundAnalysis::Bound(analysis) = &state else {
+                unreachable!("readable passes retain bindings only");
+            };
             let dce_progress = wake_common::progress::step("eliminate-dead-code", || {
                 format!("iteration={iteration}")
             });
-            let dce = eliminate_dead_code(program, &analysis).map_err(|error| {
-                inline_error(
-                    OptimizationPass::EliminateDeadCode,
-                    iteration,
-                    "readable tree-shaking DCE failed",
-                    error,
-                )
-            })?;
+            let dce = passes
+                .with_preorder(|p, nodes| eliminate_dead_code_in_order(p, analysis, nodes))
+                .map_err(|error| {
+                    inline_error(
+                        OptimizationPass::EliminateDeadCode,
+                        iteration,
+                        "readable tree-shaking DCE failed",
+                        error,
+                    )
+                })?;
             drop(dce_progress);
+            let projected = dce.inline_changes();
+            if projected != 0 {
+                stats.record(OptimizationPass::InlineSingleUseVariables, projected);
+                round_changes += projected;
+                last_changed = OptimizationPass::InlineSingleUseVariables;
+            }
             let changes = dce.dce_changes();
             stats.record(OptimizationPass::EliminateDeadCode, changes);
             if changes != 0 {
                 round_changes += changes;
                 last_changed = OptimizationPass::EliminateDeadCode;
-                analysis_current = false;
             }
         }
         stats.iterations = iteration;
         if round_changes == 0 {
-            if !analysis_current {
-                analysis = rebuild_for(
-                    program,
-                    OptimizationPass::BuildSemanticModel,
-                    iteration,
-                    stats,
-                )?;
-            }
-            return Ok(analysis);
+            return Ok(state.refresh(program, iteration, stats));
         }
     }
     Err(TypedPipelineError::at(
@@ -801,6 +757,37 @@ fn run_readable_fixed_point(
         MAX_TYPED_PIPELINE_ITERATIONS,
         "readable structural pipeline did not converge",
     ))
+}
+
+fn fold_and_simplify(
+    passes: &mut StructuralPasses<'_>,
+    iteration: usize,
+    stats: &mut OptimizeStats,
+    last_changed: &mut OptimizationPass,
+) -> Result<usize, TypedPipelineError> {
+    let mut round_changes = 0;
+    let mut branches = BranchCandidates::default();
+    let primitive_changes = run_structural(
+        TypedPassKind::PrimitiveFolding,
+        OptimizationPass::ConstantPropagationAndFolding,
+        iteration,
+        stats,
+        last_changed,
+        || passes.with_preorder(|p, nodes| branches.fold(p, nodes)),
+    )?;
+    round_changes += primitive_changes;
+    if !branches.is_empty() {
+        let branch_changes = run_structural(
+            TypedPassKind::BranchSimplification,
+            OptimizationPass::SimplifyControlFlow,
+            iteration,
+            stats,
+            last_changed,
+            || passes.simplify(branches),
+        )?;
+        round_changes += branch_changes;
+    }
+    Ok(round_changes)
 }
 
 fn run_structural(
@@ -833,24 +820,57 @@ fn run_structural(
     Ok(changes)
 }
 
-fn rebuild_for(
+// Binding and control flow have different consumers. Structural passes
+// can invalidate the binding revision before any consumer needs a CFG.
+enum RoundAnalysis {
+    Unbound,
+    Bound(PendingAnalysis),
+    Solved(TypedAnalysis),
+}
+
+impl RoundAnalysis {
+    fn bindings(&self) -> Option<&TypedBindings> {
+        match self {
+            Self::Unbound => None,
+            Self::Bound(pending) => Some(&pending.bindings),
+            Self::Solved(analysis) => Some(analysis),
+        }
+    }
+
+    fn refresh(self, program: &TypedProgram, iteration: usize, stats: &mut OptimizeStats) -> Self {
+        if self
+            .bindings()
+            .is_some_and(|b| b.revision() == program.revision())
+        {
+            return self;
+        }
+        drop(self);
+        Self::Bound(bind_revision(program, iteration, stats))
+    }
+
+    fn solve(
+        self,
+        program: &TypedProgram,
+        iteration: usize,
+        stats: &mut OptimizeStats,
+    ) -> TypedAnalysis {
+        match self.refresh(program, iteration, stats) {
+            Self::Unbound => unreachable!("refresh binds the current revision"),
+            Self::Bound(pending) => pending.finish(program),
+            Self::Solved(analysis) => analysis,
+        }
+    }
+}
+
+fn bind_revision(
     program: &TypedProgram,
-    pass: OptimizationPass,
     iteration: usize,
     stats: &mut OptimizeStats,
-) -> Result<TypedAnalysis, TypedPipelineError> {
+) -> PendingAnalysis {
     let _progress =
         wake_common::progress::step("semantic-rebuild", || format!("iteration={iteration}"));
-    let analysis = TypedAnalysis::rebuild_validated(program).map_err(|error| {
-        ir_error(
-            pass,
-            iteration,
-            "current-tree analysis rebuild failed",
-            error,
-        )
-    })?;
     stats.record(OptimizationPass::BuildSemanticModel, 0);
-    Ok(analysis)
+    TypedAnalysis::bind_validated(program)
 }
 
 fn ir_error(

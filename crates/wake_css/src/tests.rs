@@ -378,3 +378,23 @@ fn modules_map_url_spans_through_ast_edits_without_reparsing() {
     assert_eq!(url.specifier, "./hero.png");
     assert_eq!(&module.code[url.start..url.end], "./hero.png");
 }
+
+#[test]
+fn dependency_scan_keeps_case_insensitive_and_escaped_urls() {
+    for function in ["URL", "UrL", r"u\72 l"] {
+        let source = format!(".a{{background:{function}('a.png')}}");
+        let module = analyze(&source);
+        assert_eq!(module.urls.len(), 1, "{source}");
+        assert_eq!(module.urls[0].specifier, "a.png");
+    }
+    let source = ".a{display:flex; &:hover{color:oklch(60% 0.1 20)}}";
+    assert_eq!(analyze(source).code, source);
+}
+
+#[test]
+fn custom_property_whitespace_is_a_value() {
+    assert_eq!(
+        minify(".x { --dark: ; color: red; --light:  }"),
+        ".x{--dark: ;color: red;--light: }"
+    );
+}

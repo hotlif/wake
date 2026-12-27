@@ -98,6 +98,47 @@ async function runSuite(setPhase: (value: string) => void): Promise<void> {
     'Crab CSS diagnostics were not published',
   )
 
+  setPhase('TSX color ranges')
+  const palette = await vscode.workspace.openTextDocument({
+    language: 'typescriptreact',
+    content: [
+      "import { createVar as variable, globalStyle } from '@crab-dev/css'",
+      "const accent = variable('#1234')",
+      'globalStyle`#abc { color: #abcdef; background: ${accent}; }`',
+      'const element = <div />',
+    ].join('\n'),
+  })
+  await vscode.window.showTextDocument(palette)
+  await waitFor(async () => {
+    const colors = await vscode.commands.executeCommand<vscode.ColorInformation[]>(
+      'vscode.executeDocumentColorProvider', palette.uri,
+    )
+    const literals = colors?.map(color => palette.getText(color.range)) ?? []
+    return literals.includes('#1234') && literals.includes('#abcdef') && !literals.includes('#abc')
+  }, 'TSX color ranges must exclude selectors and string quotes')
+
+  setPhase('TSX contextual completion and signature help')
+  const sample = await vscode.workspace.openTextDocument({
+    language: 'typescriptreact',
+    content: "import { css } from '@crab-dev/css'\nconst a = css`width: 10p; color: re; height: clamp(1px, 5vw, 8px); &:ho {}`",
+  })
+  await vscode.window.showTextDocument(sample)
+  const after = (prefix: string) => sample.positionAt(sample.getText().indexOf(prefix) + prefix.length)
+  for (const [prefix, label] of [['10p', '10px'], ['color: re', 'red'], ['&:ho', ':hover']] as const) {
+    await waitFor(async () => {
+      const list = await vscode.commands.executeCommand<vscode.CompletionList>(
+        'vscode.executeCompletionItemProvider', sample.uri, after(prefix),
+      )
+      return list?.items.some(item => item.label === label) ?? false
+    }, `Missing ${label} after ${prefix}`)
+  }
+  await waitFor(async () => {
+    const help = await vscode.commands.executeCommand<vscode.SignatureHelp>(
+      'vscode.executeSignatureHelpProvider', sample.uri, after('1px, '),
+    )
+    return help?.activeParameter === 1
+  }, 'Expected the second clamp parameter')
+
   setPhase('language server restart')
   await vscode.commands.executeCommand('crabCss.restartLanguageServer')
 }

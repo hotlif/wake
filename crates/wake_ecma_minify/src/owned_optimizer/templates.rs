@@ -2,7 +2,8 @@
 //! only selects a candidate. Every reuse compares the complete typed inputs.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use wake_common::index::Snapshot;
 
 use super::*;
 use crate::typed_ir::ProgramTemplate;
@@ -14,7 +15,7 @@ type Output = (TypedProgram, TypedPipelineReport, TypedModulePlan, bool);
 #[derive(Default)]
 pub(crate) struct Templates {
     defines: OnceLock<Vec<TypedValidatedDefine>>,
-    slots: OnceLock<Box<[Mutex<Slot>]>>,
+    slots: OnceLock<Box<[Snapshot<Slot>]>>,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
 }
@@ -111,15 +112,20 @@ impl Templates {
         let key = shape(&input);
         let slots = self
             .slots
-            .get_or_init(|| (0..256).map(|_| Mutex::default()).collect());
+            .get_or_init(|| (0..256).map(|_| Snapshot::default()).collect());
         let slot = &slots[key as usize % slots.len()];
-        let (candidate, admit) = {
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // Wait for a second occurrence before copying any trees. Never
-            // hold the lock during comparison, optimization or instantiation.
-            let admit = slot.seen.replace(key) == Some(key);
-            (slot.entry.clone(), admit)
-        };
+        let observed = slot.load();
+        let admit = observed.seen == Some(key);
+        let candidate = observed.entry.clone();
+        if !admit {
+            slot.publish(
+                &observed,
+                Slot {
+                    seen: Some(key),
+                    entry: candidate.clone(),
+                },
+            );
+        }
         if let Some(entry) = &candidate
             && entry.options == *options
             && same_module_policy(&entry.module, module)
@@ -174,12 +180,13 @@ impl Templates {
                 report: output.1.clone(),
                 plan: output.2.clone(),
             });
-            let old = slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry
-                .replace(entry);
-            drop(old);
+            slot.publish(
+                &observed,
+                Slot {
+                    seen: Some(key),
+                    entry: Some(entry),
+                },
+            );
         }
         Ok((output, None))
     }

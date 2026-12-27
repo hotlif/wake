@@ -1,0 +1,17 @@
+[package]
+name = "wake_transform_typescript"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Streaming TypeScript lowering into JavaScript AST"
+
+[lints]
+workspace = true
+
+[dependencies]
+wake_transform.workspace = true
+wake_common.workspace = true
+wake_ecma_ast.workspace = true
+bumpalo.workspace = true

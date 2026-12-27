@@ -3,8 +3,12 @@ use wake_common::Interner;
 use wake_ecma_ast::{SourceType, Statement};
 
 fn lower(source: &str) -> TypedProgram {
+    lower_as(source, SourceType::Script)
+}
+
+fn lower_as(source: &str, source_type: SourceType) -> TypedProgram {
     let interner = Interner::new();
-    let parsed = wake_ecma_parser::parse(source, &interner, SourceType::Script);
+    let parsed = wake_ecma_parser::parse(source, &interner, source_type);
     assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
     parsed.module.with_ast(|program| {
         let semantic = wake_ecma_semantic::analyze(program, &interner);
@@ -165,7 +169,10 @@ fn primitive_object_and_arrow_defines_replace_only_unresolved_reads() {
 
 #[test]
 fn dotted_define_matches_an_import_meta_root() {
-    let mut program = lower("consume(import.meta.hot,import.meta.url);");
+    let mut program = lower_as(
+        "consume(import.meta.hot,import.meta.url);",
+        SourceType::Module,
+    );
     let input = TypedEditInput {
         defines: vec![TypedValidatedDefine::primitive(
             "import.meta.hot",
@@ -479,4 +486,25 @@ fn nonmatching_validated_defines_keep_the_owned_arena_in_place() {
     assert_eq!(program.nodes().as_ptr(), nodes);
     assert_eq!(program.lists().as_ptr(), lists);
     assert_eq!(program.names().as_ptr(), names);
+}
+
+#[test]
+fn selected_define_prunes_its_children_but_not_later_siblings() {
+    let program = lower("config.flags.debug; config.flags; config.flags.debug;");
+    let mut defines = vec![
+        TypedValidatedDefine::primitive("config", ConstVal::Bool(false)),
+        TypedValidatedDefine::primitive("config.flags", ConstVal::Bool(false)),
+        TypedValidatedDefine::primitive("config.flags.debug", ConstVal::Bool(true)),
+    ];
+    for _ in 0..2 {
+        let indices: Vec<_> = collect_define_candidates(&program, &defines)
+            .unwrap()
+            .into_iter()
+            .map(|candidate| candidate.define)
+            .collect();
+        assert_eq!(indices, [2, 1, 2]);
+        for name in ["unused", "other"] {
+            defines.push(TypedValidatedDefine::primitive(name, ConstVal::Bool(false)));
+        }
+    }
 }

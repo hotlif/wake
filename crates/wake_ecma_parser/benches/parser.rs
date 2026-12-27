@@ -72,5 +72,34 @@ fn bench_parser(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_parser);
 criterion_main!(benches);
+
+fn bench_polyfill(c: &mut Criterion) {
+    use wake_ecma_parser::{ParseOptions, parse_with};
+    use wake_transform_ecma_env::{BrowserTarget, TargetEnv};
+    let source:String=(0..128).map(|i|format!("export function f{i}(list){{return Promise.allSettled([[2,1].toSorted(),Object.groupBy(list,x=>x)])}}\n")).collect();
+    let mut group = c.benchmark_group("polyfill");
+    group.throughput(Throughput::Bytes(source.len() as u64));
+    for (name, enabled) in [("off", false), ("usage", true)] {
+        let features = TargetEnv::new(vec![BrowserTarget::new("chrome", "70")])
+            .with_polyfills(enabled)
+            .required_features();
+        let run = || {
+            let names = Interner::new();
+            let result = parse_with(
+                black_box(&source),
+                &names,
+                SourceType::Module,
+                ParseOptions {
+                    transform_features: features,
+                    ..Default::default()
+                },
+            );
+            black_box(result.dependencies.len())
+        };
+        assert_eq!(run(), if enabled { 3 } else { 0 });
+        group.bench_function(name, |b| b.iter(run));
+    }
+    group.finish();
+}
+criterion_group!(benches, bench_parser, bench_polyfill);

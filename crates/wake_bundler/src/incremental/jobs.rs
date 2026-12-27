@@ -1,12 +1,15 @@
 //! Build parse, optimizer and emission jobs for both the initial pass and cache recovery.
 
+use crate::incremental::ModuleTable;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use wake_cache::{BuildCache, CachedModuleMappings};
+use wake_cache::CachedModuleMappings;
 use wake_common::{Diagnostic, FxHashMap, Span};
 use wake_compiler_core::{MapMode, PreparedDefines};
-use wake_turbo::{Engine, TaskOutput, Vc};
+use wake_dataflow_engine::incremental::{Engine, TaskOutput, Vc};
+use wake_dataflow_engine::worker::flow::{Flow, writers};
 
 use super::{
     CODEGEN_COUNTER_SHARDS, CgPlan, CssCodegenInput, DirectArtifact, EmitLinkerData, EmittedBody,
@@ -35,10 +38,14 @@ impl EmitLinkerData {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Direct is the per-module cold build path. Keep inputs inline to avoid a second allocation per job."
+)]
 enum OptimizerInputs {
     Direct {
         parsed: Option<Arc<ParsedModule>>,
-        linker: Box<OptimizeLinkerData>,
+        linker: OptimizerLinker,
         css: CssCodegenInput,
         options: OptimizeOptionsInput,
     },
@@ -68,60 +75,36 @@ pub(super) fn update_input<T: TaskOutput>(
 
 type PendingEmission = (u128, Arc<String>, Arc<CachedModuleMappings>);
 
-enum Encoded {
-    Prepared(Box<wake_cache::PreparedStore>),
-    Published(Option<Diagnostic>),
-}
-
-/// Until the driver supplies a destination, this task can only encode in
-/// memory. Closing the channel requests the ordinary synchronous handoff.
-pub(super) struct CacheEncoding {
-    publish: Option<std::sync::mpsc::Sender<PathBuf>>,
-    worker: Option<std::thread::JoinHandle<Encoded>>,
-}
+// The destination is a second input. Until publication is authorized,
+// the completed encoding is an owned value and occupies no worker.
+pub(super) struct CacheEncoding(Flow<wake_cache::PreparedStore>);
 
 impl CacheEncoding {
-    fn join(mut self) -> Encoded {
-        drop(self.publish.take());
-        self.worker
-            .take()
-            .expect("cache encoder")
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    }
-
     pub(super) fn prepared(self) -> wake_cache::PreparedStore {
-        let Encoded::Prepared(store) = self.join() else {
-            unreachable!("no publication was requested");
-        };
-        *store
-    }
-}
-
-impl Drop for CacheEncoding {
-    fn drop(&mut self) {
-        // Release a waiting encoder before joining, including during unwind.
-        drop(self.publish.take());
-        if let Some(worker) = self.worker.take()
-            && let Err(panic) = worker.join()
-            && !std::thread::panicking()
-        {
-            std::panic::resume_unwind(panic);
-        }
+        self.0.finish()
     }
 }
 
 #[derive(Default)]
-pub(crate) struct PublicationStore(Option<CacheEncoding>);
+pub(crate) struct PublicationStore(Option<Flow<Option<Diagnostic>>>);
 
 impl PublicationStore {
-    pub(super) fn start(&mut self, mut task: CacheEncoding, path: PathBuf) {
-        task.publish
-            .take()
-            .expect("unused cache encoder")
-            .send(path)
-            .expect("cache encoder waiting for publication");
-        self.0 = Some(task);
+    pub(super) fn start(&mut self, task: CacheEncoding, path: PathBuf) {
+        assert!(self.0.is_none());
+        self.0 = Some(task.0.then(writers(), move |mut store| {
+            let _progress =
+                wake_common::progress::phase("cache-store", || path.display().to_string());
+            let clock = std::env::var_os("WAKE_TIMING").map(|_| crate::timer::BuildTimer::now());
+            let mut warnings = Vec::new();
+            let result = store.store(&path);
+            let target = super::CacheDestination::Build(path);
+            target.record_store(result, &mut warnings);
+            drop(store);
+            if let Some(clock) = clock {
+                eprintln!("[wake-cache] publication={:.1?}", clock.elapsed());
+            }
+            target.warning(warnings)
+        }));
     }
 
     #[cfg(test)]
@@ -132,10 +115,7 @@ impl PublicationStore {
     pub(crate) fn finish(mut self, output: &mut crate::BuildOutput) {
         let Some(task) = self.0.take() else { return };
         let started = std::env::var_os("WAKE_TIMING").map(|_| crate::timer::BuildTimer::now());
-        let Encoded::Published(warning) = task.join() else {
-            unreachable!("publication was requested");
-        };
-        if let Some(warning) = warning {
+        if let Some(warning) = task.finish() {
             super::push_cache_warning(&mut output.diagnostics, warning);
         }
         if let Some(started) = started {
@@ -144,9 +124,21 @@ impl PublicationStore {
     }
 }
 
+impl Drop for PublicationStore {
+    fn drop(&mut self) {
+        // Do not let an authorized write escape the host transaction.
+        if let Some(task) = self.0.take() {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.finish()));
+            if let Err(panic) = result
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}
+
 impl IncrementalBundler {
-    /// Only consume the writer and the ordered facts after a successful spawn.
-    /// Failure leaves both with the caller for the usual synchronous path.
     pub(super) fn start_cache_encoding(
         &mut self,
         emissions: impl Iterator<Item = PendingEmission>,
@@ -158,57 +150,28 @@ impl IncrementalBundler {
         {
             return None;
         }
-        let (send, receive) = std::sync::mpsc::channel::<(BuildCache, Vec<PendingEmission>)>();
-        let (publish, destination) = std::sync::mpsc::channel::<PathBuf>();
-        let context = wake_common::progress::ProgressContext::capture();
-        let worker = std::thread::Builder::new()
-            .name("wake-cache-encode".into())
-            .spawn(move || {
-                let (mut cache, pending) = receive.recv().expect("first store writer");
-                let started =
-                    std::env::var_os("WAKE_TIMING").map(|_| crate::timer::BuildTimer::now());
-                let entries = pending.len();
-                for (key, code, mappings) in pending {
-                    cache.put_emission(key, code, mappings);
-                }
-                let inserted = started.as_ref().map(|t| t.elapsed());
-                let mut store = cache.prepare_first_store();
-                if let (Some(start), Some(insert)) = (started, inserted) {
-                    eprintln!(
-                        "[wake-cache] emissions={entries} insert={insert:.1?} prepare={:.1?}",
-                        start.elapsed().saturating_sub(insert)
-                    );
-                }
-                let Ok(path) = destination.recv() else {
-                    return Encoded::Prepared(Box::new(store));
-                };
-                let _context = context.enter();
-                let _progress =
-                    wake_common::progress::phase("cache-store", || path.display().to_string());
-                let clock =
-                    std::env::var_os("WAKE_TIMING").map(|_| crate::timer::BuildTimer::now());
-                let mut warnings = Vec::new();
-                let result = store.store(&path);
-                let target = super::CacheDestination::Build(path);
-                target.record_store(result, &mut warnings);
-                drop(store);
-                if let Some(clock) = clock {
-                    eprintln!("[wake-cache] publication={:.1?}", clock.elapsed());
-                }
-                Encoded::Published(target.warning(warnings))
-            })
-            .ok()?;
         let pending = emissions.collect::<Vec<_>>();
         #[cfg(test)]
         {
             self.background_emissions += pending.len();
         }
-        send.send((self.cache.take().expect("dirty cache"), pending))
-            .expect("encoding worker");
-        Some(CacheEncoding {
-            publish: Some(publish),
-            worker: Some(worker),
-        })
+        let mut cache = self.cache.take().expect("dirty cache");
+        Some(CacheEncoding(self.exec.start(move || {
+            let started = std::env::var_os("WAKE_TIMING").map(|_| crate::timer::BuildTimer::now());
+            let entries = pending.len();
+            for (key, code, mappings) in pending {
+                cache.put_emission(key, code, mappings);
+            }
+            let inserted = started.as_ref().map(|t| t.elapsed());
+            let store = cache.prepare_first_store();
+            if let (Some(start), Some(insert)) = (started, inserted) {
+                eprintln!(
+                    "[wake-cache] emissions={entries} insert={insert:.1?} prepare={:.1?}",
+                    start.elapsed().saturating_sub(insert)
+                );
+            }
+            store
+        })))
     }
 
     // Both scheduling paths run exactly the same emission, including cache
@@ -220,40 +183,58 @@ impl IncrementalBundler {
         urls: &FxHashMap<u32, Vec<(Span, String, String)>>,
         optimizer_salt: u64,
     ) -> impl FnOnce(&mut Arc<OptimizeArtifact>) -> (u128, DirectArtifact) + Send + use<> {
-        let data = Box::new(EmitLinkerData::single_file(
-            module,
-            urls.get(&plan.id).cloned().unwrap_or_default(),
-            self.minify,
-        ));
+        // No final-layout rewrite or persisted key is needed here. The
+        // worker already owns the optimizer's resolved, retained requests.
+        let persist = plan.cache_codegen && self.cache.is_some();
+        let no_esmodule = self.minify;
+        let data =
+            (persist || !super::static_factory(module) || urls.contains_key(&plan.id)).then(|| {
+                Box::new(EmitLinkerData::single_file(
+                    module,
+                    urls.get(&plan.id).cloned().unwrap_or_default(),
+                    no_esmodule,
+                ))
+            });
         let compiler = self.compiler.clone();
         let counts = self.codegen_exec_counts.clone();
         let shard = plan.id as usize & (CODEGEN_COUNTER_SHARDS - 1);
-        let progress_path = wake_common::progress::enabled().then(|| path_to_slash(&plan.path));
+        let progress_path = wake_common::progress::enabled().then(|| path_to_slash(&module.path));
         let content = plan.content_key;
         let linker = plan.optimize_linker_hash;
         let defines = self.define_hash;
-        let persist = plan.cache_codegen && self.cache.is_some();
         let map_mode = self.direct_map_mode();
+        let terminal = self.one_shot;
         move |artifact| {
-            let key = body_key_of(
-                content,
-                linker,
-                defines,
-                optimizer_salt,
-                hash_emit_linker(&data),
-            );
+            let key = if persist {
+                body_key_of(
+                    content,
+                    linker,
+                    defines,
+                    optimizer_salt,
+                    hash_emit_linker(data.as_deref().expect("persistent link facts")),
+                )
+            } else {
+                0
+            };
             let _progress =
                 wake_common::progress::task("codegen", || progress_path.unwrap_or_default());
-            let mut body = Arc::new(emit_body(
-                artifact, &data, &compiler, &counts, shard, map_mode,
-            ));
-            let mappings = EmittedBody::prepare_streamed(&mut body, persist);
+            counts[shard].fetch_add(1, Ordering::Relaxed);
+            let link = match data.as_deref() {
+                Some(data) => super::BodyLink::Layout(data),
+                None => super::BodyLink::Static { no_esmodule },
+            };
+            let mut body = Arc::new(super::emit_linked_body(artifact, link, &compiler, map_mode));
+            let mappings = if terminal {
+                EmittedBody::prepare_streamed(&mut body, persist)
+            } else {
+                None
+            };
             (key, DirectArtifact::Emitted { body, mappings })
         }
     }
 
-    fn direct_map_mode(&self) -> MapMode {
-        if self.one_shot && !self.sourcemap && self.cache.is_none() {
+    pub(crate) fn direct_map_mode(&self) -> MapMode {
+        if self.fixed_output_options && !self.sourcemap && self.cache.is_none() {
             MapMode::None
         } else {
             MapMode::SourceMap
@@ -267,7 +248,7 @@ impl IncrementalBundler {
         &mut self,
         indices: &[usize],
         plans: &mut [CgPlan],
-        modules: &FxHashMap<u32, ModuleRec>,
+        modules: &ModuleTable,
         urls: &FxHashMap<u32, Vec<(Span, String, String)>>,
         confirmed: &mut [bool],
         optimizer_salt: u64,
@@ -310,6 +291,7 @@ impl IncrementalBundler {
     pub(super) fn body_job(
         &self,
         plan: &mut CgPlan,
+        module: &ModuleRec,
     ) -> impl FnOnce() -> (Option<Vc<EmittedBody>>, Arc<EmittedBody>) + Send + use<> {
         let direct = match plan.direct.take() {
             Some(DirectArtifact::Optimized(artifact)) => Some((
@@ -327,21 +309,15 @@ impl IncrementalBundler {
         let compiler = self.compiler.clone();
         let counts = self.codegen_exec_counts.clone();
         let shard = plan.id as usize & (CODEGEN_COUNTER_SHARDS - 1);
-        let progress_path = wake_common::progress::enabled().then(|| path_to_slash(&plan.path));
+        let progress_path = wake_common::progress::enabled().then(|| path_to_slash(&module.path));
         move || {
             let _progress =
                 wake_common::progress::task("codegen", || progress_path.unwrap_or_default());
             if let Some((mut artifact, data)) = direct {
+                counts[shard].fetch_add(1, Ordering::Relaxed);
                 (
                     None,
-                    Arc::new(emit_body(
-                        &mut artifact,
-                        &data,
-                        &compiler,
-                        &counts,
-                        shard,
-                        map_mode,
-                    )),
+                    Arc::new(emit_body(&mut artifact, &data, &compiler, map_mode)),
                 )
             } else {
                 let (vc, body) = emit_body_request(
@@ -361,7 +337,7 @@ impl IncrementalBundler {
         &self,
         indices: &[usize],
         plans: &[CgPlan],
-        modules: &mut FxHashMap<u32, ModuleRec>,
+        modules: &mut ModuleTable,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         if indices.is_empty() {
@@ -404,45 +380,50 @@ impl IncrementalBundler {
         module: &mut ModuleRec,
         css: CssCodegenInput,
         prepared_defines: &Result<PreparedDefines, String>,
+        fuse_hot: bool,
     ) -> impl FnOnce() -> (Option<Vc<OptimizeArtifact>>, Arc<OptimizeArtifact>) + Send + use<> {
         let compiler = self.compiler.clone();
         let parse = module.parse_vc;
         let options = OptimizeOptionsInput {
-            define: self.define.iter().cloned().collect(),
+            define: Arc::clone(&self.define),
             prepared_defines: prepared_defines.clone(),
             minify: self.minify,
             drop_console: self.drop_console,
             drop_debugger: self.drop_debugger,
-            module_name: path_to_slash(&plan.path),
-            one_shot: self.one_shot,
+            module_name: path_to_slash(&module.path),
+            // Fused factories consume the optimizer arena on this worker.
+            // The retained graph keeps only their emitted body.
+            one_shot: self.one_shot || fuse_hot,
         };
         let inputs = match plan
             .optimize_linker
             .take()
             .expect("one optimizer job per plan")
         {
-            OptimizerLinker::Direct(linker) => OptimizerInputs::Direct {
-                // Resource and static CSS analysis are complete. Only native ESM
-                // still needs the parse owner to validate the final live graph.
-                parsed: if parse.is_none() && self.module_format != super::ModuleFormat::Esm {
-                    module.parsed.take()
-                } else {
-                    module.parsed.clone()
-                },
+            OptimizerLinker::Tracked(linker) if !fuse_hot => OptimizerInputs::Tracked {
                 linker,
-                css,
-                options,
-            },
-            OptimizerLinker::Tracked(linker) => OptimizerInputs::Tracked {
-                linker,
-                css: update_input(&self.engine, &mut self.css_codegen_cells, &plan.path, css),
+                css: update_input(&self.engine, &mut self.css_codegen_cells, &module.path, css),
                 options: update_input(
                     &self.engine,
                     &mut self.optimize_options_cells,
-                    &plan.path,
+                    &module.path,
                     options,
                 ),
             },
+            linker => {
+                OptimizerInputs::Direct {
+                    // Resource and static CSS analysis are complete. Only native ESM
+                    // still needs the parse owner to validate the final live graph.
+                    parsed: if parse.is_none() && self.module_format != super::ModuleFormat::Esm {
+                        module.parsed.take()
+                    } else {
+                        module.parsed.clone()
+                    },
+                    linker,
+                    css,
+                    options,
+                }
+            }
         };
         move || match inputs {
             OptimizerInputs::Direct {
@@ -453,7 +434,15 @@ impl IncrementalBundler {
             } => {
                 // An identical source in an earlier scan layer can supply only the parse Vc.
                 let parsed = parsed.unwrap_or_else(|| parse.expect("retained parse").read());
-                let result = optimize_module(&parsed, &linker, &css, &options, &compiler);
+                let tracked;
+                let linker = match &linker {
+                    OptimizerLinker::Direct(data) => data.as_ref(),
+                    OptimizerLinker::Tracked(cell) => {
+                        tracked = cell.read();
+                        tracked.as_ref()
+                    }
+                };
+                let result = optimize_module(&parsed, linker, &css, &options, &compiler);
                 (None, Arc::new(result))
             }
             OptimizerInputs::Tracked {

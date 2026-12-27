@@ -32,6 +32,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --release -p wake_bundler --example performance_scale
       - run: node scripts/performance/scale.mjs scale-results ${{ (github.event.schedule == '39 3 * * 1' || inputs.weekly) && '--weekly' || '' }}
+      - name: HMR scale and cache invariants
+        run: node scripts/performance/scale.mjs scale-results/hot ${{ (github.event.schedule == '39 3 * * 1' || inputs.weekly) && '--weekly' || '' }}
+      - name: Repeated edits and recovery
+        if: runner.os == 'Linux'
+        env:
+          WAKE_STRESS_EDITS: '10000'
+        run: cargo test --locked -p wake_bundler --test performance_invariants long_session_recovers
       - uses: actions/upload-artifact@v7
         with:
           name: scale-${{ matrix.os }}

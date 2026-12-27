@@ -367,6 +367,7 @@ struct FunctionRegion {
 pub struct TypedBindings {
     revision: u64,
     legacy_block_functions: bool,
+    has_inline_candidates: bool,
     scopes: Vec<TypedScopeFacts>,
     node_scopes: Vec<Option<TypedScopeId>>,
     name_uses: Vec<Option<NameUse>>,
@@ -385,7 +386,9 @@ pub(crate) struct PendingAnalysis {
 pub struct TypedAnalysis {
     bindings: TypedBindings,
     effects: Vec<Option<TypedEffectSummary>>,
-    cfg: TypedControlFlowGraph,
+    // Only tests inspect the physical graph. Optimizers use its solved read facts.
+    #[cfg(test)]
+    cfg: Option<TypedControlFlowGraph>,
     definitely_initialized_reads: Vec<Option<bool>>,
 }
 
@@ -410,11 +413,21 @@ impl TypedAnalysis {
     }
 
     pub(crate) fn bind_validated(program: &TypedProgram) -> PendingAnalysis {
-        Analyzer::new(program).bind()
+        Analyzer::new(program, true).bind()
+    }
+
+    // The module planner consumes name and scope facts only. Its input revision
+    // is discarded during lowering, so never build a CFG or collect escape paths.
+    pub(crate) fn module_bindings(program: &TypedProgram) -> TypedBindings {
+        Analyzer::new(program, false).bind().bindings
     }
 }
 
 impl TypedBindings {
+    pub(crate) fn has_inline_candidates(&self) -> bool {
+        self.has_inline_candidates
+    }
+
     /// Current syntax requires preserving Annex B's implicit name-sensitive var copies.
     pub const fn has_legacy_block_functions(&self) -> bool {
         self.legacy_block_functions
@@ -451,13 +464,62 @@ impl TypedBindings {
 }
 
 impl TypedAnalysis {
+    /// Consecutive declarators keep their individual CFG blocks. Expression statements
+    /// contribute only reads, in order, with no initialization or branch between them.
+    /// Thus the solved facts survive even when the physical block count changes.
+    pub(crate) fn merged_statements(
+        &mut self,
+        program: &TypedProgram,
+        items: &[NodeId],
+        runs: &[std::ops::Range<usize>],
+    ) {
+        for run in runs {
+            let head = items[run.start];
+            let mut effect = self.effects[head.index()].expect("live statement");
+            for &id in &items[run.start + 1..run.end] {
+                effect.combine(self.effects[id.index()].take().expect("live statement"));
+                self.bindings.node_scopes[id.index()] = None;
+            }
+            self.effects[head.index()] = Some(effect);
+            if let IrNodeData::ExpressionStatement { expression, .. } =
+                program.node(head).unwrap().data()
+            {
+                debug_assert_eq!(expression.index(), self.effects.len());
+                self.effects.push(Some(effect));
+                self.bindings
+                    .node_scopes
+                    .push(self.bindings.node_scopes[head.index()]);
+                #[cfg(test)]
+                {
+                    self.cfg = None;
+                }
+            }
+        }
+        self.bindings.revision = program.revision();
+    }
+
+    // Literal and non-binding property keys have identical effects and no flow events.
+    pub(crate) fn simplified_key(&mut self, program: &TypedProgram, node: NodeId, name: NameId) {
+        debug_assert_eq!(self.bindings.name_uses.len(), name.index());
+        let scope = self.node_scope(node).expect("live property");
+        self.bindings.name_uses.push(Some(NameUse {
+            node,
+            name,
+            scope,
+            symbol: None,
+            access: NameAccess::NonBinding,
+        }));
+        self.definitely_initialized_reads.push(None);
+        self.bindings.revision = program.revision();
+    }
+
     pub fn effect(&self, node: NodeId) -> Option<TypedEffectSummary> {
         self.effects.get(node.index()).copied().flatten()
     }
 
     #[cfg(test)]
     pub const fn cfg(&self) -> &TypedControlFlowGraph {
-        &self.cfg
+        self.cfg.as_ref().expect("raw CFG requires a fresh rebuild")
     }
 
     pub fn read_is_definitely_initialized(&self, name: NameId) -> Option<bool> {
@@ -545,10 +607,11 @@ struct Analyzer<'program> {
     dynamic_region_depth: usize,
     strict: bool,
     legacy_block_functions: bool,
+    has_inline_candidates: bool,
 }
 
 impl<'program> Analyzer<'program> {
-    fn new(program: &'program TypedProgram) -> Self {
+    fn new(program: &'program TypedProgram, track_effects: bool) -> Self {
         let symbols = program
             .symbols()
             .iter()
@@ -570,11 +633,16 @@ impl<'program> Analyzer<'program> {
             node_scopes: vec![None; program.nodes().len()],
             name_uses: vec![None; program.names().len()],
             symbols,
-            effects: vec![None; program.nodes().len()],
+            effects: if track_effects {
+                vec![None; program.nodes().len()]
+            } else {
+                Vec::new()
+            },
             function_regions: Vec::new(),
             dynamic_region_depth: 0,
             strict: false,
             legacy_block_functions: false,
+            has_inline_candidates: false,
         }
     }
 
@@ -589,6 +657,7 @@ impl<'program> Analyzer<'program> {
             bindings: TypedBindings {
                 revision: self.program.revision(),
                 legacy_block_functions: self.legacy_block_functions,
+                has_inline_candidates: self.has_inline_candidates,
                 scopes: self.scopes,
                 node_scopes: self.node_scopes,
                 name_uses: self.name_uses,
@@ -601,7 +670,14 @@ impl<'program> Analyzer<'program> {
 }
 
 impl PendingAnalysis {
-    pub(crate) fn finish(mut self, program: &TypedProgram) -> TypedAnalysis {
+    pub(crate) fn effect(&self, node: NodeId) -> Option<TypedEffectSummary> {
+        self.effects.get(node.index()).copied().flatten()
+    }
+
+    pub(crate) fn solve_reads(
+        &self,
+        program: &TypedProgram,
+    ) -> (TypedControlFlowGraph, Vec<Option<bool>>) {
         assert_eq!(self.bindings.revision(), program.revision());
         #[cfg(test)]
         CONTROL_FLOW_BUILDS.set(CONTROL_FLOW_BUILDS.get() + 1);
@@ -620,6 +696,11 @@ impl PendingAnalysis {
         let definitely_initialized_reads =
             solve_definite_initialization(&cfg, program.names().len(), self.bindings.symbols.len());
 
+        (cfg, definitely_initialized_reads)
+    }
+
+    pub(crate) fn finish(mut self, program: &TypedProgram) -> TypedAnalysis {
+        let (_cfg, definitely_initialized_reads) = self.solve_reads(program);
         for (name_index, initialized) in definitely_initialized_reads.iter().enumerate() {
             let Some(initialized) = initialized else {
                 continue;
@@ -651,7 +732,8 @@ impl PendingAnalysis {
         TypedAnalysis {
             bindings: self.bindings,
             effects: self.effects,
-            cfg,
+            #[cfg(test)]
+            cfg: Some(_cfg),
             definitely_initialized_reads,
         }
     }
@@ -753,6 +835,7 @@ impl<'program> Analyzer<'program> {
                 is_async,
                 is_generator,
             } => {
+                self.has_inline_candidates |= context == FunctionContext::Declaration;
                 if context == FunctionContext::Declaration
                     && !self.strict
                     && !is_async
@@ -1207,7 +1290,8 @@ impl<'program> Analyzer<'program> {
                 effect.calls_unknown = true;
                 effect
             }
-            IrNodeData::NewExpression { callee, arguments } => {
+            IrNodeData::JsxElement { callee, arguments }
+            | IrNodeData::NewExpression { callee, arguments } => {
                 let mut effect = self.visit(callee, RequestedAccess::Read);
                 for &argument in self.list_items(arguments) {
                     effect.combine(self.visit(argument, RequestedAccess::Read));
@@ -1459,7 +1543,9 @@ impl<'program> Analyzer<'program> {
             effect.may_throw = true;
             effect.suspends = true;
         }
-        self.effects[node.index()] = Some(effect);
+        if !self.effects.is_empty() {
+            self.effects[node.index()] = Some(effect);
+        }
         effect
     }
 
@@ -1516,6 +1602,7 @@ impl<'program> Analyzer<'program> {
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -1765,6 +1852,7 @@ impl<'program> Analyzer<'program> {
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -1854,6 +1942,7 @@ impl<'program> Analyzer<'program> {
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::SequenceExpression { .. }
             | IrNodeData::TaggedTemplateExpression { .. }
@@ -1882,6 +1971,9 @@ impl<'program> Analyzer<'program> {
     }
 
     fn mark_escape(&mut self, root: NodeId, reason: EscapeReason) {
+        if self.effects.is_empty() {
+            return;
+        }
         let Some(root_scope) = self.node_scopes[root.index()] else {
             return;
         };
@@ -2541,6 +2633,7 @@ impl<'program, 'analysis> CfgBuilder<'program, 'analysis> {
             | IrNodeData::AssignmentExpression { .. }
             | IrNodeData::ConditionalExpression { .. }
             | IrNodeData::CallExpression { .. }
+            | IrNodeData::JsxElement { .. }
             | IrNodeData::NewExpression { .. }
             | IrNodeData::MemberExpression { .. }
             | IrNodeData::SequenceExpression { .. }
@@ -2640,14 +2733,23 @@ fn solve_definite_initialization(
     symbol_count: usize,
 ) -> Vec<Option<bool>> {
     let mut reads = vec![None; name_count];
-    // With one word per block, projecting symbols onto disjoint components cannot
-    // shrink any bitsets. Their data still only flows along the original edges.
-    if symbol_count <= u64::BITS as usize {
-        solve_initialization_domain(cfg, symbol_count, &mut reads);
-        return reads;
+    // Small dense states cost less than copying the graph, events and
+    // remapped symbol tables. Keep projection for large sparse programs.
+    thread_local! {
+        static SCRATCH: std::cell::Cell<InitializationScratch> =
+            const { std::cell::Cell::new(InitializationScratch { state: Vec::new(), fixed: Vec::new() }) };
     }
-    for domain in initialization_domains(cfg) {
-        solve_initialization_domain(&domain.cfg, domain.symbol_count, &mut reads);
+    let mut scratch = SCRATCH.take();
+    let width = symbol_count.div_ceil(u64::BITS as usize);
+    if width <= 1 || cfg.blocks.len().saturating_mul(width) <= DENSE_WORDS {
+        solve_initialization_domain(cfg, symbol_count, &mut reads, &mut scratch);
+    } else {
+        for domain in initialization_domains(cfg) {
+            solve_initialization_domain(&domain.cfg, domain.symbol_count, &mut reads, &mut scratch);
+        }
+    }
+    if scratch.state.capacity() <= DENSE_WORDS && scratch.fixed.capacity() <= DENSE_WORDS {
+        SCRATCH.set(scratch);
     }
     reads
 }
@@ -2761,6 +2863,21 @@ fn initialization_domains(cfg: &TypedControlFlowGraph) -> Vec<InitializationDoma
     domains
 }
 
+// At most 32 KiB of bitsets retained per worker.
+const DENSE_WORDS: usize = 2048;
+
+#[derive(Clone, Copy, Default)]
+struct InitializationWord {
+    input: u64,
+    generated: u64,
+}
+
+#[derive(Default)]
+struct InitializationScratch {
+    state: Vec<InitializationWord>,
+    fixed: Vec<bool>,
+}
+
 /// A block only adds initialized symbols. Start at the top of the lattice for
 /// blocks with predecessors, then propagate decreasing intersections along CFG
 /// edges. Roots have fixed inputs, including roots with incoming back edges.
@@ -2769,19 +2886,18 @@ fn solve_initialization_domain(
     cfg: &TypedControlFlowGraph,
     symbol_count: usize,
     reads: &mut [Option<bool>],
+    scratch: &mut InitializationScratch,
 ) {
-    #[derive(Clone, Copy, Default)]
-    struct Word {
-        input: u64,
-        generated: u64,
-    }
     const BITS: usize = u64::BITS as usize;
     let width = symbol_count.div_ceil(BITS);
     if width == 0 {
         return;
     }
-    let mut state = vec![Word::default(); cfg.blocks.len() * width];
-    let mut fixed = vec![false; cfg.blocks.len()];
+    let InitializationScratch { state, fixed } = scratch;
+    state.clear();
+    state.resize(cfg.blocks.len() * width, InitializationWord::default());
+    fixed.clear();
+    fixed.resize(cfg.blocks.len(), false);
     for edge in &cfg.edges {
         let start = edge.to.index() * width;
         for word in &mut state[start..start + width] {

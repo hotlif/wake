@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
-use wake_turbo::Executor;
+use wake_dataflow_engine::Executor;
 
 pub(super) struct Scheduler {
     executor: Arc<Executor>,
@@ -15,7 +15,7 @@ pub(super) struct Scheduler {
 
 pub(super) fn global() -> &'static Scheduler {
     static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
-    SCHEDULER.get_or_init(|| Scheduler::new(wake_turbo::global_executor()))
+    SCHEDULER.get_or_init(|| Scheduler::new(wake_dataflow_engine::global_executor()))
 }
 
 impl Scheduler {

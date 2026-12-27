@@ -218,17 +218,13 @@ fn custom_jsx_attribute_spread_follows_object_spread_target_and_order() {
 
     let mut old = IncrementalBundler::new(fs.clone());
     old.set_jsx_runtime(false, "custom-jsx");
-    old.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    old.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let lowered = old.build(Path::new("src/index.jsx"));
     assert!(!lowered.has_errors(), "{:?}", lowered.diagnostics);
-    assert!(!lowered.bundle.contains("...source"), "{}", lowered.bundle);
-    assert!(
-        lowered.bundle.contains("getOwnPropertySymbols"),
-        "{}",
-        lowered.bundle
-    );
+    assert!(lowered.bundle.contains("...source"));
+    assert!(!lowered.bundle.contains("getOwnPropertySymbols"));
 
     let modern = IncrementalBundler::new(fs)
         .set_jsx_runtime(false, "custom-jsx")
@@ -438,6 +434,10 @@ fn aot_dom_jsx_spread_preserves_live_getters_and_honors_overrides() {
         (
             "node_modules/@crab-dev/aot-dom/dom.mjs",
             include_str!("../../../../npm/aot-dom/dist/dom.mjs"),
+        ),
+        (
+            "node_modules/@crab-dev/aot-dom/microtask.mjs",
+            include_str!("../../../../npm/aot-dom/dist/microtask.mjs"),
         ),
         (
             "node_modules/@crab-dev/aot-dom/scope.mjs",

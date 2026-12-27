@@ -384,15 +384,19 @@ fn crab_css_dev_empty_style_emits_removal_only_after_a_successful_rebuild() {
 #[test]
 fn crab_css_dev_runtime_only_module_does_not_emit_a_style_update() {
     let mut bundler = IncrementalBundler::new(Arc::new(crab_css_fixture(
-        "import { createVar, assignVars } from '@crab-dev/css';\n\
-         const accent = createVar('accent');\n\
-         export const style = assignVars({ [accent]: 'rebeccapurple' });",
+        "import { createVar } from '@crab-dev/css';\n\
+         const accent = createVar('tomato');\n\
+         export const style = { [accent]: 'rebeccapurple' };",
     )));
     bundler.enable_css_in_js();
 
     let output = bundler.build(Path::new("src/index.tsx"));
     assert!(!output.has_errors(), "{:?}", output.diagnostics);
-    assert!(output.bundle.contains("assignVars"), "{}", output.bundle);
+    assert!(
+        output.bundle.contains("--crab-css-accent_"),
+        "{}",
+        output.bundle
+    );
     assert!(
         !output.bundle.contains("document.__wake_css_styles__"),
         "a module without a style-producing template must not touch the registry: {}",
@@ -417,7 +421,7 @@ fn css_in_js_disabled_leaves_source_untouched() {
 fn crab_css_extracts_extended_api_and_eliminates_static_runtime() {
     let mut bundler = IncrementalBundler::new(Arc::new(crab_css_fixture(
         "import { css, cx, keyframes, globalStyle, createVar } from '@crab-dev/css';\n\
-         const accent = createVar('accent');\n\
+         const accent = createVar('tomato');\n\
          const spin = keyframes`from { opacity: 0; } to { opacity: 1; }`;\n\
          globalStyle`:root { color-scheme: light dark; }`;\n\
          const box = css`color: ${accent}; animation: ${spin} 1s;`;\n\
@@ -436,7 +440,16 @@ fn crab_css_extracts_extended_api_and_eliminates_static_runtime() {
         .map(|asset| String::from_utf8(asset.bytes.clone()).unwrap())
         .expect("Crab CSS should be extracted");
     assert!(css.contains("@keyframes spin_"), "{css}");
-    assert!(css.contains(":root{color-scheme: light dark"), "{css}");
+    // The compatibility transform can insert scheme variables before the declaration.
+    let (_, root) = css.split_once(":root{").expect("global root rule");
+    let (declarations, _) = root.split_once('}').expect("closed root rule");
+    assert!(
+        declarations
+            .split(';')
+            .any(|d| d == "color-scheme: light dark"),
+        "{css}"
+    );
+    assert!(css.contains("@media (prefers-color-scheme: dark)"), "{css}");
     assert!(css.contains("var(--crab-css-accent_"), "{css}");
     assert!(!out.bundle.contains("css should be compiled away"));
     assert!(!out.bundle.contains("runtime-var"));
@@ -564,19 +577,19 @@ fn crab_css_dev_is_deterministic_and_runtime_scopes_style_registry_slots() {
 }
 
 #[test]
-fn crab_css_assign_vars_keeps_the_small_runtime() {
+fn crab_css_inline_key_survives_tree_shaking() {
     let mut bundler = IncrementalBundler::new(Arc::new(crab_css_fixture(
-        "import { css, createVar, assignVars } from '@crab-dev/css';\n\
-         const accent = createVar('accent');\n\
+        "import { css, createVar } from '@crab-dev/css';\n\
+         const accent = createVar('tomato');\n\
          export const box = css`color: ${accent};`;\n\
-         export const style = assignVars({ [accent]: 'tomato' });",
+         export const style = { [accent]: 'tomato' };",
     )));
     bundler.enable_css_in_js();
     bundler.enable_css_extraction();
     bundler.enable_tree_shaking();
     let out = bundler.build(Path::new("src/index.tsx"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(out.bundle.contains("assignVars"), "{}", out.bundle);
+    assert!(out.bundle.contains("--crab-css-accent_"), "{}", out.bundle);
     assert!(!out.bundle.contains("runtime-var"), "{}", out.bundle);
 }
 
@@ -1430,4 +1443,217 @@ fn global_tokens_ignore_only_proven_dead_contract_reads() {
             String::from_utf8_lossy(&node.stderr)
         );
     }
+}
+
+#[test]
+fn css_in_js_and_aot_dom_share_a_tsx_module_across_token_edits() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "node_modules/@crab-dev/aot-dom/index.js",
+            "export function useState(){}",
+        ),
+        (
+            "node_modules/@crab-dev/aot-dom/jsx-dev-runtime.js",
+            "export function jsxDEV(){}",
+        ),
+        ("src/token.js", "export const color = 'red';"),
+        (
+            "src/View.tsx",
+            r#"
+            import {css as style} from '@crab-dev/css';
+            import {useState as state} from '@crab-dev/aot-dom';
+            import {color} from './token.js';
+            const box = style`color: ${color};`;
+            export function View() {
+                const [count, write] = state(0);
+                return <button className={box} onClick={() => write(count + 1)}>{count}</button>
+            }
+        "#,
+        ),
+    ]));
+    let create = || {
+        let mut b = IncrementalBundler::new(fs.clone());
+        b.set_jsx_runtime(true, "@crab-dev/aot-dom")
+            .enable_css_in_js()
+            .enable_css_extraction()
+            .enable_sourcemap();
+        b
+    };
+    let render = |b: &mut IncrementalBundler| {
+        let out = b.build(Path::new("src/View.tsx"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let css = &out.assets.iter().find(|a| a.is_css).unwrap().bytes;
+        let css = std::str::from_utf8(css).unwrap();
+        let class = css.split_once('{').unwrap().0.trim_start_matches('.');
+        assert!(
+            class.starts_with("box_") && out.bundle.contains(class),
+            "{css}"
+        );
+        let map = out.entry().source_map.as_deref().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(map).unwrap();
+        assert!(
+            parsed["names"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("count.value"))
+        );
+        (css.to_owned(), out.bundle.to_string(), map.to_owned())
+    };
+    let mut warm = create();
+    assert!(render(&mut warm).0.contains("color: red"));
+    fs.insert("src/token.js", "export const color = 'blue';");
+    let updated = render(&mut warm);
+    assert!(updated.0.contains("color: blue"));
+    assert_eq!(updated, render(&mut create()));
+}
+
+#[test]
+fn css_in_js_uses_the_same_browser_targets() {
+    for extract in [false, true] {
+        let fs = crab_css_fixture(
+            "import { css } from '@crab-dev/css'; export const box = css`inset: 3px; user-select: none;`;",
+        );
+        let mut b = IncrementalBundler::new(Arc::new(fs));
+        b.enable_css_in_js();
+        if extract {
+            b.enable_css_extraction();
+        }
+        b.set_target_env(TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("safari", "13"),
+        ]));
+        let out = b.build(Path::new("src/index.tsx"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let css = if extract {
+            String::from_utf8(out.assets.iter().find(|a| a.is_css).unwrap().bytes.clone()).unwrap()
+        } else {
+            out.bundle
+        };
+        assert!(
+            css.contains("top:") && css.contains("-webkit-user-select:"),
+            "{css}"
+        );
+    }
+}
+
+#[test]
+fn css_in_js_polyfills_only_the_missing_unit() {
+    for (extract, split) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fs = crab_css_fixture(
+            "import { css } from '@crab-dev/css'; export const box = css`height: 50dvh;`;",
+        );
+        let mut b = IncrementalBundler::new(Arc::new(fs));
+        b.enable_css_in_js().enable_minify();
+        if split {
+            b.enable_code_splitting().set_public_path("/app/");
+        }
+        if extract {
+            b.enable_css_extraction();
+        }
+        for usage in [false, true, false] {
+            b.set_target_env(
+                TargetEnv::new(vec![wake_transform_ecma_env::BrowserTarget::new(
+                    "safari", "15.3",
+                )])
+                .with_polyfills(usage),
+            );
+            let out = b.build(Path::new("src/index.tsx"));
+            assert!(!out.has_errors(), "{:?}", out.diagnostics);
+            assert_eq!(
+                out.bundle.contains("__wake_css_viewport__"),
+                usage && !split
+            );
+            assert_eq!(
+                out.bundle.contains("/app/wake-css-viewport-"),
+                usage && split
+            );
+            assert_eq!(
+                out.assets
+                    .iter()
+                    .any(|a| a.file_name.starts_with("wake-css-viewport-")),
+                usage && split
+            );
+            assert!(!out.bundle.contains("__wake_css_has__"));
+            if extract {
+                let css =
+                    String::from_utf8_lossy(&out.assets.iter().find(|a| a.is_css).unwrap().bytes);
+                assert_eq!(css.contains("--wake-dvh"), usage, "{css}");
+            }
+        }
+    }
+}
+
+#[test]
+fn css_helpers_theme_and_variables_follow_barrels_and_incremental_edits() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/theme.ts",
+            r#"import { createVar } from '@crab-dev/css';
+            const unit=4;
+            export function space(n=2){return `${unit*n}px`;}
+            export const theme={colors:{accent:createVar('red')}} as const;"#,
+        ),
+        (
+            "src/base.ts",
+            "export {space as gap, theme} from './theme.js';",
+        ),
+        (
+            "src/index.tsx",
+            r#"import {css} from '@crab-dev/css';
+            import {gap,theme} from './base.js';
+            export const button=css`padding: ${gap()}; color: ${theme.colors.accent};`;
+            export const style={ [theme.colors.accent]: 'green' };"#,
+        ),
+    ]));
+    let mut b = IncrementalBundler::new(fs.clone());
+    b.enable_css_in_js();
+    b.enable_css_extraction();
+    b.enable_tree_shaking();
+    let mut keys = Vec::new();
+    for (pad, color) in [("8px", "red"), ("12px", "blue")] {
+        let out = b.build(Path::new("src/index.tsx"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let css =
+            String::from_utf8(out.assets.iter().find(|a| a.is_css).unwrap().bytes.clone()).unwrap();
+        assert!(
+            css.contains(pad) && css.contains(&format!(", {color})")),
+            "{css}"
+        );
+        let key = css.split_once("var(").unwrap().1.split(',').next().unwrap();
+        assert!(out.bundle.contains(key), "{}", out.bundle);
+        keys.push(key.to_owned());
+        fs.insert(
+            "src/theme.ts",
+            r#"import { createVar } from '@crab-dev/css';
+            const unit=6;
+            export function space(n=2){return `${unit*n}px`;}
+            export const theme={colors:{accent:createVar('blue')}} as const;"#,
+        );
+    }
+    assert_eq!(keys[0], keys[1]);
+}
+
+#[test]
+fn css_sibling_mutation_rejects_a_shared_theme() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        ("src/theme.js", "export const theme={color:'red'};"),
+        (
+            "src/write.js",
+            "import {theme} from './theme.js'; theme.color='blue';",
+        ),
+        (
+            "src/index.js",
+            r#"import './write.js'; import {theme} from './theme.js';
+            import {css} from '@crab-dev/css';
+            export const button=css`color: ${theme.color};`;"#,
+        ),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js();
+    assert!(b.build(Path::new("src/index.js")).has_errors());
 }

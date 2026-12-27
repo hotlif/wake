@@ -143,6 +143,26 @@ pub struct Preset {
 // Versioned membership is explicit: growing RULES must never silently change an old preset.
 pub static PRESETS: &[Preset] = &[
     Preset {
+        id: "wake@1",
+        alias: "wake",
+        rules: &[
+            ("js/no-debugger", RuleLevel::Error),
+            ("js/eqeqeq", RuleLevel::Warn),
+            ("js/no-empty", RuleLevel::Error),
+            ("js/no-duplicate-case", RuleLevel::Error),
+            ("js/no-dupe-keys", RuleLevel::Error),
+            ("js/no-constant-condition", RuleLevel::Warn),
+            ("compiler/unused-binding", RuleLevel::Info),
+            ("compiler/dead-branch", RuleLevel::Info),
+            ("compiler/unreachable", RuleLevel::Info),
+            ("compiler/dynamic-namespace-access", RuleLevel::Info),
+            ("ts/ban-ts-comment", RuleLevel::Warn),
+            ("aot-dom/jsx-no-duplicate-props", RuleLevel::Error),
+            ("aot-dom/rules-of-hooks", RuleLevel::Error),
+            ("aot-dom/jsx-uses-vars", RuleLevel::Warn),
+        ],
+    },
+    Preset {
         id: "recommended@1",
         alias: "recommended",
         rules: &[
@@ -249,7 +269,7 @@ pub fn effective_configuration(
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let names = options
         .recommended
-        .then_some("recommended@1")
+        .then_some("wake@1")
         .into_iter()
         .chain(options.presets.iter().map(String::as_str));
     for name in names {

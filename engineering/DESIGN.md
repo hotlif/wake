@@ -101,16 +101,31 @@ Lexer 按字节扫描，token 只保存类型、Span 和 ASI 换行状态。pars
 
 ### 4.4 Parser 与依赖
 
-语句使用递归下降，表达式使用 Pratt 优先级解析。解析时同步提取静态/动态依赖和顶层 await 标志，并根据 SourceType 选择 JS、TS、JSX、TSX 或 CommonJS 语义。需要 cover grammar、词法作用域或临时变量所有权的浏览器 lowering 由 parser 编排，但规则与 AST 构造归 `wake_ecma_transform`；因此目标特性属于前端任务身份。
+语句使用递归下降，表达式使用 Pratt 优先级解析。解析时同步提取静态/动态依赖和顶层 await 标志，并根据 SourceType 选择 JS、TS、JSX、TSX 或 CommonJS 语义。需要 cover grammar、词法作用域或临时变量所有权的浏览器 lowering 由 parser 编排，但规则与 AST 构造归 `wake_transform_ecma_env`；因此目标特性属于前端任务身份。
 
 ### 4.5 Transform
 
-TypeScript 擦除、JSX automatic runtime 和浏览器目标转换在明确上下文中运行。`wake_ecma_transform`
-提供 lowering 规则与 AST helper。JSX 默认目标为 `@crab-dev/aot-dom`，按构建模式选择
+TypeScript 解析器直接消费类型语法，保留源码与声明事实。`wake_transform_typescript` 在成员解析完成时
+将运行时构造写入同一 arena，保留声明合并与参数属性的源码位置。模块解析使用转换层的擦除判定，
+区分全是类型的列表与有副作用的空导入。此时尚无完整 Program，无需再次遍历模块。
+
+TS 和 TSX 默认保留类型标注、断言与 satisfies 的源码范围。模块解析完成后，`wake_typescript_checker`
+根据语义绑定检查基础联合类型、接口结构和泛型调用。静态导入方在扫描完成后按依赖顺序检查。
+具名类型导入由宿主单独解析，类型文件不会成为运行时依赖。
+检查器在解析任务中建立一次语义模型与位置到符号的索引。后续检查和中间代码生成复用该模型。
+只有 AST 实例和字符串表身份都匹配时，优化器才会借用绑定。开启检查会让绑定与解析结果一起驻留。
+联合类型展开后合并基本类型、排序并去重。单轮检查内可复用不含局部类型参数的复合类型解析结果。
+每个解析结果至多保留一代导入签名与诊断。具名导入和转导仅比较对应名称，命名空间导入和
+星号转导比较整个依赖签名。已引用的类型变化时重新检查，仍复用本文件的绑定。无法确定的类型保守跳过。设置 `compilerOptions.noCheck`
+可跳过类型检查，语法错误仍会报告。检查结果随模块编译缓存复用，修改检查设置会使缓存失效。
+
+`wake_transform_jsx` 接收 JSX 元素，生成经典工厂调用、自动运行时调用或保留 JSX。
+单模块转换支持输出 JSX。生成可执行包时，宿主会将 preserve 和 react-native 切换为自动运行时。
+`wake_transform_ecma_env` 提供浏览器目标转换。JSX 默认目标为 `@crab-dev/aot-dom`，按构建模式选择
 `jsx-runtime` 或 `jsx-dev-runtime`。parser 负责作用域、本地名冲突、import 插入位置和依赖记录，
 仅导入实际使用的辅助函数，并保留原始 Span 供诊断和 Source Map 使用。
 
-`wake_aot_dom` 使用已有 AST 和符号解析结果规划读取与更新，`wake_ecma_minify` 在首次 typed lowering
+`wake_transform_aot_dom` 使用已有 AST 和符号解析结果规划读取与更新，`wake_ecma_minify` 在首次 typed lowering
 时执行计划。组件实例初始化一次，状态写入同步可见，事件内显式保存的局部值保持快照语义。
 运行包将 DOM 更新合并到微任务，在卸载时撤销待提交的更新。成本比较只在语义等价的候选间进行，
 首屏请求与字节各自受限。跨分块放置仍由 bundler 决定。详见 [ADR 0095](decisions/0095-aot-dom.md)。
@@ -289,11 +304,22 @@ slots。长期所有权、失败语义和删除计划见
 
 ## 7. Dev Server 与 Live Reload
 
-开发服务器监听变化、失效会话并重建受影响模块。普通应用完整候选成功发布后，默认通过
-`/__wake_live_reload` 发送 `reload` 帧，浏览器调用 `location.reload()`。
-启用[实验性入口样式热替换](decisions/0105-entry-style-update.md)时，发布事务核对脚本、资源及 HTML。
-仅入口样式表换名时通过同一通道发送 `style` 帧，浏览器在新表加载完成后移除旧表。
-`import.meta.hot` 恒为 `false`，没有 JavaScript 模块 accept/dispose 接口。
+普通单应用在监听注册完成后的首次权威复扫中构建并发布一次。复扫仍会刷新配置、核实监听覆盖，成功后才报告就绪。多挂载、Docs 与 Federation 保留原有启动顺序。
+
+开发服务器监听变化、失效会话并重建受影响模块。普通应用完整候选成功发布后，通过
+`/__wake_live_reload` 发送更新消息。无法局部更新时发送 `reload` 帧，浏览器调用 `location.reload()`。
+独立应用显式配置模板或根目录提供 index.html 时默认开启样式更新，`WAKE_DEV_CSS_HOT=0` 可关闭。启用[实验性入口样式热替换](decisions/0105-entry-style-update.md)时，发布事务核对脚本、资源及 HTML。
+直接入口的 HTML 或虚拟入口的运行时清单中仅一个样式地址变化时通过同一通道发送 `style` 帧，浏览器在新表加载完成后移除旧表。
+独立应用默认开启模块热替换（`WAKE_DEV_MODULE_HOT=0` 关闭），可使用 `module.hot.accept()` 和 `module.hot.dispose(handler)`。
+`import.meta.hot` 保持为 `false`。开发构建保留上一代已发布的工厂、参数名与异步模块集合。
+仅在链接指纹、模块编号、运行时能力、资源及 HTML 一致且单个工厂变化时发送 `module` 帧。
+依赖在源码中的偏移仅用于诊断和映射，链接复用仍核对依赖顺序、种类、来源和活跃绑定。发射和源映射完成后把工厂表与参数名直接移交热更新快照。
+新版本脚本随产物原子发布，客户端检查旧版本和接受状态，再替换无导出的副作用模块。
+对仅因导入异步依赖而异步执行的模块，客户端等待新工厂完成后再提交。直接含顶层 await 的模块禁止重放。
+JSX/TSX 模块可自动注册唯一导出的大写命名函数，也支持显式调用 `module.hot.acceptComponent(Counter)`。开发版 JSX 运行时
+按挂载实例保存状态槽和引用，释放旧作用域时暂留可复用的 HTML 节点。新作用域接管兼容节点及未变的引用，清理剩余节点后再执行布局副作用。嵌套实例按父组件内的键或无键顺序及组件身份匹配。状态槽按顺序配对，槽数或 cell/ref 顺序变化时整页刷新。
+跨父节点复用仅在当前组件内匹配唯一键或静态 id，禁止跨表单转移。仅在局部查找失配时建立跨父节点索引。
+不满足条件或加载失败时回退整页刷新。
 
 Federation dev 把 synthetic container、application、exposes 与 shared fallback 放进一个 retained
 session 的 combined graph，不按生产形态创建 container/provider 子 session；只有完整 build 成功才安装
@@ -317,7 +343,7 @@ remote 不轮询，启动同步必须满足生产 lock。monitor 与 `DevServer`
 
 ### 8.1 CSS
 
-开发模式可注入样式，生产模式抽取 CSS；CSS Modules 生成局部类名。CSS-in-JS 位于独立 crate，保持编译核心依赖边界。Crab UI 包由 `package.json#name = @crab-dev/rc-*` 与受支持入口共同识别，存在 `css/index.css` 时由 loader 自动加入模块图；业务源码与 Components runtime 均不显式导入这些样式。该身份使 CSS 的新增、删除及跨进程热缓存保持冷构建等价。
+开发模式可注入样式，生产模式抽取 CSS；CSS Modules 生成局部类名。CSS-in-JS 位于独立 crate，保持编译核心依赖边界。组件样式由独立的 Rust 插件 `wake_transform_auto_import_style` 在解析前追加导入。默认规则匹配 `package.json#name = @crab-dev/rc-*` 的公开入口及同包 `css/index.css`。样式沿用普通 CSS 模块的依赖顺序、去重与缓存。更改规则会重建解析图，关闭插件不影响默认 AOT DOM 编译或旧组件运行时解析。
 
 旧组件公共入口的 `@linaria/core` runtime 兼容不修改 loader 源码。parser 产出的精确
 `Import`/`ExportFrom`/`Require` 依赖在 resolution-time 指向内部 `@crab-dev/css` 包目标；原始
@@ -360,7 +386,7 @@ generation 后回收。新进程始终读取并哈希真实 loader 输出，持�
 
 一次 revision 的变更写入是串行的，查询可并行；Web 构建依赖图仍由领域层组织，不把每个对象建模为 Actor。生产 bundler 共享进程级工作窃取执行器，使多 BuildContext 的总 worker 数受机器并行度约束；显式执行器仅用于测试和隔离实验。
 
-### 10.3 wake_turbo
+### 10.3 wake_dataflow_engine::incremental
 
 任务 ID 来自函数与参数指纹。slot 保存类型擦除值、输出指纹、依赖和 revision；浅校验、深校验、重算与早期截断组成红绿失效协议。per-task single-flight 锁保证同一任务只执行一次，线程本地上下文收集直接依赖。
 
@@ -391,7 +417,7 @@ collision-free runtime 参数名和真实的 `metaUrl` runtime capability；defa
 内联，不进入 compact runtime 注入；最终布局只能修改经整组校验的 typed
 range，任一界外、重叠、非规范字面量或当代 target 不匹配都使整模块 no-op。它参与 body hash 并随
 mapping facts 持久化。优化器版本和编译选项参与缓存身份。文件按
-[阶段预算](decisions/0101-module-cache-stage-budgets.md)选择 schema 15 或 16，记录共享导出 getter 的运行时需求，不兼容版本按未命中处理。当前
+[阶段预算](decisions/0101-module-cache-stage-budgets.md)选择 schema 18 或 19（增量记录为 20），记录共享导出 getter 的运行时需求及 Polyfill 导入来源，不兼容版本按未命中处理。当前
 AST 的 `SymbolId`/`NodeId` 只可进入本次 optimize/codegen 内部，不进入指纹或持久 key。缓存命中必须与
 冷构建产物等价。SCC/拓扑/concat 只消费 retained `ModuleEdges`，wrapper 名称和 Federation expose 在 typed
 codegen/body identity 中决定；非 canonical runtime 名称的 concat 候选保守保留独立 factory，禁止从生成

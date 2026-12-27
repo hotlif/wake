@@ -3,17 +3,20 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use wake_common::{FileSystem, FxHashMap};
+use wake_common::{FileSystem, index::AppendIndex};
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::generation::IoErrorSnapshot;
 
-type Queries<T> = FxHashMap<OsString, T>;
+type Queries<T> = AppendIndex<OsString, T>;
 type ObservedIo<T> = Result<T, IoErrorSnapshot>;
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct ContentFingerprint {
     len: usize,
     hash: u128,
@@ -71,39 +74,36 @@ impl WorkerInputs {
 
 pub(super) struct WorkerInputRecorder {
     source: Arc<dyn FileSystem>,
-    inputs: Mutex<Option<WorkerInputs>>,
+    inputs: WorkerInputs,
+    inconsistent: AtomicBool,
 }
 
 impl WorkerInputRecorder {
     pub(super) fn new(source: Arc<dyn FileSystem>) -> Self {
         Self {
             source,
-            inputs: Mutex::new(Some(WorkerInputs::default())),
+            inputs: WorkerInputs::default(),
+            inconsistent: AtomicBool::new(false),
         }
     }
 
     pub(super) fn finish(self) -> Option<WorkerInputs> {
-        self.inputs.into_inner().ok().flatten()
+        (!self.inconsistent.into_inner()).then_some(self.inputs)
     }
 
-    fn record<T: Eq>(
+    fn record<T: Eq + Clone>(
         &self,
         path: &Path,
         value: T,
-        family: fn(&mut WorkerInputs) -> &mut Queries<T>,
+        family: fn(&WorkerInputs) -> &Queries<T>,
     ) {
-        let Ok(mut state) = self.inputs.lock() else {
-            return;
-        };
-        let Some(inputs) = state.as_mut() else { return };
-        let queries = family(inputs);
+        let queries = family(&self.inputs);
         let key = path.as_os_str();
-        match queries.get(key) {
-            Some(previous) if previous != &value => *state = None,
-            Some(_) => {}
-            None => {
-                queries.insert(key.to_owned(), value);
-            }
+        let previous = queries
+            .get(key)
+            .unwrap_or_else(|| queries.insert(key.to_owned(), value.clone()).0);
+        if previous != &value {
+            self.inconsistent.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -115,37 +115,37 @@ impl FileSystem for WorkerInputRecorder {
             .as_ref()
             .map(|path| path.as_os_str().to_owned())
             .map_err(IoErrorSnapshot::capture);
-        self.record(path, spelling, |inputs| &mut inputs.canonical_paths);
+        self.record(path, spelling, |inputs| &inputs.canonical_paths);
         result
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         let result = self.source.read_to_string(path);
-        self.record(path, content(&result), |inputs| &mut inputs.text);
+        self.record(path, content(&result), |inputs| &inputs.text);
         result
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let result = self.source.read(path);
-        self.record(path, content(&result), |inputs| &mut inputs.bytes);
+        self.record(path, content(&result), |inputs| &inputs.bytes);
         result
     }
 
     fn exists(&self, path: &Path) -> bool {
         let exists = self.source.exists(path);
-        self.record(path, exists, |inputs| &mut inputs.existence);
+        self.record(path, exists, |inputs| &inputs.existence);
         exists
     }
 
     fn is_file(&self, path: &Path) -> bool {
         let is_file = self.source.is_file(path);
-        self.record(path, is_file, |inputs| &mut inputs.files);
+        self.record(path, is_file, |inputs| &inputs.files);
         is_file
     }
 
     fn is_dir(&self, path: &Path) -> bool {
         let is_dir = self.source.is_dir(path);
-        self.record(path, is_dir, |inputs| &mut inputs.directories);
+        self.record(path, is_dir, |inputs| &inputs.directories);
         is_dir
     }
 
@@ -160,7 +160,7 @@ impl FileSystem for WorkerInputRecorder {
                     .collect()
             })
             .map_err(IoErrorSnapshot::capture);
-        self.record(path, entries, |inputs| &mut inputs.listings);
+        self.record(path, entries, |inputs| &inputs.listings);
         result
     }
 }

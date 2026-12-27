@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn structured_rest_parameters_lower_for_chrome_40() {
+fn structured_rest_parameters_stay_native_for_chrome_69() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         "const log=[];function mark(value){log.push(value);return value} \
@@ -12,19 +12,15 @@ fn structured_rest_parameters_lower_for_chrome_40() {
          export {log,functionResult,methodResult,arrowResult};",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("...["), "{}", out.bundle);
-    assert!(!out.bundle.contains("...{"), "{}", out.bundle);
-    assert!(
-        out.bundle.contains("slice.call(arguments"),
-        "structured rest must read the owning function's arguments: {}",
-        out.bundle
-    );
-    assert!(out.bundle.contains(".bind(this)"), "{}", out.bundle);
+    assert!(out.bundle.contains("...["));
+    assert!(out.bundle.contains("...{"));
+    assert!(!out.bundle.contains("slice.call(arguments"));
+    assert!(!out.bundle.contains(".bind(this)"));
 
     if !node_available() {
         return;
@@ -44,14 +40,14 @@ fn structured_rest_parameters_lower_for_chrome_40() {
         .unwrap();
     assert!(
         output.status.success(),
-        "chrome 40 structured-rest runtime failed: {}\n{}",
+        "chrome 69 structured-rest runtime failed: {}\n{}",
         String::from_utf8_lossy(&output.stderr),
         out.bundle
     );
 }
 
 #[test]
-fn structured_rest_parameters_keep_native_collection_for_chrome_55() {
+fn structured_rest_parameters_keep_native_collection_for_floor() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         "function collect(...{0:first,...rest}){return [this.tag,first,rest[1]]} \
@@ -61,17 +57,13 @@ fn structured_rest_parameters_keep_native_collection_for_chrome_55() {
          export {functionResult,methodResult,arrowResult};",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "55"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("...{"), "{}", out.bundle);
-    assert!(
-        out.bundle.contains("...__wake_t"),
-        "native rest should collect into a collision-free binding: {}",
-        out.bundle
-    );
+    assert!(out.bundle.contains("...{"));
+    assert!(!out.bundle.contains("...__wake_t"));
     assert!(
         out.bundle.contains("=>"),
         "arrow syntax should remain native: {}",
@@ -97,7 +89,7 @@ fn structured_rest_parameters_keep_native_collection_for_chrome_55() {
         .unwrap();
     assert!(
         output.status.success(),
-        "chrome 55 structured-rest runtime failed: {}\n{}",
+        "chrome 69 structured-rest runtime failed: {}\n{}",
         String::from_utf8_lossy(&output.stderr),
         out.bundle
     );
@@ -110,8 +102,8 @@ fn structured_rest_parameters_are_preserved_for_modern_targets() {
         "function collect(...{length,...rest}){return length+rest[1]}const arrow=(...[first,second])=>first*second;export const result=collect(2,3)+arrow(4,5);",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "120"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "120"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
@@ -153,29 +145,21 @@ fn structured_rest_parameters_are_preserved_for_modern_targets() {
 }
 
 #[test]
-fn async_arrow_binding_parameters_lower_for_chrome_55() {
+fn async_arrow_binding_parameters_stay_native_at_floor() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         "function build(){const fn=async ({head,...rest}={head:this.prefix,value:3},...{0:[first],1:second,...tail})=>[this.prefix,head,rest.value,first,second,tail[2],await Promise.resolve(7)];return fn(undefined,[4],5,6)}export const result=build.call({prefix:'P'});",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "55"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
     assert!(out.bundle.contains("async"), "{}", out.bundle);
     assert!(out.bundle.contains("=>"), "{}", out.bundle);
-    assert!(
-        !out.bundle.contains("...{"),
-        "structured async-arrow rest must lower: {}",
-        out.bundle
-    );
-    assert!(
-        out.bundle.contains("getOwnPropertySymbols"),
-        "object rest helper must be emitted: {}",
-        out.bundle
-    );
+    assert!(out.bundle.contains("...{"));
+    assert!(!out.bundle.contains("getOwnPropertySymbols"));
     assert!(
         !out.bundle.contains("slice.call(arguments"),
         "native async-arrow rest collection must not read lexical arguments: {}",
@@ -205,21 +189,21 @@ fn async_arrow_binding_parameters_lower_for_chrome_55() {
         .unwrap();
     assert!(
         output.status.success(),
-        "chrome 55 async-arrow parameter runtime failed: {}\n{}",
+        "chrome 69 async-arrow parameter runtime failed: {}\n{}",
         String::from_utf8_lossy(&output.stderr),
         out.bundle
     );
 }
 
 #[test]
-fn async_arrow_binding_parameters_stay_conservative_for_chrome_40() {
+fn async_arrow_binding_parameters_stay_conservative_for_chrome_69() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         "const fn=async ({head,...rest}={head:1,value:2},...{0:[first],...tail})=>[head,rest.value,first,tail[1]];export const result=fn(undefined,[3],4);",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
@@ -249,8 +233,8 @@ fn async_arrow_binding_parameters_are_preserved_for_modern_targets() {
         "const fn=async ({head,...rest}={head:1,value:2},...{0:[first],...tail})=>[head,rest.value,first,tail[1]];export const result=fn(undefined,[3],4);",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "120"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "120"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
@@ -270,7 +254,7 @@ fn async_arrow_binding_parameters_are_preserved_for_modern_targets() {
 }
 
 #[test]
-fn transformed_helpers_preserve_directive_prologue_in_minified_bundle() {
+fn native_spreads_preserve_directive_prologue_in_minified_bundle() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         r#"
@@ -286,13 +270,13 @@ fn transformed_helpers_preserve_directive_prologue_in_minified_bundle() {
     )]));
     let mut bundler = IncrementalBundler::new(fs);
     bundler
-        .set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-            wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+        .set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
         ]))
         .enable_minify();
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("..."), "{}", out.bundle);
+    assert!(out.bundle.contains("..."));
 
     let marker = out
         .bundle
@@ -302,24 +286,11 @@ fn transformed_helpers_preserve_directive_prologue_in_minified_bundle() {
         .find("\"use strict\";")
         .map(|offset| marker + offset)
         .expect("source strict directive");
-    let iterator = out.bundle[strict..]
-        .find("function ")
-        .map(|offset| strict + offset)
-        .expect("iterator helper");
-    let after_iterator = iterator + "function ".len();
-    let object = out.bundle[after_iterator..]
-        .find("function ")
-        .map(|offset| after_iterator + offset)
-        .expect("object-spread helper");
-    let body = out.bundle[object..]
+    let body = out
+        .bundle
         .find("new Set")
-        .map(|offset| object + offset)
         .expect("first source body statement");
-    assert!(
-        marker < strict && strict < iterator && iterator < object && object < body,
-        "directives, helpers, and source body are out of order:\n{}",
-        out.bundle
-    );
+    assert!(marker < strict && strict < body);
 
     if !node_available() {
         return;
@@ -346,7 +317,7 @@ fn transformed_helpers_preserve_directive_prologue_in_minified_bundle() {
 }
 
 #[test]
-fn chrome_40_nullish_temporaries_are_local_to_each_execution_scope() {
+fn chrome_69_nullish_temporaries_are_local_to_each_execution_scope() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         "\"use strict\";\
@@ -366,30 +337,13 @@ fn chrome_40_nullish_temporaries_are_local_to_each_execution_scope() {
          export {programValue,outerValue,contextValue,generatorValue,asyncValue,calls};",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
     assert!(!out.bundle.contains("??"), "{}", out.bundle);
-    assert!(
-        out.bundle.matches("var __wake_t").count() >= 7,
-        "each program/function/arrow execution scope must own its temp: {}",
-        out.bundle
-    );
-    let program_directive = out.bundle.find("  \"use strict\";").unwrap();
-    let program_temp = out.bundle.find("  var __wake_t").unwrap();
-    assert!(
-        program_directive < program_temp,
-        "program directive must precede its temp declaration: {}",
-        out.bundle
-    );
-    assert!(
-        out.bundle
-            .contains("function outer(fallback) {\n    \"use strict\";\n    var __wake_t"),
-        "function directive must precede its temp declaration: {}",
-        out.bundle
-    );
+    assert!(out.bundle.contains("=>"));
 
     if !node_available() {
         return;
@@ -441,24 +395,15 @@ fn parenthesized_concise_arrows_lower_inside_cover_without_leaking_parameter_tem
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert_eq!(
-        out.bundle.matches("??").count(),
-        1,
-        "only the default-parameter cover must remain conservative: {}",
-        out.bundle
-    );
+    assert!(!out.bundle.contains("??"));
     assert!(!out.bundle.contains("?."), "{}", out.bundle);
-    assert!(!out.bundle.contains("...args"), "{}", out.bundle);
-    assert!(
-        out.bundle.matches("var __wake_t").count() >= 3,
-        "each nested concise arrow must own its transform temps: {}",
-        out.bundle
-    );
+    assert!(out.bundle.contains("...args"));
+    assert!(out.bundle.contains("=>"));
 
     if !node_available() {
         return;
@@ -491,8 +436,8 @@ fn nullish_scoped_temporaries_are_absent_for_modern_and_conservative_regions() {
         "const program=get()??1;function nested(){return get()??2}const arrow=()=>get()??3;export {program,nested,arrow};",
     )]));
     let mut modern = IncrementalBundler::new(modern_fs);
-    modern.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "120"),
+    modern.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "120"),
     ]));
     let modern_out = modern.build(Path::new("src/index.js"));
     assert!(!modern_out.has_errors(), "{:?}", modern_out.diagnostics);
@@ -508,8 +453,8 @@ fn nullish_scoped_temporaries_are_absent_for_modern_and_conservative_regions() {
         "const covered=(get()??1);const asyncArrow=async()=>((await get())??2);function defaulted(value=get()??3){return value}const arrowDefault=(value=get()??4)=>value;class Box{field=get()??5;static{this.value=get()??6}}export {covered,asyncArrow,defaulted,arrowDefault,Box};",
     )]));
     let mut conservative = IncrementalBundler::new(conservative_fs);
-    conservative.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    conservative.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let conservative_out = conservative.build(Path::new("src/index.js"));
     assert!(
@@ -538,16 +483,12 @@ fn arrow_parameter_initializers_preserve_lexical_context() {
          export const result=[holder.run(),outer(9)];",
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(
-        out.bundle.contains(".bind(this)"),
-        "a default using lexical this must bind the lowered function: {}",
-        out.bundle
-    );
+    assert!(!out.bundle.contains(".bind(this)"));
     assert!(
         out.bundle.contains("=>"),
         "an arguments-dependent default must remain an arrow until lexical capture is available: {}",
@@ -579,7 +520,7 @@ fn arrow_parameter_initializers_preserve_lexical_context() {
 }
 
 #[test]
-fn chrome_40_member_spread_calls_use_scope_temps_and_preserve_native_order() {
+fn chrome_69_member_spread_calls_preserve_native_order() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         r#"
@@ -642,18 +583,14 @@ fn chrome_40_member_spread_calls_use_scope_temps_and_preserve_native_order() {
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("..."), "{}", out.bundle);
+    assert!(out.bundle.contains("..."));
     assert!(!out.bundle.contains("?."), "{}", out.bundle);
-    assert!(
-        out.bundle.contains("var __wake_t") && out.bundle.contains(".apply(void 0"),
-        "spread calls must use scope-owned vars and an undefined direct-call receiver: {}",
-        out.bundle
-    );
+    assert!(!out.bundle.contains(".apply(void 0"));
     assert!(
         !out.bundle.contains("(function (__wake_t"),
         "member spread calls must not use ordinary-function capture IIFEs: {}",
@@ -717,18 +654,13 @@ fn arrow_capable_target_keeps_spread_captures_in_the_arrow_scope() {
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    // Chrome 45 supports arrows but still requires call-spread lowering.
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "45"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert!(!out.bundle.contains("...args"), "{}", out.bundle);
-    assert!(
-        out.bundle.contains("=> {") && out.bundle.contains("var __wake_t"),
-        "the concise arrow must become a block that owns its spread temps: {}",
-        out.bundle
-    );
+    assert!(out.bundle.contains("...args"));
+    assert!(out.bundle.contains("=>"));
     assert!(
         !out.bundle.contains("(function (__wake_t"),
         "arrow-capable targets must not use an ordinary capture IIFE: {}",
@@ -774,8 +706,8 @@ fn spread_calls_are_conservative_without_a_scope_and_native_for_modern_targets()
         "#,
     )]));
     let mut conservative = IncrementalBundler::new(conservative_fs);
-    conservative.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    conservative.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let conservative_out = conservative.build(Path::new("src/index.js"));
     assert!(
@@ -801,8 +733,8 @@ fn spread_calls_are_conservative_without_a_scope_and_native_for_modern_targets()
         "const holder={method(value){return value}},args=[1];export const result=holder.method(...args);",
     )]));
     let mut modern = IncrementalBundler::new(modern_fs);
-    modern.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "120"),
+    modern.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "120"),
     ]));
     let modern_out = modern.build(Path::new("src/index.js"));
     assert!(!modern_out.has_errors(), "{:?}", modern_out.diagnostics);
@@ -851,8 +783,8 @@ fn arrow_capable_optional_spread_keeps_await_and_yield_in_their_owner_scope() {
     )]));
     let mut bundler = IncrementalBundler::new(fs);
     // Chrome 70 supports arrows, async/generators and spread, but not optional chaining.
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "70"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "70"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
@@ -901,7 +833,7 @@ fn arrow_capable_optional_spread_keeps_await_and_yield_in_their_owner_scope() {
 }
 
 #[test]
-fn parameter_lowering_preserves_function_body_environment_boundaries() {
+fn native_parameters_preserve_function_body_environment_boundaries() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         r#"
@@ -918,8 +850,8 @@ fn parameter_lowering_preserves_function_body_environment_boundaries() {
         "#,
     )]));
     let mut bundler = IncrementalBundler::new(fs);
-    bundler.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "40"),
+    bundler.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let out = bundler.build(Path::new("src/index.js"));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
@@ -973,14 +905,14 @@ fn async_arrow_parameter_environment_conflict_is_target_gated() {
         "src/index.js",
         conflict_source,
     )])));
-    conflicting.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "55"),
+    conflicting.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
     let conflict_out = conflicting.build(Path::new("src/index.js"));
     assert!(!conflict_out.has_errors(), "{:?}", conflict_out.diagnostics);
     assert!(
         conflict_out.bundle.contains("...rest") && conflict_out.bundle.contains("async"),
-        "the conflicting Chrome 55 async-arrow parameter must remain native: {}",
+        "the conflicting Chrome 69 async-arrow parameter must remain native: {}",
         conflict_out.bundle
     );
     assert!(
@@ -995,33 +927,27 @@ fn async_arrow_parameter_environment_conflict_is_target_gated() {
         const fn=async (first=outer,{x="safe",...rest}={extra:1})=>{let outer="inner";return [first,x,rest.extra]};
         export const result=fn();
     "#;
-    let mut chrome_55 = IncrementalBundler::new(Arc::new(MemoryFileSystem::from_files([(
+    let mut floor = IncrementalBundler::new(Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         safe_source,
     )])));
-    chrome_55.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "55"),
+    floor.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
     ]));
-    let chrome_55_out = chrome_55.build(Path::new("src/index.js"));
+    let floor_out = floor.build(Path::new("src/index.js"));
+    assert!(!floor_out.has_errors(), "{:?}", floor_out.diagnostics);
     assert!(
-        !chrome_55_out.has_errors(),
-        "{:?}",
-        chrome_55_out.diagnostics
-    );
-    assert!(
-        !chrome_55_out.bundle.contains("...rest")
-            && chrome_55_out.bundle.contains("getOwnPropertySymbols")
-            && chrome_55_out.bundle.contains("first = outer"),
-        "an unrelated native default must not block safe Chrome 55 object-rest lowering: {}",
-        chrome_55_out.bundle
+        floor_out.bundle.contains("...rest")
+            && !floor_out.bundle.contains("getOwnPropertySymbols")
+            && floor_out.bundle.contains("first = outer")
     );
 
     let mut modern = IncrementalBundler::new(Arc::new(MemoryFileSystem::from_files([(
         "src/index.js",
         safe_source,
     )])));
-    modern.set_target_env(wake_ecma_transform::TargetEnv::new(vec![
-        wake_ecma_transform::BrowserTarget::new("chrome", "120"),
+    modern.set_target_env(wake_transform_ecma_env::TargetEnv::new(vec![
+        wake_transform_ecma_env::BrowserTarget::new("chrome", "120"),
     ]));
     let modern_out = modern.build(Path::new("src/index.js"));
     assert!(!modern_out.has_errors(), "{:?}", modern_out.diagnostics);
@@ -1038,7 +964,7 @@ fn async_arrow_parameter_environment_conflict_is_target_gated() {
     }
     for (name, output, expected) in [
         ("conflict", &conflict_out, "[\"outer\",0]"),
-        ("safe", &chrome_55_out, "[\"outer\",\"safe\",1]"),
+        ("safe", &floor_out, "[\"outer\",\"safe\",1]"),
         ("modern", &modern_out, "[\"outer\",\"safe\",1]"),
     ] {
         let dir = std::env::temp_dir().join(format!("wake_parameter_environment_{name}_e2e"));

@@ -32,6 +32,7 @@ fn materializes_private_computed_and_auto_accessor_elements_without_residual_syn
             " @dec static staticMethod(){return 5}\n",
             "}\n",
             "@dec class Complete extends Base {\n",
+            " #privateField;\n",
             " @dec #privateMethod(value){return value + 1}\n",
             " @dec get #privateValue(){return this.#privateField}\n",
             " @dec set #privateValue(next){this.#privateField=next}\n",

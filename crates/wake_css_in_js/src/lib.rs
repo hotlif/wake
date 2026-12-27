@@ -39,7 +39,6 @@ enum BindingKind {
     Keyframes,
     GlobalStyle,
     CreateVar,
-    AssignVars,
     DefineTokens,
 }
 
@@ -90,7 +89,6 @@ impl BindingKind {
             "keyframes" => Some(Self::Keyframes),
             "globalStyle" => Some(Self::GlobalStyle),
             "createVar" => Some(Self::CreateVar),
-            "assignVars" => Some(Self::AssignVars),
             "defineTokens" => Some(Self::DefineTokens),
             _ => None,
         }
@@ -101,7 +99,7 @@ impl BindingKind {
             Self::Css => "class",
             Self::Keyframes => "keyframes",
             Self::CreateVar => "variable",
-            Self::Cx | Self::GlobalStyle | Self::AssignVars | Self::DefineTokens => "runtime",
+            Self::Cx | Self::GlobalStyle | Self::DefineTokens => "runtime",
         }
     }
 
@@ -110,7 +108,7 @@ impl BindingKind {
             Self::Css => Some(CssTemplateKind::Css),
             Self::Keyframes => Some(CssTemplateKind::Keyframes),
             Self::GlobalStyle => Some(CssTemplateKind::GlobalStyle),
-            Self::Cx | Self::CreateVar | Self::AssignVars | Self::DefineTokens => None,
+            Self::Cx | Self::CreateVar | Self::DefineTokens => None,
         }
     }
 
@@ -119,9 +117,7 @@ impl BindingKind {
             Self::Css => CssSyntaxContext::StyleBlock,
             Self::Keyframes => CssSyntaxContext::Keyframes,
             Self::GlobalStyle => CssSyntaxContext::Stylesheet,
-            Self::Cx | Self::CreateVar | Self::AssignVars | Self::DefineTokens => {
-                CssSyntaxContext::ComponentValues
-            }
+            Self::Cx | Self::CreateVar | Self::DefineTokens => CssSyntaxContext::ComponentValues,
         }
     }
 }
@@ -168,7 +164,10 @@ impl BindingRegistry {
                     Some(symbol) => {
                         let symbol = &semantic.symbols[symbol as usize];
                         symbol.scope == 0
-                            && matches!(symbol.decl_kind, DeclKind::Const | DeclKind::Import)
+                            && matches!(
+                                symbol.decl_kind,
+                                DeclKind::Const | DeclKind::Import | DeclKind::Function
+                            )
                     }
                     // `undefined` is the only unresolved identifier intentionally understood by
                     // the evaluator. Every other global would require executing host JavaScript.
@@ -371,8 +370,14 @@ pub fn collect_static_exports_with_class_prefix(
 ) -> StaticExports {
     let bindings = BindingRegistry::collect(program, interner);
     let frozen_calls = bindings.define_token_calls(program);
-    let mut out =
-        value::collect_static_exports_with_frozen_calls(program, interner, imported, &frozen_calls);
+    let variables = assign_create_vars(program, interner, &bindings, seed);
+    let mut out = value::collect_static_exports_with_frozen_calls(
+        program,
+        interner,
+        imported,
+        &frozen_calls,
+        &variables,
+    );
     if bindings.bindings.is_empty() {
         return out;
     }
@@ -386,14 +391,7 @@ pub fn collect_static_exports_with_class_prefix(
             .or_else(|| exported.get(&style.declaration).map(Vec::as_slice))
         {
             for export_as in exported_as {
-                out.insert(export_as.clone(), StaticValue::Str(style.value.clone()));
-            }
-        }
-    }
-    for variable in assign_create_vars(program, interner, &bindings, seed) {
-        if let Some(exported_as) = exported.get(&variable.declaration) {
-            for export_as in exported_as {
-                out.insert(export_as.clone(), StaticValue::Str(variable.value.clone()));
+                out.insert(export_as.clone(), style.value.clone());
             }
         }
     }
@@ -515,7 +513,7 @@ pub fn is_css_in_js_source(specifier: &str) -> bool {
 /// Return imported locals that the CSS compiler consumes completely.
 ///
 /// The bundler uses this before graph liveness is computed. Without this hand-off, an import such
-/// as `import { css, createVar, assignVars } from '@crab-dev/css'` would keep the runtime exports for
+/// as `import { css, createVar, cx } from '@crab-dev/css'` would keep the runtime exports for
 /// `css` and `createVar` alive even though codegen replaces every reference. This analysis uses the
 /// same semantic binding identity and conservative rules as [`transform`]: any non-marker reference
 /// makes the import runtime-live.
@@ -524,10 +522,7 @@ pub fn compiler_consumed_imports(program: &Program, interner: &Interner) -> FxHa
     if bindings.bindings.is_empty() {
         return FxHashSet::default();
     }
-    let consumed_create_var_calls: Vec<Span> = assign_create_vars(program, interner, &bindings, "")
-        .into_iter()
-        .map(|variable| variable.span)
-        .collect();
+    let variables = assign_create_vars(program, interner, &bindings, "");
     let mut usage = CompilerImportUsage {
         bindings: &bindings,
         safe: bindings
@@ -546,7 +541,7 @@ pub fn compiler_consumed_imports(program: &Program, interner: &Interner) -> FxHa
                 )
             })
             .collect(),
-        consumed_create_var_calls: &consumed_create_var_calls,
+        variables: &variables,
     };
     usage.visit_program(program);
     bindings
@@ -561,13 +556,33 @@ pub fn compiler_consumed_imports(program: &Program, interner: &Interner) -> FxHa
 ///
 /// Results are in source traversal order and use the same binding registry as [`transform`].
 pub fn discover_css_templates(program: &Program, interner: &Interner) -> Vec<CssTemplate> {
+    discover_css_inputs(program, interner).0
+}
+
+/// Share binding resolution between template discovery and literal createVar fallbacks.
+/// String spans include their quotes so the editor can validate the original source.
+pub fn discover_css_inputs(
+    program: &Program,
+    interner: &Interner,
+) -> (Vec<CssTemplate>, Vec<Span>) {
     struct TemplateCollector<'a> {
         bindings: &'a BindingRegistry,
         templates: Vec<CssTemplate>,
+        defaults: Vec<Span>,
     }
 
     impl<'ast> Visit<'ast> for TemplateCollector<'_> {
         fn visit_expression(&mut self, expression: &Expression<'ast>) {
+            if let Expression::Call(c) = expression
+                && !c.optional
+                && let [Expression::StringLiteral(literal)] = c.arguments.as_slice()
+                && self
+                    .bindings
+                    .binding_for_expression(&c.callee)
+                    .is_some_and(|b| b.kind == BindingKind::CreateVar)
+            {
+                self.defaults.push(literal.span);
+            }
             if let Expression::TaggedTemplate(template) = expression
                 && let Some(binding) = self.bindings.binding_for_expression(&template.tag)
                 && let Some(kind) = binding.kind.template_kind()
@@ -601,15 +616,16 @@ pub fn discover_css_templates(program: &Program, interner: &Interner) -> Vec<Css
     let mut collector = TemplateCollector {
         bindings: &bindings,
         templates: Vec::new(),
+        defaults: Vec::new(),
     };
     collector.visit_program(program);
-    collector.templates
+    (collector.templates, collector.defaults)
 }
 
 struct CompilerImportUsage<'a> {
     bindings: &'a BindingRegistry,
     safe: FxHashMap<SymbolId, bool>,
-    consumed_create_var_calls: &'a [Span],
+    variables: &'a value::Variables,
 }
 
 impl<'ast> Visit<'ast> for CompilerImportUsage<'_> {
@@ -652,7 +668,7 @@ impl<'ast> Visit<'ast> for CompilerImportUsage<'_> {
         if let Expression::Call(call) = expression
             && let Some(binding) = self.bindings.binding_for_expression(&call.callee)
             && binding.kind == BindingKind::CreateVar
-            && self.consumed_create_var_calls.contains(&call.span)
+            && self.variables.contains_key(&call.span)
         {
             for argument in call.arguments.iter() {
                 self.visit_expression(argument);
@@ -714,16 +730,53 @@ fn token_scope(
     interner: &Interner,
     imported: &value::Scope,
     bindings: &BindingRegistry,
+    variables: &value::Variables,
 ) -> (value::Scope, FxHashSet<Span>, value::Scope) {
     let mut imported = value::safe_imported_scope(program, interner, imported);
     // An exporting module cannot prove that a different importer did not mutate a shared object
-    // before this module executes. Until graph-wide provenance/mutation analysis is available,
-    // propagate only copy-safe primitive/class/variable values across ESM.
+    // before this module executes. Only the host can supply Checked structures.
     imported.retain(|_, value| !matches!(value, StaticValue::Obj(_) | StaticValue::Arr(_)));
+    let opaque_tags = bindings.structured_values_may_escape_through_user_tags(program);
+    if opaque_tags {
+        imported.retain(|_, v| !matches!(v, StaticValue::Checked(_)));
+    }
     let frozen_calls = bindings.define_token_calls(program);
-    let scope =
-        value::collect_module_scope_with_frozen_calls(program, interner, &imported, &frozen_calls);
+    let mut scope = value::collect_module_scope_with_frozen_calls(
+        program,
+        interner,
+        &imported,
+        &frozen_calls,
+        variables,
+    );
+    if opaque_tags {
+        scope.retain(|_, v| {
+            !matches!(
+                v,
+                StaticValue::Obj(_) | StaticValue::Arr(_) | StaticValue::Checked(_)
+            )
+        });
+    }
     (imported, frozen_calls, scope)
+}
+
+/// Values visible to the editor. A local keyframes name is an animation
+/// candidate even when it is not exported by its module.
+pub fn editor_scope(
+    program: &Program,
+    interner: &Interner,
+    seed: &str,
+    imported: &value::Scope,
+) -> value::Scope {
+    let bindings = BindingRegistry::collect(program, interner);
+    let variables = assign_create_vars(program, interner, &bindings, seed);
+    let (mut values, _, locals) = token_scope(program, interner, imported, &bindings, &variables);
+    values.extend(locals);
+    for style in assign_style_names(program, interner, &bindings, seed, None) {
+        if style.export_as.is_none() {
+            values.insert(style.local, style.value);
+        }
+    }
+    values
 }
 
 /// Only valid for acyclic modules with no observed exports. Use the same
@@ -734,7 +787,13 @@ pub fn can_omit_token_contracts(
     imported: &value::Scope,
 ) -> bool {
     let bindings = BindingRegistry::collect(program, interner);
-    let (imported, calls, scope) = token_scope(program, interner, imported, &bindings);
+    let (imported, calls, scope) = token_scope(
+        program,
+        interner,
+        imported,
+        &bindings,
+        &value::Variables::default(),
+    );
     token_table::unused_contracts(program, interner, &scope, &imported, &calls).is_some()
 }
 
@@ -756,7 +815,9 @@ fn transform_inner(
     }
 
     // 2) 模块顶层常量（可引用 import 进来的值）。
-    let (imported, frozen_calls, mut scope) = token_scope(program, interner, imported, &bindings);
+    let variables = assign_create_vars(program, interner, &bindings, seed);
+    let (imported, frozen_calls, mut scope) =
+        token_scope(program, interner, imported, &bindings, &variables);
     out.diagnostics.extend(define_token_diagnostics(
         program,
         interner,
@@ -782,30 +843,28 @@ fn transform_inner(
             &mut out.replacements,
         );
     }
-    if bindings.structured_values_may_escape_through_user_tags(program) {
-        scope.retain(|_, value| !matches!(value, StaticValue::Obj(_) | StaticValue::Arr(_)));
-    }
 
     // 2′) 预分配 css/keyframes 名称，打破样式互相引用时的求值循环。
     for style in assign_style_names(program, interner, &bindings, seed, class_prefix) {
-        scope.insert(style.local, value::StaticValue::Str(style.value));
+        scope.insert(style.local, style.value);
     }
 
-    // 2″) `createVar()` 是编译器内建 marker：静态替换成可直接插值的 `var(--…)`，动态值
-    // 只通过 `assignVars` 进入 inline style，绝不需要执行用户模块。
-    let create_vars = assign_create_vars(program, interner, &bindings, seed);
-    let mut consumed_create_var_calls = Vec::with_capacity(create_vars.len());
-    for variable in create_vars {
-        scope.insert(
-            variable.local,
-            value::StaticValue::Str(variable.value.clone()),
-        );
+    // JS receives the raw key. Only CSS interpolation includes the fallback.
+    for (&span, variable) in &variables {
+        if !variable.resolved.get() {
+            out.diagnostics.push(
+                Diagnostic::error("createVar 默认值必须是静态字符串、有限数字或 CSS 变量")
+                    .with_code("CRAB_CSS_STATIC_VALUE")
+                    .with_primary(span, "无法安全提取此变量"),
+            );
+            continue;
+        }
         out.replacements
-            .insert(variable.span, js_string_literal(&variable.value));
-        consumed_create_var_calls.push(variable.span);
+            .insert(span, js_string_literal(&variable.key));
     }
 
     let ctx = value::EvalCtx {
+        variables: &variables,
         interner,
         scope: &scope,
         imported: &imported,
@@ -839,7 +898,7 @@ fn transform_inner(
             .iter()
             .map(|binding| (binding.symbol, true))
             .collect(),
-        consumed_create_var_calls: &consumed_create_var_calls,
+        variables: &variables,
     };
     usage.visit_program(program);
 
@@ -935,7 +994,7 @@ struct CssInJsUsage<'a, 'b> {
     interner: &'a Interner,
     out: &'b mut TransformResult,
     safe: FxHashMap<SymbolId, bool>,
-    consumed_create_var_calls: &'a [Span],
+    variables: &'a value::Variables,
 }
 
 impl<'ast> Visit<'ast> for CssInJsUsage<'_, '_> {
@@ -992,7 +1051,7 @@ impl<'ast> Visit<'ast> for CssInJsUsage<'_, '_> {
         if let Expression::Call(call) = expr
             && let Some(binding) = self.bindings.binding_for_expression(&call.callee)
             && binding.kind == BindingKind::CreateVar
-            && self.consumed_create_var_calls.contains(&call.span)
+            && self.variables.contains_key(&call.span)
         {
             for argument in call.arguments.iter() {
                 self.visit_expression(argument);
@@ -1089,7 +1148,7 @@ struct AssignedStyle {
     local: String,
     declaration: Span,
     export_as: Option<String>,
-    value: String,
+    value: StaticValue,
 }
 
 fn assign_style_names(
@@ -1178,7 +1237,11 @@ impl<'ast> Visit<'ast> for NameAssigner<'_> {
                     local,
                     declaration,
                     export_as: None,
-                    value: generated,
+                    value: if binding.kind == BindingKind::Css {
+                        StaticValue::Class(generated)
+                    } else {
+                        StaticValue::Keyframes(generated)
+                    },
                 });
             }
             return;
@@ -1187,21 +1250,82 @@ impl<'ast> Visit<'ast> for NameAssigner<'_> {
     }
 }
 
-struct AssignedVariable {
-    local: String,
-    declaration: Span,
-    value: String,
-    span: Span,
-}
-
-/// `createVar` 只在模块顶层 immutable binding 上静态消解；其它位置保留小型 runtime。
+/// Only top-level consts and literal paths have a stable identity across builds.
 fn assign_create_vars(
     program: &Program,
     interner: &Interner,
     bindings: &BindingRegistry,
     seed: &str,
-) -> Vec<AssignedVariable> {
-    let mut out = Vec::new();
+) -> value::Variables {
+    fn visit(
+        expr: &Expression,
+        path: &str,
+        bindings: &BindingRegistry,
+        interner: &Interner,
+        seed: &str,
+        out: &mut value::Variables,
+    ) {
+        match expr {
+            Expression::Call(c)
+                if !c.optional
+                    && c.arguments.len() <= 1
+                    && bindings
+                        .binding_for_expression(&c.callee)
+                        .is_some_and(|b| b.kind == BindingKind::CreateVar) =>
+            {
+                let slug = generated_name(BindingKind::CreateVar, path, seed, 0, None);
+                out.insert(
+                    c.span,
+                    value::Variable {
+                        key: format!("--crab-css-{slug}"),
+                        resolved: Default::default(),
+                    },
+                );
+            }
+            Expression::Object(o) => {
+                for member in &o.properties {
+                    if let ObjectMember::Property(p) = member
+                        && !p.computed
+                        && !p.method
+                        && p.kind == PropertyKind::Init
+                    {
+                        let key = match p.key {
+                            PropertyKey::Ident(id) => interner.resolve(id.name),
+                            PropertyKey::String(s) => match interner.resolve_js(s.value).as_str() {
+                                Some(k) => k.to_owned(),
+                                None => continue,
+                            },
+                            _ => continue,
+                        };
+                        visit(
+                            &p.value,
+                            &format!("{path}[{key:?}]"),
+                            bindings,
+                            interner,
+                            seed,
+                            out,
+                        );
+                    }
+                }
+            }
+            Expression::Array(a) => {
+                for (i, item) in a.elements.iter().enumerate() {
+                    if let Some(e) = item {
+                        visit(e, &format!("{path}[{i}]"), bindings, interner, seed, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = value::Variables::default();
+    if !bindings
+        .bindings
+        .iter()
+        .any(|b| b.kind == BindingKind::CreateVar)
+    {
+        return out;
+    }
     for statement in program.body.iter() {
         let declaration = match statement {
             Statement::VariableDeclaration(declaration) => Some(*declaration),
@@ -1221,32 +1345,16 @@ fn assign_create_vars(
             continue;
         }
         for declarator in declaration.declarations.iter() {
-            let (Pattern::Ident(identifier), Some(Expression::Call(call))) =
-                (&declarator.id, &declarator.init)
-            else {
-                continue;
-            };
-            let Some(binding) = bindings.binding_for_expression(&call.callee) else {
-                continue;
-            };
-            if binding.kind != BindingKind::CreateVar
-                || call.optional
-                || call.arguments.len() > 1
-                || call
-                    .arguments
-                    .first()
-                    .is_some_and(|argument| !matches!(argument, Expression::StringLiteral(_)))
-            {
-                continue;
+            if let (Pattern::Ident(identifier), Some(expr)) = (&declarator.id, &declarator.init) {
+                visit(
+                    expr,
+                    &interner.resolve(identifier.name),
+                    bindings,
+                    interner,
+                    seed,
+                    &mut out,
+                );
             }
-            let local = interner.resolve(identifier.name);
-            let slug = generated_name(BindingKind::CreateVar, &local, seed, 0, None);
-            out.push(AssignedVariable {
-                local,
-                declaration: identifier.span,
-                value: format!("var(--crab-css-{slug})"),
-                span: call.span,
-            });
         }
     }
     out
@@ -1332,7 +1440,7 @@ impl Collector<'_, '_> {
             BindingKind::GlobalStyle => "globalStyle",
             _ => return,
         };
-        let (body, mut diagnostics) = render_template(
+        let (mut body, mut diagnostics, classes) = render_template(
             template.quasi,
             self.ctx,
             self.interner,
@@ -1341,11 +1449,30 @@ impl Collector<'_, '_> {
             binding.kind.syntax_context(),
         );
         self.out.diagnostics.append(&mut diagnostics);
-        let syntax = CssSyntaxTree::parse_with_context(
-            &body,
-            Span::new(0, body.len() as u32),
-            binding.kind.syntax_context(),
-        );
+        let parse = |text: &str| {
+            CssSyntaxTree::parse_with_context(
+                text,
+                Span::new(0, text.len() as u32),
+                binding.kind.syntax_context(),
+            )
+        };
+        let mut syntax = parse(&body);
+        if !classes.is_empty() {
+            let mut offsets = Vec::new();
+            selector_classes(&syntax.nodes, &syntax.items, &classes, &mut offsets);
+            if !offsets.is_empty() {
+                let mut rewritten = String::with_capacity(body.len() + offsets.len());
+                let mut start = 0;
+                for offset in offsets {
+                    rewritten.push_str(&body[start..offset]);
+                    rewritten.push('.');
+                    start = offset;
+                }
+                rewritten.push_str(&body[start..]);
+                body = rewritten;
+                syntax = parse(&body);
+            }
+        }
 
         if binding.kind == BindingKind::Css && contains_global_escape(&syntax.nodes, &syntax.items)
         {
@@ -1432,6 +1559,35 @@ impl Collector<'_, '_> {
                     .insert(template.span, "void 0".to_string());
             }
             _ => {}
+        }
+    }
+}
+
+/// A class in a selector needs a dot. Quoted strings and declaration values
+/// keep the JS spelling, even when another interpolation follows the class.
+fn selector_classes(
+    nodes: &[CssSyntaxNode],
+    items: &[CssSyntaxItem],
+    classes: &[u32],
+    offsets: &mut Vec<usize>,
+) {
+    fn selectors(nodes: &[CssSyntaxNode], classes: &[u32], offsets: &mut Vec<usize>) {
+        for node in nodes {
+            match node.kind {
+                CssSyntaxKind::Ident(_) if classes.binary_search(&node.span.lo).is_ok() => {
+                    offsets.push(node.span.lo as usize)
+                }
+                CssSyntaxKind::Function(_) => selectors(&node.children, classes, offsets),
+                _ => {}
+            }
+        }
+    }
+    for item in items {
+        if matches!(item.kind, CssSyntaxItemKind::QualifiedRule) {
+            selectors(item.nodes(nodes), classes, offsets);
+        }
+        if let Some(block) = item.block(nodes) {
+            selector_classes(&block.children, &item.children, classes, offsets);
         }
     }
 }
@@ -1538,7 +1694,8 @@ fn render_template(
     bindings: &BindingRegistry,
     tag_name: &str,
     syntax_context: CssSyntaxContext,
-) -> (String, Vec<Diagnostic>) {
+) -> (String, Vec<Diagnostic>, Vec<u32>) {
+    let mut classes = Vec::new();
     let mut out = String::new();
     let mut diags = Vec::new();
     // 记录求值失败的插值在 out 中的位置，稍后按声明边界回删。
@@ -1574,7 +1731,12 @@ fn render_template(
             continue;
         }
         match evaluated.as_ref().and_then(|v| v.to_css()) {
-            Some(text) => out.push_str(&strip_lines(&text)),
+            Some(text) => {
+                if matches!(evaluated, Some(StaticValue::Class(_))) && !out.ends_with('.') {
+                    classes.push(out.len() as u32);
+                }
+                out.push_str(&strip_lines(&text));
+            }
             None => {
                 bad_spots.push(out.len());
                 diags.push(
@@ -1587,7 +1749,7 @@ fn render_template(
                         "支持：字面量、模板字符串、对象/数组字面量、成员访问、顶层 const 与它们的静态 ESM import",
                     )
                     .with_note(
-                        "动态值请使用 createVar() 声明 CSS 变量，并通过 assignVars() 显式赋值；Wake 不执行用户模块或函数",
+                        "动态值请使用 createVar() 声明 CSS 变量，通过 style={{ [变量名]: 值 }} 赋值。函数只支持可静态分析的单返回表达式",
                     ),
                 );
             }
@@ -1595,9 +1757,10 @@ fn render_template(
     }
 
     if !bad_spots.is_empty() {
+        classes.clear();
         out = drop_declarations_at(&out, &bad_spots, syntax_context);
     }
-    (out, diags)
+    (out, diags, classes)
 }
 
 /// 删除包含指定位置的声明。声明边界由共享 CSS CST 提供。

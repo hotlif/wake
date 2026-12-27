@@ -1,0 +1,26 @@
+{
+  "babel/typescript/cast/invalid-private-name-as-or-satisfies/input.ts": {
+    "rule": "private-scope",
+    "sha256": "5d235d9a682956194aee3b5d550fa57716cf4823ef41437815a139565e91e5e4"
+  },
+  "babel/typescript/class/abstract/input.ts": {
+    "rule": "duplicate-default",
+    "sha256": "c13da97825b3c67c3353bf446955767db0e6a2de4ef965d44c7df853c9c7af66"
+  },
+  "babel/typescript/class/constructor-with-modifier-names/input.ts": {
+    "rule": "duplicate-constructor",
+    "sha256": "a96776561426b407ed89cf89d2ddeb622ab2750e69bd03891a7453a917c66e10"
+  },
+  "typescript/conformance/async/es6/asyncWithVarShadowing_es6.ts": {
+    "rule": "catch-binding",
+    "sha256": "79f977d357ff881b9058d1e77dc09bf36b78e4d71d9c67f0f4056a18a5a91389"
+  },
+  "typescript/conformance/classes/members/privateNames/privateNameStaticAccessorssDerivedClasses.ts": {
+    "rule": "private-scope",
+    "sha256": "b4e28f3e94484a56ba6f8c02ce876dcd28a0c3b52af6ff3beaf52ede94ff151c"
+  },
+  "typescript/conformance/es6/moduleExportsSystem/topLevelVarHoistingCommonJS.ts": {
+    "rule": "strict-with",
+    "sha256": "8f7840dc2eda47058a94beb57aafa8787a7caf9c2b315c7a1c96a722a37a9766"
+  }
+}

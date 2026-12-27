@@ -1,6 +1,6 @@
 //! # Chunk 图（代码分割，DESIGN §6.3 / PLAN §6.5）
 //!
-//! 纯函数 [`compute_chunk_graph`]：从「每模块静态/动态依赖边」算出 chunk 划分。**无 wake_turbo
+//! 纯函数 [`compute_chunk_graph`]：从「每模块静态/动态依赖边」算出 chunk 划分。**无 wake_dataflow_engine
 //! 任务、无 IO**——在驱动线程跑，不计入引擎 `exec_count`，输出确定（同输入逐字节一致）。
 //!
 //! ## 算法（「每 root 静态闭包 + owner 集分桶」）
@@ -98,6 +98,11 @@ pub(crate) fn plan_chunks(
     async_roots.sort_unstable();
     async_roots.dedup();
     async_roots.retain(|r| *r != entry_id);
+    // A global runtime with only the entry root has no split points.
+    // Isolated delivery still needs the explicit entry plan.
+    if async_roots.is_empty() && !isolated {
+        return None;
+    }
 
     let mut roots: Vec<u32> = vec![entry_id];
     roots.extend(async_roots.iter().copied());
@@ -202,6 +207,16 @@ pub(crate) fn connect_chunks(
         .flat_map(|plan| plan.modules.iter().map(move |id| (*id, plan.id)))
         .collect();
 
+    // No static or dynamic edge can cross a single chunk boundary.
+    if chunks.len() == 1 {
+        return ChunkGraph {
+            module_chunk,
+            chunks,
+            chunk_deps: FxHashMap::default(),
+            chunk_dynamic_deps: FxHashMap::default(),
+        };
+    }
+
     // 6. chunk 间静态依赖边。
     let mut chunk_deps: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     for (&m, e) in edges {
@@ -284,6 +299,9 @@ mod tests {
             (1, edge(&[], &[], "util")),
         ]);
         assert!(compute_chunk_graph(&g, 0, 2).is_none());
+        let isolated = plan_chunks(&g, 0, 2, true).unwrap();
+        assert_eq!(isolated.len(), 1);
+        assert_eq!(isolated[0].modules, [0, 1]);
     }
 
     #[test]

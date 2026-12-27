@@ -129,12 +129,19 @@ pub struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    html_comments: bool,
+    typescript: bool,
     diagnostics: Vec<Diagnostic>,
     brace_stack: Vec<Brace>,
     comment_events: Option<Vec<CommentEvent>>,
 }
 
 impl<'a> Lexer<'a> {
+    pub fn set_source_options(&mut self, html_comments: bool, typescript: bool) {
+        self.html_comments = html_comments;
+        self.typescript = typescript;
+    }
+
     pub fn new(src: &'a str) -> Lexer<'a> {
         Self::new_impl(src, false)
     }
@@ -156,6 +163,8 @@ impl<'a> Lexer<'a> {
             src,
             bytes: src.as_bytes(),
             pos: start,
+            html_comments: false,
+            typescript: false,
             diagnostics: Vec::new(),
             brace_stack: Vec::new(),
             comment_events: collect_comments.then(Vec::new),
@@ -390,6 +399,7 @@ impl<'a> Lexer<'a> {
     /// 跳过空白、换行与注释，返回其间是否出现过换行（ASI 用）。
     fn skip_trivia(&mut self) -> bool {
         let mut newline = false;
+        let start = self.pos;
         while let Some(b) = self.peek() {
             match b {
                 b' ' | b'\t' | 0x0B | 0x0C => self.bump(),
@@ -413,7 +423,16 @@ impl<'a> Lexer<'a> {
                     }
                     _ => break, // 真正的 `/` token，交给分派
                 },
-                0xEF | 0xE2 | 0xC2 => {
+                b'<' if self.html_comments && self.bytes[self.pos..].starts_with(b"<!--") => {
+                    self.skip_line_comment()
+                }
+                b'-' if self.html_comments
+                    && (newline || start == 0)
+                    && self.bytes[self.pos..].starts_with(b"-->") =>
+                {
+                    self.skip_line_comment()
+                }
+                0xEF | 0xE2 | 0xC2 | 0xE1 | 0xE3 => {
                     // 可能是非 ASCII 空白（U+FEFF BOM / U+2028/2029 行分隔 / U+00A0 NBSP 等）。
                     if let Some(consumed) = self.try_skip_unicode_space() {
                         newline |= consumed;
@@ -474,7 +493,8 @@ impl<'a> Lexer<'a> {
                         b'*' => {
                             if self.peek_at(1) == Some(b'/') {
                                 self.pos += 2;
-                                return newline;
+                                return newline
+                                    || self.src[lo..self.pos].contains(['\u{2028}', '\u{2029}']);
                             }
                             self.bump(); // 孤立的 `*`，继续
                         }
@@ -499,6 +519,10 @@ impl<'a> Lexer<'a> {
                 Some(true)
             }
             // 各类 Unicode 空白 + BOM。
+            '\u{85}' if self.typescript => {
+                self.pos += len;
+                Some(false)
+            }
             '\u{00A0}'
             | '\u{FEFF}'
             | '\u{1680}'
@@ -531,6 +555,14 @@ impl<'a> Lexer<'a> {
                 i += 1;
             } else if b == b'\\' || b >= 0x80 {
                 // 遇到转义或非 ASCII → 转慢路径重扫（它会把 pos 重置到 lo）。
+                if b >= 0x80
+                    && !self.src[i..]
+                        .chars()
+                        .next()
+                        .is_some_and(is_non_ascii_id_continue)
+                {
+                    break;
+                }
                 return self.scan_ident_slow(lo);
             } else {
                 break;

@@ -133,7 +133,7 @@ jobs:
       - run: node scripts/build/stage-core.mjs
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-lint-sdk,npm/wake-core
+          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/wake-lint-sdk,npm/wake-core
       - name: Test and build from verified inputs
         run: |
           cargo test --workspace --locked --offline
@@ -395,11 +395,12 @@ jobs:
       - run: node scripts/build/stage-core.mjs
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-lint-sdk,npm/wake-core
+          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/wake-lint-sdk,npm/wake-core
       - run: npm pack ./npm/wake-core --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/wake --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/css --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts
+      - run: npm pack ./npm/wake-polyfill --ignore-scripts --pack-destination artifacts
       - run: npm pack ./npm/wake-lint-sdk --ignore-scripts --pack-destination artifacts
       - uses: actions/upload-artifact@v7
         with:
@@ -437,6 +438,7 @@ jobs:
             '@crab-dev/css'
             '@crab-dev/aot-dom'
             '@crab-dev/wake'
+            'wake-polyfill'
             '@crab-dev/wake-lint-sdk'
             '@crab-dev/wake-core'
             '@crab-dev/wake-core-darwin-arm64'
@@ -515,6 +517,11 @@ jobs:
                 extracted="$(mktemp -d)"
                 tar -xzf "$archive" -C "$extracted"
                 node --input-type=module -e 'import { verifyBrowserArtifact } from "./scripts/build/verify-browser-artifact.mjs"; verifyBrowserArtifact(process.argv[1])' "$extracted/package/dist/browser/wake_browser.wasm"
+                ;;
+              'wake-polyfill')
+                test "$native_count" -eq 0
+                test "$(stat -c%s "$archive")" -le 131072
+                grep -qx 'package/modules/es.array.to-sorted.js' <<<"$list"
                 ;;
               '@crab-dev/wake-lint-sdk')
                 test "$native_count" -eq 0

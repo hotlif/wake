@@ -1,3 +1,4 @@
+import { enqueueMicrotask } from './microtask.js'
 import type { Key, Child, Cleanup, TextCell } from '../types/index.js'
 import type { Root, Source, Observer } from './reactivity.js'
 type RowSlot = Source & { name: string; before: unknown }
@@ -16,6 +17,7 @@ import { addCleanup, afterChildren, binding, commit, deferMutation, inside, inva
 import { attachRef } from './refs.js'
 export { mergeRefs } from './refs.js'
 
+const hasOwn = Object.hasOwn || ((object: object, key: PropertyKey) => Object.prototype.hasOwnProperty.call(object, key))
 const factory = Symbol('mount')
 const templateSpec = Symbol()
 const templateProps = Symbol()
@@ -143,7 +145,7 @@ export function mergeProps(...sources) {
       for (const key of sourceKeys(source)) {
         // The last occurrence determines precedence against other spellings
         // of the same DOM target. Component props still expose both names.
-        if (Object.hasOwn(next, key)) delete next[key]
+        if (hasOwn(next, key)) delete next[key]
         next[key] = source
       }
     }
@@ -152,11 +154,11 @@ export function mergeProps(...sources) {
   function publish(next) {
     if (next === byName) return false
     for (const key of Object.keys(next)) {
-      if (!Object.hasOwn(view, key)) Object.defineProperty(view, key, {
+      if (!hasOwn(view, key)) Object.defineProperty(view, key, {
         configurable: true, enumerable: true, get: () => byName[key]?.[key],
       })
     }
-    for (const key of Object.keys(view)) if (!Object.hasOwn(next, key)) delete view[key]
+    for (const key of Object.keys(view)) if (!hasOwn(next, key)) delete view[key]
     byName = next
     return true
   }
@@ -189,7 +191,7 @@ function applyStyle(node, style, previous) {
   const keys = previous && Object.keys(previous)
   let replay = false
   if (keys) for (const name of keys) {
-    if (!style || !Object.hasOwn(style, name)) {
+    if (!style || !hasOwn(style, name)) {
       set(name, null)
       replay = true
     }
@@ -256,7 +258,7 @@ function applySelection(node, value, defaults = false) {
 
 type Control = { composing?: boolean; value?: unknown; cancel?: Cleanup }
 function controlSelection(owner, node, value, state: Control = {}) {
-  if (!Object.hasOwn(state, 'value')) addCleanup(owner, () => state.cancel?.())
+  if (!hasOwn(state, 'value')) addCleanup(owner, () => state.cancel?.())
   state.value = value
   if (value == null) {
     state.cancel?.()
@@ -427,7 +429,7 @@ function watchComposition(node, input) {
     input.composing = event.type === 'compositionstart'
     if (input.composing) return
     // Let the native compositionend and input handlers see the draft first.
-    queueMicrotask(() => {
+    enqueueMicrotask(() => {
       if (owner.active && !input.composing && active.has('value')) {
         writeField(node, 'value', readAttribute(row?.props ?? props, 'value'))
       }
@@ -478,7 +480,7 @@ function liveAttributes(owner, node, props, row, write) {
     return observe(owner, () => {
       row?.track(name)
       const source = row?.props ?? props
-      return !row || Object.hasOwn(source, name) ? readAttribute(source, name) : undefined
+      return !row || hasOwn(source, name) ? readAttribute(source, name) : undefined
     }, value => update(name, value, target), name === 'value' || name === 'checked')
   }
   return {
@@ -687,7 +689,7 @@ function rowProps(props, type, scope) {
           const value = this.props[name] as (() => unknown) | undefined
           return name !== 'children' && value?.[binding] ? value() : value
         }
-        if (!Object.hasOwn(target, name)) this.track(name)
+        if (!hasOwn(target, name)) this.track(name)
       }
       return Reflect.get(target, name, receiver)
     }
@@ -746,9 +748,9 @@ function rowProps(props, type, scope) {
       if (different) {
         const view = this.view
         if (view) {
-          for (const name of Object.keys(view)) if (!Object.hasOwn(this.props, name)) delete view[name]
+          for (const name of Object.keys(view)) if (!hasOwn(this.props, name)) delete view[name]
           for (const name of names) {
-            if (!Object.hasOwn(view, name)) defineProp(view, name, this)
+            if (!hasOwn(view, name)) defineProp(view, name, this)
           }
         }
         this.names = names
@@ -836,6 +838,10 @@ function hostChildren(row: LiveRow, retained: boolean) {
 
 function element(owner, parent, end, type, props, row?: LiveRow, node = createElement(parent, type), retained = false) {
   append(owner, parent, end, node)
+  return elementChildren(owner, node, type, props, row, retained)
+}
+
+function elementChildren(owner, node, type, props, row, retained) {
   // HTML void elements must not receive even an empty dynamic marker.
   if (/^(area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/i.test(type) && node.namespaceURI !== svg) return node
   if (row) dynamic(owner, node, null, hostChildren(row, retained))
@@ -1744,7 +1750,7 @@ export function jsxHtml(type, props, key?: Key) {
 
 // Keyed factories carry the reconciler. A mount that only uses basic JSX
 // and primitive bindings has no direct reference to the list implementation.
-function createFactory(type, props, key, write) {
+function createFactory(type, props, key, write, mountElement: (owner: Root, parent, end, tag: string, props, row: LiveRow, node, keyed: boolean, key?: Key) => Element = element) {
   const mountChild = (owner, parent, end, row) => {
     const spread = props[refreshProps]
     const keyed = !!row
@@ -1759,18 +1765,18 @@ function createFactory(type, props, key, write) {
       if (keyed && !spread) return render(owner, parent, end, type(view))
       return component(owner, parent, end, type, view)
     }
-    if (type === 'style' && Object.hasOwn(props, 'nonce')) {
+    if (type === 'style' && hasOwn(props, 'nonce')) {
       const node = createElement(parent, type)
       return attributes(owner, node, props, write, row, () => element(owner, parent, end, type, props, row, node))
     }
-    const node = element(owner, parent, end, type, props, row, undefined, keyed)
+    const node = mountElement(owner, parent, end, type, props, row, undefined, keyed, key)
     attributes(owner, node, props, write, row)
-    if (!type.includes('-') && !Object.hasOwn(props, 'ref') && !spread) return node
+    if (!type.includes('-') && !hasOwn(props, 'ref') && !spread) return node
   }
   mountChild[factory] = key == null ? true : reconcile
   mountChild.type = type
   mountChild.props = props
-  if (key == null) mountChild.withKey = id => createFactory(type, props, id, write)
+  if (key == null) mountChild.withKey = id => createFactory(type, props, id, write, mountElement)
   if (key != null) {
     mountChild.key = key
     mountChild.createRow = rowProps
@@ -1787,7 +1793,7 @@ export function mapElement(child, map) {
   }
   const props = mergeProps(elementProps(child), () => {
     const overrides = map(child.type, elementProps(child))
-    if (Object.hasOwn(overrides, 'key')) throw new TypeError('Cannot replace the editor key')
+    if (hasOwn(overrides, 'key')) throw new TypeError('Cannot replace the editor key')
     return overrides
   })
   return createFactory(child.type, props, child.key, attach)
@@ -2470,4 +2476,11 @@ export function mount(container: Element | DocumentFragment, child: Child): Clea
   try { commit(() => inside(root, () => render(root, container, null, child))) }
   catch (error) { release(root); throw error }
   return () => release(root)
+}
+
+// Internal host primitives for the development JSX runtime. The public
+// production entries select their exports explicitly and never import HMR.
+export {
+  anchor, applySelection, attach, attribute, createFactory, element, elementChildren,
+  eventName, factory, hasOwn, html, insert, rangeParent, propSource, release, removeOwned, render
 }

@@ -44,6 +44,7 @@ fn directive_helper_program(interner: &Interner) -> wake_ecma_ast::ModuleAst {
         let keep_span = span_of("keep(__wake_iter,__wake_object,__wake_for_of)");
         let boot_span = span_of("boot()");
         let mut program = Program::new_in(arena, SourceType::Script);
+        program.strict = true;
         let mut keep_arguments = AVec::new_in(arena);
         for name in ["__wake_iter", "__wake_object", "__wake_for_of"] {
             keep_arguments.push(Expression::Identifier(
@@ -364,8 +365,8 @@ fn ts_7_erasure_matrix_reparses_as_javascript() {
              export { type Options } from './options.js';
              export const ready: boolean = true;",
             SourceType::TypeScript,
-            &["export const ready = true"],
-            &["./row.js", "./config.js", "./result.js", "./options.js", ": boolean"],
+            &["export const ready = true","./config.js","./options.js"],
+            &["./row.js", "./result.js", ": boolean"],
         ),
         (
             "value-bearing TypeScript",
@@ -563,7 +564,7 @@ fn ts_namespace_desugars() {
 fn ts_parameter_properties() {
     // 参数属性 → 构造函数体注入 `this.x = x`（super 之后）。
     let js = strip_ts(
-        "class A {\n\
+        "class A extends Base {\n\
            constructor(private x: number, public readonly y: string) {\n\
              super();\n\
              this.z = 1;\n\
@@ -1679,7 +1680,7 @@ fn roundtrip_modules() {
         "export function f() {}",
         "export default class {}",
         "export default 42;",
-        "export { a, b as c };",
+        "const a=1,b=2;export { a, b as c };",
         "export { d } from 'm';",
         "export * from 'm';",
         "export * as ns from 'm';",
@@ -1783,7 +1784,7 @@ fn var_initializer_stays_inside_block() {
          } f();",
     );
     assert!(
-        js.contains("{var x=1;}") && js.contains("console.log(x)") && js.contains("consume(x)"),
+        js.contains("{var x=1}") && js.contains("console.log(x)") && js.contains("consume(x)"),
         "var 初始化器必须留在原块: {js}"
     );
 }
@@ -1800,7 +1801,7 @@ fn var_initializers_in_distinct_blocks_are_not_joined() {
          } f();",
     );
     assert!(
-        js.contains("{var x=1;}{var y=2;}")
+        js.contains("{var x=1}{var y=2}")
             && js.contains("console.log(x+y)")
             && js.contains("consume(x,y)"),
         "不同块的 var 初始化器不得被提升/合并: {js}"
@@ -1818,7 +1819,7 @@ fn var_initializer_stays_inside_condition() {
          } f();",
     );
     assert!(
-        js.contains("if(condition()){var x=make();}")
+        js.contains("if(condition()){var x=make()}")
             && js.contains("consume(x)")
             && js.contains("observe(x)"),
         "条件内 var 初始化器不得提前求值: {js}"
@@ -2452,7 +2453,8 @@ fn preserved_commonjs_dynamic_scope_keeps_binding_and_localizes_with_fallback() 
     let interner = Interner::new();
     let source = "import {value} from './dep.js';with(box){globalThis.inside=value}globalThis.outside=value;";
     let parsed = parse(source, &interner, SourceType::Script);
-    assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.diagnostics.len(), 1);
+    assert!(parsed.diagnostics[0].message.contains("import"));
     let generated = parsed.module.with_ast(|program| {
         let mut input = wake_ecma_minify::OptimizeInput::new(source);
         input.minify = false;
@@ -2599,7 +2601,11 @@ fn import_attributes_emitted() {
 #[test]
 fn import_attributes_do_not_swallow_with_statement() {
     // 反例：换行后的 `with (o) {}` 是 with 语句，不能被吞成引入属性子句。
-    let js = run("import x from 'm'\nwith (o) { y }");
+    let it = Interner::new();
+    let result = parse("import x from 'm'\nwith (o) { y }", &it, SourceType::Module);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].message.contains("with"));
+    let js = result.module.with_ast(|ast| codegen(ast, &it));
     assert!(js.contains("import x from \"m\";"), "{js}");
     assert!(js.contains("with (o)"), "{js}");
 }
@@ -2756,4 +2762,152 @@ fn optimized_bundled_fixture(
             crate::codegen_optimized_with_map(&optimized, &interner, &NoLinker, true);
         (plain, mapped, mappings)
     })
+}
+
+#[test]
+fn direct_effect_emission_matches_full_finalization() {
+    struct Link;
+    impl crate::ModuleLinker for Link {
+        fn synchronous_effect_target(&self, s: &str) -> Option<u32> {
+            self.module_id(s, crate::ModuleRequestKind::StaticImport)
+        }
+        fn module_id(&self, s: &str, _: crate::ModuleRequestKind) -> Option<u32> {
+            Some(if s == "./a" { 7 } else { u32::MAX })
+        }
+    }
+    let source = "import './a'; logger.info('😄'); import './b'; import './a';";
+    let interner = Interner::new();
+    let parsed = parse(source, &interner, SourceType::Module);
+    parsed.module.with_ast(|program| {
+        for no_marker in [false, true] {
+            for mapped in [true, false] {
+                let run = |full| {
+                    let mut input = wake_ecma_minify::OptimizeInput::new(source);
+                    input.minify = false;
+                    input.drop_debugger = full;
+                    input.set_bundled_commonjs(true);
+                    let optimized = optimize_fixture(program, &interner, &input).unwrap();
+                    let facts = crate::bundled_module_facts(&optimized, &Link, no_marker);
+                    assert_eq!(
+                        crate::typed::emit_effects(&optimized, &facts, mapped).is_some(),
+                        !full
+                    );
+                    let count = optimized.typed_program().symbols().len();
+                    (
+                        count,
+                        crate::codegen_owned_optimized_with_requests(
+                            optimized, &Link, no_marker, None, mapped,
+                        ),
+                    )
+                };
+                let (count, a) = run(false);
+                let (general, b) = run(true);
+
+                assert_eq!(a.0, b.0);
+                assert_eq!(a.1.mappings, b.1.mappings);
+                assert_eq!(a.1.names, b.1.names);
+                assert_eq!(a.2, b.2);
+                assert_eq!(a.3, b.3);
+                assert_eq!(a.2.len(), 3);
+                assert!(count < general);
+            }
+        }
+    });
+}
+
+#[test]
+fn effect_emission_falls_back_for_external_and_async_edges() {
+    struct Async;
+    impl crate::ModuleLinker for Async {
+        fn module_id(&self, _: &str, _: crate::ModuleRequestKind) -> Option<u32> {
+            Some(42)
+        }
+        fn is_async_module(&self, _: u32) -> bool {
+            true
+        }
+    }
+    let source = "import './dep'; console.log('done');";
+    let interner = Interner::new();
+    let parsed = parse(source, &interner, SourceType::Module);
+    parsed.module.with_ast(|program| {
+        for linker in [&Async as &dyn crate::ModuleLinker, &NoLinker] {
+            let emit = |full| {
+                let mut input = wake_ecma_minify::OptimizeInput::new(source);
+                input.minify = false;
+                input.drop_debugger = full;
+                input.set_bundled_commonjs(true);
+                let optimized = optimize_fixture(program, &interner, &input).unwrap();
+                let facts = crate::bundled_module_facts(&optimized, linker, false);
+                assert!(crate::typed::emit_effects(&optimized, &facts, true).is_none());
+                crate::codegen_owned_optimized_with_requests(optimized, linker, false, None, true)
+            };
+            let a = emit(false);
+            let b = emit(true);
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.mappings, b.1.mappings);
+            assert_eq!(a.1.names, b.1.names);
+            assert_eq!(a.2, b.2);
+            assert_eq!(a.3, b.3);
+        }
+    });
+}
+
+#[test]
+fn syntax_baseline_preserves_ambiguous_heads_and_default_iife() {
+    for (src, expected) in [
+        (r"for (\u0061sync of xs) {}", "for ((async) of"),
+        (r"for (using \u006ff of xs) {}", r"using \u006ff of"),
+        (
+            "export default (function(){return 1})()",
+            "export default (function",
+        ),
+        ("var\u{2028}x\u{2029}=1;", "var x"),
+        ("const n = {valueOf(){return 4n}} / 2n;", "/ 2n"),
+    ] {
+        let js = run(src);
+        assert!(js.contains(expected), "{src} -> {js}");
+        assert_eq!(run(&js), js);
+    }
+}
+
+#[test]
+fn generator_decorators_keep_suspension_outside_the_class_initializer() {
+    let js = strip_ts("function* f(){ @(yield 1) class C { @(yield 2) m(){} } }");
+    assert!(js.contains("var __esDecorate="), "{js}");
+    assert!(js.contains("})(yield 1,yield 2)"), "{js}");
+    assert!(!js.contains("=[yield"), "{js}");
+}
+
+#[test]
+fn ts_erasure_distinguishes_conditional_arrows_from_return_annotations() {
+    for (input, expected) in [
+        ("a ? (b) : c => d;", "a ? b : c => d;"),
+        ("a ? (b): C => (d) : e => f;", "a ? b => d : e => f;"),
+        ("f<<T>(a: T) => void>();", "f();"),
+        ("new A < B > C;", "new A() < B > C;"),
+    ] {
+        assert_eq!(strip_ts(input), run(expected), "{input}");
+    }
+}
+
+#[test]
+fn early_error_boundaries_survive_codegen() {
+    for source in [
+        "- -x; + ++x; (-x)**y;",
+        "new (import('m').C)()",
+        "function f(){'use\\x20strict';with(o){x;}}",
+    ] {
+        let it = Interner::new();
+        let parsed = parse(source, &it, SourceType::Script);
+        assert!(!parsed.has_errors());
+        let js = parsed.module.with_ast(|ast| codegen(ast, &it));
+        let result = parse(&js, &it, SourceType::Script);
+        assert!(
+            !result.has_errors(),
+            "{source} -> {js} {:?}",
+            result.diagnostics
+        );
+    }
+    strip_ts("export class A{} export namespace A { export const x=1; }");
+    strip_ts("namespace N { export class N{} }");
 }

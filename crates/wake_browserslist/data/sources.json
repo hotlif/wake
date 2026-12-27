@@ -1,0 +1,24 @@
+{
+  "@babel/compat-data": {
+    "version": "7.29.17",
+    "license": "MIT",
+    "archive_sha512": "a42fc708d0759685d808b07d4bb14389e58a2625c7f0b25350616f5409beee15942818cbd3b11cbd5213347f4a957752fd34d26c28591d9098c7fc9a83a2db47",
+    "sha256": {
+      "data/plugins.json": "574be4d30480fa3b7efb4fd6462a3921c7a8190fe169215cb94ad02f4cc11657",
+      "data/plugin-bugfixes.json": "c24955f310c54985039a6573ac19b2f45073f64d889b16a9e1ec77cac1e22fd4",
+      "LICENSE": "117da2af0d4ce0fe1c8e19b5cff9dcd806adf973d328d27b11d4448c4ff24f76",
+      "package.json": "983c5141224d30c9b535eea9a1bc67cbc77cde7e758850a3c28b78cc8e0124cb"
+    }
+  },
+  "core-js-compat": {
+    "version": "3.52.0",
+    "license": "MIT",
+    "archive_sha512": "2e6b356adaa57ca3c9c9ce1e07784c60da1151605af25ca0d93c99c1f7f635d9c64cb722b8e2e925f9ef6aeadf6ffe4bde96438aa897bc9e951e3d92421554bb",
+    "sha256": {
+      "data.json": "aeda85a65f9bca9919cb6696dece76544cd6ce50dc9d726fdd09de6d0b154a48",
+      "modules.json": "0023f4fb1e89a9a93f46256e721bfdf1f4c3cc00b537d2cb3459296eea925b4a",
+      "LICENSE": "b87653fff2d44426ab5cd4723cee3b1364dc8d35a0acdf098c54689543123bf8",
+      "package.json": "3dfb4a2e371550b5c6b4fae8587f5551a7b1adc68b2ca2fd84e31f56deb708c6"
+    }
+  }
+}

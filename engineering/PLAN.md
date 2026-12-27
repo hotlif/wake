@@ -10,7 +10,7 @@
 
 ### 0.6 红绿失效 spike
 
-以单线程参考模型验证 revision、深校验和早期截断，保留在 `wake_turbo::spike` 作为并发引擎的对拍基准。
+以单线程参考模型验证 revision、深校验和早期截断，保留在 `wake_dataflow_engine::incremental::spike` 作为并发引擎的对拍基准。
 
 ## 1. 工程基线与 Gate-1
 

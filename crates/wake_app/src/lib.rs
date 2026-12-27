@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread;
@@ -26,6 +26,7 @@ use wake_common::{
     Diagnostic, FileSystem, OsFileSystem, OwnedFileTree, OwnedFileTreeBuilder,
     OwnedOverlayFileSystem, ProjectedRelativePath, SourceFile,
 };
+use wake_dataflow_engine::worker::flow::{Completion, Flow};
 
 pub use wake_config::{
     ContainerName, ExposeConfig, ExposeKey, ExposeMode, FederationOptions, RemoteConfig,
@@ -36,13 +37,13 @@ pub use wake_dev_server::{
     WatchRegistrationState, WatchTreeFilter, reconcile_watch_interests,
 };
 pub use wake_docs::{DocsMode, DocsPresentation};
-use wake_ecma_transform::{BrowserTarget, TargetEnv};
 pub use wake_test_contract::protocol::WatchControl as TestWatchControl;
 pub use wake_test_contract::{
     TestCaseResult, TestDiagnostic, TestEnvironmentKind, TestFailure, TestLeakKind, TestOptions,
     TestRunResult, TestStatus, TestSuiteResult, TestSuiteStatus, TestTerminationReason,
     WorkerOverride,
 };
+use wake_transform_ecma_env::{BrowserTarget, TargetEnv};
 
 mod directory_output;
 mod docs_test;
@@ -58,6 +59,7 @@ mod lint;
 mod output;
 mod test_session;
 mod topology;
+mod typescript;
 
 use directory_output::{GeneratedFiles, collect_output_tree_files, commit_staged_output};
 #[cfg(test)]
@@ -95,8 +97,8 @@ pub use lint::{
     LintContext, LintDiagnosticInfo, LintDocument, LintEffectiveConfig, LintEffectiveRule,
     LintFileResult, LintFixInfo, LintFixMode, LintProjectOptions, LintProjectResult,
     LintRuleCatalog, LintSnapshot, LintStdin, LintTextEdit, LintWatchEvent, LintWatcher,
-    lint_project, parse_lint_environment_argument, parse_lint_global_argument,
-    parse_lint_rule_argument,
+    SourceCheck, check_sources, lint_project, parse_lint_environment_argument,
+    parse_lint_global_argument, parse_lint_rule_argument,
 };
 use output::{
     ExactOutput, RecordingFileSystem, acquire_output_commit_lock, is_output_commit_lock_path,
@@ -423,31 +425,57 @@ struct ResolvedBundleOptions {
     cache: bool,
 }
 
-#[derive(Debug, Default)]
+// Closing admission and counting active publications must linearize on
+// the same word. The low bits remain valid even after cancellation.
+const CANCELLED: usize = 1 << (usize::BITS - 1);
+
+#[derive(Default)]
 struct CancellationState {
-    cancelled: AtomicBool,
-    commit_gate: RwLock<()>,
+    admission: AtomicUsize,
+    drained: wake_dataflow_engine::Signal,
 }
 
-#[derive(Debug, Clone, Default)]
+struct CommitPermit<'a>(&'a CancellationState);
+
+impl Drop for CommitPermit<'_> {
+    fn drop(&mut self) {
+        if self.0.admission.fetch_sub(1, Ordering::AcqRel) == CANCELLED + 1 {
+            self.0.drained.notify(true);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct CancellationToken(Arc<CancellationState>);
 
+impl std::fmt::Debug for CancellationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancellationToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
 impl CancellationToken {
+    /// Close admission immediately, including when called from a worker.
+    pub fn request_cancel(&self) {
+        self.0.admission.fetch_or(CANCELLED, Ordering::AcqRel);
+    }
+
+    /// Synchronous host fence for publications admitted before cancellation.
     pub fn cancel(&self) {
-        // Publish cancellation before waiting for an in-flight commit. This prevents a second
-        // operation from entering through an implementation-dependent reader preference while a
-        // cancellation writer is queued. A commit which already passed the read-side fence
-        // linearizes first; cancel() still waits for it to leave before returning.
-        self.0.cancelled.store(true, Ordering::Release);
-        let _gate = self
-            .0
-            .commit_gate
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.request_cancel();
+        loop {
+            let observed = self.0.drained.observe();
+            if self.0.admission.load(Ordering::Acquire) == CANCELLED {
+                return;
+            }
+            self.0.drained.wait(observed);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::Acquire)
+        self.0.admission.load(Ordering::Acquire) & CANCELLED != 0
     }
 
     fn check(&self) -> Result<(), WakeError> {
@@ -459,12 +487,13 @@ impl CancellationToken {
     }
 
     fn commit<T>(&self, commit: impl FnOnce() -> Result<T, WakeError>) -> Result<T, WakeError> {
-        let _gate = self
-            .0
-            .commit_gate
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.check()?;
+        self.0
+            .admission
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state < CANCELLED - 1).then(|| state + 1)
+            })
+            .map_err(|_| WakeError::cancelled())?;
+        let _permit = CommitPermit(&self.0);
         commit()
     }
 }
@@ -922,6 +951,7 @@ fn build_federation_product(
     cancellation.check()?;
     let mut protected = observations.inputs();
     protected.push(prepared.config_dir.join(wake_config::CONFIG_FILE));
+    protected.push(prepared.config_dir.join("tsconfig.json"));
     let protected = protected.iter().map(PathBuf::as_path).collect::<Vec<_>>();
     let ((), target) = publish_staged_output(
         &prepared.root,
@@ -1021,10 +1051,10 @@ fn execute_build(
     )?;
     cancellation.check()?;
     let request = BuildRequest::new(&prepared.entry);
-    let mut output = generation.build_once(bundler_options, request);
+    let mut output = generation.build_files_once(bundler_options, request);
     cancellation.check()?;
     if let Some(report) = report
-        && let Some(startup) = &mut output.browser_startup
+        && let Some(startup) = &mut Arc::make_mut(&mut output).browser_startup
     {
         *report = std::mem::take(&mut startup.analysis);
     }
@@ -1267,7 +1297,7 @@ fn probe_build_candidate(options: &BuildOptions) -> Result<PreparedBuildProbe, W
 fn probe_build_candidate_once(options: &BuildOptions) -> Result<PreparedBuildProbe, WakeError> {
     let config_dir = options.project.config_dir()?;
     let config_path = config_dir.join(wake_config::CONFIG_FILE);
-    let config_before = control_file_fingerprint(&config_path);
+    let config_before = config_fingerprints(&config_dir);
     let mut config = wake_config::load(&config_dir)
         .map_err(|error| WakeError::new("WAKE_CONFIG", error.to_string()).at(&config_path))?;
     if options.define.contains_key("import.meta.hot") {
@@ -1308,6 +1338,7 @@ fn probe_build_candidate_once(options: &BuildOptions) -> Result<PreparedBuildPro
         &config_dir,
         &root,
         explicit_entry.as_deref(),
+        &config.typescript.inherited_configs,
     )?;
     Ok(PreparedBuildProbe {
         config_dir,
@@ -1613,7 +1644,10 @@ fn app_dev_plan(
         resolve_options,
         define: build_defines(&prepared.config, true),
         target_env: resolve_target_env(&prepared.config, &prepared.root)?,
-        jsx_import_source: prepared.config.aot_dom.jsx_import_source.clone(),
+        typescript_files: typescript::roots(&prepared.config.typescript)?,
+        script: prepared.config.typescript.script.clone(),
+        auto_import_style: prepared.config.transform.auto_import_style.clone(),
+        jsx_import_source: prepared.config.typescript.jsx_import_source.clone(),
         file_system: prepared.generation.file_system(),
     })
 }
@@ -1755,6 +1789,7 @@ fn project_control_interests(prepared: &PreparedBuild) -> Vec<WatchInterest> {
         &prepared.config_dir,
         &prepared.root,
         prepared.explicit_entry.as_deref(),
+        &prepared.config.typescript.inherited_configs,
     )
 }
 
@@ -1762,11 +1797,13 @@ fn project_control_paths(
     config_dir: &Path,
     root: &Path,
     explicit_entry: Option<&Path>,
+    inherited_configs: &[PathBuf],
 ) -> Vec<PathBuf> {
     const INSTALL_LOCKS: [&str; 3] = ["yarn.lock", "package-lock.json", "pnpm-lock.yaml"];
 
     let mut paths = vec![
         config_dir.join(wake_config::CONFIG_FILE),
+        config_dir.join("tsconfig.json"),
         root.join(".browserslistrc"),
         root.join("package.json"),
         root.join(".pnp.cjs"),
@@ -1775,6 +1812,7 @@ fn project_control_paths(
         root.join("pnpm-lock.yaml"),
         root.join("wake-federation.lock"),
     ];
+    paths.extend_from_slice(inherited_configs);
     if root.join(".pnp.cjs").is_file() {
         paths.push(root.join(".pnp.data.json"));
     }
@@ -1836,8 +1874,9 @@ fn project_control_interests_from(
     config_dir: &Path,
     root: &Path,
     explicit_entry: Option<&Path>,
+    inherited_configs: &[PathBuf],
 ) -> Vec<WatchInterest> {
-    project_control_paths(config_dir, root, explicit_entry)
+    project_control_paths(config_dir, root, explicit_entry, inherited_configs)
         .into_iter()
         .map(|path| WatchInterest::exact_file(path).resolve_against(root))
         .collect()
@@ -1922,7 +1961,23 @@ fn project_local_watch_interests(
         config_dir,
         root,
         explicit_entry,
+        &config.typescript.inherited_configs,
     ));
+    interests.extend(
+        config
+            .typescript
+            .paths
+            .iter()
+            .map(|(_, path)| alias_watch_interest(path.clone())),
+    );
+    interests.extend(
+        config
+            .typescript
+            .files
+            .iter()
+            .cloned()
+            .map(WatchInterest::exact_file),
+    );
     interests.extend(
         config
             .component_scan
@@ -2085,17 +2140,23 @@ fn control_snapshot_changed_error(config_dir: &Path) -> WakeError {
     .at(&config_dir.join(wake_config::CONFIG_FILE))
 }
 
+fn config_fingerprints(dir: &Path) -> [ControlFingerprint; 2] {
+    [wake_config::CONFIG_FILE, "tsconfig.json"]
+        .map(|file| control_file_fingerprint(&dir.join(file)))
+}
+
 fn stable_project_control_snapshot(
-    config_before: &ControlFingerprint,
+    config_before: &[ControlFingerprint; 2],
     config_dir: &Path,
     root: &Path,
     explicit_entry: Option<&Path>,
+    inherited_configs: &[PathBuf],
 ) -> Result<Vec<ControlFileFingerprint>, WakeError> {
-    if control_file_fingerprint(&config_dir.join(wake_config::CONFIG_FILE)) != *config_before {
+    if config_fingerprints(config_dir) != *config_before {
         return Err(control_snapshot_changed_error(config_dir));
     }
-    let first = build_control_fingerprints(config_dir, root, explicit_entry);
-    let second = build_control_fingerprints(config_dir, root, explicit_entry);
+    let first = build_control_fingerprints(config_dir, root, explicit_entry, inherited_configs);
+    let second = build_control_fingerprints(config_dir, root, explicit_entry, inherited_configs);
     if first != second {
         return Err(control_snapshot_changed_error(config_dir));
     }
@@ -2191,6 +2252,7 @@ fn create_bundler_options(
     };
 
     Ok(BundlerBuildOptions {
+        auto_import_style: prepared.config.transform.auto_import_style.clone(),
         project_root: Some(prepared.root.clone()),
         resolve: ResolveOptions {
             alias: prepared.aliases.clone(),
@@ -2207,9 +2269,11 @@ fn create_bundler_options(
         tree_shaking: project_defaults,
         code_splitting: project_defaults,
         persistent_cache: persistent_cache_path(&prepared.root, options.cache, "cache.bin"),
+        typescript_files: typescript::roots(&prepared.config.typescript)?,
         jsx: JsxOptions {
             development: false,
-            import_source: prepared.config.aot_dom.jsx_import_source.clone(),
+            script: prepared.config.typescript.script.clone(),
+            import_source: prepared.config.typescript.jsx_import_source.clone(),
         },
         federation,
         target_env: resolve_target_env(&prepared.config, &prepared.root)?,
@@ -2232,6 +2296,7 @@ fn create_bundle_options(
     };
     let browser = options.platform == BuildPlatform::Browser;
     Ok(BundlerBuildOptions {
+        auto_import_style: prepared.config.transform.auto_import_style.clone(),
         project_root: Some(prepared.root.clone()),
         resolve: ResolveOptions {
             alias: prepared.aliases.clone(),
@@ -2260,9 +2325,11 @@ fn create_bundle_options(
         tree_shaking: options.minify,
         content_hash: false,
         persistent_cache: persistent_cache_path(&prepared.root, options.cache, "bundle-cache.bin"),
+        typescript_files: typescript::roots(&prepared.config.typescript)?,
         jsx: JsxOptions {
             development: false,
-            import_source: prepared.config.aot_dom.jsx_import_source.clone(),
+            script: prepared.config.typescript.script.clone(),
+            import_source: prepared.config.typescript.jsx_import_source.clone(),
         },
         target_env,
         ..BundlerBuildOptions::default()
@@ -2323,7 +2390,7 @@ mod cache_publication;
 struct PreparedApplicationOutput {
     release: Option<cache_publication::Release>,
     result: BuildResult,
-    output: BuildOutput,
+    output: Arc<BuildOutput>,
     federation: federation::FederationArtifacts,
     html: String,
 }
@@ -2331,7 +2398,7 @@ struct PreparedApplicationOutput {
 fn prepare_application_output(
     prepared: &PreparedBuild,
     options: &BuildOptions,
-    output: BuildOutput,
+    output: Arc<BuildOutput>,
     duration_ms: f64,
     federation: federation::FederationArtifacts,
     diagnostic_file_system: &dyn FileSystem,
@@ -2401,7 +2468,7 @@ fn prepare_application_output(
             cached_module_count: output.cached_module_count + federation.cached_module_count,
             duration_ms,
             output_dir: None,
-            code: (!options.write).then(|| output.bundle.clone()),
+            code: (!options.write).then(|| output.entry().code.clone()),
             files,
             diagnostics,
         },
@@ -2430,7 +2497,7 @@ fn write_application_output_with<'a>(
         generated.filter(|_| application.release.is_none() && !prepared.config.federation.enabled)
     {
         write_build_output_with(&application.output, stage, None, |path, bytes| {
-            generated.write(path, bytes)
+            generated.reserve_chunk(path, bytes)
         })?;
     } else {
         write_build_output(&application.output, stage, application.release.as_ref())?;
@@ -2448,7 +2515,7 @@ fn write_application_output_with<'a>(
 fn finish_output(
     prepared: &PreparedBuild,
     options: &BuildOptions,
-    output: BuildOutput,
+    output: Arc<BuildOutput>,
     started: Instant,
     federation_generation: Option<federation::PreparedFederationGeneration>,
     generation: &mut BuildGeneration,
@@ -2788,8 +2855,18 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), WakeError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(parent))?;
+    let temporary = prepare_output_file(path, bytes, ".wake-bundle-")?;
+    install_output_file(path, temporary)
+}
+
+fn prepare_output_file(
+    path: &Path,
+    bytes: &[u8],
+    prefix: &str,
+) -> Result<tempfile::NamedTempFile, WakeError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::Builder::new()
-        .prefix(".wake-bundle-")
+        .prefix(prefix)
         .tempfile_in(parent)
         .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(parent))?;
     temporary
@@ -2797,6 +2874,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), WakeError> {
         .and_then(|()| temporary.flush())
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(path))?;
+    Ok(temporary)
+}
+
+fn install_output_file(
+    path: &Path,
+    mut temporary: tempfile::NamedTempFile,
+) -> Result<(), WakeError> {
     for attempt in 0..10_u64 {
         match temporary.persist(path) {
             Ok(_) => return Ok(()),
@@ -2842,36 +2926,82 @@ fn output_file_path(outdir: &Path, relative: impl AsRef<Path>) -> Result<PathBuf
 }
 
 fn write_build_output(
-    output: &BuildOutput,
+    output: &Arc<BuildOutput>,
     outdir: &Path,
     release: Option<&cache_publication::Release>,
 ) -> Result<(), WakeError> {
-    write_build_output_with(output, outdir, release, atomic_write)
+    write_build_output_with(output, outdir, release, |_, _| false)
 }
 
 fn write_build_output_with<'a>(
-    output: &'a BuildOutput,
+    output: &'a Arc<BuildOutput>,
     outdir: &Path,
     release: Option<&cache_publication::Release>,
-    mut write_chunk: impl FnMut(&Path, &'a [u8]) -> Result<(), WakeError>,
+    mut reserve: impl FnMut(&Path, &'a [u8]) -> bool,
 ) -> Result<(), WakeError> {
     std::fs::create_dir_all(outdir)
         .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(outdir))?;
-    for chunk in &output.chunks {
+    // Indices are valid for the entire immutable snapshot, even when a
+    // subsequent generation has already replaced the session's output.
+    #[derive(Clone, Copy)]
+    enum Part {
+        Script(usize),
+        Map(usize),
+        Asset(usize),
+    }
+    let mut files = Vec::new();
+    for (index, chunk) in output.chunks.iter().enumerate() {
         let path = output_file_path(outdir, &chunk.file_name)?;
-        write_chunk(&path, chunk.code.as_bytes())?;
+        if !reserve(&path, chunk.code.as_bytes()) {
+            files.push((path, Part::Script(index)));
+        }
         if let Some(map) = &chunk.source_map {
             let name = match release {
                 Some(release) => release.maps[&chunk.file_name].clone(),
                 None => format!("{}.map", chunk.file_name),
             };
             let map_path = output_file_path(outdir, name)?;
-            write_chunk(&map_path, map.as_bytes())?;
+            if !reserve(&map_path, map.as_bytes()) {
+                files.push((map_path, Part::Map(index)));
+            }
         }
     }
-    for asset in &output.assets {
+    for (index, asset) in output.assets.iter().enumerate() {
         let path = output_file_path(outdir, &asset.file_name)?;
-        atomic_write(&path, &asset.bytes)?;
+        files.push((path, Part::Asset(index)));
+    }
+    // Only the host installs prepared files, in source order. Bounded groups
+    // limit the number of open temporary files.
+    let io = wake_dataflow_engine::worker::flow::writers();
+    for group in files.chunks(io.num_threads()) {
+        let jobs = group
+            .iter()
+            .map(|(path, part)| {
+                let path = path.clone();
+                let output = Arc::clone(output);
+                let part = *part;
+                io.start(move || {
+                    let parent = path.parent().expect("validated output path");
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| WakeError::new("WAKE_IO", e.to_string()).at(parent))?;
+                    let bytes = match part {
+                        Part::Script(i) => output.chunks[i].code.as_bytes(),
+                        Part::Map(i) => output.chunks[i]
+                            .source_map
+                            .as_ref()
+                            .expect("planned map")
+                            .as_bytes(),
+                        Part::Asset(i) => output.assets[i].bytes.as_slice(),
+                    };
+                    prepare_output_file(&path, bytes, ".wake-bundle-")
+                })
+            })
+            .collect();
+        let mut completed = Vec::with_capacity(group.len());
+        wake_dataflow_engine::worker::flow::ordered(jobs, |r| completed.push(r));
+        for ((path, _), file) in group.iter().zip(completed) {
+            install_output_file(path, file?)?;
+        }
     }
     let mut manifest = serde_json::json!({
         "entry": output.entry().file_name,
@@ -3002,7 +3132,7 @@ fn resolve_target_env(config: &wake_config::Config, root: &Path) -> Result<Targe
     environment
         .apply_overrides(&config.transforms.include, &config.transforms.exclude)
         .map_err(|error| WakeError::new("WAKE_CONFIG", error))?;
-    Ok(environment)
+    Ok(environment.with_polyfills(config.env.polyfill))
 }
 
 fn virtual_entry_target(root: &Path, config: &wake_config::Config) -> PathBuf {
@@ -3395,7 +3525,7 @@ enum ContextCommand {
         invalidation: WatchInvalidation,
         covered_revision: Option<WatchPlanRevision>,
         cancellation: CancellationToken,
-        response: mpsc::Sender<Result<BuildResult, WakeError>>,
+        response: Completion<Result<BuildResult, WakeError>>,
     },
     Close {
         response: mpsc::Sender<()>,
@@ -3974,22 +4104,32 @@ impl BuildContext {
         cancellation: CancellationToken,
         covered_revision: Option<WatchPlanRevision>,
     ) -> Result<BuildResult, WakeError> {
+        self.submit_rebuild(invalidation, cancellation, covered_revision)?
+            .finish()
+    }
+
+    /// Queue a rebuild and immediately return its result edge. Attach a
+    /// continuation with Flow::then without occupying a worker for the build.
+    pub fn submit_rebuild(
+        &self,
+        invalidation: WatchInvalidation,
+        cancellation: CancellationToken,
+        covered_revision: Option<WatchPlanRevision>,
+    ) -> Result<Flow<Result<BuildResult, WakeError>>, WakeError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(WakeError::closed("BuildContext"));
         }
-        let (sender, receiver) = mpsc::channel();
+        let (response, result) = Flow::pending(|| Err(WakeError::closed("BuildContext")));
         self.inner
             .sender
             .send(ContextCommand::Rebuild {
                 invalidation,
                 covered_revision,
                 cancellation,
-                response: sender,
+                response,
             })
             .map_err(|_| WakeError::closed("BuildContext"))?;
-        receiver
-            .recv()
-            .map_err(|_| WakeError::closed("BuildContext"))?
+        Ok(result)
     }
 
     pub fn request_close(&self) {
@@ -4105,8 +4245,9 @@ fn build_control_fingerprints(
     config_dir: &Path,
     root: &Path,
     explicit_entry: Option<&Path>,
+    inherited_configs: &[PathBuf],
 ) -> Vec<ControlFileFingerprint> {
-    project_control_paths(config_dir, root, explicit_entry)
+    project_control_paths(config_dir, root, explicit_entry, inherited_configs)
         .into_iter()
         .map(|path| {
             let fingerprint = control_file_fingerprint(&path);
@@ -4483,7 +4624,7 @@ fn run_build_context(
                     result
                 });
                 drop(progress);
-                let _ = response.send(result);
+                response.complete(result);
             }
             ContextCommand::Close { response } => {
                 let _ = response.send(());
@@ -4548,9 +4689,8 @@ fn execute_context_session_build(
             session.application.invalidate_paths(invalidated, true);
         }
     }
-    let output = session
-        .application
-        .build_current(BuildRequest::new(&prepared.entry));
+    let request = BuildRequest::new(&prepared.entry);
+    let output = session.application.build_files(request);
     cancellation.check()?;
     finish_output(
         prepared,
@@ -5071,7 +5211,10 @@ pub fn start_dev_server(options: DevServerOptions) -> Result<DevServer, WakeErro
         open: options.open.unwrap_or(server.open),
         proxy: proxies,
         target_env: initial_target_env,
-        jsx_import_source: config.aot_dom.jsx_import_source.clone(),
+        typescript_files: typescript::roots(&config.typescript)?,
+        script: config.typescript.script.clone(),
+        auto_import_style: config.transform.auto_import_style.clone(),
+        jsx_import_source: config.typescript.jsx_import_source.clone(),
         file_system: Some(prepared.generation.file_system()),
         watch_interests: initial_watch_interests,
         refresh: Some(refresh),
@@ -5336,7 +5479,7 @@ fn materialize_docs_leaf(
     let mut application = prepare_application_output(
         &prepared,
         &build_options,
-        output,
+        Arc::new(output),
         started.elapsed().as_secs_f64() * 1000.0,
         federation,
         generation.file_system_view().as_ref(),
@@ -5629,7 +5772,7 @@ fn start_docs_dev_server_leaf(
     if docs_mode == DocsMode::Site
         && probe.docs.preview.is_none()
         && probe.docs.ui.is_none()
-        && probe.prepared.config.aot_dom.jsx_import_source == "@crab-dev/aot-dom"
+        && probe.prepared.config.typescript.jsx_import_source == "@crab-dev/aot-dom"
     {
         probe.demand = Some(DocsDemand::default());
     }
@@ -5702,7 +5845,10 @@ fn start_docs_dev_server_leaf(
             })
             .collect(),
         target_env: resolve_target_env(config, &prepared.root)?,
-        jsx_import_source: config.aot_dom.jsx_import_source.clone(),
+        typescript_files: typescript::roots(&config.typescript)?,
+        script: config.typescript.script.clone(),
+        auto_import_style: config.transform.auto_import_style.clone(),
+        jsx_import_source: config.typescript.jsx_import_source.clone(),
         file_system: Some(prepared.generation.file_system()),
         watch_interests,
         refresh: Some(refresh),
@@ -5885,7 +6031,10 @@ fn start_aggregated_docs_dev_server(
             resolve_options,
             define: build_defines(&workspace_config, true),
             target_env,
-            jsx_import_source: workspace_config.aot_dom.jsx_import_source.clone(),
+            typescript_files: typescript::roots(&workspace_config.typescript)?,
+            script: workspace_config.typescript.script.clone(),
+            auto_import_style: workspace_config.transform.auto_import_style.clone(),
+            jsx_import_source: workspace_config.typescript.jsx_import_source.clone(),
             file_system: Some(workspace_prepared.generation.file_system()),
             watch_interests,
             refresh: Some(refresh),
@@ -5929,7 +6078,10 @@ fn start_aggregated_docs_dev_server(
             })
             .collect(),
         target_env: resolve_target_env(&config, &prepared.root)?,
-        jsx_import_source: config.aot_dom.jsx_import_source.clone(),
+        typescript_files: typescript::roots(&config.typescript)?,
+        script: config.typescript.script.clone(),
+        auto_import_style: config.transform.auto_import_style.clone(),
+        jsx_import_source: config.typescript.jsx_import_source.clone(),
         file_system: Some(prepared.generation.file_system()),
         watch_interests: site_watch_interests,
         refresh: Some(site_refresh),
@@ -6517,7 +6669,7 @@ fn probe_docs_candidate_once(
     docs_mode: DocsMode,
 ) -> Result<PreparedDocsProbe, WakeError> {
     let config_dir = options.project.config_dir()?;
-    let config_before = control_file_fingerprint(&config_dir.join(wake_config::CONFIG_FILE));
+    let config_before = config_fingerprints(&config_dir);
     let config = wake_config::load(&config_dir)
         .map_err(|error| WakeError::new("WAKE_CONFIG", error.to_string()).at(&config_dir))?;
     let configured_root = normalize_path(&config.resolved_root(&config_dir));
@@ -6533,8 +6685,13 @@ fn probe_docs_candidate_once(
         DocsMode::Components => "runtime/components-entry.tsx",
     };
     let logical_entry = root.join(".wake/docs/generated").join(entry_relative);
-    let control_fingerprints =
-        stable_project_control_snapshot(&config_before, &config_dir, &root, None)?;
+    let control_fingerprints = stable_project_control_snapshot(
+        &config_before,
+        &config_dir,
+        &root,
+        None,
+        &config.typescript.inherited_configs,
+    )?;
     Ok(PreparedDocsProbe {
         prepared: PreparedBuildProbe {
             config_dir,

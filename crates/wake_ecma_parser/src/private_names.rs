@@ -1,101 +1,32 @@
-//! Parser-owned lexical early errors for private-brand checks (`#name in value`).
-//!
-//! A check must resolve to a private field or method declared in its enclosing class or an
-//! enclosing class environment. All names in one class body are visible throughout that body,
-//! including forward references, nested functions, computed keys, and static blocks. A class
-//! heritage expression is evaluated in the outer private environment, before its own names
-//! become visible. These checks use AST declarations without importing semantic analysis and
-//! do not change validation of pre-existing private member-access expressions.
+//! Private references are recorded during parsing. Closing a class resolves
+//! forward references and propagates only unresolved names to the outer class.
+//! Heritage expressions precede the mark and therefore see the outer scope.
+use wake_ecma_ast::{ClassMember, Ident, PropertyKey};
 
-use wake_common::{Atom, Diagnostic, FxHashSet};
-use wake_ecma_ast::{Class, ClassMember, Expression, Program, PropertyKey, Visit, walk_expression};
-
-pub(crate) fn validate(program: &Program<'_>, diagnostics: &mut Vec<Diagnostic>) {
-    PrivateNameValidator {
-        scopes: Vec::new(),
-        diagnostics,
+pub(super) fn resolve(uses: &mut Vec<Ident>, start: usize, members: &[ClassMember]) {
+    if uses.len() == start {
+        return;
     }
-    .visit_program(program);
-}
-
-struct PrivateNameValidator<'d> {
-    scopes: Vec<FxHashSet<Atom>>,
-    diagnostics: &'d mut Vec<Diagnostic>,
-}
-
-impl<'a> Visit<'a> for PrivateNameValidator<'_> {
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if let Expression::PrivateIn(check) = expression
-            && !self
-                .scopes
-                .iter()
-                .rev()
-                .any(|scope| scope.contains(&check.name.name))
-        {
-            self.diagnostics.push(
-                Diagnostic::error("私有名未在可见类作用域中声明")
-                    .with_code("WAKE0200")
-                    .with_primary(check.name.span, "此私有名没有可见声明"),
-            );
+    let mut names = super::early::Names::default();
+    for member in members {
+        let key = match member {
+            ClassMember::Method(m) => &m.key,
+            ClassMember::Property(p) => &p.key,
+            _ => continue,
+        };
+        if let PropertyKey::Private(id) = key {
+            names.insert(id.name);
         }
-        walk_expression(self, expression);
     }
-
-    fn visit_class(&mut self, class: &Class<'a>) {
-        for decorator in &class.decorators {
-            self.visit_expression(decorator);
+    let mut out = start;
+    for i in start..uses.len() {
+        let id = uses[i];
+        if !names.contains(&id.name) {
+            uses[out] = id;
+            out += 1;
         }
-        if let Some(super_class) = &class.super_class {
-            self.visit_expression(super_class);
-        }
-
-        let names = class
-            .body
-            .iter()
-            .filter_map(|member| {
-                let key = match member {
-                    ClassMember::Method(method) => &method.key,
-                    ClassMember::Property(property) => &property.key,
-                    ClassMember::StaticBlock(_) => return None,
-                };
-                match key {
-                    PropertyKey::Private(name) => Some(name.name),
-                    _ => None,
-                }
-            })
-            .collect();
-        self.scopes.push(names);
-        for member in &class.body {
-            match member {
-                ClassMember::Method(method) => {
-                    for decorator in &method.decorators {
-                        self.visit_expression(decorator);
-                    }
-                    if let PropertyKey::Computed(key) = &method.key {
-                        self.visit_expression(key);
-                    }
-                    self.visit_function(method.value);
-                }
-                ClassMember::Property(property) => {
-                    for decorator in &property.decorators {
-                        self.visit_expression(decorator);
-                    }
-                    if let PropertyKey::Computed(key) = &property.key {
-                        self.visit_expression(key);
-                    }
-                    if let Some(value) = &property.value {
-                        self.visit_expression(value);
-                    }
-                }
-                ClassMember::StaticBlock(block) => {
-                    for statement in &block.body {
-                        self.visit_statement(statement);
-                    }
-                }
-            }
-        }
-        self.scopes.pop();
     }
+    uses.truncate(out);
 }
 
 #[cfg(test)]

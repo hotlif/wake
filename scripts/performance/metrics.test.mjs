@@ -4,7 +4,7 @@ import { applicationEntries, sampleEstimate, parseTimings, applicationLabels } f
 import { evaluateReport } from './performance-report.mjs'
 import { keyBenchmarks, criterionStats } from './run-performance.mjs'
 import { buildComment } from './pr-comment.mjs'
-import { scalePlan } from './scale.mjs'
+import { assertScaleRows, scalePlan } from './scale.mjs'
 import { assertReleaseBudget, packageFootprint } from './package-footprint.mjs'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -15,6 +15,22 @@ test('daily scale stops at 10k and weekly includes 50k and tail distributions', 
   const weekly = scalePlan(true)
   assert.equal(weekly.at(-1).modules, 50000)
   assert.ok(weekly[0].edits * weekly[0].rounds >= 100)
+})
+
+test('scale rejects missing scenarios and unnecessary invalidations', () => {
+  const rows = ['cold', 'entry', 'leaf', 'shared', 'unchanged', 'batch'].map((name, i) => {
+    const updated = [100, 1, 1, 1, 0, 0][i]
+    return { modules: 100, case: name, iteration: 1, updated, cached: 100 - updated }
+  })
+  assertScaleRows(rows, 100, 1)
+  const bulk = { modules: 100, case: 'bulk', iteration: 1, updated: 25, cached: 75, loads: 25 }
+  assertScaleRows([...rows, bulk], 100, 1, true)
+  assert.throws(() => assertScaleRows(rows, 100, 1, true))
+  assert.throws(() => assertScaleRows([...rows, { ...bulk, loads: 100 }], 100, 1, true), /bulk/)
+  assert.throws(() => assertScaleRows([...rows.slice(0, -1), rows[4]], 100, 1), /unchanged/)
+  assert.throws(() => assertScaleRows([{ ...rows[0], cached: 2 }, ...rows.slice(1)], 100, 1), /cold/)
+  rows[2] = { ...rows[2], updated: 2, cached: 98 }
+  assert.throws(() => assertScaleRows(rows, 100, 1), /leaf/)
 })
 
 test('npm footprint counts installed native CLI, binding, CSS and WASM separately', t => {

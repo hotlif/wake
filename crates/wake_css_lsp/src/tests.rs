@@ -89,6 +89,7 @@ fn dependency_cache_is_bounded_and_invalidates_changed_files() {
 fn supported_version_range_is_strict_for_zero_major() {
     assert!(version_is_supported("0.1.16"));
     assert!(version_is_supported("^0.1.0"));
+    assert!(version_is_supported("^0.4.3"));
     assert!(!version_is_supported("0.2.0"));
     assert!(!version_is_supported("1.0.0"));
 }
@@ -104,12 +105,17 @@ fn capabilities_do_not_compete_with_typescript_navigation() {
     assert_eq!(
         options.legend.token_types,
         vec![
-            SemanticTokenType::PROPERTY,
-            SemanticTokenType::KEYWORD,
-            SemanticTokenType::NUMBER,
-            SemanticTokenType::STRING,
-            SemanticTokenType::FUNCTION,
+            SemanticTokenType::new("crabCssProperty"),
+            SemanticTokenType::new("crabCssAtRule"),
+            SemanticTokenType::new("crabCssNumber"),
+            SemanticTokenType::new("crabCssString"),
+            SemanticTokenType::new("crabCssFunction"),
             SemanticTokenType::new("crabCssValue"),
+            SemanticTokenType::new("crabCssSelector"),
+            SemanticTokenType::new("crabCssPseudo"),
+            SemanticTokenType::new("crabCssVariable"),
+            SemanticTokenType::new("crabCssColor"),
+            SemanticTokenType::new("comment"),
         ]
     );
     let completion = capabilities
@@ -118,7 +124,7 @@ fn capabilities_do_not_compete_with_typescript_navigation() {
     let triggers = completion
         .trigger_characters
         .expect("completion trigger characters");
-    assert_eq!(triggers, vec![":", "@", "-"]);
+    assert_eq!(triggers, vec![":", "@", "-", "(", ","]);
     assert!(capabilities.definition_provider.is_none());
     assert!(capabilities.references_provider.is_none());
     assert!(capabilities.rename_provider.is_none());
@@ -134,10 +140,14 @@ fn saved_analysis_resolves_static_exports_and_tracks_reverse_imports() {
     std::fs::create_dir_all(&root).unwrap();
     let tokens = root.join("tokens.ts");
     let component = root.join("component.ts");
-    std::fs::write(&tokens, "export const color = 'red';").unwrap();
-    let source = "import { color } from './tokens';\n\
+    std::fs::write(
+        &tokens,
+        "export const color = 'red'; export const theme={unit:4}; export const space=n=>`${n}px`;",
+    )
+    .unwrap();
+    let source = "import { color, theme, space } from './tokens';\n\
             import { css } from '@crab-dev/css';\n\
-            export const box = css`color: ${color};`;";
+            export const box = css`color: ${color}; padding: ${space(theme.unit)};`;";
     std::fs::write(&component, source).unwrap();
     let document = Arc::new(LanguageDocument::analyze(
         component.to_string_lossy(),
@@ -285,4 +295,113 @@ fn broken_pnp_manifest_is_reported_instead_of_using_the_default_resolver() {
     assert_eq!(diagnostics[0].code, "WAKE_PNP_MANIFEST");
     assert!(diagnostics[0].message.contains(".pnp.cjs"));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn multiline_css_comments_use_separate_utf16_tokens() {
+    let source = "import {css} from '@crab-dev/css';const a=css`/* 💡\r\n\r\nOK */ color: red;`;";
+    let document = LanguageDocument::analyze("a.tsx", source, HostLanguage::Tsx);
+    let tokens = encode_semantic_tokens(&document);
+    let comments = tokens
+        .iter()
+        .filter(|t| CSS_TOKENS[t.token_type as usize].1 == "comment")
+        .collect::<Vec<_>>();
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0].length, 5);
+    assert_eq!(
+        (
+            comments[1].delta_line,
+            comments[1].delta_start,
+            comments[1].length
+        ),
+        (2, 0, 5)
+    );
+}
+
+#[test]
+fn completion_edits_preserve_existing_syntax_and_utf16_ranges() {
+    for (body, label, expected) in [
+        ("dis|play: flex;", "display", "display: flex;"),
+        ("disp|: grid;", "display", "display: grid;"),
+        ("&:ho| {}", ":hover", "&:hover {}"),
+        ("&::be| {}", "::before", "&::before {}"),
+        ("@me|", "@media", "@media"),
+        ("width: cal|c(2px);", "calc()", "width: calc(2px);"),
+        ("color: |red;", "blue", "color: blue;"),
+        ("padding: 10p|;", "10px", "padding: 10px;"),
+    ] {
+        let prefix = "import {css} from '@crab-dev/css';const a=css`/* 🌞 */ ";
+        let source = format!("{prefix}{}`;", body.replace('|', ""));
+        let document = LanguageDocument::analyze("a.tsx", &source, HostLanguage::Tsx);
+        let items = document
+            .completions((prefix.len() + body.find('|').unwrap()) as u32)
+            .unwrap();
+        let item = items.into_iter().find(|i| i.label == label).unwrap();
+        let Some(CompletionTextEdit::Edit(edit)) =
+            completion_item(document.source(), 0, item, true).text_edit
+        else {
+            panic!()
+        };
+        let start = position_to_offset(document.source(), edit.range.start) as usize;
+        let end = position_to_offset(document.source(), edit.range.end) as usize;
+        let mut result = source;
+        result.replace_range(start..end, &edit.new_text);
+        assert_eq!(result, format!("{prefix}{expected}`;"));
+    }
+}
+
+#[test]
+fn completion_reads_current_theme_and_static_helpers_through_reexports() {
+    let root = std::env::temp_dir().join(format!("wake-css-edit-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("theme.ts");
+    let barrel = root.join("index.ts");
+    let component = root.join("button.tsx");
+    std::fs::write(
+        &path,
+        "export const theme={primary:'red'};export const space=n=>`${n}px`;",
+    )
+    .unwrap();
+    std::fs::write(
+        &barrel,
+        "export {theme as palette, space} from './theme.js';",
+    )
+    .unwrap();
+    let source = "import {css} from '@crab-dev/css';import {palette,space} from './index.js';const a=css`color: ;padding: sp;`;";
+    let document = LanguageDocument::analyze("button.tsx", source, HostLanguage::Tsx);
+    let workspace = WorkspaceAnalyzer::new();
+    let mut open = HashMap::new();
+    for (key, old) in [("primary", "accent"), ("accent", "primary")] {
+        let (scope, _) = workspace.imported_scope(&component, &document, &open);
+        let complete = |prefix: &str| {
+            document
+                .complete_with(
+                    (source.find(prefix).unwrap() + prefix.len()) as u32,
+                    &scope,
+                    &HashMap::new(),
+                )
+                .unwrap()
+        };
+        let colors = complete("color: ");
+        assert!(
+            colors
+                .iter()
+                .any(|item| item.label == format!("${{palette.{key}}}"))
+        );
+        assert!(!colors.iter().any(|item| item.label.contains(old)));
+        assert!(
+            complete("padding: sp")
+                .iter()
+                .any(|item| item.label == "${space()}" && item.snippet.is_some())
+        );
+        open.insert(
+            path.clone(),
+            Arc::new(LanguageDocument::analyze(
+                "theme.ts",
+                "export const theme={accent:'blue'};export const space=n=>`${n*2}px`;",
+                HostLanguage::TypeScript,
+            )),
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -1,3 +1,14 @@
+// Keep this small fallback local to avoid a module wrapper in closed trees.
+// Match microtask.ts without exposing an extra runtime export.
+// Chrome 69 has Promise jobs but no queueMicrotask. Surface errors as uncaught
+// exceptions instead of turning scheduler failures into unhandled rejections.
+function enqueueMicrotask(task: () => void) {
+  if (typeof queueMicrotask === 'function') return queueMicrotask(task)
+  Promise.resolve().then(() => { task() }).catch(error => {
+    setTimeout(() => { throw error }, 0)
+  })
+}
+
 // Closed trees. Keep both the static and direct text paths independent of
 // general component scopes, subscriptions, keyed reconciliation and effects.
 type Parent = Element | DocumentFragment
@@ -69,8 +80,10 @@ type View = { type: string | (() => View); props: Record<string, unknown> }
 export function textState(value: Scalar) {
   const read: Read = () => value
   // Match the debugger's state.value binding without installing a subscriber.
-  if ((globalThis as { __WAKE_DEBUG_STATE__?: boolean }).__WAKE_DEBUG_STATE__) {
-    Object.defineProperty(read, 'value', { get: read })
+  if (typeof globalThis !== 'undefined') {
+    if ((globalThis as { __WAKE_DEBUG_STATE__?: boolean }).__WAKE_DEBUG_STATE__) {
+      Object.defineProperty(read, 'value', { get: read })
+    }
   }
   return [read, (next: Scalar | ((previous: Scalar) => Scalar)) => {
     const updated = typeof next === 'function' ? next(value) : next
@@ -148,7 +161,7 @@ export function mountText(parent: Parent, view: View) {
     pending.clear()
   }
   const schedule = (read: Read) => {
-    if (!pending.size) queueMicrotask(flush)
+    if (!pending.size) enqueueMicrotask(flush)
     pending.add(read)
   }
   return mountView(parent, view, (doc, read: Direct) => {
@@ -188,7 +201,7 @@ export function mountScalar(parent: Parent, view: View) {
   function schedule(read: Read) {
     const jobs = subscribers.get(read)
     if (!jobs.size) return
-    if (!pending.size) queueMicrotask(flush)
+    if (!pending.size) enqueueMicrotask(flush)
     for (const run of jobs) pending.add(run)
   }
   function bind(read: () => Scalar, write: (value: Scalar) => void) {

@@ -1,4 +1,4 @@
-//! wake_cache — wake_turbo 任务图与产物的**持久化层**（DESIGN §10.3 / PLAN §7.1）。
+//! wake_cache — wake_dataflow_engine 任务图与产物的**持久化层**（DESIGN §10.3 / PLAN §7.1）。
 //!
 //! 目标：让一个**全新进程**在读取并哈希真实源码后跳过未变模块的 parse、optimize 与 body emit——
 //! 把四类可重建的派生数据落盘：
@@ -43,10 +43,10 @@ use snapshot::Snapshot;
 /// 缓存文件魔数。
 const MAGIC: &[u8; 4] = b"WKC1";
 /// schema 版本：**wake 的 parse/codegen 输出语义变更时必须 +1**，否则可能取到陈旧产物。
-const SCHEMA: u32 = 15;
+const SCHEMA: u32 = 24;
 // Identical payload layout. Older readers must see a normal version miss rather than
 // diagnosing a valid large snapshot as a corrupt aggregate-budget file.
-const STAGE_BUDGET_SCHEMA: u32 = 16;
+const STAGE_BUDGET_SCHEMA: u32 = 25;
 const HEADER_LEN: usize = 32;
 // Both schemas encode five little-endian words followed by a strict boolean.
 const MAPPING_BYTES: usize = 5 * 4 + 1;
@@ -250,10 +250,14 @@ pub struct CachedNamedImport {
 /// 链接阶段需要的绑定活跃性。跨持久化边界只存字符串，不存进程内 `Atom`。
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct CachedLiveness {
+    pub pure_exports: Vec<String>,
+    pub discarded_calls: Vec<(String, u32, u32)>,
     pub decls: Vec<(String, Vec<String>)>,
     pub root_refs: Vec<String>,
     pub named_imports: Vec<CachedNamedImport>,
     pub namespace_imports: Vec<(String, String)>,
+    pub namespace_members: Vec<(String, String)>,
+    pub dynamic_members: Vec<(String, String)>,
     pub reexport_star: Vec<String>,
     pub ns_reexports: Vec<(String, String)>,
     pub reexport_named: Vec<(String, String, String)>,
@@ -1389,7 +1393,7 @@ impl BuildCache {
                 budget.claim_items(summary.deps.len())?;
                 put_len(b, summary.deps.len(), "dependencies")?;
                 for dependency in &summary.deps {
-                    if dependency.kind > 3 || dependency.lo > dependency.hi {
+                    if dependency.kind > 4 || dependency.lo > dependency.hi {
                         return Err(CacheEncodeError::InvalidValue("dependency"));
                     }
                     put_str(b, &dependency.specifier)?;
@@ -1692,7 +1696,7 @@ impl BuildCache {
             for _ in 0..dependency_count {
                 let specifier = c.str()?;
                 let kind = c.u8()?;
-                if kind > 3 {
+                if kind > 4 {
                     return Err(CacheDecodeError::InvalidTag {
                         field: "dependency kind",
                         value: kind,
@@ -2355,6 +2359,10 @@ fn summary_usage(summary: &ModuleSummary) -> CacheUsage {
         + liveness.root_refs.len()
         + liveness.named_imports.len()
         + liveness.namespace_imports.len()
+        + liveness.namespace_members.len()
+        + liveness.dynamic_members.len()
+        + liveness.pure_exports.len()
+        + liveness.discarded_calls.len()
         + liveness.reexport_star.len()
         + liveness.ns_reexports.len()
         + liveness.reexport_named.len()
@@ -2368,6 +2376,12 @@ fn summary_usage(summary: &ModuleSummary) -> CacheUsage {
         })
         .sum::<usize>()
         + liveness.root_refs.iter().map(String::len).sum::<usize>()
+        + liveness.pure_exports.iter().map(String::len).sum::<usize>()
+        + liveness
+            .discarded_calls
+            .iter()
+            .map(|(name, _, _)| name.len() + 8)
+            .sum::<usize>()
         + liveness
             .named_imports
             .iter()
@@ -2376,6 +2390,8 @@ fn summary_usage(summary: &ModuleSummary) -> CacheUsage {
         + liveness
             .namespace_imports
             .iter()
+            .chain(&liveness.namespace_members)
+            .chain(&liveness.dynamic_members)
             .map(|(local, spec)| local.len() + spec.len())
             .sum::<usize>()
         + liveness
@@ -2580,6 +2596,27 @@ fn put_liveness(
     for (local, specifier) in &liveness.namespace_imports {
         put_str(b, local)?;
         put_str(b, specifier)?;
+    }
+    budget.claim_items(liveness.namespace_members.len())?;
+    put_len(b, liveness.namespace_members.len(), "namespace members")?;
+    for (local, specifier) in &liveness.namespace_members {
+        put_str(b, local)?;
+        put_str(b, specifier)?;
+    }
+    budget.claim_items(liveness.dynamic_members.len())?;
+    put_len(b, liveness.dynamic_members.len(), "dynamic members")?;
+    for (local, specifier) in &liveness.dynamic_members {
+        put_str(b, local)?;
+        put_str(b, specifier)?;
+    }
+    budget.claim_items(liveness.pure_exports.len())?;
+    put_strings(b, &liveness.pure_exports)?;
+    budget.claim_items(liveness.discarded_calls.len())?;
+    put_len(b, liveness.discarded_calls.len(), "discarded calls")?;
+    for (name, lo, hi) in &liveness.discarded_calls {
+        put_str(b, name)?;
+        put_u32(b, *lo)?;
+        put_u32(b, *hi)?;
     }
     budget.claim_items(liveness.reexport_star.len())?;
     put_strings(b, &liveness.reexport_star)?;
@@ -2823,6 +2860,22 @@ impl<'a> Cursor<'a> {
         for _ in 0..namespace_count {
             namespace_imports.push((self.str()?, self.str()?));
         }
+        let member_count = self.count()?;
+        let mut namespace_members = self.vec_with_capacity(member_count, "namespace members")?;
+        for _ in 0..member_count {
+            namespace_members.push((self.str()?, self.str()?));
+        }
+        let member_count = self.count()?;
+        let mut dynamic_members = self.vec_with_capacity(member_count, "dynamic members")?;
+        for _ in 0..member_count {
+            dynamic_members.push((self.str()?, self.str()?));
+        }
+        let pure_exports = self.strings()?;
+        let call_count = self.count()?;
+        let mut discarded_calls = self.vec_with_capacity(call_count, "discarded calls")?;
+        for _ in 0..call_count {
+            discarded_calls.push((self.str()?, self.u32()?, self.u32()?));
+        }
         let reexport_star = self.strings()?;
         let namespace_reexport_count = self.count()?;
         let mut ns_reexports =
@@ -2851,6 +2904,10 @@ impl<'a> Cursor<'a> {
             root_refs,
             named_imports,
             namespace_imports,
+            namespace_members,
+            dynamic_members,
+            pure_exports,
+            discarded_calls,
             reexport_star,
             ns_reexports,
             reexport_named,

@@ -367,7 +367,13 @@ fn lint_fix_modes_share_final_diagnostics_but_only_write_mode_changes_files() {
     };
     let checked = lint_project(options.clone(), &CancellationToken::default()).unwrap();
     assert_eq!(checked.error_count, 1);
-    assert!(checked.files[0].diagnostics[0].fix.is_some());
+    let diagnostics = &checked.files[0].diagnostics;
+    assert_eq!(
+        diagnostics[0].diagnostic.code.as_deref(),
+        Some("compiler/unused-binding")
+    );
+    assert!(diagnostics[0].fix.is_none());
+    assert!(diagnostics[1].fix.is_some());
     let preview = lint_project(
         LintProjectOptions {
             fix: LintFixMode::DryRun,
@@ -775,4 +781,44 @@ fn explicit_paths_are_deduplicated_and_cancelled_runs_fail() {
     let cancellation = CancellationToken::default();
     cancellation.cancel();
     assert!(lint_project(options, &cancellation).is_err());
+}
+
+#[test]
+fn compiler_notes_do_not_fail_ci_or_delete_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "const unused=sideEffect();\n";
+    let path = dir.path().join("main.ts");
+    fs::write(&path, source).unwrap();
+    fs::write(
+        dir.path().join("wake.config.toml"),
+        "[lint.rules]\n'compiler/unused-binding'='info'",
+    )
+    .unwrap();
+    for fix in [
+        wake_app::LintFixMode::Off,
+        wake_app::LintFixMode::Off,
+        wake_app::LintFixMode::Write,
+    ] {
+        let result = lint_project(
+            LintProjectOptions {
+                root: dir.path().into(),
+                paths: vec!["main.ts".into()],
+                max_warnings: Some(0),
+                cache: fix == wake_app::LintFixMode::Off,
+                fix,
+                ..Default::default()
+            },
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            (result.exit_code, result.warning_count, result.error_count),
+            (0, 0, 0)
+        );
+        assert_eq!(result.files[0].diagnostics.len(), 1);
+        let d = &result.files[0].diagnostics[0];
+        assert_eq!(d.diagnostic.severity, "note");
+        assert!(d.fix.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
 }

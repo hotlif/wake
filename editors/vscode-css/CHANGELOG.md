@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.7
+
+- Suggest values, units, selectors and media features based on the cursor position.
+- Preserve existing punctuation and offer CSS function snippets and parameter hints.
+- Complete static CSS variables, keyframes, theme members and helpers across local imports.
+
+## 0.1.6
+
+- Follow CSS theme scopes for selectors, pseudo-classes, declarations, variables and literal colors.
+- Preview literal createVar colors and skip ID selectors.
+- Enable JSX and TSX documents and compiler diagnostics for @crab-dev/css 0.4.x.
+
 ## 0.1.5
 
 Version 0.1.4 was stopped by release validation and was not published.

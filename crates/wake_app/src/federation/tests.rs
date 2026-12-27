@@ -662,6 +662,7 @@ fn css_policy_container(
     BuiltContainer {
         directory: "federation/catalog/container".to_owned(),
         output: BuildOutput {
+            hot: None,
             component_plan: None,
             browser_startup: None,
             bundle: entry.code.clone(),
@@ -1694,7 +1695,8 @@ fallback = true
         code_splitting: true,
         jsx: JsxOptions {
             development: true,
-            import_source: prepared.config.aot_dom.jsx_import_source.clone(),
+            script: prepared.config.typescript.script.clone(),
+            import_source: prepared.config.typescript.jsx_import_source.clone(),
         },
         federation: FederationBuildPlan {
             remotes: setup.build.remotes.clone(),

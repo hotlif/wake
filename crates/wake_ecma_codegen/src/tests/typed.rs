@@ -979,3 +979,20 @@ fn preserved_optimized_mapping_uses_optimizer_state_and_keeps_identical_bytes() 
         "optimized preserve output must be mapped"
     );
 }
+
+#[test]
+fn compact_block_terminators_preserve_empty_control_bodies() {
+    let source =
+        "function f(x){while(x--);if(x);return x;}function g(){a();b();}function h(){for(;;);}";
+    let (compact, mapped, _) = typed_codegen_fixture(source, SourceType::Script, true);
+    assert_eq!(compact, mapped);
+    assert!(compact.contains("return x}"), "{compact}");
+    assert!(compact.contains("a();b()}"), "{compact}");
+    assert!(compact.contains("while(x--);if(x);"), "{compact}");
+    assert!(compact.contains("for(;;);}"), "{compact}");
+    assert!(
+        typed_codegen_fixture(source, SourceType::Script, false)
+            .0
+            .contains("return x;")
+    );
+}

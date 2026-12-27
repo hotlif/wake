@@ -17,7 +17,10 @@ mod chunk;
 mod concat;
 mod esm_bundle;
 mod generation;
+mod hot;
 mod incremental;
+pub use hot::HotSnapshot;
+pub use incremental::DeferredChunk;
 pub mod library;
 mod loader;
 mod resource_refs;
@@ -30,6 +33,7 @@ pub use session::{
     BuildOptions, BuildRequest, BuildSession, FederationBuildPlan, FederationEntryExport,
     JsxOptions,
 };
+pub use wake_transform_auto_import_style::AutoImportStyle;
 // 供 CLI 组装别名而无需直接依赖 wake_resolver。
 pub use wake_resolver::ResolveOptions;
 
@@ -150,6 +154,8 @@ pub enum ComponentPlan {
 /// 打包产物。
 #[derive(Clone)]
 pub struct BuildOutput {
+    /// Only retained by the opt-in development module update protocol.
+    pub hot: Option<Arc<HotSnapshot>>,
     pub component_plan: Option<ComponentPlan>,
     pub browser_startup: Option<BrowserStartup>,
     /// 入口 chunk 源码（= `chunks[entry_chunk].code`；向后兼容单产物调用方）。
@@ -258,11 +264,12 @@ pub(crate) fn single_chunk(
     module_count: usize,
     diagnostics: Vec<Diagnostic>,
     module_ids: Vec<u32>,
+    files_only: bool,
 ) -> BuildOutput {
     let chunk = OutputChunk {
         name: "bundle".to_string(),
         file_name: "bundle.js".to_string(),
-        code: bundle.clone(),
+        code: bundle,
         kind: ChunkKind::Initial,
         is_entry: true,
         chunk_id: 0,
@@ -273,9 +280,14 @@ pub(crate) fn single_chunk(
         source_map: None, // 由调用方（IncrementalBundler）在启用 sourcemap 时回填
     };
     BuildOutput {
+        hot: None,
         component_plan: None,
         browser_startup: None,
-        bundle,
+        bundle: if files_only {
+            String::new()
+        } else {
+            chunk.code.clone()
+        },
         module_count,
         updated_module_count: 0,
         cached_module_count: 0,

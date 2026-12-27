@@ -51,6 +51,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Apply style fixes or verify formatting with --check.
+    Fmt {
+        paths: Vec<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        check: bool,
+        #[arg(long,value_enum,default_value_t=OutputFormat::Auto)]
+        format: OutputFormat,
+    },
+    /// Check lint, formatting and TypeScript without emitting files.
+    Check {
+        paths: Vec<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long,value_enum,default_value_t=OutputFormat::Auto)]
+        format: OutputFormat,
+    },
     /// Check source files with Wake's native lint rules.
     Lint {
         /// Files or directories to check.
@@ -88,7 +106,7 @@ enum Command {
         /// Cache read-only file diagnostics by source content and effective rules.
         #[arg(long, conflicts_with_all = ["print_config", "list_rules"])]
         cache: bool,
-        /// Override a rule: id=off|warn|error or id={"level":"error","options":{...}}.
+        /// Override a rule: id=off|info|warn|error or id={"level":"error","options":{...}}.
         #[arg(long = "rule")]
         rules: Vec<String>,
         /// Override a global: name=readonly|writable|off. May be repeated.
@@ -123,6 +141,9 @@ enum Command {
         /// Enable the persistent build cache.
         #[arg(long)]
         cache: bool,
+        /// Print a JSON breakdown of emitted files and module counts to stdout.
+        #[arg(long, conflicts_with = "watch")]
+        analyze: bool,
         /// Watch source files and rebuild continuously.
         #[arg(long)]
         watch: bool,
@@ -571,7 +592,7 @@ fn root_help(command: &clap::Command) -> String {
             let name = sub.get_name();
             let section = match name {
                 "dev" | "build" | "bundle" => "Development",
-                "test" | "lint" => "Quality",
+                "test" | "lint" | "fmt" | "check" => "Quality",
                 _ => "Tools",
             };
             if group == section {
@@ -599,7 +620,7 @@ fn usage_category(arguments: &[OsString]) -> &'static str {
             value if value.starts_with("--ui=") => continue,
             "docs" if !docs => docs = true,
             "test" => return "WAKE_TEST_CONFIG",
-            "lint" if !docs => return "WAKE_LINT_CONFIG",
+            "lint" | "fmt" | "check" if !docs => return "WAKE_LINT_CONFIG",
             _ => break,
         }
     }
@@ -666,6 +687,29 @@ pub fn run(arguments: Vec<OsString>) -> u8 {
 
     let static_mode = || ensure_static_mode(cli.ui, raw_arguments);
     let result = match cli.command {
+        Command::Fmt {
+            paths,
+            root,
+            check,
+            format,
+        } => static_mode().and_then(|()| {
+            cmd_source_check(
+                root,
+                paths,
+                if check {
+                    wake_app::SourceCheck::FormatCheck
+                } else {
+                    wake_app::SourceCheck::Format
+                },
+                format,
+            )
+        }),
+        Command::Check {
+            paths,
+            root,
+            format,
+        } => static_mode()
+            .and_then(|()| cmd_source_check(root, paths, wake_app::SourceCheck::Check, format)),
         Command::Lint {
             paths,
             root,
@@ -774,6 +818,7 @@ pub fn run(arguments: Vec<OsString>) -> u8 {
             config,
             outdir,
             cache,
+            analyze,
             watch,
             sourcemap,
         } => {
@@ -791,7 +836,7 @@ pub fn run(arguments: Vec<OsString>) -> u8 {
             if watch {
                 cmd_build_watch(options, ui, cli.ui)
             } else {
-                static_mode().and_then(|()| cmd_build(options, ui))
+                static_mode().and_then(|()| cmd_build(options, ui, analyze))
             }
         }
         Command::Bundle {
@@ -1823,12 +1868,42 @@ fn cmd_library_docgen(project: &Path, entry: Option<&Path>, ui: Ui) -> Result<()
     }
 }
 
-fn cmd_build(options: wake_app::BuildOptions, ui: Ui) -> Result<(), ExitCode> {
+fn cmd_build(options: wake_app::BuildOptions, ui: Ui, analyze: bool) -> Result<(), ExitCode> {
     ui.header("build");
-    report_build_result(
-        wake_app::build(options, &wake_app::CancellationToken::default()),
-        ui,
-    )
+    let result = wake_app::build(options, &wake_app::CancellationToken::default());
+    if analyze
+        && let Ok(build) = &result
+        && build.success
+    {
+        write_build_analysis(build, std::io::stdout().lock()).map_err(|error| {
+            eprintln!("Failed to write build analysis: {error}");
+            EXIT_ERROR
+        })?;
+    }
+    report_build_result(result, ui)
+}
+
+fn write_build_analysis(
+    build: &wake_app::BuildResult,
+    mut writer: impl std::io::Write,
+) -> std::io::Result<()> {
+    let mut files: Vec<_> = build.files.iter().collect();
+    files.sort_unstable_by_key(|file| (std::cmp::Reverse(file.bytes), &file.path));
+    let mut by_kind = std::collections::BTreeMap::new();
+    for file in &files {
+        *by_kind.entry(file.kind.as_str()).or_insert(0usize) += file.bytes;
+    }
+    let report = serde_json::json!({
+        "schema": "wake.build.analysis.v1",
+        "moduleCount": build.module_count,
+        "updatedModuleCount": build.updated_module_count,
+        "cachedModuleCount": build.cached_module_count,
+        "totalBytes": by_kind.values().sum::<usize>(),
+        "bytesByKind": by_kind,
+        "files": files,
+    });
+    serde_json::to_writer(&mut writer, &report)?;
+    writer.write_all(b"\n")
 }
 
 fn report_build_result(
@@ -3134,14 +3209,36 @@ fn cmd_docs_build(
     Ok(())
 }
 
+fn cmd_source_check(
+    root: PathBuf,
+    paths: Vec<String>,
+    mode: wake_app::SourceCheck,
+    format: OutputFormat,
+) -> Result<(), ExitCode> {
+    finish_lint(
+        wake_app::check_sources(root, paths, mode, &wake_app::CancellationToken::default()),
+        false,
+        format,
+    )
+}
+
 fn cmd_lint(options: wake_app::LintProjectOptions, format: OutputFormat) -> Result<(), ExitCode> {
     let preview = options.fix == wake_app::LintFixMode::DryRun;
-    let result = wake_app::lint_project(options, &wake_app::CancellationToken::default()).map_err(
-        |error| {
-            eprintln!("wake: {error}");
-            EXIT_ERROR
-        },
-    )?;
+    finish_lint(
+        wake_app::lint_project(options, &wake_app::CancellationToken::default()),
+        preview,
+        format,
+    )
+}
+fn finish_lint(
+    result: Result<wake_app::LintProjectResult, wake_app::WakeError>,
+    preview: bool,
+    format: OutputFormat,
+) -> Result<(), ExitCode> {
+    let result = result.map_err(|error| {
+        eprintln!("wake: {error}");
+        EXIT_ERROR
+    })?;
     render_lint_result(&result, preview, format)?;
     if result.exit_code == 0 {
         Ok(())

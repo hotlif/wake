@@ -27,7 +27,6 @@ entry = "src/entry.tsx"
 
 [aot_dom]
 enabled = true
-jsx_import_source = "@crab-dev/aot-dom"
 
 [dev_server]
 host = "127.0.0.1"
@@ -55,8 +54,8 @@ npx wake build --outdir dist-wake
 | 后端代理 | `[[dev_server.proxy]]` | 登录、重写或跨域失败 |
 | 环境常量 | `[define]` 只写公开值 | 产物泄露私密值 |
 | 图片、字体和 CSS | 对照公开 URL 和导入结果 | 出现 404 或样式缺失 |
-| 类型检查和插件 | 保留 `tsc --noEmit` 与生成步骤 | 原有检查或测试失败 |
-| 热替换 | [整页刷新](/app/live-reload) | 必须保留的页面状态丢失 |
+| 类型检查和插件 | 内置检查默认开启，保留 `tsc --noEmit` 与生成步骤 | 原有检查或测试失败 |
+| 热替换 | 默认尝试模块热替换，必要时[整页刷新](/app/live-reload) | 必须保留的页面状态丢失 |
 
 ## 验证方式
 

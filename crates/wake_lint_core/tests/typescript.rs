@@ -8,7 +8,7 @@ fn array_type_rule_only_reports_unqualified_single_argument_type_references() {
         }}))
         .unwrap();
     let source = r#"type A=Array<string>; type B=ReadonlyArray<number>; type C=Array<Array<number>>; type D=Arr\u0061y<boolean>;
-type E=ns.Array<string>; type F=Array<A,B>; const value=Array<number>(1); class C extends Array<number> {} interface I extends Array<number> {}
+type E=ns.Array<string>; type F=Array<A,B>; const value=Array<number>(1); class Derived extends Array<number> {} interface I extends Array<number> {}
 const text='Array<T>'; type G=string[]; type H=readonly number[]; type J=typeof Array<number>;"#;
     let result = lint_text(source, SourceType::TypeScript, &options).unwrap();
     assert!(

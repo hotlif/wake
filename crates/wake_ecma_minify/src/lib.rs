@@ -46,6 +46,9 @@ pub mod codegen_bridge {
 pub use const_eval::ConstVal;
 pub(crate) use const_eval::write_number_minified;
 pub use optimizer::*;
+/// Scheduling hint only. Emission still requires the optimizer's sealed plan.
+#[doc(hidden)]
+pub use owned_optimizer::{binding_free_effects, inspect_binding_free_effects};
 pub use typed_modules::TypedModuleRequestKind as ModuleRequestKind;
 
 #[cfg(test)]

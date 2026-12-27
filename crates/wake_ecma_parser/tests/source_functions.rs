@@ -51,10 +51,13 @@ const comparison = fn < other > / 2;
         format!("{:?}", parsed.parsed.dependencies),
         format!("{:?}", ordinary.dependencies)
     );
-    let mut options = ParseOptions::default();
-    options
-        .transform_features
-        .insert(wake_ecma_transform::EcmaFeature::ArrowFunction);
+    let options = ParseOptions {
+        transform_features: wake_transform_ecma_env::TargetEnv::new(vec![
+            wake_transform_ecma_env::BrowserTarget::new("chrome", "69"),
+        ])
+        .required_features(),
+        ..ParseOptions::default()
+    };
     let lowered = parse_source(source, &interner, SourceType::TypeScript, options);
     assert_eq!(parsed.functions, lowered.functions);
     let ordinary_lowered =

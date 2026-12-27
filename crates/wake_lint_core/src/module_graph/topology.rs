@@ -3,6 +3,7 @@ use crate::{LintError, ModuleRequest, ModuleRequestKind};
 use std::collections::VecDeque;
 
 pub(super) struct Cycles {
+    pub order: Vec<usize>,
     pub component: Vec<usize>,
     pub incomplete: Vec<bool>,
 }
@@ -102,11 +103,13 @@ pub(super) fn build(graph: &ModuleGraph, policy: Policy) -> Result<Cycles, LintE
         }
     }
     let mut component = vec![usize::MAX; count];
+    let mut order = Vec::new();
     for root in postorder.into_iter().rev() {
         work.step()?;
         if component[root] != usize::MAX {
             continue;
         }
+        order.push(root);
         component[root] = root;
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
@@ -136,6 +139,7 @@ pub(super) fn build(graph: &ModuleGraph, policy: Policy) -> Result<Cycles, LintE
         }
     }
     Ok(Cycles {
+        order,
         component,
         incomplete,
     })

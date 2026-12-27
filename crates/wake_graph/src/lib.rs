@@ -13,6 +13,8 @@
 //! 「移除」的**安全性**由 codegen 侧兜底：只移除「外部未用 + 模块内也未引用 + 无副作用」的
 //! 导出声明；否则仅移除 `exports.x = ...` 绑定行（永远安全）。模块的顶层副作用语句一律保留。
 
+mod initialization;
+
 use wake_common::{Atom, FxHashMap, FxHashSet, Interner, JsAtom};
 use wake_ecma_ast::{
     ExportDefaultKind, Expression, ImportSpecifier, ModuleExportName, Pattern, Program, Statement,
@@ -155,21 +157,27 @@ fn export_name_atom(n: &ModuleExportName) -> Atom {
 //
 // **安全第一（过近似）**：free-var 不做作用域分析，直接收集声明体内**所有**标识符引用；纯性
 // 判断存疑即判「不纯」→ 归为副作用根（恒保留）。两者都只会**多保留**、绝不误删活代码。
-// 跨模块的 re-export / 命名空间 / 动态 import 均保守处理（门控于「本模块被消费」→ 目标全保留）。
+// 静态命名空间属性和可解析的转导出按名传播，动态 import 和逃逸的命名空间保守保留。
 // ======================================================================
 
 /// 一个模块的绑定级活跃性信息。名字用 `Atom`（bundler 全程共享同一 interner，跨模块可比）；
 /// 说明符用 `String`（与 `dep_ids` 的说明符匹配）。
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ModuleLiveness {
-    /// 顶层**纯声明**绑定：绑定名 → 该声明体内引用到的标识符集合（过近似）。仅这些可被 DCE。
+    pub pure_exports: Vec<Atom>,
+    pub discarded_calls: Vec<(Atom, wake_common::Span)>,
+    /// 顶层绑定 → 随绑定激活的引用集合。类定义时立即求值的依赖单独进入 root_refs。
     pub decls: Vec<(Atom, FxHashSet<Atom>)>,
     /// 顶层**副作用**代码引用到的标识符（活跃性的「根」：这些语句在模块被 require 时执行）。
     pub root_refs: FxHashSet<Atom>,
     /// 绑定门控的具名 import（含 default，`imported="default"`）：局部名 → (说明符, 目标导出名)。
     pub named_imports: Vec<NamedImport>,
-    /// 命名空间 import（`import * as ns`）：局部名 → 说明符——**引用到该局部名的活代码** → 目标全保留。
+    /// 命名空间 import 的局部名与说明符。仅已证明的静态属性读取可以按名传播。
     pub namespace_imports: Vec<(Atom, String)>,
+    /// Proven static namespace reads. Missing local means the namespace can escape.
+    pub namespace_members: Vec<(Atom, Atom)>,
+    /// Literal import sources whose every use selects a known property.
+    pub dynamic_members: Vec<(String, Atom)>,
     /// `export * from 'm'`（真 splat，把 m 的具名导出全量透传）的说明符——用于名级传递解析。
     pub reexport_star: Vec<String>,
     /// `export * as ns from 'm'`（命名空间再导出，仅暴露单个 `ns`）：(导出的 ns 名, 说明符)——
@@ -183,7 +191,7 @@ pub struct ModuleLiveness {
 }
 
 /// 一条绑定门控的具名 import。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct NamedImport {
     pub local: Atom,
     pub spec: String,
@@ -215,6 +223,10 @@ pub fn collect_module_liveness(program: &Program, interner: &Interner) -> Module
     for stmt in program.body.iter() {
         match stmt {
             Statement::Import(d) => {
+                // Side-effect imports are edges, but create no local bindings.
+                if d.specifiers.is_empty() {
+                    continue;
+                }
                 let Some(source) = utf8_module_source(interner, d.source) else {
                     continue;
                 };
@@ -281,21 +293,18 @@ pub fn collect_module_liveness(program: &Program, interner: &Interner) -> Module
                     ml.exports.push((default_atom, Some(id.name)));
                 }
                 ExportDefaultKind::Function(f) => {
-                    let mut refs = FxHashSet::default();
-                    collect_refs_function(f, &mut refs);
-                    ml.root_refs.extend(refs);
+                    collect_refs_function(f, &mut ml.root_refs);
                     ml.exports.push((default_atom, None));
                 }
+                ExportDefaultKind::Class(c) if track_class(c, &mut ml) => {
+                    ml.exports.push((default_atom, c.id.map(|id| id.name)));
+                }
                 ExportDefaultKind::Class(c) => {
-                    let mut refs = FxHashSet::default();
-                    collect_refs_class(c, &mut refs);
-                    ml.root_refs.extend(refs);
+                    collect_refs_class(c, &mut ml.root_refs);
                     ml.exports.push((default_atom, None));
                 }
                 ExportDefaultKind::Expression(e) => {
-                    let mut refs = FxHashSet::default();
-                    collect_refs_expr(e, &mut refs);
-                    ml.root_refs.extend(refs);
+                    collect_refs_expr(e, &mut ml.root_refs);
                     ml.exports.push((default_atom, None));
                 }
             },
@@ -315,13 +324,287 @@ pub fn collect_module_liveness(program: &Program, interner: &Interner) -> Module
             }
         }
     }
+    // An eval string can refer to bindings that have no syntactic read.
+    // Only revisit modules with an eval reference. A shadowed eval is conservative.
+    let eval = interner.intern("eval");
+    if (ml.root_refs.contains(&eval) || ml.decls.iter().any(|(_, refs)| refs.contains(&eval)))
+        && has_eval_call(program, eval)
+    {
+        ml.root_refs
+            .extend(ml.named_imports.iter().map(|import| import.local));
+        ml.root_refs
+            .extend(ml.namespace_imports.iter().map(|(local, _)| *local));
+        ml.root_refs
+            .extend(ml.decls.iter().map(|(local, _)| *local));
+    } else {
+        if !ml.namespace_imports.is_empty() {
+            ml.namespace_members = namespace_members(program, interner, &ml);
+        }
+        initialization::collect(program, &mut ml);
+    }
     ml
 }
 
-/// 处理一条声明/语句：纯声明 → 记入 `decls`；否则（含类、不纯 init、控制流等）→ 引用记入
-/// `root_refs`（恒活）。返回其绑定的名字（供导出行门控）。
+/// Collect only exact import("source").then(m => m.key) reads. A second
+/// opaque use of the same specifier cancels the proof for that whole edge.
+pub fn dynamic_members(program: &Program, interner: &Interner) -> Vec<(String, Atom)> {
+    use wake_ecma_ast::{ArrowBody, MemberProperty};
+    struct Collector<'i> {
+        interner: &'i Interner,
+        then: Atom,
+        reads: Vec<(String, Atom)>,
+        opaque: FxHashSet<String>,
+        unknown: bool,
+    }
+    impl Collector<'_> {
+        fn selection(&self, expr: &Expression) -> Option<(String, Atom)> {
+            let Expression::Call(call) = expr else {
+                return None;
+            };
+            let Expression::Member(method) = call.callee else {
+                return None;
+            };
+            let MemberProperty::Ident(id) = method.property else {
+                return None;
+            };
+            if id.name != self.then || call.optional || method.optional {
+                return None;
+            }
+            let Expression::Import(import) = method.object else {
+                return None;
+            };
+            if import.options.is_some() {
+                return None;
+            }
+            let Expression::StringLiteral(source) = import.source else {
+                return None;
+            };
+            let [Expression::Arrow(callback)] = call.arguments.as_slice() else {
+                return None;
+            };
+            let [Pattern::Ident(param)] = callback.params.as_slice() else {
+                return None;
+            };
+            let ArrowBody::Expression(Expression::Member(read)) = callback.body else {
+                return None;
+            };
+            let Expression::Identifier(local) = read.object else {
+                return None;
+            };
+            if param.name != local.name {
+                return None;
+            }
+            let key = match read.property {
+                MemberProperty::Ident(key) => key.name,
+                MemberProperty::Computed(Expression::StringLiteral(key)) => self
+                    .interner
+                    .intern(self.interner.resolve_js(key.value).as_str()?),
+                _ => return None,
+            };
+            Some((utf8_module_source(self.interner, source.value)?, key))
+        }
+    }
+    impl<'a> Visit<'a> for Collector<'_> {
+        fn visit_expression(&mut self, expr: &Expression<'a>) {
+            if self.unknown {
+                return;
+            }
+            if let Some(read) = self.selection(expr) {
+                self.reads.push(read);
+                return;
+            }
+            if let Expression::Import(import) = expr {
+                if let Expression::StringLiteral(source) = import.source
+                    && let Some(spec) = utf8_module_source(self.interner, source.value)
+                {
+                    self.opaque.insert(spec);
+                } else {
+                    self.unknown = true;
+                }
+            }
+            walk_expression(self, expr);
+        }
+    }
+    let mut scan = Collector {
+        interner,
+        then: interner.intern("then"),
+        reads: Vec::new(),
+        opaque: FxHashSet::default(),
+        unknown: false,
+    };
+    scan.visit_program(program);
+    scan.reads
+        .retain(|(spec, _)| !scan.unknown && !scan.opaque.contains(spec));
+    scan.reads
+}
+
+fn has_eval_call(program: &Program, eval: Atom) -> bool {
+    struct Check {
+        eval: Atom,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Check {
+        fn visit_expression(&mut self, node: &Expression<'a>) {
+            if let Expression::Call(call) = node
+                && matches!(call.callee,Expression::Identifier(id) if id.name==self.eval)
+            {
+                self.found = true;
+            } else if !self.found {
+                walk_expression(self, node);
+            }
+        }
+    }
+    let mut check = Check { eval, found: false };
+    check.visit_program(program);
+    check.found
+}
+
+// A call like ns.f() exposes the namespace as `this`. A bare namespace,
+// computed runtime key, tag, or direct eval also defeats a finite read set.
+// Same-spelling shadowed locals can only widen the set.
+fn namespace_members(
+    program: &Program,
+    interner: &Interner,
+    ml: &ModuleLiveness,
+) -> Vec<(Atom, Atom)> {
+    struct Reads<'i> {
+        interner: &'i Interner,
+        keys: FxHashMap<Atom, FxHashSet<Atom>>,
+    }
+    impl Reads<'_> {
+        fn expose_receiver(&mut self, callee: &Expression) {
+            if let Expression::Member(member) = callee
+                && let Expression::Identifier(id) = member.object
+            {
+                self.keys.remove(&id.name);
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Reads<'_> {
+        fn visit_statement(&mut self, node: &Statement<'a>) {
+            let Statement::VariableDeclaration(declaration) = node else {
+                return wake_ecma_ast::walk_statement(self, node);
+            };
+            for decl in &declaration.declarations {
+                self.visit_pattern(&decl.id);
+                let Some(init) = &decl.init else { continue };
+                if let (Pattern::Object(pattern), Expression::Identifier(id)) = (&decl.id, init)
+                    && pattern.rest.is_none()
+                    && let Some(keys) = self.keys.get_mut(&id.name)
+                    && pattern
+                        .properties
+                        .iter()
+                        .all(|p| matches!(p.key, wake_ecma_ast::PropertyKey::Ident(_)))
+                {
+                    for property in &pattern.properties {
+                        if let wake_ecma_ast::PropertyKey::Ident(key) = property.key {
+                            keys.insert(key.name);
+                        }
+                    }
+                } else {
+                    self.visit_expression(init);
+                }
+            }
+        }
+
+        fn visit_expression(&mut self, node: &Expression<'a>) {
+            if self.keys.is_empty() {
+                return;
+            }
+            match node {
+                Expression::Identifier(id) => {
+                    self.keys.remove(&id.name);
+                }
+                Expression::Call(call) => {
+                    self.expose_receiver(&call.callee);
+                }
+                Expression::TaggedTemplate(tag) => self.expose_receiver(&tag.tag),
+                Expression::Member(member) => {
+                    if let Expression::Identifier(id) = member.object
+                        && let Some(names) = self.keys.get_mut(&id.name)
+                    {
+                        let key = match &member.property {
+                            wake_ecma_ast::MemberProperty::Ident(key) => Some(key.name),
+                            wake_ecma_ast::MemberProperty::Computed(Expression::StringLiteral(
+                                key,
+                            )) => self
+                                .interner
+                                .resolve_js(key.value)
+                                .as_str()
+                                .map(|s| self.interner.intern(s)),
+                            _ => None,
+                        };
+                        if let Some(key) = key {
+                            names.insert(key);
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            walk_expression(self, node);
+        }
+    }
+    let mut reads = Reads {
+        interner,
+        keys: ml
+            .namespace_imports
+            .iter()
+            .map(|(id, _)| (*id, FxHashSet::default()))
+            .collect(),
+    };
+    for (_, local) in &ml.exports {
+        if let Some(id) = local {
+            reads.keys.remove(id);
+        }
+    }
+    reads.visit_program(program);
+    let mut result = Vec::new();
+    for (local, _) in &ml.namespace_imports {
+        if let Some(keys) = reads.keys.remove(local) {
+            result.extend(keys.into_iter().map(|key| (*local, key)));
+        }
+    }
+    result
+}
+
+/// Methods and instance initializers run later. A simple base is still read
+/// when defining the class, even if no consumer asks for the class itself.
+/// Keep all references eager when initialization might publish the class.
+fn track_class(class: &wake_ecma_ast::Class, ml: &mut ModuleLiveness) -> bool {
+    use wake_ecma_ast::ClassMember;
+    let Some(id) = class.id else { return false };
+    if !class.decorators.is_empty()
+        || !matches!(
+            class.super_class,
+            None | Some(Expression::NullLiteral(_) | Expression::Identifier(_))
+        )
+        || !class.body.iter().all(|member| match member {
+            ClassMember::Method(m) => m.decorators.is_empty() && key_pure(&m.key),
+            ClassMember::Property(p) => {
+                p.decorators.is_empty()
+                    && key_pure(&p.key)
+                    && (!p.is_static || p.value.as_ref().is_none_or(literal_primitive))
+            }
+            ClassMember::StaticBlock(block) => block.body.is_empty(),
+        })
+    {
+        return false;
+    }
+    let mut refs = FxHashSet::default();
+    collect_refs_class(class, &mut refs);
+    refs.remove(&id.name);
+    if let Some(Expression::Identifier(base)) = class.super_class {
+        ml.root_refs.insert(base.name);
+    }
+    ml.decls.push((id.name, refs));
+    true
+}
+
+/// Return bound names for export tracking and separate eager and deferred reads.
 fn process_decl(stmt: &Statement, ml: &mut ModuleLiveness) -> Vec<Atom> {
     match stmt {
+        Statement::ClassDeclaration(c) if track_class(c, ml) => decl_bound_names(stmt),
         Statement::FunctionDeclaration(f) => {
             if let Some(id) = f.id {
                 let mut refs = FxHashSet::default();
@@ -353,9 +636,7 @@ fn process_decl(stmt: &Statement, ml: &mut ModuleLiveness) -> Vec<Atom> {
         }
         _ => {
             // 不纯 / 类 / 控制流 → 副作用根：引用恒活。
-            let mut refs = FxHashSet::default();
-            collect_refs_stmt(stmt, &mut refs);
-            ml.root_refs.extend(refs);
+            collect_refs_stmt(stmt, &mut ml.root_refs);
             decl_bound_names(stmt)
         }
     }
@@ -388,24 +669,42 @@ fn decl_bound_names(stmt: &Statement) -> Vec<Atom> {
 fn var_decl_pure(d: &wake_ecma_ast::VariableDeclaration) -> bool {
     d.declarations
         .iter()
-        .all(|decl| decl.init.as_ref().is_none_or(expr_pure))
+        // Destructuring can run defaults, computed keys, getters and iterators.
+        // Keep the entire evaluation, including references inside the pattern.
+        .all(|decl| {
+            matches!(decl.id, Pattern::Ident(_)) && decl.init.as_ref().is_none_or(expr_pure)
+        })
 }
 
-/// 保守纯性判断（镜像 codegen `expr_is_pure`；类一律判不纯，避免引入 class_is_pure）。存疑即不纯。
+/// 保守纯性判断（镜像 codegen `expr_is_pure`；类表达式保守判不纯）。存疑即不纯。
 fn expr_pure(e: &Expression) -> bool {
     use Expression::*;
     match e {
         NumberLiteral(_) | StringLiteral(_) | BooleanLiteral(_) | NullLiteral(_)
         | BigIntLiteral(_) | RegExpLiteral(_) | Identifier(_) | This(_) | Super(_)
         | MetaProperty(_) | Function(_) | Arrow(_) => true,
-        TemplateLiteral(t) => t.expressions.iter().all(expr_pure),
+        TemplateLiteral(t) => t.expressions.iter().all(literal_primitive),
         Array(a) => a.elements.iter().flatten().all(expr_pure),
         Object(o) => o.properties.iter().all(|m| match m {
             wake_ecma_ast::ObjectMember::Property(p) => key_pure(&p.key) && expr_pure(&p.value),
             wake_ecma_ast::ObjectMember::Spread(_) => false,
         }),
-        Unary(u) => u.operator != wake_ecma_ast::UnaryOperator::Delete && expr_pure(&u.argument),
-        Binary(b) => expr_pure(&b.left) && expr_pure(&b.right),
+        Unary(u) => {
+            use wake_ecma_ast::UnaryOperator::*;
+            match u.operator {
+                Delete => false,
+                Void | Typeof | LogicalNot => expr_pure(&u.argument),
+                Plus | Minus | BitwiseNot => literal_primitive(&u.argument),
+            }
+        }
+        Binary(b) => {
+            use wake_ecma_ast::BinaryOperator::*;
+            match b.operator {
+                In | Instanceof => false,
+                StrictEq | StrictNotEq => expr_pure(&b.left) && expr_pure(&b.right),
+                _ => literal_primitive(&b.left) && literal_primitive(&b.right),
+            }
+        }
         Logical(l) => expr_pure(&l.left) && expr_pure(&l.right),
         Conditional(c) => expr_pure(&c.test) && expr_pure(&c.consequent) && expr_pure(&c.alternate),
         Sequence(s) => s.expressions.iter().all(expr_pure),
@@ -413,9 +712,21 @@ fn expr_pure(e: &Expression) -> bool {
     }
 }
 
+// Coercing an unknown value can run user code or throw. BigInt also has
+// operator-specific restrictions, so defer it to the typed optimizer.
+fn literal_primitive(e: &Expression) -> bool {
+    matches!(
+        e,
+        Expression::NumberLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+    )
+}
+
 fn key_pure(key: &wake_ecma_ast::PropertyKey) -> bool {
     match key {
-        wake_ecma_ast::PropertyKey::Computed(e) => expr_pure(e),
+        wake_ecma_ast::PropertyKey::Computed(e) => literal_primitive(e),
         _ => true,
     }
 }
@@ -443,12 +754,11 @@ fn collect_pattern_names(pat: &Pattern, out: &mut Vec<Atom>) {
 
 /// 过近似引用收集：收集子树内所有**读取位置**的标识符（属性名 / 对象键 / 绑定名不计入——
 /// 它们不经 `Expression::Identifier` 发射）。
-#[derive(Default)]
-struct RefCollector {
-    refs: FxHashSet<Atom>,
+struct RefCollector<'r> {
+    refs: &'r mut FxHashSet<Atom>,
 }
 
-impl<'a> Visit<'a> for RefCollector {
+impl<'a> Visit<'a> for RefCollector<'_> {
     fn visit_expression(&mut self, node: &Expression<'a>) {
         if let Expression::Identifier(id) = node {
             self.refs.insert(id.name);
@@ -458,27 +768,19 @@ impl<'a> Visit<'a> for RefCollector {
 }
 
 fn collect_refs_stmt(stmt: &Statement, out: &mut FxHashSet<Atom>) {
-    let mut rc = RefCollector::default();
-    rc.visit_statement(stmt);
-    out.extend(rc.refs);
+    RefCollector { refs: out }.visit_statement(stmt);
 }
 
 fn collect_refs_expr(e: &Expression, out: &mut FxHashSet<Atom>) {
-    let mut rc = RefCollector::default();
-    rc.visit_expression(e);
-    out.extend(rc.refs);
+    RefCollector { refs: out }.visit_expression(e);
 }
 
 fn collect_refs_function(f: &wake_ecma_ast::Function, out: &mut FxHashSet<Atom>) {
-    let mut rc = RefCollector::default();
-    rc.visit_function(f);
-    out.extend(rc.refs);
+    RefCollector { refs: out }.visit_function(f);
 }
 
 fn collect_refs_class(c: &wake_ecma_ast::Class, out: &mut FxHashSet<Atom>) {
-    let mut rc = RefCollector::default();
-    rc.visit_class(c);
-    out.extend(rc.refs);
+    RefCollector { refs: out }.visit_class(c);
 }
 
 /// 绑定级活跃性 mark-sweep 的结果。`retained` keeps declaration bindings alive, while
@@ -525,7 +827,7 @@ impl<'a, V> BindingIndex<'a, V> {
 struct LiveIdx<'a> {
     decl_refs: BindingIndex<'a, FxHashSet<Atom>>,
     named: FxHashMap<Atom, (&'a str, Atom)>,
-    namespace: FxHashMap<Atom, &'a str>,
+    namespace: FxHashMap<Atom, (&'a str, Vec<Atom>)>,
     local_exports: BindingIndex<'a, Option<Atom>>,
     reexport_named: FxHashMap<Atom, (&'a str, Atom)>,
     ns_reexports: FxHashMap<Atom, &'a str>,
@@ -533,6 +835,14 @@ struct LiveIdx<'a> {
     provides: FxHashSet<Atom>,
     /// `export * from` 已解析的目标模块 id。
     splat_targets: Vec<u32>,
+}
+
+fn mark_namespace(queue: &mut Vec<Ev>, target: u32, keys: &[Atom]) {
+    if keys.is_empty() {
+        queue.push(Ev::All(target));
+    } else {
+        queue.extend(keys.iter().map(|&key| Ev::Export(target, key)));
+    }
 }
 
 enum Ev {
@@ -653,11 +963,16 @@ fn liveness_index<'a>(
             .iter()
             .map(|import| (import.local, (import.spec.as_str(), import.imported)))
             .collect();
-        let namespace = liveness
+        let mut namespace: FxHashMap<_, _> = liveness
             .namespace_imports
             .iter()
-            .map(|(local, specifier)| (*local, specifier.as_str()))
+            .map(|(local, specifier)| (*local, (specifier.as_str(), Vec::new())))
             .collect();
+        for &(local, key) in &liveness.namespace_members {
+            if let Some((_, keys)) = namespace.get_mut(&local) {
+                keys.push(key);
+            }
+        }
         let local_exports = BindingIndex::new(&liveness.exports);
         let reexport_named = liveness
             .reexport_named
@@ -734,64 +1049,71 @@ pub fn compute_export_star_plans(
 
     let mut output = FxHashMap::default();
     for (&module, &liveness) in mods {
-        let explicit = idx
-            .get(&module)
-            .map(|info| info.provides.clone())
-            .unwrap_or_default();
-        let mut claimed = FxHashSet::default();
+        let info = &idx[&module];
+        let explicit = &info.provides;
         let mut plans = Vec::with_capacity(liveness.reexport_star.len());
-        for specifier in &liveness.reexport_star {
-            let resolution = closed
-                .contains(&module)
-                .then(|| resolve(module, specifier))
-                .flatten()
-                .filter(|target| closed.contains(target))
-                .map_or_else(
-                    || {
-                        let excluded: Vec<_> = explicit.iter().copied().collect();
-                        ExportStarResolution::Runtime { excluded }
+        if !closed.contains(&module) {
+            for specifier in &liveness.reexport_star {
+                plans.push(ExportStarPlan {
+                    specifier: specifier.clone(),
+                    resolution: ExportStarResolution::Runtime {
+                        excluded: explicit.iter().copied().collect(),
                     },
-                    |target| {
-                        let mut candidates = FxHashSet::default();
-                        collect_exported_names(
-                            &idx,
-                            target,
-                            default_export,
-                            &mut FxHashSet::default(),
-                            &mut candidates,
-                        );
-                        let candidates: Vec<_> = candidates.into_iter().collect();
-                        let mut names = Vec::new();
-                        for name in candidates {
-                            if explicit.contains(&name) || claimed.contains(&name) {
-                                continue;
-                            }
-                            let root = resolve_export_binding(
-                                &idx,
-                                resolve,
-                                module,
-                                name,
-                                &mut FxHashSet::default(),
-                            );
-                            let edge = resolve_export_binding(
-                                &idx,
-                                resolve,
-                                target,
-                                name,
-                                &mut FxHashSet::default(),
-                            );
-                            if matches!((root, edge), (ExportResolution::Resolved(left), ExportResolution::Resolved(right)) if left == right)
-                            {
-                                claimed.insert(name);
-                                names.push(name);
-                            }
-                        }
-                        ExportStarResolution::Exact(names)
-                    },
-                );
+                });
+            }
+            output.insert(module, plans);
+            continue;
+        }
+
+        // Closed modules have one resolved target per star, in source order.
+        // Most names have only one possible source. Resolving them from the
+        // barrel would traverse every unrelated sibling for every name.
+        let mut owners = FxHashSet::default();
+        let mut contested = FxHashSet::default();
+        let mut visited = FxHashSet::default();
+        for (edge, &target) in info.splat_targets.iter().enumerate() {
+            visited.clear();
+            let mut candidates = FxHashSet::default();
+            collect_exported_names(&idx, target, default_export, &mut visited, &mut candidates);
+            let mut names = Vec::new();
+            for &name in &candidates {
+                if explicit.contains(&name) {
+                    continue;
+                }
+                if !owners.insert(name) {
+                    contested.insert(name);
+                }
+                names.push(name);
+            }
             plans.push(ExportStarPlan {
-                specifier: specifier.clone(),
-                resolution,
+                specifier: liveness.reexport_star[edge].clone(),
+                resolution: ExportStarResolution::Exact(names),
+            });
+        }
+
+        let mut claimed = FxHashSet::default();
+        let mut path = FxHashSet::default();
+        for (plan, &target) in plans.iter_mut().zip(&info.splat_targets) {
+            let ExportStarResolution::Exact(names) = &mut plan.resolution else {
+                unreachable!()
+            };
+            names.retain(|&name| {
+                if claimed.contains(&name) {
+                    return false;
+                }
+                let edge = resolve_export_binding(&idx, resolve, target, name, &mut path);
+                if !matches!(edge, ExportResolution::Resolved(_)) {
+                    return false;
+                }
+                if !contested.contains(&name) {
+                    return true;
+                }
+                // Diamonds and cycles still require exact binding identity.
+                if resolve_export_binding(&idx, resolve, module, name, &mut path) == edge {
+                    claimed.insert(name);
+                    return true;
+                }
+                false
             });
         }
         output.insert(module, plans);
@@ -821,6 +1143,7 @@ pub fn compute_live_keep(
 }
 
 mod direct;
+pub use direct::{LiveBatch, LiveQueue};
 
 fn general_live_keep(
     mods: &FxHashMap<u32, &ModuleLiveness>,
@@ -873,10 +1196,10 @@ pub fn compute_live_keep_with_exports(
                     if let Some(t) = resolve(m, spec) {
                         wl.push(Ev::Export(t, imported));
                     }
-                } else if let Some(spec) = mi.namespace.get(&r).copied()
+                } else if let Some((spec, keys)) = mi.namespace.get(&r)
                     && let Some(t) = resolve(m, spec)
                 {
-                    wl.push(Ev::All(t));
+                    mark_namespace(&mut wl, t, keys);
                 }
                 // 否则：全局 / 不纯本地绑定 → 忽略（后者本就恒保留）。
             }
@@ -899,7 +1222,7 @@ pub fn compute_live_keep_with_exports(
                     {
                         wl.push(Ev::Export(t, imported));
                     }
-                    if let Some(spec) = mi.namespace.get(&local).copied()
+                    if let Some((spec, _)) = mi.namespace.get(&local)
                         && let Some(t) = resolve(m, spec)
                     {
                         wl.push(Ev::All(t));
@@ -964,9 +1287,9 @@ pub fn compute_live_keep_with_exports(
                             wl.push(Ev::Export(t, *imported));
                         }
                     }
-                    for spec in mi.namespace.values() {
+                    for (spec, keys) in mi.namespace.values() {
                         if let Some(t) = resolve(m, spec) {
-                            wl.push(Ev::All(t));
+                            mark_namespace(&mut wl, t, keys);
                         }
                     }
                     for (spec, imp) in mi.reexport_named.values() {

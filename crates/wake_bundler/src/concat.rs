@@ -8,6 +8,8 @@ use wake_ecma_ast::{
 /// Whether one parsed module can participate in the minified bundle's bare-block concat path.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConcatBlockInfo {
+    /// Only a fresh scan can prove that early static emission is safe to attempt.
+    pub(crate) binding_free_effects: bool,
     /// The AST contains ESM syntax. Only ESM modules may make the combined wrapper strict.
     pub(crate) is_esm: bool,
     /// ESM with no `var` and no `this` anywhere in the tree can use a bare block instead of an IIFE.
@@ -94,6 +96,7 @@ pub(crate) fn scan_concat_block_info(
     scan.visit_program(program);
 
     ConcatBlockInfo {
+        binding_free_effects: false,
         is_esm,
         block_safe: is_esm && !scan.has_var && !scan.has_this,
         observes_commonjs_bindings: scan.observes_commonjs_bindings,

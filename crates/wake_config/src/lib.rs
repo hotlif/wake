@@ -27,13 +27,7 @@ pub const CONFIG_FILE: &str = "wake.config.toml";
 ///
 /// 直接保存每个 family 的最低版本，不经 Browserslist 数据库展开，从而避免数据库更新时间
 /// 改变零配置项目的目标集合或缓存身份。语义等价于对应 family 的 `>=` 查询。
-pub const DEFAULT_BROWSER_TARGETS: [(&str, &str); 5] = [
-    ("chrome", "120"),
-    ("edge", "120"),
-    ("firefox", "121"),
-    ("safari", "17.2"),
-    ("ios_saf", "17.2"),
-];
+pub use wake_browserslist::DEFAULT_BROWSER_TARGETS;
 
 /// 项目配置（保持既定行为 `Config`）。所有字段可省，缺省即零配置默认。
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -62,6 +56,7 @@ pub struct Config {
     /// Browserslist 查询行为。
     pub browserslist_options: BrowserslistOptions,
     /// TypeScript 转换选项（`.ts`/`.tsx` 默认启用）。
+    #[serde(deserialize_with = "reject_typescript")]
     pub typescript: TypeScript,
     /// AOT DOM JSX automatic runtime 选项。
     pub aot_dom: AotDom,
@@ -77,6 +72,8 @@ pub struct Config {
     pub lint: Lint,
     /// 手动强制启用/禁用特定 Babel 风格 transform 名。
     pub transforms: TransformControl,
+    pub transform: TransformOptions,
+    pub env: EnvironmentOptions,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -179,6 +176,7 @@ impl LintRuleSetting {
 #[serde(rename_all = "lowercase")]
 pub enum LintRuleLevel {
     Off,
+    Info,
     Warn,
     Error,
 }
@@ -187,6 +185,7 @@ impl LintRuleLevel {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Info => "info",
             Self::Warn => "warn",
             Self::Error => "error",
         }
@@ -223,6 +222,29 @@ pub struct BrowserslistOptions {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EnvironmentOptions {
+    #[serde(deserialize_with = "polyfill_mode")]
+    pub polyfill: bool,
+}
+
+fn polyfill_mode<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Mode {
+        Flag(bool),
+        Name(String),
+    }
+    match Mode::deserialize(d)? {
+        Mode::Flag(false) => Ok(false),
+        Mode::Name(value) if value == "usage" => Ok(true),
+        _ => Err(serde::de::Error::custom(
+            "env.polyfill expects false or \"usage\"",
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TransformControl {
     pub include: Vec<String>,
@@ -231,6 +253,12 @@ pub struct TransformControl {
 
 /// Wake-owned test configuration. This is deliberately not a Jest configuration adapter: every
 /// accepted key is snake_case and every nested table rejects unknown fields.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TransformOptions {
+    pub auto_import_style: wake_transform_auto_import_style::AutoImportStyle,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Test {
@@ -589,28 +617,45 @@ fn default_test_project_root() -> String {
     ".".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+mod tsconfig;
+pub use tsconfig::load as load_typescript;
+
+#[derive(Debug, Clone)]
 pub struct TypeScript {
-    pub enabled: bool,
-    pub only_remove_type_imports: bool,
+    pub inherited_configs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+    pub include: Vec<PathBuf>,
+    pub exclude: Vec<PathBuf>,
+    /// Prefix aliases, resolved against the config that declared compilerOptions.paths.
+    pub paths: Vec<(String, PathBuf)>,
+    pub script: wake_common::ScriptOptions,
+    pub jsx_import_source: String,
 }
 
 impl Default for TypeScript {
     fn default() -> Self {
         Self {
-            enabled: true,
-            only_remove_type_imports: true,
+            script: Default::default(),
+            paths: Vec::new(),
+            inherited_configs: Vec::new(),
+            files: Vec::new(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            jsx_import_source: "@crab-dev/aot-dom".into(),
         }
     }
 }
+fn reject_typescript<'de, D: Deserializer<'de>>(_: D) -> Result<TypeScript, D::Error> {
+    Err(serde::de::Error::custom(
+        "move [typescript] options to tsconfig.json compilerOptions",
+    ))
+}
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AotDom {
     #[serde(deserialize_with = "require_aot_dom")]
     pub enabled: bool,
-    pub jsx_import_source: String,
 }
 
 fn require_aot_dom<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -625,10 +670,7 @@ fn require_aot_dom<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D
 
 impl Default for AotDom {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            jsx_import_source: "@crab-dev/aot-dom".to_string(),
-        }
+        Self { enabled: true }
     }
 }
 
@@ -747,12 +789,7 @@ impl DocsWorkspaceDevLoading {
     }
 }
 
-/// Browserslist 查询后的稳定 DTO。编译核心不依赖 browserslist 数据库。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BrowserTarget {
-    pub name: String,
-    pub version: String,
-}
+pub use wake_browserslist::BrowserTarget;
 
 /// 一条组件自动扫描规则（保持既定行为 `ComponentScanRule`）。
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -880,11 +917,13 @@ impl std::error::Error for ConfigError {}
 /// 从 `root` 加载 `wake.config.toml`。文件不存在 → 默认配置（零配置可跑）。
 pub fn load(root: &Path) -> Result<Config, ConfigError> {
     let path = root.join(CONFIG_FILE);
-    match std::fs::read_to_string(&path) {
+    let mut config: Config = match std::fs::read_to_string(&path) {
         Ok(text) => toml::from_str(&text).map_err(|e| ConfigError::Parse(path, e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(ConfigError::Io(path, e.to_string())),
-    }
+    }?;
+    config.typescript = tsconfig::load(root)?;
+    Ok(config)
 }
 
 /// 从 `start` 向上查找含 `wake.config.toml` 或 `package.json` 的项目根；找不到回退 `start`。
@@ -918,21 +957,8 @@ impl Config {
                 .collect());
         };
 
-        let opts = browserslist::Opts {
-            mobile_to_desktop: self.browserslist_options.mobile_to_desktop,
-            ..browserslist::Opts::default()
-        };
-        let mut targets = browserslist::resolve(&queries, &opts)
-            .map_err(|e| ConfigError::Browserslist(root.to_path_buf(), e.to_string()))?
-            .into_iter()
-            .map(|d| BrowserTarget {
-                name: d.name().to_ascii_lowercase(),
-                version: d.version().to_string(),
-            })
-            .collect::<Vec<_>>();
-        targets.sort();
-        targets.dedup();
-        Ok(targets)
+        wake_browserslist::resolve_queries(&queries, self.browserslist_options.mobile_to_desktop)
+            .map_err(|e| ConfigError::Browserslist(root.to_path_buf(), e))
     }
 
     /// 解析后的项目根（`root_dir` 相对 `config_dir`，缺省即 `config_dir`）。
@@ -950,8 +976,14 @@ impl Config {
             ("@".to_string(), root.join("src")),
             ("@@".to_string(), root.to_path_buf()),
         ];
-        for (k, val) in &self.alias {
-            let p = root.join(val);
+        // Explicit Wake aliases take precedence over inherited paths and defaults.
+        for (k, p) in self
+            .typescript
+            .paths
+            .iter()
+            .map(|(k, p)| (k, p.clone()))
+            .chain(self.alias.iter().map(|(k, val)| (k, root.join(val))))
+        {
             if let Some(slot) = v.iter_mut().find(|(kk, _)| kk == k) {
                 slot.1 = p;
             } else {

@@ -296,3 +296,63 @@ fn dev_server_bind_failure_returns_without_leaving_a_watcher() {
     assert_eq!(error.code, "WAKE_IO");
     drop(reservation);
 }
+
+#[test]
+fn auto_import_style_is_shared_by_build_and_dev() {
+    let fixture = Fixture::new("component-style");
+    fixture.write(
+        wake_config::CONFIG_FILE,
+        r#"[html]
+entry = "src/index.js"
+[[transform.auto_import_style]]
+package = "@example/ui-*"
+style = "dist/theme.css"
+"#,
+    );
+    fixture.write("src/index.js", "import '../button/esm/index.mjs';");
+    fixture.write("button/package.json", r#"{"name":"@example/ui-button"}"#);
+    fixture.write("button/esm/index.mjs", "globalThis.button = true;");
+    fixture.write("button/dist/theme.css", ".custom-button { color: red; }");
+    let dist = fixture.0.join("dist");
+    build(
+        BuildOptions {
+            project: fixture.project(),
+            outdir: Some(dist.clone()),
+            write: true,
+            ..BuildOptions::default()
+        },
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(std::fs::read_dir(dist).unwrap().flatten().any(|entry| {
+        let path = entry.path();
+        path.extension().is_some_and(|ext| ext == "css")
+            && std::fs::read_to_string(path)
+                .unwrap()
+                .contains(".custom-button")
+    }));
+
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let server = start_dev_server(DevServerOptions {
+        project: fixture.project(),
+        port: Some(port),
+        ..DevServerOptions::default()
+    })
+    .unwrap();
+    let html = http_get(port, "/");
+    let js = http_get(port, "/bundle.js");
+    // The bootstrap may defer the application entry. Follow its emitted URLs.
+    let assets: Vec<_> = js
+        .split('"')
+        .filter(|url| url.ends_with(".js") || url.ends_with(".css"))
+        .chain(html.split('"').filter(|url| url.ends_with(".css")))
+        .map(|url| http_get(port, &format!("/{}", url.trim_start_matches('/'))))
+        .collect();
+    server.close().unwrap();
+    assert!(
+        js.contains(".custom-button")
+            || assets.iter().any(|asset| asset.contains(".custom-button"))
+    );
+}

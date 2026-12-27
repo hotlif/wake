@@ -427,6 +427,12 @@ impl<'b> Builder<'b> {
     ) -> Result<NodeId> {
         self.budget.step()?;
         match expression {
+            Expression::Jsx(e) => {
+                let effect = self.effect(next, environment)?;
+                let children = self.expressions(&e.children, effect, environment)?;
+                let props = self.expression(e.props, children, environment)?;
+                self.expression(e.tag, props, environment)
+            }
             Expression::Call(call) => {
                 let invoked = self.call(call.span, next, environment)?;
                 let arguments = self.expressions(&call.arguments, invoked, environment)?;

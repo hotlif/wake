@@ -247,6 +247,17 @@ fn to_lsp_diagnostic(source: &str, diagnostic: wake_app::DiagnosticInfo) -> Opti
             "warning" => DiagnosticSeverity::WARNING,
             _ => DiagnosticSeverity::INFORMATION,
         }),
+        tags: matches!(
+            diagnostic.code.as_deref(),
+            Some(
+                "compiler/unused-binding"
+                    | "compiler/dead-branch"
+                    | "compiler/unreachable"
+                    | "compiler/unused-export"
+                    | "compiler/discarded-call"
+            )
+        )
+        .then(|| vec![DiagnosticTag::UNNECESSARY]),
         code: diagnostic.code.map(NumberOrString::String),
         source: Some("wake".into()),
         message: diagnostic.message,
@@ -320,5 +331,34 @@ mod tests {
             Range::new(Position::new(1, 2), Position::new(1, 4)),
             Range::new(Position::new(1, 5), Position::new(1, 7)),
         ));
+    }
+}
+
+#[test]
+fn only_removal_hints_are_dimmed() {
+    for (id, dim) in [
+        ("compiler/unused-binding", true),
+        ("compiler/dynamic-namespace-access", false),
+    ] {
+        let diagnostic = to_lsp_diagnostic(
+            "😀x",
+            wake_app::DiagnosticInfo {
+                severity: "note".into(),
+                code: Some(id.into()),
+                message: "test".into(),
+                start: Some(4),
+                end: Some(5),
+                path: None,
+                location: None,
+                notes: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::INFORMATION));
+        assert_eq!(diagnostic.range.start.character, 2);
+        assert_eq!(
+            diagnostic.tags,
+            dim.then(|| vec![DiagnosticTag::UNNECESSARY])
+        );
     }
 }

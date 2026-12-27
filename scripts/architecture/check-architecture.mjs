@@ -1067,13 +1067,28 @@ function cargoPackages(metadata) {
 }
 
 function repositoryFiles(repoRoot) {
-  const output = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], {
+  const output = execFileSync('git', ['ls-files', '-t', '--cached', '--deleted', '--others', '--exclude-standard', '-z'], {
     cwd: repoRoot,
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
     windowsHide: true,
   })
-  return unique(output.split('\0').filter(Boolean).map(repositoryPath)).sort()
+  return parseRepositoryFiles(output)
+}
+
+export function parseRepositoryFiles(output) {
+  // Git reports an unstaged deletion twice, as cached (H) and removed (R).
+  // Keep untracked files (?) so a moved workspace is checked before staging.
+  const files = new Set()
+  const deleted = new Set()
+  for (const record of output.split('\0')) {
+    if (!record) continue
+    const path = record.slice(2)
+    if (record.startsWith('R ')) deleted.add(path)
+    else files.add(path)
+  }
+  for (const path of deleted) files.delete(path)
+  return unique([...files].map(repositoryPath)).sort()
 }
 
 function npmWorkspaces({ repoRoot, rootManifest, files, errors }) {

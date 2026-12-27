@@ -62,7 +62,11 @@ fn safe_fixes_reparse_and_keep_jsx_attributes_comments_and_newline_style() {
         "// 😀\r\nconst x = <><C<T> a={'>'}/><b> </b><i>{/* keep */}</i></>;\n"
     );
     assert_eq!(result.passes, 1);
-    assert!(result.result.diagnostics.is_empty());
+    assert_eq!(result.result.diagnostics.len(), 1);
+    assert_eq!(
+        result.result.diagnostics[0].rule_id,
+        "compiler/unused-binding"
+    );
     assert_eq!(
         fix_text(&result.output, SourceType::Tsx, &options)
             .unwrap()
