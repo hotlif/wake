@@ -695,7 +695,10 @@ pub fn run(arguments: Vec<OsString>) -> u8 {
                 eprintln!("{error}");
                 EXIT_ERROR
             })?;
-            println!("{}", serde_json::to_string(&versions).map_err(|_| EXIT_ERROR)?);
+            println!(
+                "{}",
+                serde_json::to_string(&versions).map_err(|_| EXIT_ERROR)?
+            );
             Ok(())
         }),
         Command::Fmt {

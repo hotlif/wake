@@ -4716,7 +4716,7 @@ dependencies = [
 
 [[package]]
 name = "wake_dependency_center"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "semver",

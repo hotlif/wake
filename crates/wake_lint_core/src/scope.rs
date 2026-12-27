@@ -203,9 +203,7 @@ impl<'a> Visit<'a> for ScopeVisitor<'_> {
                 };
                 if let Some(name) = method {
                     let message = match self.interner.resolve(name).as_str() {
-                        "setInterval" | "setTimeout" => {
-                            "Clear this timer on disposal."
-                        }
+                        "setInterval" | "setTimeout" => "Clear this timer on disposal.",
                         "addEventListener" if call.arguments.len() < 3 => {
                             "Remove this global listener on disposal."
                         }
