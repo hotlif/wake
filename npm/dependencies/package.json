@@ -1,0 +1,40 @@
+{
+  "name": "@crab-dev/dependencies",
+  "version": "0.4.3",
+  "description": "Lazy package imports and verified dependency transfers for Wake",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./dist/index.mjs"
+    },
+    "./runtime": {
+      "types": "./types/runtime.d.ts",
+      "import": "./dist/dependency-center.mjs"
+    }
+  },
+  "bin": {
+    "wake-dependency-types": "./generate-types.mjs"
+  },
+  "files": [
+    "dist/*.mjs",
+    "types",
+    "README.md",
+    "LICENSE",
+    "generate-types.mjs"
+  ],
+  "scripts": {
+    "typecheck": "yarn run -T tsc -p tsconfig.json",
+    "build": "node ../../scripts/build/build-libraries.mjs dependencies",
+    "test": "node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hotlif/wake.git"
+  }
+}
