@@ -837,6 +837,26 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         children: wake_ecma_ast::AVec<'a, Expression<'a>>,
     ) -> Expression<'a> {
         let span = self.span_to(lo);
+        if let Some(pass) = self.attributes
+            && let Some((index, name, value)) = pass.attribute(self.interner, &type_expr, &members)
+            && index <= members.len()
+        {
+            let span = Span::DUMMY;
+            let prop = self.alloc(ObjectProperty {
+                span,
+                key: self.jsx_prop_key(span, name),
+                value: Expression::StringLiteral(self.alloc(StringLiteral {
+                    span,
+                    value: self.interner.intern_js(&value),
+                })),
+                kind: PropertyKind::Init,
+                method: false,
+                shorthand: false,
+                computed: false,
+                prototype_setter: false,
+            });
+            members.insert(index, ObjectMember::Property(prop));
+        }
         if let Some(options) = self.script
             && !self.automatic_jsx()
         {

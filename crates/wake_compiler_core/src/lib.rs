@@ -38,7 +38,7 @@ use wake_ecma_minify::{
     OneShotOptimizer, OptimizeDependency, OptimizeInput, OptimizedProgram, SyntheticReason,
     TrustedExpression, TrustedExpressionEdit, ValidatedDefine, optimize,
 };
-use wake_ecma_parser::{ParseOptions, parse, parse_configured};
+use wake_ecma_parser::{ParseOptions, parse, parse_with_attributes};
 
 pub use esm_bindings::EsmBindings;
 pub use wake_common::Span;
@@ -1328,7 +1328,7 @@ impl CompilerBackend {
     }
 
     pub fn parse_module(&self, input: ParseInput<'_>) -> Result<ParsedModule, CompilerError> {
-        self.parse_for_output(input, false)
+        self.parse_for_output(input, false, None)
     }
 
     /// Parse an input whose generated runtime imports are linked by the bundler.
@@ -1336,13 +1336,22 @@ impl CompilerBackend {
         &self,
         input: ParseInput<'_>,
     ) -> Result<ParsedModule, CompilerError> {
-        self.parse_for_output(input, true)
+        self.parse_for_output(input, true, None)
+    }
+
+    pub fn parse_with_jsx_attributes(
+        &self,
+        input: ParseInput<'_>,
+        attributes: &dyn wake_ecma_parser::JsxAttributes,
+    ) -> Result<ParsedModule, CompilerError> {
+        self.parse_for_output(input, true, Some(attributes))
     }
 
     fn parse_for_output(
         &self,
         input: ParseInput<'_>,
         bundled: bool,
+        attributes: Option<&dyn wake_ecma_parser::JsxAttributes>,
     ) -> Result<ParsedModule, CompilerError> {
         if input.source.len() > u32::MAX as usize {
             return Err(CompilerError::new(
@@ -1355,7 +1364,7 @@ impl CompilerBackend {
                 ),
             ));
         }
-        let mut output = parse_configured(
+        let mut output = parse_with_attributes(
             input.source,
             &self.interner,
             input.source_type,
@@ -1367,6 +1376,7 @@ impl CompilerBackend {
             },
             bundled,
             Some(&input.script),
+            attributes,
         );
         let mut check = None;
         if input.source_type.is_typescript() && !input.script.no_check && !output.has_errors() {

@@ -177,6 +177,38 @@ pub fn parse_configured(
     bundled: bool,
     script: Option<&wake_common::ScriptOptions>,
 ) -> ParseOutput {
+    parse_with_attributes(
+        source,
+        interner,
+        source_type,
+        options,
+        bundled,
+        script,
+        None,
+    )
+}
+
+/// A deterministic, module-local JSX annotation pass. Cache identity must
+/// change when the pass changes. Implementations may see speculative parses.
+pub trait JsxAttributes {
+    fn cache_key(&self) -> u64;
+    fn attribute(
+        &self,
+        interner: &Interner,
+        tag: &wake_ecma_ast::Expression<'_>,
+        props: &[wake_ecma_ast::ObjectMember<'_>],
+    ) -> Option<(usize, &'static str, String)>;
+}
+
+pub fn parse_with_attributes(
+    source: &str,
+    interner: &Interner,
+    source_type: SourceType,
+    options: ParseOptions<'_>,
+    bundled: bool,
+    script: Option<&wake_common::ScriptOptions>,
+    attributes: Option<&dyn JsxAttributes>,
+) -> ParseOutput {
     if !options.transform_features.needs_scope_lowering() {
         parse_with_mode::<false>(
             source,
@@ -186,6 +218,7 @@ pub fn parse_configured(
             None,
             ParseMode {
                 bundled,
+                attributes,
                 ..Default::default()
             },
             script,
@@ -199,6 +232,7 @@ pub fn parse_configured(
             None,
             ParseMode {
                 bundled,
+                attributes,
                 ..Default::default()
             },
             script,
@@ -221,7 +255,8 @@ pub struct SyntaxOptions {
     pub legacy_import_call: bool,
 }
 #[derive(Default)]
-struct ParseMode {
+struct ParseMode<'s> {
+    attributes: Option<&'s dyn JsxAttributes>,
     bundled: bool,
     syntax: SyntaxOptions,
 }
@@ -240,6 +275,7 @@ pub fn parse_with_syntax(
         None,
         ParseMode {
             bundled: false,
+            attributes: None,
             syntax,
         },
         None,
@@ -253,7 +289,7 @@ fn parse_with_mode<const LOWER: bool>(
     source_type: SourceType,
     options: ParseOptions<'_>,
     capture: Option<&mut source::SourceCapture>,
-    mode: ParseMode,
+    mode: ParseMode<'_>,
     script: Option<&wake_common::ScriptOptions>,
 ) -> ParseOutput {
     let annotations = RefCell::new(Vec::new());
@@ -265,6 +301,7 @@ fn parse_with_mode<const LOWER: bool>(
     let bundled_dev =
         mode.bundled && options.jsx_dev && options.jsx_import_source == "@crab-dev/aot-dom";
     let source_hash = parse_fingerprint(source, source_type, options)
+        ^ mode.attributes.map_or(0, JsxAttributes::cache_key)
         ^ (u64::from(mode.syntax.allow_await_identifier) << 2)
         ^ u64::from(mode.syntax.script_comments)
         ^ (u64::from(mode.syntax.disable_decorators) << 1)
@@ -298,6 +335,7 @@ fn parse_with_mode<const LOWER: bool>(
                 lexer,
                 mode.syntax,
             );
+            parser.attributes = mode.attributes;
             parser.bundled_dev = bundled_dev;
             parser.script = script;
             if parser.ts
@@ -449,6 +487,7 @@ pub(crate) struct JsxAtoms {
 }
 
 pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
+    attributes: Option<&'src dyn JsxAttributes>,
     source: &'src str,
     lexer: Lexer<'src>,
     interner: &'src Interner,
@@ -597,6 +636,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             ..Context::default()
         };
         Parser {
+            attributes: None,
             source,
             options,
             line_starts: OnceCell::new(),
