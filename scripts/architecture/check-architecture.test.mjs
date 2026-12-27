@@ -57,7 +57,7 @@ test('missing required lockfiles still fail even when excluded from discovery', 
 
 test('browser compilation and portable Federation assembly cannot own native product services', () => {
   const saved = JSON.parse(readWorkspace('engineering/architecture-boundaries.json'))
-  const names = ['wake_browser', 'wake_federation_build', 'wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_app', 'wake_dev_server', 'wake_node']
+  const names = ['wake_browser', 'wake_federation_build', 'wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_dependency_center', 'wake_app', 'wake_dev_server', 'wake_node']
   const records = activeAdrRecords
   for (const id of ['browser-build-reuses-portable-compiler', 'federation-build-is-portable-assembly']) {
     const rule = saved.rules.find(candidate => candidate.id === id)
@@ -1958,7 +1958,7 @@ test('repository policy rejects foundation, parser, and shell boundary regressio
   const packages = new Map(repositoryPolicy.crates.map((name) => [name, new Set()]))
   packages.set('wake_transform_aot_dom', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_semantic', 'wake_transform']))
   packages.set('wake_browser', new Set(['wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_federation_build']))
-  packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract']))
+  packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract', 'wake_dependency_center']))
   packages.get('wake_common').add('wake_css')
   packages.get('wake_ecma_parser').add('wake_ecma_semantic')
   packages.get('wake_cli').add('wake_bundler')
@@ -1978,7 +1978,7 @@ function repositoryPackageFixture() {
   const packages = new Map(repositoryPolicy.crates.map((name) => [name, new Set()]))
   packages.set('wake_transform_aot_dom', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_semantic', 'wake_transform']))
   packages.set('wake_browser', new Set(['wake_bundler', 'wake_common', 'wake_resolver', 'wake_federation_contract', 'wake_federation_build']))
-  packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract']))
+  packages.set('wake_federation_build', new Set(['wake_bundler', 'wake_federation_contract', 'wake_dependency_center']))
   packages.set('wake_lint_core', new Set(['wake_common', 'wake_ecma_ast', 'wake_ecma_parser', 'wake_ecma_semantic', 'wake_graph', 'wake_typescript_checker']))
   packages.get('wake_compiler_core').add('wake_ecma_parser')
   packages.get('wake_compiler_core').add('wake_ecma_minify')
