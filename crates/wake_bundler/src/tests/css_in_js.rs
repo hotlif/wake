@@ -1657,3 +1657,64 @@ fn css_sibling_mutation_rejects_a_shared_theme() {
     b.enable_css_in_js();
     assert!(b.build(Path::new("src/index.js")).has_errors());
 }
+
+#[test]
+fn css_in_js_reloads_published_variable_metadata() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "node_modules/tokens/package.json",
+            r#"{"type":"module","exports":"./esm/index.mjs","sideEffects":false}"#,
+        ),
+        (
+            "node_modules/tokens/esm/index.mjs",
+            "export const color = '--token'; export const plain = '--token'; export const unused = 'UNUSED_TOKEN';",
+        ),
+        (
+            "src/index.js",
+            "import {css} from '@crab-dev/css'; import {color, plain} from 'tokens'; export const box = css`color: ${color}; --plain: ${plain};`;",
+        ),
+    ]));
+    let path = "node_modules/tokens/css/index.meta.json";
+    let mut session = crate::BuildSession::new(
+        fs.clone(),
+        crate::BuildOptions {
+            css_in_js: true,
+            extract_css: true,
+            tree_shaking: true,
+            ..Default::default()
+        },
+    );
+    let mut render = |metadata: Option<String>| {
+        if let Some(source) = metadata {
+            fs.insert(path, source);
+            session.invalidate_paths(&[path.into()], false);
+        }
+        let out = session.build_current(crate::BuildRequest::new("src/index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert!(!out.bundle.contains("UNUSED_TOKEN"));
+        let css = &out.assets.iter().find(|a| a.is_css).unwrap().bytes;
+        String::from_utf8(css.clone()).unwrap()
+    };
+    assert!(render(None).contains("color: --token"));
+    for fallback in ["red", "blue"] {
+        let metadata = serde_json::json!({
+            "version": 1,
+            "variables": {"color": {"key": "--token", "fallback": fallback}}
+        });
+        let css = render(Some(metadata.to_string()));
+        assert!(
+            css.contains(&format!("color: var(--token, {fallback})")),
+            "{css}"
+        );
+        assert!(css.contains("--plain: --token"), "{css}");
+    }
+    for invalid in [
+        r#"{"version":1,"variables":{"color":{"key":"--other","fallback":"red"}}}"#,
+        r#"{"version":2,"variables":{"color":{"key":"--token","fallback":"red"}}}"#,
+        "invalid",
+    ] {
+        assert!(render(Some(invalid.into())).contains("color: --token"));
+    }
+}

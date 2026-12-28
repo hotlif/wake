@@ -4067,6 +4067,9 @@ impl IncrementalBundler {
                     },
                 )
             });
+            if let Some(metadata) = crate::css_metadata::read(self.fs.as_ref(), &rec.path) {
+                crate::css_metadata::restore(&mut ex, &metadata);
+            }
             wake_transform_css_in_js::check_exports(&mut ex, blocked.contains(&id));
             if !ex.is_empty() {
                 exports_of.insert(id, ex);

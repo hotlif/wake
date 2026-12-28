@@ -671,6 +671,16 @@ pub fn build_library(
             &mut files,
         )?;
     }
+    if let Some(metadata) = &esm.css_metadata {
+        write_library_file(
+            staging.path(),
+            PathBuf::from("css/index.meta.json"),
+            metadata.as_bytes(),
+            OutputFileKind::Manifest,
+            &root,
+            &mut files,
+        )?;
+    }
     let css_entry = esm
         .css
         .as_ref()

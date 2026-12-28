@@ -643,3 +643,74 @@ fn create_file_symlink(input: &Path, output: &Path) -> std::io::Result<()> {
 fn create_file_symlink(input: &Path, output: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_file(input, output)
 }
+
+#[test]
+fn library_css_variables_survive_package_boundaries() {
+    let tokens = Fixture::new();
+    tokens.write(
+        "package.json",
+        r#"{"name":"@demo/tokens","type":"module","exports":"./esm/index.mjs"}"#,
+    );
+    tokens.write(
+        "src/index.ts",
+        r#"
+        import {createVar, type CSSVar} from '@crab-dev/css';
+        export const primary: CSSVar = createVar('red');
+        export const gap: CSSVar = createVar(0);
+        export const bare: CSSVar = createVar();
+    "#,
+    );
+    let result = tokens.build_library().unwrap();
+    assert!(result.css_entry.is_none());
+    let theme = Fixture::new();
+    let button = Fixture::new();
+    let install = |consumer: &Fixture, package: &str, producer: &Fixture| {
+        for file in ["package.json", "esm/index.mjs", "css/index.meta.json"] {
+            consumer.write(
+                &format!("node_modules/{package}/{file}"),
+                &fs::read_to_string(producer.path(file)).unwrap(),
+            );
+        }
+    };
+    install(&theme, "@demo/tokens", &tokens);
+    install(&button, "@demo/tokens", &tokens);
+    theme.write(
+        "package.json",
+        r#"{"name":"@design/theme","type":"module","exports":"./esm/index.mjs"}"#,
+    );
+    theme.write(
+        "src/index.ts",
+        r#"
+        import {createVar, type CSSVar} from '@crab-dev/css';
+        import {primary as base} from '@demo/tokens';
+        export {primary as accent, gap, bare} from '@demo/tokens';
+        export const background: CSSVar = createVar(base);
+    "#,
+    );
+    theme.build_library().unwrap();
+    install(&button, "@design/theme", &theme);
+    button.write(
+        "package.json",
+        r#"{"name":"@design/button","type":"module"}"#,
+    );
+    button.write("src/index.ts", r#"
+        import {css, createVar} from '@crab-dev/css';
+        import {accent, background, gap, bare} from '@design/theme';
+        const surface = createVar(background);
+        export const button: string = css`color: ${accent}; background: ${surface}; gap: ${gap}; width: ${bare};`;
+    "#);
+    button.build_library().unwrap();
+    let css = fs::read_to_string(button.path("css/index.css")).unwrap();
+    assert!(css.contains("color: var(--crab-css-primary_"), "{css}");
+    assert!(css.contains("red)))"), "{css}");
+    assert!(
+        css.contains("gap: var(--crab-css-gap_") && css.contains(", 0)"),
+        "{css}"
+    );
+    assert!(css.contains("width: var(--crab-css-bare_"), "{css}");
+    assert!(!button.path("css/index.meta.json").exists());
+
+    tokens.write("src/index.ts", "export const primary: string = 'plain';");
+    tokens.build_library().unwrap();
+    assert!(!tokens.path("css/index.meta.json").exists());
+}
