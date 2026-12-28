@@ -371,7 +371,9 @@ mod tests {
         );
         service.shutdown();
         assert_eq!(
-            Backend::locate(&environment, &root, "typescript").unwrap().executable,
+            Backend::locate(&environment, &root, "typescript")
+                .unwrap()
+                .executable,
             backend.executable
         );
     }

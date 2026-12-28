@@ -482,7 +482,10 @@ mod tests {
                 panic!("initialize must not query filesystem")
             })
             .unwrap();
-        assert!(matches!(initialized["caseSensitivity"].as_u64(), Some(0 | 1)));
+        assert!(matches!(
+            initialized["caseSensitivity"].as_u64(),
+            Some(0 | 1)
+        ));
         let config = root
             .path()
             .join("tsconfig.json")

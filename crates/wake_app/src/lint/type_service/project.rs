@@ -136,7 +136,9 @@ impl TypeProject {
             for path in roots {
                 absolute(path)?;
             }
-            let id = entry["handle"].as_u64().filter(|id| handles.insert(*id))
+            let id = entry["handle"]
+                .as_u64()
+                .filter(|id| handles.insert(*id))
                 .ok_or_else(|| failure("invalid or duplicate project handle"))?;
             for (method, label) in [
                 ("getConfigFileParsingDiagnostics", "configuration"),
