@@ -1,6 +1,6 @@
 {
   "name": "@crab-dev/wake-linux-arm64-gnu",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Wake CLI, Node binding and test host for linux-arm64-gnu",
   "license": "MIT",
   "repository": {
