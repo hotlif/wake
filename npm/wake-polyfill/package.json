@@ -1,6 +1,6 @@
 {
   "name": "@crab-dev/wake-polyfill",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "license": "MIT",
   "description": "Individual side-effect entries for Wake runtime compatibility",
   "type": "module",
