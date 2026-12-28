@@ -21,7 +21,14 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
+  plan:
+    uses: ./.github/workflows/ci-plan.yml
+    with:
+      scope_push: true
+
   benchmark:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'performance')
     name: ${{ matrix.shard == 'all' && 'full performance trend' || format('key benchmarks / {0}', matrix.shard) }}
     strategy:
       fail-fast: false
@@ -134,11 +141,29 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  # Wait on one Linux runner, in parallel with Criterion. Do not occupy a
+  # Windows runner until both platform archives are available.
+  npm-ready:
+    needs: plan
+    if: github.event_name == 'pull_request' && contains(fromJSON(needs.plan.outputs.jobs), 'performance')
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+      - run: node scripts/performance/npm-artifacts.mjs --wait
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
   npm:
     name: npm comparison / ${{ matrix.platform }}
-    # Give CI time to produce its tarballs before claiming another Windows runner.
-    needs: benchmark
-    if: always() && !cancelled() && github.event_name == 'pull_request'
+    needs: npm-ready
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -213,8 +238,8 @@ jobs:
 
   gate:
     name: key performance gate
-    needs: [benchmark, npm]
-    if: always() && github.event_name == 'pull_request'
+    needs: [plan, benchmark, npm]
+    if: always() && github.event_name == 'pull_request' && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'performance')
     runs-on: ubuntu-latest
     steps:
       - run: test "${{ needs.benchmark.result }}" = success && test "${{ needs.npm.result }}" = success

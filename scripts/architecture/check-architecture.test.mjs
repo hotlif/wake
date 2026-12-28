@@ -1727,7 +1727,8 @@ test('architecture CI fetches the complete lock graph before its offline target-
   assert.notEqual(end, -1)
   const job = ci.slice(start, end)
   const markers = [
-    'corepack yarn install --immutable --check-cache',
+    'corepack yarn install --immutable',
+    'node --test scripts/ci/*.test.mjs',
     'corepack yarn scripts:test',
     'cargo fetch --locked',
     'node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',

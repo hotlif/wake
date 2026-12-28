@@ -1640,9 +1640,10 @@ schema 13，超过时写 schema 14。详见 [ADR 0101](decisions/0101-module-cac
 测量公开服务 API 的启动边界；追加项目内 MDX 路径可测量一次临时正文编辑。该入口恢复原始字节，
 若发现并发编辑则拒绝覆盖，完成后关闭服务。反馈时间含最多约 10 ms 的事件轮询误差，不表示浏览器绘制。
 
-独立 [Performance 工作流](../.github/workflows/performance.yml) 在 PR 上运行关键 benchmark：
-PR 并行运行 `core`（词法、解析、lint、编译和增量引擎）与 `bundler`（打包和等价探针），
-再复用 CI 产物做两组 [npm 对比](#pr-的-npm-安装与启动对比)。所有任务都成功才通过。
+独立 [Performance 工作流](../.github/workflows/performance.yml) 按 CI 变更计划选择关键 benchmark。
+仅改说明文档或独立测试时跳过无关基准。定时、手动、未知改动与 `[full ci]` PR 保留对应完整检查。
+需要测量的 PR 并行运行 `core`（词法、解析、lint、编译和增量引擎）与 `bundler`（打包和等价探针），
+同时由一个 Linux 任务等待两平台的 CI 产物，齐备后直接启动两组 [npm 对比](#pr-的-npm-安装与启动对比)。所有任务都成功才通过。
 每组在同一台机器上先测目标分支提交，再测 PR 提交。定时和手动全量任务仍生成单份报告。两端的基准和等价探针使用独立的 Cargo 产物目录。
 初测、对照和复测使用同一套 Criterion 参数，原始输出分别保存在 artifact 的
 `criterion/base`、`criterion/head` 和 `criterion/retest`。报告从各自的样本计算变化。

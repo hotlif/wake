@@ -151,6 +151,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         if (statSync(file).size <= 1024 * 1024) reports.push(JSON.parse(readFileSync(file, 'utf8')))
       } catch { console.log('Missing or invalid report for ' + shard) }
     }
+    // An incremental PR can finish successfully without scheduling benchmarks.
+    if (!reports.length && run.conclusion === 'success') process.exit(0)
     await publish(run, reports, async (path, method = 'GET', body) => {
       const response = await fetch(process.env.GITHUB_API_URL + '/repos/' + process.env.GITHUB_REPOSITORY + path, {
         method, redirect: 'error',

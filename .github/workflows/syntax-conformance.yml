@@ -9,8 +9,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: syntax-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  plan:
+    uses: ./.github/workflows/ci-plan.yml
+    with:
+      scope_push: true
+
   syntax:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'syntax')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

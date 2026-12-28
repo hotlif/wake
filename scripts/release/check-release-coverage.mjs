@@ -385,7 +385,7 @@ for (const name of [
   'docs',
   'css',
 ]) {
-  if (!ciJob(name).source.includes('needs: yarn-pnp')) {
+  if (!ciJob(name).source.includes('needs: [plan, yarn-pnp]')) {
     throw new Error(`ci.yml ${name} job must depend on yarn-pnp before source installation`)
   }
 }
