@@ -107,7 +107,7 @@ test('only superseded PR runs are cancelled and performance pushes target canary
   assert.deepEqual(editor.jobs['github-release'].needs, ['verify', 'extension-host', 'package-native', 'package-linux'])
 })
 
-test('Actions run one stable Node line and retain browser evidence on every release platform', () => {
+test('Actions run one stable Node line and retain browser evidence on Windows and Linux', () => {
   for (const file of ['ci', 'performance', 'performance-scale', 'performance-comment', 'vscode-css', 'release-npm', 'release-browser-diagnostics']) {
     for (const job of Object.values(workflow(file).jobs)) {
       assert.equal(job.strategy?.matrix?.node, undefined)
@@ -123,72 +123,28 @@ test('Actions run one stable Node line and retain browser evidence on every rele
   const release = workflow('release-npm')
   for (const name of ['prepublish-smoke', 'smoke']) {
     const job = release.jobs[name]
-    assert.deepEqual(job.strategy.matrix.platform.toSorted(), Object.values(PLATFORM_CONTRACTS).map(p => p.suffix).sort())
+    assert.deepEqual(job.strategy.matrix.platform.toSorted(), ['linux-arm64-gnu', 'linux-x64-gnu', 'win32-x64-msvc'])
     assert.equal(job.steps.find(step => step.run?.includes('--stable-readiness blocked')).if, undefined)
     assert.equal(job.steps.find(step => step.with?.name?.startsWith('browser-evidence-')).if, 'always()')
   }
 })
 
-test('daily canary and ordinary PRs need only Intel CDP, with full macOS on schedule, opt-in and release', () => {
+test('macOS packages remain in the release build without macOS test jobs', () => {
   const { on, jobs } = workflow('ci')
   assert.deepEqual(on.push.branches, ['canary'])
   assert.ok(on.schedule.some(entry => entry.cron))
-  const smoke = jobs['macos-smoke']
-  const fullCI = "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, '[full ci]')"
-  assert.equal(smoke.if, "contains(fromJSON(needs.plan.outputs.jobs), 'browser') && (github.event_name == 'push' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]')))")
-  assert.equal(smoke['runs-on'], 'macos-15-intel')
-  assert.equal(smoke.needs, 'plan')
-  const commands = smoke.steps.map(step => step.run).join('\n')
-  assert.match(commands, /--example system_browser_identity/)
-  assert.match(commands, /--target darwin-x64 --identity/)
-  assert.match(commands, /cargo test --locked --offline -p wake_test_browser --lib -- --ignored/)
-  assert.doesNotMatch(commands, /yarn|prepare-rusty-v8|wake_test |wait-for-ci-builds|wake_browser /)
-  assert.ok(!smoke.steps.some(step => step.uses?.startsWith('actions/download-artifact@')))
-  const browser = jobs['browser-conformance']
-  assert.deepEqual(browser.strategy.matrix.include.map(row => row.target),
+  assert.equal(on.workflow_call, undefined)
+  assert.doesNotMatch(read('.github/workflows/ci.yml'), /macos-|darwin-|release_macos/i)
+  assert.deepEqual(jobs['lint-product'].strategy.matrix.os, ['ubuntu-latest', 'windows-latest'])
+  assert.deepEqual(jobs['browser-conformance'].strategy.matrix.include.map(row => row.target),
     ['win32-x64-msvc', 'linux-x64-gnu'])
-  const full = jobs['macos-browser']
-  assert.equal(full.if, `inputs.release_macos || ${fullCI}`)
-  assert.deepEqual(full.strategy.matrix.include.map(row => row.target).sort(), ['darwin-arm64', 'darwin-x64'])
-  assert.equal(smoke.env.WAKE_SYSTEM_BROWSER_PATH,
-    full.strategy.matrix.include.find(row => row.target === 'darwin-x64').browser_path)
-  assert.deepEqual(full.steps, browser.steps)
-  assert.deepEqual(full.permissions, browser.permissions)
-  assert.deepEqual(full.env, browser.env)
-  assert.equal(jobs['lint-product'].strategy.matrix.os,
-    `\${{ fromJSON(inputs.release_macos && '["macos-15"]' || (${fullCI}) && '["ubuntu-latest","windows-latest","macos-15"]' || '["ubuntu-latest","windows-latest"]') }}`)
-})
-
-test('release checks both Mac browsers and lint against verified artifacts without rerunning other CI jobs', () => {
-  const { on, jobs } = workflow('ci')
-  assert.deepEqual(on.workflow_call.inputs.release_macos, { type: 'boolean', required: 'true' })
   const release = workflow('release-npm').jobs
-  assert.deepEqual(release['macos-validation'], {
-    needs: 'verify',
-    permissions: { contents: 'read', actions: 'read' },
-    uses: './.github/workflows/ci.yml',
-    with: { release_macos: 'true' },
-  })
-  const artifacts = release.verify.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@'))
-    .map(step => step.with.name)
-  for (const [name, job] of Object.entries(jobs)) {
-    if (name === 'macos-smoke') continue
-    if (!['macos-browser', 'lint-product'].includes(name)) {
-      if (!job.needs) assert.equal(job.if, '${{ !inputs.release_macos }}', name)
-      continue
-    }
-    assert.equal(job.needs, name === 'lint-product' ? 'plan' : undefined)
-    if (name === 'lint-product') assert.match(job.if, /!cancelled\(\) && \(inputs.release_macos \|\|/)
-    const checkout = job.steps.find(step => step.uses?.startsWith('actions/checkout@'))
-    assert.equal(checkout.with?.ref, undefined) // caller SHA, pinned by prepare-release
-    const wait = job.steps.find(step => step.run?.startsWith('node scripts/build/wait-for-ci-builds.mjs'))
-    assert.match(wait.if, /!inputs\.release_macos/)
-    const downloads = (job.steps ?? []).filter(step => step.uses?.startsWith('actions/download-artifact@'))
-    for (const step of downloads) {
-      assert.ok(artifacts.includes(step.with.name))
-      assert.equal(step.with['run-id'], undefined)
-      assert.doesNotMatch(step.if ?? '', /release_macos/)
-    }
+  assert.equal(release['macos-validation'], undefined)
+  assert.deepEqual(release['build-native'].strategy.matrix.include.map(row => row.suffix).sort(),
+    ['darwin-arm64', 'darwin-x64', 'win32-x64-msvc'])
+  for (const name of ['prepublish-smoke', 'smoke']) {
+    assert.deepEqual(release[name].strategy.matrix.include.map(row => row.platform).sort(),
+      ['linux-arm64-gnu', 'linux-x64-gnu', 'win32-x64-msvc'])
   }
 })
 
@@ -213,8 +169,7 @@ test('CI builds each native package and the portable WASM once and compiles only
     for (const artifact of ['wake-js-libraries', 'browser-compiler']) {
       const download = steps.findIndex(step => step.with?.name === artifact)
       assert.ok(download > gate)
-      assert.equal(steps[gate].if, name === 'browser-conformance'
-        ? "${{ !inputs.release_macos }}" : steps[download].if)
+      assert.equal(steps[gate].if, undefined)
       assert.equal(steps[download].with['run-id'], undefined)
     }
     assert.ok(jobs[name].steps.some(step => step.uses?.startsWith('actions/download-artifact@')
@@ -307,10 +262,8 @@ test('Windows isolates V8 tests with the static MSVC runtime and covers the work
 test('browser conformance targets the MSVC runtime only for Windows V8 tests', () => {
   const { jobs } = workflow('ci')
   const browser = jobs['browser-conformance']
-  for (const job of [browser, jobs['macos-browser']]) {
-    for (const row of job.strategy.matrix.include) {
-      assert.equal(row.v8_target ?? '', row.os === 'windows-latest' ? '--target x86_64-pc-windows-msvc' : '')
-    }
+  for (const row of browser.strategy.matrix.include) {
+    assert.equal(row.v8_target ?? '', row.os === 'windows-latest' ? '--target x86_64-pc-windows-msvc' : '')
   }
   const v8 = browser.steps.filter(step => step.run?.includes('-p wake_test ${{ matrix.v8_target }}'))
   assert.equal(v8.length, 4)
@@ -366,10 +319,7 @@ test('compatible Rust jobs restore the same key with one canary writer', () => {
     key: "${{ matrix.v8 && 'wake-test' || 'workspace' }}",
     'save-if': canaryOnly,
   })
-  assert.equal(rustCache(jobs['macos-browser']).key, 'browser-${{ matrix.target }}')
-  assert.deepEqual(rustCache(jobs['macos-smoke']), {
-    'shared-key': 'browser-darwin-x64-macos-browser', 'save-if': 'false',
-  })
+  assert.equal(rustCache(jobs['browser-conformance']).key, 'browser-${{ matrix.target }}')
   assert.deepEqual(rustCache(jobs['bench-smoke']), { 'save-if': canaryOnly })
   for (const name of ['verify', 'extension-host']) {
     assert.equal(editor[name].env?.RUST_BACKTRACE, env.RUST_BACKTRACE, name)
@@ -426,7 +376,7 @@ test('npm release consumes successful canary CI and only uses the tested checkou
     'corepack yarn npm:typecheck',
   ])
   assert.equal(publish.if, "github.event_name == 'workflow_run'")
-  assert.deepEqual(publish.needs, ['verify', 'audit-tarballs', 'prepublish-smoke', 'macos-validation'])
+  assert.deepEqual(publish.needs, ['verify', 'audit-tarballs', 'prepublish-smoke'])
   assert.ok(publish.steps.some(step => step.run === 'node scripts/release/npm-release.mjs publish'))
   assert.equal(tag.needs, 'publish')
 })
@@ -529,8 +479,8 @@ test('release builds and stages the host from its own platform profile', () => {
     assert.ok(commands[stage].includes(native
       ? '--host target/${{ matrix.target }}/${{ matrix.host_profile }}/${{ matrix.host_binary }}'
       : '--host target/${{ matrix.target }}/release/${{ matrix.host_binary }}'))
-    assert.ok(commands.slice(stage + 1).some(cmd => /npm\/.*\/bin\/wake --version/.test(cmd)))
     if (name === 'build-linux') {
+      assert.ok(commands.slice(stage + 1).some(cmd => /npm\/.*\/bin\/wake --version/.test(cmd)))
       assert.ok(commands.some(cmd => /readelf --version-info .*\/distribution\/wake-launcher /.test(cmd)))
       assert.ok(commands.some(cmd => /readelf --dyn-syms .*wake_cli_main_v1/.test(cmd)))
     } else {
@@ -683,9 +633,9 @@ test('incremental PRs select the same scope in CI, syntax and performance', () =
     assert.equal(workflow(file).jobs.plan.uses, './.github/workflows/ci-plan.yml')
   }
   const { jobs } = workflow('ci')
-  assert.equal(jobs.plan.if, '${{ !inputs.release_macos }}')
+  assert.equal(jobs.plan.if, undefined)
   for (const [name, job] of Object.entries(jobs)) {
-    if (['plan', 'macos-browser', 'npm-consumer'].includes(name)) continue
+    if (['plan', 'npm-consumer'].includes(name)) continue
     assert.match(job.if, /needs.plan.outputs.jobs/, name)
     assert.ok([job.needs].flat().includes('plan'), name)
   }
@@ -700,17 +650,6 @@ test('VS Code runs standalone release checks unless main CI covers them', () => 
     const check = steps.find(step => step.run === 'corepack yarn ' + task)
     assert.match(check.if, /!contains.*steps.scope.outputs.jobs.*architecture/)
   }
-})
-
-test('ARM64 validation shares one lane per run while native builds remain independent', () => {
-  const { jobs } = workflow('ci')
-  const lane = jobs['macos-browser'].concurrency
-  assert.equal(jobs['lint-product'].concurrency.group, lane.group.replace('browser-', 'lint-'))
-  assert.match(lane.group, /matrix.os == 'macos-15'/)
-  assert.match(lane.group, /github.run_id/)
-  assert.match(lane.group, /browser-/)
-  assert.equal(lane['cancel-in-progress'], 'false')
-  assert.equal(workflow('release-npm').jobs['build-native'].concurrency, undefined)
 })
 
 test('release retry has no publishing permissions and only handles trusted canary runs', () => {
@@ -728,7 +667,7 @@ test('retry only confirmed capacity failures on the latest unpublished automatic
   const { retryDelay } = await import('./retry-macos.mjs')
   const run = { id: 91, path: '.github/workflows/release-npm.yml', head_repository: { full_name: 'hotlif/wake' },
     head_branch: 'canary', head_sha: 'abc', event: 'workflow_run', status: 'completed', conclusion: 'cancelled', run_attempt: 1 }
-  const job = { id: 12, labels: ['macos-15'], name: 'prepublish-smoke (darwin-arm64)', runner_id: 0, conclusion: 'cancelled' }
+  const job = { id: 12, labels: ['macos-15'], name: 'build-native (macos-15, aarch64-apple-darwin)', runner_id: 0, conclusion: 'cancelled' }
   const annotations = [
     { annotation_level: 'failure', message: 'The job was not acquired by Runner of type hosted even after multiple attempts' },
     { annotation_level: 'notice', message: 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.' },

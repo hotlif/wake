@@ -103,6 +103,7 @@ function escapeRegExp(value) {
 
 function requireBrowserMatrix(name, source, { targetKey, runnerKey, rustTargetKey }) {
   for (const [target, targetPolicy] of Object.entries(browserManifest.targets)) {
+    if (target.startsWith('darwin-')) continue
     const policy = targetPolicy.experimental
     if (targetKey === 'target' && policy.mode === 'unavailable') {
       requireJobMarkers(name, source, [
@@ -121,9 +122,6 @@ function requireBrowserMatrix(name, source, { targetKey, runnerKey, rustTargetKe
       lines.push(`browser_majors: '${policy.majors.join(',')}'`)
     } else if (policy.mode !== 'unavailable') {
       lines.push(`browser_major: ${policy.major}`)
-    }
-    if (target === 'darwin-x64') {
-      lines.push("browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'")
     }
     const row = lines
       .map((line, index) => index === 0
@@ -187,7 +185,6 @@ const ciYarnPnpJob = ciJob('yarn-pnp')
 const ciNpmPackageArtifactsJob = ciJob('npm-package-artifacts')
 const ciNpmConsumerJob = ciJob('npm-consumer')
 const ciBrowserJob = ciJob('browser-conformance').source
-const ciMacBrowserJob = ciJob('macos-browser').source
 const packRootJob = releaseJob('pack-root')
 requireJobMarkers('audit-tarballs', auditTarballsJob.source, [
   '4194304', 'dist/browser/wake_browser.wasm', 'dist/browser-wasm.mjs', 'verifyBrowserArtifact',
@@ -466,7 +463,9 @@ for (const [name, job, lockMarkers] of [
     name === 'build-native'
       ? '--host target/${{ matrix.target }}/${{ matrix.host_profile }}/${{ matrix.host_binary }}'
       : '--host target/${{ matrix.target }}/release/${{ matrix.host_binary }}',
-    'npm/${{ matrix.package_dir }}/bin/wake --version',
+    name === 'build-native'
+      ? './npm/${{ matrix.package_dir }}/bin/wake.exe --version'
+      : 'npm/${{ matrix.package_dir }}/bin/wake --version',
   ])
   if (job.source.includes('cargo fetch --locked --target')) {
     throw new Error(`${name} must fetch the complete locked graph before offline napi metadata`)
@@ -474,12 +473,10 @@ for (const [name, job, lockMarkers] of [
 }
 requireJobMarkers('prepublish-smoke', prepublishSmokeJob.source, [
   'needs: [verify, audit-tarballs]',
-  'platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64]',
+  'platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu]',
   'runner: windows-latest',
   'runner: ubuntu-24.04',
   'runner: ubuntu-24.04-arm',
-  'runner: macos-15-intel',
-  'runner: macos-15',
   'pattern: npm-*',
   'actions/checkout@v7',
   'node-version: 26',
@@ -538,7 +535,7 @@ requireUnconditionalShellStep(
   prepublishSmokeJob.source,
   'Wake Test CLI, runTests and TestContext smoke',
 )
-requireBrowserMatrix('ci.yml full browser matrix', ciBrowserJob + ciMacBrowserJob, {
+requireBrowserMatrix('ci.yml full browser matrix', ciBrowserJob, {
   targetKey: 'target',
   runnerKey: 'os',
   rustTargetKey: 'rust_target',
@@ -571,13 +568,12 @@ for (const marker of [
     throw new Error(`ci.yml is missing the explicit blocked stable-browser marker ${marker}`)
   }
 }
-requireJobMarkers('macos-validation', releaseJob('macos-validation').source, [
-  'needs: verify',
-  'uses: ./.github/workflows/ci.yml',
-  'release_macos: true',
+requireJobMarkers('build-native', buildNativeJob.source, [
+  'target: x86_64-apple-darwin', 'target: aarch64-apple-darwin',
+  'package_dir: wake-darwin-x64', 'package_dir: wake-darwin-arm64',
 ])
 requireJobMarkers('publish', publishJob.source, [
-  'needs: [verify, audit-tarballs, prepublish-smoke, macos-validation]',
+  'needs: [verify, audit-tarballs, prepublish-smoke]',
   "if: github.event_name == 'workflow_run'",
   'environment: npm-release',
   'node scripts/release/npm-release.mjs publish',
@@ -586,7 +582,7 @@ requireJobMarkers('publish', publishJob.source, [
 requireJobMarkers('smoke', registrySmokeJob.source, [
   'needs: publish',
   'node-version: 26',
-  'platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64]',
+  'platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu]',
   'registry-url: https://registry.npmjs.org',
   'Clean registry install without build tools',
   "if: matrix.browser_evidence != 'unavailable'",

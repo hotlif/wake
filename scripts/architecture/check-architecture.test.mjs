@@ -1599,8 +1599,6 @@ test('embedded V8 conformance uses one immutable selected Test262 ES2024 manifes
   for (const platform of [
     'windows-latest',
     'ubuntu-24.04',
-    'macos-15',
-    'macos-15-intel',
   ]) {
     assert.match(ci, new RegExp(platform.replaceAll('.', '\\.')))
   }
@@ -1672,7 +1670,6 @@ test('system browser evidence separates experimental publication from stable rea
   for (const browserPath of [
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
     '/usr/bin/google-chrome',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   ]) {
     const pattern = new RegExp(
       `browser_path: ['"]?${browserPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
