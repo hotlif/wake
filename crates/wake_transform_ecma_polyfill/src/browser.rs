@@ -1,4 +1,4 @@
-//! Capability checks for the canonical one-import wake-polyfill entries.
+//! Capability checks for the canonical one-import @crab-dev/wake-polyfill entries.
 //! Keep the normal resolution context of each wrapper and let the existing
 //! dynamic-import linker deduplicate core-js dependencies and order evaluation.
 pub fn browser_entry(module: &str, source: &str, split: bool) -> Option<String> {

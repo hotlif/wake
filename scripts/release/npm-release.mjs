@@ -79,7 +79,7 @@ export async function waitForArchive(name, version, integrity, pause = delay) {
 export function publicationOrder(main) {
   const native = Object.keys(main.optionalDependencies)
   const addons = native.map(name => name.replace('/wake-', '/wake-core-'))
-  return [...native, ...addons, '@crab-dev/wake-core', 'wake-polyfill', '@crab-dev/dependencies', '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name, '@crab-dev/federation']
+  return [...native, ...addons, '@crab-dev/wake-core', '@crab-dev/wake-polyfill', '@crab-dev/dependencies', '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name, '@crab-dev/federation']
 }
 
 export function archiveName(name, version) {

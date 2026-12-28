@@ -435,7 +435,7 @@ jobs:
       - run: node scripts/lint/lint-extension-pnp-smoke.mjs
       - run: node scripts/lint/lint-lsp-smoke.mjs
       - run: node --test scripts/lint/lint-migration-report.test.mjs
-      - run: corepack yarn workspace wake-polyfill test
+      - run: corepack yarn workspace @crab-dev/wake-polyfill test
       - run: corepack yarn workspace @crab-dev/wake-lint-sdk test
 
   test262-es2024:

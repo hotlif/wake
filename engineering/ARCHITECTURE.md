@@ -26,7 +26,7 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
 - `wake_ecma_lexer`、`wake_ecma_parser`：词法、语法、依赖提取，以及必须借助 cover grammar/作用域上下文完成的 lowering 编排。
 - `wake_ecma_semantic`：独立的符号、作用域与引用分析；不通过 parser façade 暴露。
 - `wake_browserslist` 管理目标查询、语法和 API 兼容性数据。参见[数据更新](../crates/wake_browserslist/README.md)。
-- `wake_transform_ecma_polyfill` 用 Rust 分析模块中的 API 使用点，按目标缺口引入 [wake-polyfill](../npm/wake-polyfill/README.md) 的独立入口。
+- `wake_transform_ecma_polyfill` 用 Rust 分析模块中的 API 使用点，按目标缺口引入 [@crab-dev/wake-polyfill](../npm/wake-polyfill/README.md) 的独立入口。
 - [`wake_transform_css_env`](../crates/wake_transform_css_env/README.md) 复用浏览器目标模型，在打包器完成资源改写或静态 CSS-in-JS 提取后，按目标浏览器降级样式。
 - [`wake_transform_css_polyfill`](../crates/wake_transform_css_polyfill/README.md) 在静态降级后分析样式，按目标及实际使用情况从 [`wake-css-polyfill`](../npm/wake-css-polyfill) 选取浏览器补丁。
 - `wake_transform_ecma_env` 使用目标特性位集合，按 ECMAScript 年份组织语法转换。参见[覆盖范围](../crates/wake_transform_ecma_env/README.md)。

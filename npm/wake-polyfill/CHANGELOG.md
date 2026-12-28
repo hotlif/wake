@@ -1,4 +1,4 @@
-# wake-polyfill
+# @crab-dev/wake-polyfill
 
 ## 0.6.0
 

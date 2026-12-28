@@ -51,7 +51,7 @@ if (!isMainThread) {
   if (probe) delete probe[0][probe[1]]
   const before = new Set(Object.keys(require.cache))
   if (direct) require('core-js/modules/' + name + '.js')
-  else await import('wake-polyfill/' + name)
+  else await import('@crab-dev/wake-polyfill/' + name)
   const loaded = Object.keys(require.cache).filter(p=>!before.has(p) && /core-js[/\\]modules[/\\]/.test(p)).map(p=>p.split(/[/\\]/).pop()).sort()
   const descriptor = probe && Object.getOwnPropertyDescriptor(probe[0],probe[1])
   const result = probe ? await probe[2]() : null

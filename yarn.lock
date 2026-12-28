@@ -469,6 +469,14 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@crab-dev/wake-polyfill@workspace:*, @crab-dev/wake-polyfill@workspace:npm/wake-polyfill":
+  version: 0.0.0-use.local
+  resolution: "@crab-dev/wake-polyfill@workspace:npm/wake-polyfill"
+  dependencies:
+    core-js: "npm:3.52.0"
+  languageName: unknown
+  linkType: soft
+
 "@crab-dev/wake-win32-x64-msvc@npm:0.6.0, @crab-dev/wake-win32-x64-msvc@workspace:npm/wake-win32-x64-msvc":
   version: 0.0.0-use.local
   resolution: "@crab-dev/wake-win32-x64-msvc@workspace:npm/wake-win32-x64-msvc"
@@ -4493,14 +4501,6 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"wake-polyfill@workspace:*, wake-polyfill@workspace:npm/wake-polyfill":
-  version: 0.0.0-use.local
-  resolution: "wake-polyfill@workspace:npm/wake-polyfill"
-  dependencies:
-    core-js: "npm:3.52.0"
-  languageName: unknown
-  linkType: soft
-
 "wake-workspace@workspace:.":
   version: 0.0.0-use.local
   resolution: "wake-workspace@workspace:."
@@ -4509,6 +4509,7 @@ __metadata:
     "@crab-dev/aot-dom": "npm:0.6.0"
     "@crab-dev/css": "npm:0.6.0"
     "@crab-dev/wake": "workspace:*"
+    "@crab-dev/wake-polyfill": "workspace:*"
     "@napi-rs/cli": "npm:3.12.0"
     "@types/node": "npm:^26.6.12"
     "@typescript/native": "npm:typescript@7.1.2"
@@ -4520,7 +4521,6 @@ __metadata:
     entities: "npm:7.0.1"
     happy-dom: "npm:21.0.4"
     typescript: "npm:7.1.2"
-    wake-polyfill: "workspace:*"
     whatwg-mimetype: "npm:3.0.0"
     ws: "npm:8.23.2"
   dependenciesMeta:
