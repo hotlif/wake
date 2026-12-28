@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkerCompiler } from '../shared/native-typescript.mjs'
 import { cases } from '../../conformance/typescript-checker/cases.mjs'
@@ -19,7 +19,9 @@ const update = process.argv.includes('--update')
 assert.ok(!update || !process.argv.includes('--strict'), 'Use --strict or --update separately')
 const expected = update ? {} : JSON.parse(readFileSync(baseline, 'utf8'))
 const results = {}
-const workspace = mkdtempSync(join(tmpdir(), 'wake-checker-'))
+// Wake reports canonical paths. Expand Windows short names and temp directory
+// symlinks before deriving any project directories for relative comparisons.
+const workspace = realpathSync.native(mkdtempSync(join(tmpdir(), 'wake-checker-')))
 
 function reference(cwd) {
   const result = spawnSync(tsc, ['-p', '.', '--pretty', 'false'], { cwd, encoding: 'utf8', timeout: 30000 })
@@ -48,7 +50,7 @@ async function diagnostics(cwd, run) {
       .map((d) => {
         assert.ok(d.path && /^TS[0-9]+$/.test(d.code) && d.location?.line, JSON.stringify(d))
         const file = relative(cwd, resolve(cwd, d.path)).replaceAll('\\', '/')
-        assert.ok(!file.startsWith('..'), JSON.stringify(d))
+        assert.ok(!isAbsolute(file) && !file.startsWith('..'), JSON.stringify({ cwd, file, diagnostic: d }))
         return file + ':' + d.location.line + ':' + d.code
       })
       .sort()
