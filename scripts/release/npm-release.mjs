@@ -68,10 +68,17 @@ export async function registryHasArchive(name, version, integrity, probe) {
 // install during registry propagation. Only a missing version is retryable.
 export async function waitForArchive(name, version, integrity, pause = delay) {
   const start = Date.now()
-  const delays = [0, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000]
-  for (const [attempt, ms] of delays.entries()) {
-    if (ms) await pause(ms)
+  // npm may acknowledge the upload several minutes before it serves the version.
+  // Bound the cumulative backoff and never resend an accepted archive here.
+  let remaining = 10 * 60 * 1000
+  let backoff = 1000
+  for (let attempt = 0; ; attempt++) {
     if (await registryHasArchive(name, version, integrity, `${start}-${attempt}`)) return
+    if (!remaining) break
+    const ms = Math.min(backoff, remaining)
+    await pause(ms)
+    remaining -= ms
+    backoff = Math.min(backoff * 2, 30000)
   }
   throw new Error(`Published archive ${name}@${version} is not visible in the registry`)
 }
