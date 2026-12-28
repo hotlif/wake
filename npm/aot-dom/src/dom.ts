@@ -1176,10 +1176,10 @@ function detachCellText(row, target?) {
   }
 }
 
-function bindSnapshot(row, owner) {
+function bindSnapshot(row, owner, node) {
   const { steps } = row.plan
-  const nodes = row.domNodes
-  row.start = row.end = nodes[0]
+  const nodes = row.domNodes = new Array(steps.length + 1)
+  row.start = row.end = nodes[0] = node
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i]
     nodes[i + 1] = step < 0 ? nodes[~step].nextSibling : nodes[step].firstChild
@@ -1344,9 +1344,7 @@ function cloneSnapshots(owner, parent, list, start, stop, pool?: { left: number;
     if (!whole) roots.push(node)
     const row = list[i]
     row.index = i
-    row.domNodes = new Array(first.plan.steps.length + 1)
-    row.domNodes[0] = node
-    bindSnapshot(row, owner)
+    bindSnapshot(row, owner, node)
     node = node.nextSibling
   }
   if (pool) pool.node = node
@@ -1453,7 +1451,12 @@ export function keyed(read, { key, render, selected = () => undefined }) {
       if (!htmlParent || !snapshotSlots(plan, view)) return liveTemplate(view, id, plan, spec)
       // Both mounting paths promote this private descriptor in place.
       // Mounting operations and delegated clicks belong to the list.
-      return { type: spec, key: id, props: view.props, plan, refresh: refreshSnapshot }
+      // Reserve the fields filled during binding so mounted rows need no
+      // extra property storage. Unmounted descriptors own no DOM or jobs.
+      return {
+        type: spec, key: id, props: view.props, plan, refresh: refreshSnapshot,
+        index: -1, start: null, end: null, domNodes: null, texts: null,
+      }
     }
     function clicks(node, id) {
       if (!clickKey) {

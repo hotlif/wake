@@ -9,7 +9,7 @@ use wake_common::{
 };
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_member_queries_use_original_receiver_and_key_types_after_erasure() {
     use wake_lint_core::{
         LintOptions, RuleConfiguration, RuleLevel, RuleSetting, SourceType, TypeSource,
@@ -91,7 +91,7 @@ new loose.Ctor(); loose[missingKey];
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_template_types_preserve_unions_constraints_brands_and_standard_regexp_identity() {
     use wake_lint_core::{
         LintOptions, RuleConfiguration, RuleLevel, RuleSetting, SourceType, TypeSource,
@@ -203,7 +203,7 @@ class Regex<T> extends RegExp {}
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_call_facts_drive_core_rules_by_types_and_standard_symbol_identity() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -297,7 +297,7 @@ loose();
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_await_facts_distinguish_standard_promises_from_non_thenables() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -345,7 +345,7 @@ fn native_await_facts_distinguish_standard_promises_from_non_thenables() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_facts_compare_structural_original_and_asserted_types() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -399,7 +399,7 @@ fn native_assertion_facts_compare_structural_original_and_asserted_types() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_facts_compare_same_generic_reference_instances() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -454,7 +454,7 @@ fn native_assertion_facts_compare_same_generic_reference_instances() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_facts_compare_generic_class_reference_instances_with_bases() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -509,7 +509,7 @@ fn native_assertion_facts_compare_generic_class_reference_instances_with_bases()
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_call_return_facts_report_only_floating_promise_statements() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -565,7 +565,7 @@ fn native_call_return_facts_report_only_floating_promise_statements() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_expression_statement_type_facts_report_bare_promise_values() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -627,7 +627,7 @@ fn native_expression_statement_type_facts_report_bare_promise_values() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assignment_value_facts_report_any_initializers_and_assignments() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -676,7 +676,7 @@ fn native_assignment_value_facts_report_any_initializers_and_assignments() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_cross_file_assignment_facts_follow_imported_any_and_structural_properties() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -740,7 +740,7 @@ fn native_cross_file_assignment_facts_follow_imported_any_and_structural_propert
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_nested_type_argument_any_is_unsafe_for_assignment_and_return() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -802,7 +802,7 @@ fn native_nested_type_argument_any_is_unsafe_for_assignment_and_return() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_structural_property_any_is_unsafe_for_assignment_and_return() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -862,7 +862,7 @@ fn native_structural_property_any_is_unsafe_for_assignment_and_return() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_interface_property_any_is_unsafe_for_assignment_and_return() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -922,7 +922,7 @@ fn native_interface_property_any_is_unsafe_for_assignment_and_return() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_class_property_any_is_unsafe_for_assignment_and_return() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -982,7 +982,7 @@ fn native_class_property_any_is_unsafe_for_assignment_and_return() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_mapped_property_any_is_unsafe_for_assignment_and_return() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1042,7 +1042,7 @@ fn native_mapped_property_any_is_unsafe_for_assignment_and_return() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_recursive_structural_properties_preserve_any_proofs() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1102,7 +1102,7 @@ fn native_recursive_structural_properties_preserve_any_proofs() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_index_signature_any_is_unsafe_for_assignment_and_return() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1188,7 +1188,7 @@ fn native_index_signature_any_is_unsafe_for_assignment_and_return() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_callable_property_return_any_is_unsafe_for_assignment_and_return() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1274,7 +1274,7 @@ fn native_callable_property_return_any_is_unsafe_for_assignment_and_return() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_return_value_facts_report_any_return_values() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1324,7 +1324,7 @@ fn native_return_value_facts_report_any_return_values() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_condition_facts_report_promise_truthiness() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1370,7 +1370,7 @@ fn native_condition_facts_report_promise_truthiness() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_call_argument_facts_report_promise_callbacks_at_void_parameters() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1421,7 +1421,7 @@ fn native_call_argument_facts_report_promise_callbacks_at_void_parameters() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assignment_contextual_facts_report_promise_callbacks_at_void_variables() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1472,7 +1472,7 @@ fn native_assignment_contextual_facts_report_promise_callbacks_at_void_variables
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_return_contextual_facts_report_promise_callbacks_at_void_returns() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1523,7 +1523,7 @@ fn native_return_contextual_facts_report_promise_callbacks_at_void_returns() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_property_contextual_facts_report_promise_callbacks_at_void_properties() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1574,7 +1574,7 @@ fn native_property_contextual_facts_report_promise_callbacks_at_void_properties(
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_jsx_contextual_facts_report_promise_callbacks_at_void_attributes() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1625,7 +1625,7 @@ fn native_jsx_contextual_facts_report_promise_callbacks_at_void_attributes() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_switch_facts_report_union_without_default() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1675,7 +1675,7 @@ fn native_switch_facts_report_union_without_default() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_switch_facts_prove_literal_union_cases() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1725,7 +1725,7 @@ fn native_switch_facts_prove_literal_union_cases() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_switch_facts_prove_exact_bigint_union_cases() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1775,7 +1775,7 @@ fn native_switch_facts_prove_exact_bigint_union_cases() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_switch_facts_report_missing_string_enum_member() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1825,7 +1825,7 @@ fn native_switch_facts_report_missing_string_enum_member() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_facts_keep_distinct_enum_declaration_identity() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1884,7 +1884,7 @@ fn native_assertion_facts_keep_distinct_enum_declaration_identity() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_facts_keep_distinct_unique_symbol_identity() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -1947,7 +1947,7 @@ fn native_assertion_facts_keep_distinct_unique_symbol_identity() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_facts_keep_distinct_class_declaration_identity() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2010,7 +2010,7 @@ fn native_assertion_facts_keep_distinct_class_declaration_identity() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_facts_preserve_class_this_return_identity() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2076,7 +2076,7 @@ fn native_assertion_facts_preserve_class_this_return_identity() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_facts_prove_structurally_equivalent_interfaces() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2139,7 +2139,7 @@ fn native_assertion_facts_prove_structurally_equivalent_interfaces() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_facts_preserve_structural_property_optionalness() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2202,7 +2202,7 @@ fn native_assertion_facts_preserve_structural_property_optionalness() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertions_require_complete_object_shapes_and_ordered_arguments() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2348,7 +2348,7 @@ recursive as RecursiveDifferent;
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertions_preserve_effective_mapped_and_synthetic_permissions() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2465,7 +2465,7 @@ angle as { value: "fixed" };
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_switch_facts_prove_string_enum_members() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2515,7 +2515,7 @@ fn native_switch_facts_prove_string_enum_members() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_string_literals_preserve_utf16_code_units() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2609,7 +2609,7 @@ derived as "pre\ud800";
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_source_bound_property_names_preserve_utf16_identity() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2664,7 +2664,7 @@ fn native_source_bound_property_names_preserve_utf16_identity() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_enum_string_values_preserve_utf16_identity() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2743,7 +2743,7 @@ switch (value) { case E.High: break; case E.Low: break; case E.Replacement: brea
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_enum_alias_has_no_direct_source_value() {
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     let fixture = root.join(".tmp/virtual-type-utf16-enum-alias");
@@ -2784,7 +2784,7 @@ fn native_enum_alias_has_no_direct_source_value() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_quoted_enum_member_name_does_not_replace_its_value() {
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     let fixture = root.join(".tmp/virtual-type-utf16-quoted-enum");
@@ -2825,7 +2825,7 @@ fn native_quoted_enum_member_name_does_not_replace_its_value() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_imported_long_string_literals_are_not_truncated_or_merged() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2886,7 +2886,7 @@ fn native_imported_long_string_literals_are_not_truncated_or_merged() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_switch_facts_match_numeric_and_const_enum_members() {
     use wake_lint_core::{LintOptions, RuleLevel, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2939,7 +2939,7 @@ fn native_switch_facts_match_numeric_and_const_enum_members() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_child_queries_bind_core_owned_calls_assertions_and_template_substitutions() {
     use wake_lint_core::{SourceAssertionKind, SourceCallKind, SourceType, TypeSource};
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -3021,7 +3021,7 @@ fn native_child_queries_bind_core_owned_calls_assertions_and_template_substituti
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn native_assertion_addresses_match_the_original_grammar_ranges() {
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     let fixture = root.join(".tmp/virtual-type-assertions");
@@ -3069,7 +3069,7 @@ fn native_assertion_addresses_match_the_original_grammar_ranges() {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn project_membership_is_explicit_and_wire_queries_reject_wrong_source_versions() {
     let root = normalize(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     let fixture = root.join(".tmp/virtual-type-projects");

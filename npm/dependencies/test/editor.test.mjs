@@ -1,4 +1,4 @@
-import { createRequire } from 'node:module'
+import { checkerCompiler } from '../../../scripts/shared/native-typescript.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -30,8 +30,7 @@ test('generate issuer-local names and exact versions without running package cod
   writeFileSync(join(root, 'package.json'), '{"type":"module"}')
   const probe = join(root, 'types.ts')
   cpSync(join(import.meta.dirname, 'types.ts'), probe)
-  const rootRequire = createRequire(new URL('../../../package.json', import.meta.url))
-  execFileSync(process.execPath, [rootRequire.resolve('typescript/bin/tsc'), '--ignoreConfig',
+  execFileSync(checkerCompiler(), ['--ignoreConfig',
     '--module', 'nodenext', '--target', 'es2024', '--strict', '--noEmit', file, probe],
     { stdio: 'inherit' })
   writeFileSync(file, 'custom')

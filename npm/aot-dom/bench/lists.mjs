@@ -9,9 +9,11 @@ import { join } from 'node:path'
 
 const [browser, ...reports] = process.argv.slice(2)
 const cycles = reports[0] === '--cycles'
-if (cycles) reports.shift()
+const large = reports[0] === '--large'
+const bindings = reports[0] === '--bindings'
+if (cycles || large || bindings) reports.shift()
 if (!reports.length) throw Error('Expected Chrome path and production JSON report(s)')
-const names = cycles ? ['packed'] : ['packed', 'repeated']
+const names = bindings ? ['fixedInputs', 'switchingInputs', 'mixedInputs'] : cycles || large ? ['packed'] : ['packed', 'repeated']
 const fixtures = reports.map(path => {
   const { scratch } = JSON.parse(readFileSync(path, 'utf8'))
   return names.map(name => {
@@ -22,7 +24,7 @@ const fixtures = reports.map(path => {
   })
 })
 
-async function measure(fixtures, cycles) {
+async function measure(fixtures, cycles, large, bindings) {
   function assert(ok, message) {
     if (!ok) throw Error(message)
   }
@@ -41,12 +43,28 @@ async function measure(fixtures, cycles) {
     return w.performance.memory.usedJSHeapSize
   }
   function instrument(w, sample) {
-    for (const [type, method] of [[w.Node, 'contains'], [w.Node, 'cloneNode'], [w.Element, 'replaceChildren']]) {
+    for (const [type, method] of [
+      [w.Node, 'contains'], [w.Node, 'cloneNode'], [w.Element, 'replaceChildren'],
+      [w.Document, 'createElement'], [w.Document, 'createTextNode'], [w.Node, 'insertBefore'],
+      [w.Element, 'moveBefore'], [w.Element, 'before'], [w.CharacterData, 'before'], [w.CharacterData, 'remove'],
+      [w.Element, 'setAttribute'], [w.Element, 'removeAttribute'], [w.Element, 'remove'],
+    ]) {
       const fn = type.prototype[method]
+      if (!fn) continue
       type.prototype[method] = function (...args) {
         sample.counts[method] = (sample.counts[method] ?? 0) + 1
         return fn.apply(this, args)
       }
+    }
+    for (const [type, name] of [[w.CharacterData, 'data'], [w.Node, 'textContent']]) {
+      const descriptor = Object.getOwnPropertyDescriptor(type.prototype, name)
+      Object.defineProperty(type.prototype, name, {
+        ...descriptor,
+        set(value) {
+          sample.counts[name] = (sample.counts[name] ?? 0) + 1
+          descriptor.set.call(this, value)
+        },
+      })
     }
     if (cycles) return
     for (const key of ['Map', 'Set', 'Proxy', 'Array']) {
@@ -67,6 +85,69 @@ async function measure(fixtures, cycles) {
     }
   }
   const samples = []
+  if (bindings) {
+    for (const [variant, entries] of fixtures.entries()) {
+      for (const [index, entry] of entries.entries()) {
+        const frame = document.body.appendChild(document.createElement('iframe'))
+        try {
+          const { w, root, check } = prepare(frame, 'root')
+          const counts = () => ({ Map: 0, Set: 0, Proxy: 0, Array: 0, map_set: 0, map_get: 0, unlink: 0, functionJobs: 0, slotJobs: 0 })
+          const sample = { counts: counts() }
+          instrument(w, sample)
+          // Count distinct scheduled/subscribed jobs across a single mount.
+          const jobs = new Set()
+          const add = w.Set.prototype.add
+          w.Set.prototype.add = function (job) {
+            if (!jobs.has(job)) {
+              if (typeof job === 'function') sample.counts.functionJobs++
+              if (typeof job === 'number') sample.counts.slotJobs++
+              jobs.add(job)
+            }
+            return add.call(this, job)
+          }
+          const remove = w.Set.prototype.delete
+          w.Set.prototype.delete = function (job) {
+            if (typeof job === 'function' || typeof job === 'number') sample.counts.unlink++
+            return remove.call(this, job)
+          }
+          w.Function(entry)()
+          await Promise.resolve()
+          check()
+          const mount = sample.counts
+          sample.counts = counts()
+          const buttons = root.querySelectorAll('button')
+          const node = buttons[0], text = node.firstChild
+          if (index === 0) {
+            for (let i = 1; i <= 100; i++) {
+              node.click()
+              await Promise.resolve()
+              check()
+              assert(node.title === String(3 + 3 * i) && node.dataset.delta === String(3 + 2 * i)
+                && text.data === String(4 + 4 * i), 'fixed text and attributes')
+            }
+          } else {
+            // Write the inactive input before and after switching both ways.
+            const fixedText = buttons[1].firstChild
+            const steps = [[2, 1, 4], [1, 2, 5], [0, 3, 5], [1, 3, 6], [2, 4, 7], [0, 3, 7], [2, 3, 8]]
+            for (const [button, value, sum] of steps) {
+              buttons[button].click()
+              await Promise.resolve()
+              check()
+              assert(text.data === String(value), 'switching text')
+              if (index === 2) {
+                assert(node.title === String(sum) && buttons[1].title === String(value), 'mixed attributes')
+                assert(buttons[1].firstChild === fixedText && fixedText.data === String(sum), 'fixed sibling')
+              }
+            }
+          }
+          assert(root.querySelector('button') === node && node.firstChild === text, 'binding identity')
+          samples.push({ variant, index, mount, update: sample.counts })
+        } finally { frame.remove() }
+      }
+    }
+    document.body.textContent = JSON.stringify({ browser: navigator.userAgent, samples })
+    return
+  }
   // Independent series for untouched and edited groups. Keep the application,
   // template cache and event listeners alive between cycles.
   async function repeat(w, root, edited, variant, mode) {
@@ -124,10 +205,12 @@ async function measure(fixtures, cycles) {
     document.body.textContent = JSON.stringify({ browser: navigator.userAgent, samples })
     return
   }
+  const sizes = large ? [10000] : [1000, 10000, 0]
+  const trials = large ? 36 : 12
   for (const mode of ['time', 'work', 'heap']) {
-    const rounds = mode === 'time' ? 12 : mode === 'heap' ? 3 : 1
+    const rounds = mode === 'time' ? trials : mode === 'heap' ? 3 : 1
     for (let round = mode === 'time' ? -3 : 0; round < rounds; round++) {
-      for (const size of [1000, 10000, 0]) {
+      for (const size of sizes) {
         for (let i = 0; i < fixtures.length; i++) {
           const variant = round % 2 ? fixtures.length - i - 1 : i
           const frame = document.createElement('iframe')
@@ -195,7 +278,7 @@ async function measure(fixtures, cycles) {
 }
 
 const page = '<body><script>(' + measure.toString() + ')(' + JSON.stringify(fixtures).replaceAll('<', '\\u003c')
-  + ',' + cycles + ').catch(e=>document.body.textContent=e.stack)</script></body>'
+  + ',' + cycles + ',' + large + ',' + bindings + ').catch(e=>document.body.textContent=e.stack)</script></body>'
 const profile = mkdtempSync(join(tmpdir(), 'wake-lists-'))
 const server = createServer((req, res) => {
   res.setHeader('Content-Type', 'text/html')

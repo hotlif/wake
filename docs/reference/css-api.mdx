@@ -34,4 +34,6 @@ cx(...values: ClassValue[]): ClassName
 createVar(fallback?: string | number): CSSVar
 ```
 
-`createVar` 返回 `--` 开头的属性名。直接插值时 Wake 生成 `var(--名称, 默认值)`。动态类名由 `cx` 在运行时组合。完整用法从[CSS-in-JS 概览](/styles/overview)开始。
+`createVar` 返回 `--` 开头的属性名。直接插值时 Wake 生成 `var(--名称, 默认值)`。跨包传递变量时，使用 [库构建](/app/library) 发布变量元数据，直接插值和嵌套 `createVar(primary)` 都会保留默认值。缺少元数据的旧包仍按 JavaScript 字符串求值，需要重新构建并发布才能恢复默认值。
+
+动态类名由 `cx` 在运行时组合。完整用法从[CSS-in-JS 概览](/styles/overview)开始。

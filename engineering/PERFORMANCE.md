@@ -51,7 +51,7 @@ sample size / warmup:
 | `wake_resolver` | `resolve` | 包、目录和缓存解析 |
 | `wake_dataflow_engine` | `engine` | 调度、命中、失效与扇出 |
 | `wake_bundler` | `bundle` | 合成模块冷构建与重复构建 |
-| `wake_bundler` | `northstar` | 2,001 模块常驻会话，连续单文件与 16 文件编辑，见[审计与复测](NORTHSTAR-BASELINE.md) |
+| `wake_bundler` | `northstar` | 2,001 模块常驻会话，连续单文件与 16 文件编辑，见[审计与复测](performance/NORTHSTAR-BASELINE.md) |
 
 Northstar 每次生成新内容。PR 验证单次失效只加载变更文件、无新增解析、拓扑与链接计划复用，
 并将编辑和恢复的脚本与映射同独立冷构建逐字节核对。常驻会话只复用仍然匹配的模块局部映射，
@@ -2002,7 +2002,7 @@ Node 22.15.0。两版均使用 release、同一份 2,001 模块输入、浏览�
 
 ## 17. Northstar 增量映射和文件监听
 
-以 [f6da325 审计基线](NORTHSTAR-BASELINE.md)的 2,001 模块输入和同一份基准复测。Windows x64、
+以 [f6da325 审计基线](performance/NORTHSTAR-BASELINE.md)的 2,001 模块输入和同一份基准复测。Windows x64、
 NTFS、i9-10900K、20 个逻辑核、16 GiB、Rust 1.100.1、Node 22.15.0。下表单位为 ms。
 常驻会话按旧、新、新、旧顺序运行，每项预热 3 秒，取 20 个样本各自每次迭代耗时的中位数。
 PR 表格沿用 Criterion 均值与置信区间，两种统计口径会略有差别。

@@ -25,7 +25,7 @@
     "generate-types.mjs"
   ],
   "scripts": {
-    "typecheck": "yarn run -T tsc -p tsconfig.json",
+    "typecheck": "node ../../scripts/shared/typecheck.mjs tsconfig.json",
     "build": "node ../../scripts/build/build-libraries.mjs dependencies",
     "test": "node --test test/*.test.mjs"
   },

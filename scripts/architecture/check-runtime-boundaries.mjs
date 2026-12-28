@@ -1,10 +1,10 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { join, resolve, relative, isAbsolute, dirname } from 'node:path'
-import { createRequire } from 'node:module'
+import { withParser } from '../shared/typescript-ast.mjs'
 import assert from 'node:assert/strict'
 
 const root = resolve(import.meta.dirname, '../..')
-const ts = createRequire(join(root, 'package.json'))('typescript')
+withParser((ts, parse) => {
 const read = file => readFileSync(file, 'utf8')
 for (const name of ['dependencies', 'federation']) {
   const dir = join(root, 'npm', name)
@@ -25,7 +25,6 @@ for (const name of ['dependencies', 'federation']) {
     for (const file of readdirSync(folder, { recursive: true })) {
       if (!file.endsWith('.ts')) continue
       const path = join(folder, file)
-      const source = ts.createSourceFile(file, read(path), ts.ScriptTarget.Latest)
       function visit(node) {
         let spec
         if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) spec = node.moduleSpecifier
@@ -39,10 +38,11 @@ for (const name of ['dependencies', 'federation']) {
           assert.ok(entries.has(id) || (id.startsWith('.') && !local.startsWith('..') && !isAbsolute(local)),
             path + ': illegal runtime dependency ' + id)
         }
-        ts.forEachChild(node, visit)
+        node.forEachChild(visit)
       }
-      visit(source)
+      parse(file, read(path), visit)
     }
   }
 }
+})
 console.log('Runtime package boundaries passed')

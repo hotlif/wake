@@ -15,6 +15,7 @@ use wake_ecma_codegen::ModuleRequestKind;
 
 mod chunk;
 mod concat;
+mod css_metadata;
 mod esm_bundle;
 mod generation;
 mod hot;

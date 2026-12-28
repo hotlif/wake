@@ -25,7 +25,7 @@ pub enum StaticValue {
     Keyframes(String),
     Variable {
         key: String,
-        css: String,
+        fallback: Option<String>,
     },
     Helper(Arc<Helper>),
     Num(f64),
@@ -86,7 +86,10 @@ impl StaticValue {
             StaticValue::Keyframes(s) | StaticValue::Str(s) | StaticValue::Class(s) => {
                 Some(s.clone())
             }
-            StaticValue::Variable { css, .. } => Some(css.clone()),
+            StaticValue::Variable { key, fallback } => Some(match fallback {
+                Some(value) => format!("var({key}, {value})"),
+                None => format!("var({key})"),
+            }),
             StaticValue::Helper(_) => None,
             StaticValue::Num(n) if n.is_finite() => Some(format_number(*n)),
             StaticValue::Num(_) => None,
@@ -172,7 +175,7 @@ impl std::hash::Hash for StaticValue {
             StaticValue::Keyframes(value) | StaticValue::Class(value) | StaticValue::Str(value) => {
                 value.hash(state)
             }
-            StaticValue::Variable { key, css } => (key, css).hash(state),
+            StaticValue::Variable { key, fallback } => (key, fallback).hash(state),
             StaticValue::Helper(value) => value.hash(state),
             StaticValue::Num(value) => {
                 // Derived `PartialEq` treats -0 and +0 as equal, so their hashes must agree too.
@@ -347,17 +350,17 @@ pub fn eval(expr: &Expression, ctx: &EvalCtx) -> Option<StaticValue> {
         Expression::Call(c) if !c.optional => {
             if let Some(variable) = ctx.variables.get(&c.span) {
                 let key = variable.key.clone();
-                let css = match c.arguments.first().map(|arg| eval(arg, ctx)) {
-                    None | Some(Some(StaticValue::Undefined)) => format!("var({key})"),
+                let fallback = match c.arguments.first().map(|arg| eval(arg, ctx)) {
+                    None | Some(Some(StaticValue::Undefined)) => None,
                     Some(Some(
                         v @ (StaticValue::Num(_)
                         | StaticValue::Str(_)
                         | StaticValue::Variable { .. }),
-                    )) => format!("var({key}, {})", v.to_css()?),
+                    )) => Some(v.to_css()?),
                     _ => return None,
                 };
                 variable.resolved.set(true);
-                return Some(StaticValue::Variable { key, css });
+                return Some(StaticValue::Variable { key, fallback });
             }
             let StaticValue::Helper(f) = eval(&c.callee, ctx)? else {
                 return None;

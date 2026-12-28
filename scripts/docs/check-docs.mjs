@@ -462,7 +462,10 @@ for (const [id, file] of pages) {
   if (!hiddenPages.has(id) && !listed.has(id)) errors.push(`${display(file)}: page is not listed in navigation.toml`)
 }
 
-const requiredEngineeringFiles = ['README.md', 'ARCHITECTURE.md', 'DESIGN.md', 'PLAN.md', 'COMPATIBILITY.md', 'TESTING.md', 'PERFORMANCE.md', 'AUDIT.md', 'ROADMAP.md']
+const requiredEngineeringFiles = [
+  'README.md', 'ARCHITECTURE.md', 'DESIGN.md', 'COMPATIBILITY.md', 'TESTING.md', 'PERFORMANCE.md', 'ROADMAP.md',
+  'history/PLAN.md', 'history/AUDIT.md', 'performance/NORTHSTAR-BASELINE.md',
+]
 for (const name of requiredEngineeringFiles) {
   const path = join(repoRoot, 'engineering', name)
   if (!existsSync(path)) errors.push(`engineering/${name}: required engineering document is missing`)

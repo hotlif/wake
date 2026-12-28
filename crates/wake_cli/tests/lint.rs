@@ -102,7 +102,7 @@ export default {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn lint_types_preserve_cli_diagnostics_cache_and_analysis_exit_codes() {
     let parent =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/lint-validation");

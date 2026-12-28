@@ -11,7 +11,10 @@ import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { checkAotDomPeers } from './check-aot-dom-peers.mjs'
 
-const ts = createRequire(import.meta.url)('typescript')
+import { checkerCompiler } from '../shared/native-typescript.mjs'
+const require = createRequire(import.meta.url)
+const ts = require('typescript/ast')
+const { API, formatDiagnostics, ModuleKind, JsxEmit } = require('typescript/sync')
 const wake = resolve(process.env.WAKE_CLI ?? 'target/debug/wake' + (process.platform === 'win32' ? '.exe' : ''))
 const chrome = process.env.CHROME_PATH || process.env.WAKE_SYSTEM_BROWSER_PATH || (process.platform === 'win32'
   ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : 'google-chrome')
@@ -118,7 +121,7 @@ const publicValues = {
     'jsxHtml', 'jsxRecord', 'jsxRows', 'jsxTemplate', 'jsxs', 'mergeProps',
   ],
   './jsx-dev-runtime': ['Fragment', 'derive', 'hookArgs', 'jsxDEV', 'mergeProps'],
-  './static': ['jsxStatic', 'jsxStaticAttrs', 'jsxText', 'mountScalar', 'mountStatic', 'mountText', 'scalarState', 'textState'],
+  './static': ['domTemplate', 'jsxStatic', 'jsxStaticAttrs', 'jsxText', 'mountDirect', 'mountMixed', 'mountScalar', 'mountStatic', 'mountText', 'scalarState', 'textState'],
   './scheduler': ['useProgressiveList'],
 }
 
@@ -149,34 +152,40 @@ jsxRecord(['input', ['defaultValue', 0]], { s0: 'draft' }, true)
 const [count, setCount] = scalarState(0)
 mountScalar(document.body, jsxText('button', {
   get disabled() { return count() > 2 },
-  onClick: () => setCount(count() + 1),
+  onclick: () => setCount(count() + 1),
   children: () => count() + 1,
 }))
 const snapshot: () => number = useExternalStoreReader(() => () => {}, () => 1)
 // @ts-expect-error published declarations must reject invalid step values
 const bad = <Counter {...props} step="wrong" />
 `)
-  const program = ts.createProgram([join(app, 'index.tsx'), join(app, 'public.tsx')], {
-    module: ts.ModuleKind.NodeNext, target: ts.ScriptTarget.ES2022, types: [],
-    jsx: ts.JsxEmit.Preserve, jsxImportSource: runtime, noEmit: true, strict: true,
+  const api = new API({ tsserverPath: checkerCompiler(), cwd:app })
+  try {
+  const program = api.createProgram([join(app, 'index.tsx'), join(app, 'public.tsx')], {
+    module: ModuleKind.NodeNext, target: ts.ScriptTarget.ES2022, types: [],
+    jsx: JsxEmit.Preserve, jsxImportSource: runtime, noEmit: true, strict: true,
   })
-  const errors = ts.getPreEmitDiagnostics(program)
-  if (errors.length) throw Error(ts.formatDiagnostics(errors, ts.createCompilerHost(program.getCompilerOptions())))
+  const errors = [...program.getProgramDiagnostics(), ...program.getGlobalDiagnostics(),
+    ...program.getSyntacticDiagnostics(), ...program.getSemanticDiagnostics()]
+  if (errors.length) throw Error(formatDiagnostics(errors, api))
   // Query the value side of every declared module namespace. Type-only
   // re-exports (including JSX) are deliberately absent from this list.
-  const checker = program.getTypeChecker()
+  const checker = program.getProject().checker
   const namespaces = {}
   for (const item of program.getSourceFile(join(app, 'public.tsx')).statements) {
     if (!ts.isImportDeclaration(item)) continue
     const bindings = item.importClause?.namedBindings
     if (!bindings || !ts.isNamespaceImport(bindings)) continue
-    const values = checker.getTypeAtLocation(bindings.name).getProperties()
+    const values = checker.getPropertiesOfType(checker.getTypeAtLocation(bindings.name))
     namespaces[item.moduleSpecifier.text] = values.map(symbol => symbol.name).sort()
   }
   for (const path of paths) {
     assert.deepEqual(namespaces[runtime + path.slice(1)], publicValues[path], path)
   }
   return namespaces
+  } finally {
+    api.close()
+  }
 }
 
 async function browser(app, expected, exercise) {
@@ -308,6 +317,49 @@ async function check(root) {
     await Promise.resolve()
     return [initial, text.data, button.dataset.count, button.disabled, button.firstChild === text]
   })
+  await closed(`const [a, setA] = useState(0), [b, setB] = useState(2)
+    return <div>
+      <button title={a+b} onClick={() => setA(a ? 0 : 1)}>{a ? b : 0}</button>
+      <button onClick={() => setB(b+1)}>{b+b}</button>
+    </div>`,
+  [['0', '2', '4'], ['2', '3', '4'], ['3', '4', '6'], ['0', '3', '6'], ['0', '4', '8']], async () => {
+    const [toggle, increment] = document.querySelectorAll('button')
+    const values = () => [toggle.textContent, toggle.title, increment.textContent]
+    const result = [values()]
+    for (const button of [toggle, increment, toggle, increment]) {
+      button.click()
+      await Promise.resolve()
+      result.push(values())
+    }
+    return result
+  })
+  await closed(`const [n, set] = useState(0)
+    return <label className="row" htmlFor={n} onKeyDown={() => set(1)} onKeydown={() => set(n+2)}>{n+1}</label>`,
+  ['row', '0', '2', '3'], async () => {
+    const label = document.querySelector('label')
+    const initial = label.htmlFor
+    label.dispatchEvent(new Event('keydown'))
+    await Promise.resolve()
+    return [label.className, initial, label.htmlFor, label.textContent]
+  })
+  // Card is a single shared program with two independent state frames.
+  await closed(`return <main><Card/><Card/></main>`,
+  ['Count0+2', 'Count3+4', '4', '1', 'card', true], async () => {
+    const [first, second] = document.querySelectorAll('article')
+    const [toggle, increment] = second.querySelectorAll('button')
+    const text = toggle.firstChild
+    increment.click()
+    await Promise.resolve()
+    toggle.click()
+    await Promise.resolve()
+    return [first.textContent, second.textContent, second.title, toggle.dataset.x, second.className, toggle.firstChild === text]
+  }, `function Card() {
+    const [n, set] = useState(0), [b, change] = useState(2)
+    return <article className="card" title={n+b}><header>Count</header><div>
+      <button onClick={() => set(n ? 0 : 1)} data-x={n}>{n ? b : 0}</button>
+      <button onClick={() => change(b+1)}>+</button>
+    </div><footer>{n+b}</footer></article>
+  }`)
   await closed(`const [text, set] = useState('')
     return <div><input value={text} onInput={e => set(e.currentTarget.value)} /><label>{text}</label></div>`,
   ['draft', 'draft', true], async () => {

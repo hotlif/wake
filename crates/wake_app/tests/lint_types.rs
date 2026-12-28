@@ -23,7 +23,7 @@ fn fixture() -> tempfile::TempDir {
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn typed_project_stdin_context_fix_and_cache_share_final_source_facts() {
     let root = fixture();
     let mut options = LintProjectOptions {
@@ -122,7 +122,7 @@ fn type_settings_are_explained_without_starting_the_backend_and_invalid_data_fai
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn typed_member_access_uses_unsaved_receiver_types_and_closed_optional_settings() {
     let root = fixture();
     fs::write(
@@ -175,7 +175,7 @@ fn typed_member_access_uses_unsaved_receiver_types_and_closed_optional_settings(
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn typed_templates_follow_unsaved_dependency_types_and_report_original_unicode_ranges() {
     let root = fixture();
     let source = "// 😀\nimport {value} from './b'; const message = `${value}`;\n";
@@ -220,7 +220,7 @@ fn typed_templates_follow_unsaved_dependency_types_and_report_original_unicode_r
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn typed_baselines_recover_with_dependency_changes_and_disabled_rules_need_no_compiler() {
     use wake_app::{LintBaselineMode, LintBaselineOptions};
     let root = fixture();
@@ -261,7 +261,7 @@ fn typed_baselines_recover_with_dependency_changes_and_disabled_rules_need_no_co
 }
 
 #[test]
-#[ignore = "requires repository's installed native TypeScript 7.0.2 and platform package"]
+#[ignore = "requires repository's installed native TypeScript 7.1.2 and platform package"]
 fn typed_context_recovers_configuration_errors_and_rejects_excluded_even_empty_sources() {
     let root = fixture();
     let context = LintContext::create(LintProjectOptions {
@@ -320,7 +320,7 @@ fn typed_context_recovers_configuration_errors_and_rejects_excluded_even_empty_s
 }
 
 #[test]
-#[ignore = "requires installed native TypeScript 7.0.2 and permission to watch dependency ancestors"]
+#[ignore = "requires installed native TypeScript 7.1.2 and permission to watch dependency ancestors"]
 fn typed_watch_observes_ignored_declarations_and_recovers_failed_project_configuration() {
     use std::{
         thread,

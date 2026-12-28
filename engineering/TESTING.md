@@ -34,7 +34,8 @@ Node 绑定或 JavaScript 测试 host 时，先确认产物与当前相关源码
 | 运行 npm 包测试 | `npm:test` | 运行声明了 test 的 @crab-dev 包，包含 Wake、CSS、AOT DOM、Lint SDK。需要模块和原生产物 |
 | 开发文档 | `docs:dev`、`docs:build`、`docs:check`、`docs:ui:test` | 分别启动预览、生成站点、检查内容与搜索、测试 UI |
 | 验证依赖 | `lock:check`、`pnp:conformance:check`、`pnp:components:check` | 分别检查已有 Yarn 锁文件、跨解析器行为、使用本地产物的组件项目 |
-| 验证工程约束 | `architecture:check`、`architecture:test` | 前者检查技能和仓库边界，后者测试检查器 |
+| 验证工程脚本 | `scripts:test` | 用 Node 检查运行时来源、V8 归档定位、原生构建性能分析和模块热更新。架构作业在 Cargo 下载依赖前执行 |
+| 验证工程约束 | `architecture:check`、`architecture:test` | 前者检查技能和仓库边界，后者通过 Wake CLI 和测试宿主测试检查器，无需 Node API 绑定 |
 | 验证发布输入 | `versions:check`、`npm:pack:check`、`release:check` | 分别验证版本、tarball 内容、发布工具与工作流。均不升版或发布 |
 | 准备版本 PR | `changeset:version` | 消费 changeset 并写入清单、变更日志、源码版本和两份锁文件，再做不可变安装及校验。只在升版时运行 |
 
@@ -52,10 +53,25 @@ Wake 运行时和 Node 跨 realm 用例。CI 在已有 Rust CLI 时可直接用�
 | Rusty V8 归档准备测试 | `node --test scripts/build/rusty-v8-archive-path.test.mjs` |
 | AOT DOM 体积和依赖预算 | `node npm/aot-dom/bench/production.mjs ./target/debug/wake` |
 | AOT DOM 预算与共享实例诊断测试 | `node --test npm/aot-dom/bench/production-budget.test.mjs scripts/conformance/check-aot-dom-peers.test.mjs` |
+| [AOT DOM 版本与编译产物差分](../npm/aot-dom/test/README.md) | `node scripts/conformance/check-aot-dom-diff.mjs`（Linux，需已构建的 AOT DOM、CLI 和测试宿主） |
 | AOT DOM 预编译库发布消费 | `node -r ./.pnp.cjs scripts/conformance/check-aot-dom-consumer.mjs` |
 | 性能报告、历史与 PR 评论测试 | `node --test scripts/performance/*.test.mjs` |
 | 关键性能对比 | `node scripts/performance/run-performance.mjs --mode key` |
 | Lint 迁移报告 | `node scripts/lint/lint-migration-report.mjs <配置文件>` |
+
+### AOT DOM 回归检查
+
+| 变更范围 | 测试入口 | 验收重点 |
+| --- | --- | --- |
+| 属性与调度 | [运行时矩阵](../npm/aot-dom/test/README.md)和上表的版本差分 | 交叉覆盖测量、属性展开、getter 和 bind。检查读取次数、提交顺序、重入恢复、卸载取消与超时 |
+| 编译器 | `cargo test --locked -p wake_compiler --test aot_dom` 和编译产物差分 | 对照固定、动态和混合依赖，验证直接订阅、DOM 写入指令、模板定位及回退路径 |
+| 模板、列表与打包 | [工作量基线](../npm/aot-dom/test/README.md#r12-更新成本基线)和生产预算 | 分开统计节点创建、写入、插入、订阅释放和堆占用。显式与 HTML 入口均需通过体积与依赖检查 |
+
+### 测试运行时来源
+
+版本检查和原生包组装共用[来源清单](manifests/test-runtime-sources.json)及 Cargo.lock 解析器。
+清单中的每个运行时 crate 只能声明一次，并须匹配锁文件中的包名、版本、crates.io 来源和校验和。
+同名其他版本不得代替目标版本。缺失、重复或不一致时两条路径都应失败。
 
 ## 开发服务器源码调试
 
@@ -128,8 +144,8 @@ CLI 测试以 `npm/wake/test` 为发现根，避免把 `.tmp/` 下历史构建�
 从启动器目录的上一级加载 `wake.<平台>.node` 的 `wake_cli_main_v1`。
 测试使用暂存后的实际路径验证导出在 strip 后仍可调用。单独运行 `cargo build -p wake_cli`
 可构建独立 CLI。调试时可指定
-`WAKE_CLI_PATH` 和 `WAKE_TEST_HOST_PATH`。包测试、`architecture:test` 和 `docs:ui:test`
-会为 Node API 夹具选择本次构建的绑定，覆盖继承的旧绑定路径。无需暂存平台发布包。
+`WAKE_CLI_PATH` 和 `WAKE_TEST_HOST_PATH`。`architecture:test` 和 `docs:ui:test` 使用独立 CLI 或本地启动器。
+包测试为 Node API 夹具选择本次构建的绑定，覆盖继承的旧绑定路径。无需暂存平台发布包。
 
 Windows x64 的 Rusty V8 预编译归档使用静态 MSVC 运行库。测试宿主及其依赖必须单独以
 `+crt-static` 构建。准备好校验过的 `RUSTY_V8_ARCHIVE` 和 Cargo 离线依赖后，可单独构建宿主并
@@ -276,9 +292,12 @@ corepack yarn native:build
 corepack yarn npm:test
 corepack yarn npm:typecheck
 corepack yarn exec pnpify node scripts/conformance/check-typescript-7.mjs
+node scripts/conformance/check-typescript-checker.mjs
 corepack yarn npm:pack:check
 corepack yarn pnp:components:check
 ```
+
+[TypeScript 类型诊断矩阵](../conformance/typescript-checker/README.md) 对同一份输入比较本次原生构建和 TypeScript 7.1.2。改动检查器时先检查差异，再决定是否更新基线。
 
 CI 的 Node 作业和 npm 发布前的验证作业都执行 AOT DOM 的运行时测试和 TSX 类型检查。严格 PnP
 消费项目须从本地 ZIP 解析 AOT DOM 的根入口和两个 JSX 子入口，Wake 与应用须使用同一份类型。npm tarball 消费检查还覆盖纯静态挂载的 static 子入口。
@@ -329,7 +348,7 @@ Test262 在同样的 PowerShell 子进程内设置目标运行库参数，再设
 
 V8/handle、fast DOM、Chromium/CDP、协议并发与 AOT DOM 差分 fixture 分别进入普通单元测试、
 固定版本 conformance、真实浏览器 smoke 和 Loom 模型。系统浏览器测试必须记录可执行文件与
-CDP 完整版本。`engineering/system-browser-conformance.json` schema v3 区分当前 experimental
+CDP 完整版本。`engineering/manifests/system-browser-conformance.json` schema v3 区分当前 experimental
 发布证据和 stable readiness：Windows 与 Linux x64 对 reviewed major 151、152、155、156、157 或 158 运行 blocking conformance，Windows x64 另支持已审查的 159；
 macOS x64 在托管 runner 滚动切换期间对具备不可变官方清单证据的 reviewed major 150、151、158 或 159、
 macOS arm64 对 reviewed major 150、152、157、158 或 159 运行 blocking 功能 smoke，
@@ -340,7 +359,7 @@ machine-readable `unavailable` 证据。major 不匹配直接失败，不下载�
 不得伪装成 browser gate，stable readiness 也必须保持 `ready: false`，直到五个平台能在同一
 exact major 上运行 conformance。
 
-`engineering/test262-es2024.json` 固定 Test262 官方提交、源码归档 SHA-256 与精确的 ES2024
+`engineering/manifests/test262-es2024.json` 固定 Test262 官方提交、源码归档 SHA-256 与精确的 ES2024
 选择目录。runner 对每个脚本分别执行非严格与严格变体并创建新 V8 realm；选中测试若要求尚未
 实现的 module/agent/host 合同会直接失败，禁止以 skip 或更新 expected failure 掩盖。
 
@@ -489,7 +508,7 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 
 | Job | 平台/工具链 | 目的 |
 | --- | --- | --- |
-| `architecture` | Ubuntu / Rust 1.100.1 + Node 26 | 构建本轮 Wake CLI/host 后验证架构、来源和发布覆盖合同 |
+| `architecture` | Ubuntu / Rust 1.100.1 + Node 26 | 验证工程脚本，再用本轮 CLI 和测试宿主验证架构、Docs UI、组件运行时和发布覆盖 |
 | `fmt` | Ubuntu / Rust 1.100.1 | rustfmt 无差异 |
 | `clippy` | Ubuntu / Rust 1.100.1 | workspace 全 target，warnings 视为错误 |
 | `test` | Ubuntu、Windows / Rust 1.100.1 + Node 26 | 全 workspace 测试。Windows 将四个 V8 相关包和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
@@ -764,7 +783,8 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
 
 ### 3.5 Docs
 
-可覆盖展示接口使用 `corepack yarn docs:ui:test` 验证注册、默认回退、Context、异常和导航操作；
+本地与 CI 的 architecture 作业统一使用 `corepack yarn docs:ui:test`，覆盖开发加载器、组件控件、
+展示接口注册、默认回退、Context、异常和导航操作。该入口需要构建好的 npm 模块、CLI 和测试宿主。
 `corepack yarn workspace @crab-dev/wake typecheck` 验证公共 props。`fixtures/docs-ui` 的默认、局部和完整覆盖配置都须完成开发与
 生产构建。在真实浏览器检查子路径、搜索快捷键与焦点、前进后退、明暗主题、移动导航、Demo iframe
 与源码操作，并比较 inline/Portal 探针的计算样式。自定义 UI 的刷新失败须保留旧产物并能修复重试。
@@ -784,6 +804,9 @@ route shell/public 资源与返回 inventory 一致。危险祖先用例不得�
 - 聚合挂载冲突、lazy single-flight、按 mount 隔离的 Live Reload、事务回滚和根/子 manifest。
 
 ### 3.6 Node API
+
+CI 与发布在 Node 26 上验证。涉及 Node API 兼容性的变更还应单独核实最低支持版本和 Node 24，
+支持范围见 [Wake 包清单](../npm/wake/package.json)。
 
 - ESM/CommonJS 导出一致；
 - build、bundle、BuildContext、应用/文档服务器和事件，包括 CLI/Node 的 `minify + sourceMap` 组合；
@@ -856,7 +879,7 @@ Lint 的专用基线为 `cargo bench -p wake_lint_core --bench lint`，覆盖 16
   `report.json` 快照保留 90 天，查询失败会在 Performance job summary 标出。
 
 先生成并验证 Northstar 输入，再检查合成图 edit-one 的加载、解析、链接与代码生成工作量。
-编译全部基准后，以测试模式运行 [Northstar](NORTHSTAR-BASELINE.md)，校验每轮重建范围、冷构建等价性、
+编译全部基准后，以测试模式运行 [Northstar](performance/NORTHSTAR-BASELINE.md)，校验每轮重建范围、冷构建等价性、
 开发脚本和 Source Map。共享 runner 上的绝对毫秒数仅用于观察趋势。
 
 PR 的 Performance 工作流另在同一 runner 上对比目标提交和当前提交。打包分片包含 Northstar 四个

@@ -1850,9 +1850,13 @@ impl<'i> Lowerer<'i> {
                                     }
                                     _ => false,
                                 };
-                            let key = self.property_key(property.key, NameRole::Property);
-                            let value = self.expression(&property.value, name_role);
                             let span = property.value.span();
+                            let key = match self.aot.dom_keys.get(&property.span) {
+                                Some(&name) => PropertyKey::Ident(name),
+                                None => property.key,
+                            };
+                            let key = self.property_key(key, NameRole::Property);
+                            let value = self.expression(&property.value, name_role);
                             let getter = self.aot.getters.contains(&span);
                             let value = if getter {
                                 let body = if self.aot.cached_fields.contains(&span) {

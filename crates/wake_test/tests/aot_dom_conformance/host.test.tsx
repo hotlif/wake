@@ -101,3 +101,28 @@ test('removing spread aliases restores the original HTML and SVG targets', async
   expect(label.className).toBe('base')
   expect(path.getAttribute('stroke-width')).toBe('2')
 })
+
+test('a measured spread updates the same button once per click', async () => {
+  const trace: string[] = []
+  let reads = 0
+  function App() {
+    const [value, set] = useCell('a')
+    const button = useRef<HTMLButtonElement>(null)
+    const attrs = {
+      get title() {
+        if (++reads > 10) throw new Error('spread did not settle')
+        return value()
+      },
+    }
+    useBeforeUpdate(() => { trace.push('before ' + button.current!.title) })
+    useLayoutEffect(() => { trace.push('after ' + button.current!.title) }, () => [value()])
+    return <button {...attrs} ref={button} onClick={() => set(value() + '!')}>Update</button>
+  }
+  const view = await render(<App />)
+  const button = view.getByRole('button')
+  await fireEvent.click(button)
+  await fireEvent.click(button)
+  expect(view.getByRole('button')).toBe(button)
+  expect(trace).toEqual(['after a', 'before a', 'after a!', 'before a!', 'after a!!'])
+  expect(reads).toBe(3)
+})

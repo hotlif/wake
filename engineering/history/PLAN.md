@@ -1,6 +1,6 @@
 # Wake 历史 Phase 与 Gate 索引
 
-本文件为源码中的 `PLAN §…`、Phase 和 Gate 引用提供稳定解释。它记录已经落地的工程阶段，不是当前排期；未完成事项只在 [ROADMAP.md](ROADMAP.md) 维护。
+本文件为源码中的 `PLAN §…`、Phase 和 Gate 引用提供稳定解释。它记录已经落地的工程阶段，不是当前排期；未完成事项只在 [ROADMAP.md](../ROADMAP.md) 维护。
 
 ## 0. 原型与关键路径
 
@@ -102,14 +102,14 @@ Node API。当前浏览器能力是成功重建后的整页刷新，不是模块
 
 缓存不保存源码、路径或文件 stamp；新进程先读取并哈希真实 loader 输出，再按内容身份复用
 依赖/活跃性/concat 摘要、优化事实和原子 body/mapping 组。配置指纹防止跨选项错误复用。
-事务边界与诊断契约见 [ADR 0034](decisions/0034-transactional-persistent-cache-boundary.md)，
-大项目的分阶段记录数限制见 [ADR 0101](decisions/0101-module-cache-stage-budgets.md)。
+事务边界与诊断契约见 [ADR 0034](../decisions/0034-transactional-persistent-cache-boundary.md)，
+大项目的分阶段记录数限制见 [ADR 0101](../decisions/0101-module-cache-stage-budgets.md)。
 
 ### 7.2 输出发布
 
 Wake-owned 目录产品通过 ownership marker 与 staging/rollback 发布；精确文件产品另以 reader
 provenance 保证输入/输出物理分离，并把 bundle JavaScript 与启用时的 map 作为一个事务集合提交。
-边界见 [ADR 0026](decisions/0026-owned-failure-atomic-output-publication.md) 与
-[ADR 0036](decisions/0036-input-disjoint-exact-output-transactions.md)。
+边界见 [ADR 0026](../decisions/0026-owned-failure-atomic-output-publication.md) 与
+[ADR 0036](../decisions/0036-input-disjoint-exact-output-transactions.md)。
 
-Phase 7 还包括 Node 发布、平台包、终端体验、文档系统和性能工作。当前状态与后续验收分别见 [AUDIT.md](AUDIT.md) 和 [ROADMAP.md](ROADMAP.md)。
+Phase 7 还包括 Node 发布、平台包、终端体验、文档系统和性能工作。当前状态与后续验收分别见 [AUDIT.md](AUDIT.md) 和 [ROADMAP.md](../ROADMAP.md)。

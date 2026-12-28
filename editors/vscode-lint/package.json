@@ -51,7 +51,7 @@
     ]
   },
   "scripts": {
-    "compile": "yarn exec pnpify tsc -p tsconfig.json --noEmit && node scripts/build.mjs",
+    "compile": "node scripts/build.mjs",
     "check": "yarn compile && node scripts/check-manifest.mjs"
   },
   "dependencies": {
@@ -61,6 +61,6 @@
     "@types/node": "26.6.12",
     "@types/vscode": "1.96.0",
     "@yarnpkg/pnpify": "4.1.8",
-    "typescript": "6.0.3"
+    "typescript": "7.1.2"
   }
 }

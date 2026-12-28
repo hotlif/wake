@@ -13,6 +13,7 @@ interface Work {
   entries: Map<Root, { jobs?: Set<Job>; children?: Set<Root> }>
   roots: Set<Root>
   dirty: Set<Root>
+  measured?: boolean
   previous?: Work
   failedMeasurements?: Map<Root, unknown>
   prepared?: Map<Job, Cleanup | undefined>
@@ -36,6 +37,10 @@ let nextOrder = 0
 let pending = work()
 let pendingText: Observer[] | undefined
 let processing: Work | undefined
+
+// Only the development JSX entry supplies the counter and diagnostic text.
+let inspectJob: (job?: Job | Cleanup, scope?: Root) => void
+export function inspectUpdates(inspect: typeof inspectJob) { inspectJob = inspect }
 
 const emptySet = new Set<never>()
 export function scope(parent?: Root) {
@@ -148,24 +153,25 @@ function runCommitted(instance: Root, fn: Cleanup) {
 
 export function commit(fn: () => void) {
   if (committed) return fn()
-  const pending: Commit = committed = {}
+  const transaction: Commit = committed = {}
   let drained = false
   try {
     fn()
     // A callback may mount another subtree. Drain its new queues as well.
     for (;;) {
-      const phase = pending.controls ? 'controls' : pending.handles ? 'handles' : pending.layout ? 'layout' : 'effects'
-      const batch = pending[phase]
+      const phase = transaction.controls ? 'controls' : transaction.handles ? 'handles' : transaction.layout ? 'layout' : 'effects'
+      const batch = transaction[phase]
       if (!batch) break
-      pending[phase] = undefined
+      transaction[phase] = undefined
       for (const [instance, effect] of batch) runCommitted(instance, effect)
     }
     drained = true
-    if (pending.failed) throw pending.failed.values().next().value
+    if (transaction.failed) throw transaction.failed.values().next().value
   } finally {
+    if (!pending.roots.size || transaction.failed) inspectJob?.()
     committed = undefined
-    pending.done?.(drained)
-    pending.failed = undefined
+    transaction.done?.(drained)
+    transaction.failed = undefined
   }
 }
 
@@ -252,6 +258,7 @@ function measure(instance: Root, work: Work): Root | undefined {
       inside(instance, () => {
         for (const read of instance.before) {
           if (!instance.active) break
+          inspectJob?.(read, instance)
           read()
         }
       })
@@ -278,8 +285,8 @@ function entry(work: Work, instance: Root) {
   if (pendingText && work === pending) {
     const batch = pendingText
     pendingText = undefined
-    const jobs = jobsFor(work, batch[0].root)
-    for (const job of batch) jobs.add(job)
+    // A text-only batch starts with an empty queue and is promoted on the first entry.
+    entry(work, batch[0].root).jobs = new Set(batch)
   }
   let item = work.entries.get(instance)
   if (!item) {
@@ -306,9 +313,9 @@ function hasFallback(instance) {
 
 function membership(owner, field, item, enabled) {
   const items = owner[field]
-  if (!!enabled === items.has(item)) return false
-  if (!enabled) items.delete(item)
-  else if (items === emptySet) owner[field] = new Set([item])
+  if (!enabled) return items.delete(item)
+  if (items.has(item)) return false
+  if (items === emptySet) owner[field] = new Set([item])
   else items.add(item)
   return true
 }
@@ -349,6 +356,7 @@ export function afterChildren(instance: Root, callback: () => void) {
   }
 }
 
+const noJobs: never[] = []
 const byOrder = (left, right) => left.order - right.order
 
 // Both inputs are already unique. Use the live queue for membership tests,
@@ -356,7 +364,8 @@ const byOrder = (left, right) => left.order - right.order
 function ordered<T extends { order: number }>(
   queued: Set<T> | undefined, inherited: Set<T> | undefined, mountedBefore: number,
 ) {
-  const items = queued?.size ? [...queued] : []
+  if (!queued?.size && !inherited?.size) return noJobs
+  const items = queued ? [...queued] : []
   if (inherited?.size) for (const item of inherited) {
     if (item.order < mountedBefore && !queued?.has(item)) items.push(item)
   }
@@ -369,6 +378,7 @@ function ordered<T extends { order: number }>(
 export function runJob(job, force) {
   // Polling dependencies need a version check, not a forced render.
   const observer = job.observer ?? job
+  inspectJob?.(job, observer.root)
   job.run(force && (!observer.poll || observer.always))
   if (job.root && job.active) updateObserverFallback(job)
 }
@@ -377,36 +387,39 @@ function refresh(work, instance, inherited, mountedBefore) {
   if (!instance.active) { discard(work, instance); return }
   const item = work.entries.get(instance)
   const refreshFallback = work.dirty.delete(instance) || (inherited && !instance.skipInheritedRefresh)
-  const jobs = ordered<Job>(item?.jobs, refreshFallback ? instance.fallback : undefined, mountedBefore)
-  item?.jobs?.clear()
+  const jobs = ordered<Job>(item?.jobs, refreshFallback && instance.fallback, mountedBefore)
   guarded(instance, () => {
-    const afterChildren = []
+    let deferred: Job[] | undefined
     for (const job of jobs) {
       if (!instance.active) break
+      // Until its turn, the job remains queued and absorbs earlier publications.
+      // A later publication can enqueue it again after this deletion.
+      item?.jobs?.delete(job)
       if (job.prepare && work.prepared?.has(job)) {
         const apply = work.prepared.get(job)
         work.prepared.delete(job)
         if (apply) untrack(apply)
         continue
       }
-      if (item?.jobs?.size) item.jobs.delete(job)
       // Direct bindings cannot lose their dependency during a read. Their
       // own run method still checks for disposal by an earlier job.
       if (job.fixedSource) job.run()
-      else if (job.afterChildren) afterChildren.push(job)
+      else if (job.afterChildren) (deferred ??= []).push(job)
       else runJob(job, refreshFallback && instance.fallback.has(job))
     }
-    const children = ordered(work.entries.get(instance)?.children,
-      refreshFallback ? instance.fallbackChildren : undefined, mountedBefore)
+    // An inherited scope may gain its first entry while a binding publishes.
+    // Otherwise its queue entry is stable through this traversal.
+    const children = ordered((item ?? work.entries.get(instance))?.children,
+      refreshFallback && instance.fallbackChildren, mountedBefore)
     for (const child of children) refresh(work, child, refreshFallback, mountedBefore)
     if (!refreshFallback && instance.active && instance.controls) {
       for (const job of instance.controls) if (job.order < mountedBefore) job.run()
     }
-    for (const job of afterChildren) {
+    if (deferred) for (const job of deferred) {
       if (instance.active) runJob(job, refreshFallback && instance.fallback.has(job))
     }
   })
-  const remaining = work.entries.get(instance)
+  const remaining = item ?? work.entries.get(instance)
   if (!remaining?.jobs?.size && !remaining?.children?.size && !work.dirty.has(instance)) discard(work, instance)
 }
 
@@ -426,6 +439,7 @@ function beforeWrite(next: Work, mountedBefore: number) {
       try { measure(instance, next) } catch (error) { failCommit(root, error) }
     }
   }
+  next.measured = true
   if (next.failedMeasurements) for (const [boundary, error] of next.failedMeasurements) {
     if (!boundary.active) continue
     const root = rootOf(boundary)
@@ -509,7 +523,9 @@ export function invalidate(instance, immediate = false) {
 
 function scheduleObserver(observer, immediate) {
   const target = (immediate && processing) || pending
-  if (observer.root.before) target.dirty.add(observer.root)
+  // A spread can publish slots during refresh. Queue their bindings, but
+  // don't restart fallback reads for a measurement phase that already ran.
+  if (observer.root.before && !target.measured) target.dirty.add(observer.root)
   const job = observer.job ?? observer
   if (job.prepare) target.prepared?.delete(job)
   jobsFor(target, observer.root).add(job)
@@ -519,32 +535,31 @@ function scheduleObserver(observer, immediate) {
 // A rising sequence of direct writes in one scope is already unique and
 // ordered. Repair small inversions at the tail with bounded work per write.
 function scheduleText(job: Observer, immediate: boolean) {
-  if (job.root.before) return scheduleObserver(job, immediate)
-  // entry() promotes the text batch before adding any pending root, so
-  // only the first write needs to check for an existing mixed queue.
-  if (!immediate && pendingText) {
-    const last = pendingText[pendingText.length - 1]
+  if (!immediate && !job.root.before && !pending.roots.size) {
+    const jobs = pendingText
+    if (!jobs) {
+      pendingText = [job]
+      requestFlush()
+      return
+    }
+    let i = jobs.length - 1
+    const last = jobs[i]
     if (last === job) return
     if (last.root === job.root) {
       if (last.order < job.order) {
-        pendingText.push(job)
+        jobs.push(job)
         return
       }
       // Search before moving anything. A distant inversion still promotes
       // the intact sequence to the normal deduplicating scheduler.
-      let i = pendingText.length - 1
-      const limit = Math.max(0, pendingText.length - 8)
-      while (i > limit && pendingText[i - 1].order > job.order) i--
-      if (pendingText[i - 1] === job) return
-      if (!i || pendingText[i - 1].order < job.order) {
-        pendingText.splice(i, 0, job)
+      const limit = Math.max(0, i - 7)
+      while (i > limit && jobs[i - 1].order > job.order) i--
+      if (jobs[i - 1] === job) return
+      if (!i || jobs[i - 1].order < job.order) {
+        jobs.splice(i, 0, job)
         return
       }
     }
-  } else if (!immediate && !pending.roots.size) {
-    pendingText = [job]
-    requestFlush()
-    return
   }
   scheduleObserver(job, immediate)
 }

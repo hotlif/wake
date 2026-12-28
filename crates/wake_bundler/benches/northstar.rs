@@ -1,5 +1,5 @@
 //! Generate the input first with `node fixtures/2k-modules/verify-project.mjs`.
-//! See engineering/NORTHSTAR-BASELINE.md for timing boundaries and the CI smoke test.
+//! See engineering/performance/NORTHSTAR-BASELINE.md for timing boundaries and the CI smoke test.
 
 use std::fs;
 use std::path::{Path, PathBuf};

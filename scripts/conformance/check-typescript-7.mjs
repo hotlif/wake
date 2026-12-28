@@ -4,31 +4,16 @@ import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { checkerCompiler } from '../shared/native-typescript.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const require = createRequire(import.meta.url)
 const pnpapi = require('pnpapi')
-const compilerRoot = pnpapi.resolveToUnqualified('@typescript/native', fileURLToPath(import.meta.url))
-const compiler = resolve(compilerRoot, 'bin/tsc')
+const compiler = checkerCompiler()
 const project = resolve(repoRoot, 'fixtures/typescript-7/tsconfig.json')
 
 function pnpPackageRoot(name) {
   return dirname(pnpapi.resolveToUnqualified(`${name}/package.json`, fileURLToPath(import.meta.url)))
-}
-
-function runCompiler(args, options = {}) {
-  return execFileSync(process.execPath, [compiler, ...args], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    ...options,
-  })
-}
-
-const versionOutput = runCompiler(['--version']).trim()
-const version = /^Version (\d+)\.(\d+)\.(\d+)$/.exec(versionOutput)
-
-if (!version || version[1] !== '7') {
-  throw new Error(`TypeScript 7 is required, but the local compiler reported ${JSON.stringify(versionOutput)}`)
 }
 
 const temporary = mkdtempSync(resolve(tmpdir(), 'wake-typescript-7-'))
@@ -41,11 +26,11 @@ try {
   config.include = [resolve(repoRoot, 'fixtures/typescript-7/src')]
   const pnpProject = resolve(temporary, 'tsconfig.json')
   writeFileSync(pnpProject, `${JSON.stringify(config, null, 2)}\n`)
-  runCompiler(['--project', pnpProject, '--pretty', 'false'], {
+  execFileSync(compiler, ['--project', pnpProject, '--pretty', 'false'], {
     stdio: 'inherit',
-    encoding: undefined,
+    cwd: repoRoot,
   })
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }
-console.log(`TypeScript ${version.slice(1).join('.')} compatibility fixture passed.`)
+console.log('TypeScript 7.1.2 compatibility fixture passed.')

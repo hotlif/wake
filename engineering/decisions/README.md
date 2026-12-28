@@ -93,6 +93,7 @@
 - [ADR 0121: 单一所有者的并行构建运行时](0121-actor-runtime.md) — `proposed`
 - [ADR 0122: 递归车间与事件驱动的时间预算](0122-recursive-pipeline.md) — `proposed`
 - [ADR 0123: 统一数据流执行器与独立读写任务](0123-unified-dataflow-engine.md) — `proposed`
+- [ADR 0124: 组件库导出的 CSS 变量元数据](0124-library-css-variables.md) — `proposed`
 
 ### css-editor
 

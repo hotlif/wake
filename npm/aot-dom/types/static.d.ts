@@ -17,6 +17,7 @@ type Scalar = string | number | boolean | null
 type TextChild = TextElement | string | number | (() => Scalar) | readonly TextChild[]
 declare const textBrand: unique symbol
 interface TextElement { readonly [textBrand]: true }
+interface TemplateElement { readonly [textBrand]: 'template' }
 type TextState<T> = readonly [() => T, (next: T | ((value: T) => T)) => void]
 type Widen<T> = T extends number ? number : T extends string ? string : T extends boolean ? boolean : T
 /** @internal Closed local state with directly bound text nodes. */
@@ -24,15 +25,23 @@ export function textState<T extends Scalar>(value: T): TextState<Widen<T>>
 /** @internal Closed scalar expressions with read tracking. */
 export function scalarState<T extends Scalar>(value: T): TextState<Widen<T>>
 /** @internal */
-export function jsxText(type: string | (() => TextElement), props: Partial<Record<keyof FixedAttributes, Scalar>> & {
+type TemplateBlock = readonly (Scalar | (() => readonly (() => unknown)[]))[]
+/** @internal */
+export function domTemplate(...blocks: TemplateBlock[]): TemplateElement
+/** @internal */
+export function jsxText(type: string | (() => TextElement), props: Partial<Record<Exclude<keyof FixedAttributes, 'className' | 'htmlFor'> | 'class' | 'for', Scalar>> & {
   disabled?: Scalar
   children?: TextChild
-  [event: `on${string}`]: () => void
+  [event: `on${Lowercase<string>}`]: () => void
 }): TextElement
 /** @internal */
 export function mountText(container: Element | DocumentFragment, child: TextElement): () => void
 /** @internal */
 export function mountScalar(container: Element | DocumentFragment, child: TextElement): () => void
+/** @internal */
+export function mountDirect(container: Element | DocumentFragment, child: TextElement | TemplateElement, plan: readonly number[]): () => void
+/** @internal */
+export function mountMixed(container: Element | DocumentFragment, child: TextElement | TemplateElement, plan: readonly number[]): () => void
 
 // Keep the element brands local to this declaration file.
 export {}
