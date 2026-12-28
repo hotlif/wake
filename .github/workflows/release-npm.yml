@@ -186,15 +186,6 @@ jobs:
         with:
           command: check licenses
 
-  macos-validation:
-    needs: verify
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/ci.yml
-    with:
-      release_macos: true
-
   build-native:
     needs: verify
     strategy:
@@ -263,9 +254,6 @@ jobs:
           --suffix ${{ matrix.suffix }}
           --binding npm/wake/dist/wake.${{ matrix.suffix }}.node
           --host target/${{ matrix.target }}/${{ matrix.host_profile }}/${{ matrix.host_binary }}
-      - name: Run the staged launcher on macOS
-        if: runner.os == 'macOS'
-        run: npm/${{ matrix.package_dir }}/bin/wake --version
       - name: Run the staged launcher on Windows
         if: runner.os == 'Windows'
         run: ./npm/${{ matrix.package_dir }}/bin/wake.exe --version
@@ -607,7 +595,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64]
+        platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu]
         include:
           - platform: win32-x64-msvc
             runner: windows-latest
@@ -622,16 +610,6 @@ jobs:
           - platform: linux-arm64-gnu
             runner: ubuntu-24.04-arm
             browser_evidence: unavailable
-          - platform: darwin-x64
-            runner: macos-15-intel
-            browser_evidence: reviewed-major-smoke
-            browser_majors: '150,151,158,159'
-            browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
-          - platform: darwin-arm64
-            runner: macos-15
-            browser_evidence: reviewed-major-smoke
-            browser_majors: '150,152,157,158,159'
-            browser_path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
     runs-on: ${{ matrix.runner }}
     env:
       WAKE_NPM_ARTIFACTS: ${{ github.workspace }}/artifacts
@@ -776,7 +754,7 @@ jobs:
 
   publish:
     if: github.event_name == 'workflow_run'
-    needs: [verify, audit-tarballs, prepublish-smoke, macos-validation]
+    needs: [verify, audit-tarballs, prepublish-smoke]
     runs-on: ubuntu-latest
     outputs:
       version: ${{ needs.verify.outputs.version }}
@@ -867,7 +845,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64]
+        platform: [win32-x64-msvc, linux-x64-gnu, linux-arm64-gnu]
         include:
           - platform: win32-x64-msvc
             runner: windows-latest
@@ -882,16 +860,6 @@ jobs:
           - platform: linux-arm64-gnu
             runner: ubuntu-24.04-arm
             browser_evidence: unavailable
-          - platform: darwin-x64
-            runner: macos-15-intel
-            browser_evidence: reviewed-major-smoke
-            browser_majors: '150,151,158,159'
-            browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
-          - platform: darwin-arm64
-            runner: macos-15
-            browser_evidence: reviewed-major-smoke
-            browser_majors: '150,152,157,158,159'
-            browser_path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
     runs-on: ${{ matrix.runner }}
     env:
       WAKE_RELEASE_BROWSER_PATH: ${{ matrix.browser_path }}

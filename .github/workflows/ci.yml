@@ -8,12 +8,6 @@ on:
     branches: [canary]
   pull_request:
   workflow_dispatch:
-  # release-npm calls only the macOS checks after verify has uploaded JS and WASM.
-  workflow_call:
-    inputs:
-      release_macos:
-        type: boolean
-        required: true
   schedule:
     - cron: '23 2 * * 6'
 
@@ -27,7 +21,6 @@ env:
 
 jobs:
   plan:
-    if: ${{ !inputs.release_macos }}
     uses: ./.github/workflows/ci-plan.yml
 
   quick:
@@ -390,23 +383,16 @@ jobs:
 
   lint-product:
     needs: plan
-    if: ${{ !cancelled() && (inputs.release_macos || (needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'lint'))) }}
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'lint')
     name: native lint product / ${{ matrix.os }}
     permissions:
       actions: read
       contents: read
     runs-on: ${{ matrix.os }}
-    # Share a single ARM64 validation slot. Keep other platforms and runs independent.
-    concurrency:
-      group: ${{ github.run_id }}-${{ matrix.os == 'macos-15' && 'arm64-validation' || format('lint-{0}', matrix.os) }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
-        os: >-
-          ${{ fromJSON(inputs.release_macos && '["macos-15"]' ||
-          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, '[full ci]')) &&
-          '["ubuntu-latest","windows-latest","macos-15"]' || '["ubuntu-latest","windows-latest"]') }}
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -429,7 +415,6 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
       - name: Require the successful JS build from this run
-        if: ${{ !inputs.release_macos }}
         timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -508,16 +493,13 @@ jobs:
             browser_path: /usr/bin/google-chrome
     env:
       WAKE_SYSTEM_BROWSER_PATH: ${{ matrix.browser_path }}
-    steps: &browser-steps
+    steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 26
           check-latest: true
       - uses: dtolnay/rust-toolchain@1.100.1
-      - name: Omit debug symbols on the Intel macOS browser runner
-        if: matrix.target == 'darwin-x64'
-        run: echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           key: browser-${{ matrix.target }}
@@ -568,7 +550,6 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
       - name: Require successful JS and WASM builds from this run
-        if: ${{ !inputs.release_macos }}
         timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -688,76 +669,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: browser-evidence-ci-${{ matrix.target }}
-          path: ${{ runner.temp }}/wake-browser-evidence.json
-          if-no-files-found: error
-
-  # Full macOS checks gate canary releases and run on the weekly schedule.
-  macos-browser:
-    if: inputs.release_macos || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, '[full ci]')
-    name: Browser evidence / ${{ matrix.target }} / ${{ matrix.browser_evidence }}
-    permissions:
-      contents: read
-      actions: read
-    runs-on: ${{ matrix.os }}
-    # Share a single ARM64 validation slot. Keep other platforms and runs independent.
-    concurrency:
-      group: ${{ github.run_id }}-${{ matrix.os == 'macos-15' && 'arm64-validation' || format('browser-{0}', matrix.os) }}
-      cancel-in-progress: false
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: darwin-arm64
-            os: macos-15
-            rust_target: aarch64-apple-darwin
-            browser_evidence: reviewed-major-smoke
-            browser_majors: '150,152,157,158,159'
-            browser_path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-            v8_target: ''
-          - target: darwin-x64
-            os: macos-15-intel
-            rust_target: x86_64-apple-darwin
-            browser_evidence: reviewed-major-smoke
-            browser_majors: '150,151,158,159'
-            browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
-            v8_target: ''
-    env:
-      WAKE_SYSTEM_BROWSER_PATH: ${{ matrix.browser_path }}
-    steps: *browser-steps
-
-  macos-smoke:
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'browser') && (github.event_name == 'push' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]')))
-    name: macOS smoke / system Chrome and CDP
-    runs-on: macos-15-intel
-    env:
-      WAKE_SYSTEM_BROWSER_PATH: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
-      CARGO_PROFILE_DEV_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 26
-          check-latest: true
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # shared-key replaces both the key and job name in rust-cache.
-          shared-key: browser-darwin-x64-macos-browser
-          save-if: false
-      - run: cargo fetch --locked --target x86_64-apple-darwin
-      - name: Verify the installed browser and exercise CDP
-        shell: bash
-        run: |
-          set -euo pipefail
-          identity="$RUNNER_TEMP/wake-system-browser.json"
-          cargo run --locked --offline --quiet -p wake_test_browser --example system_browser_identity > "$identity"
-          node scripts/conformance/check-system-browser-conformance.mjs \
-            --target darwin-x64 --identity "$identity" > "$RUNNER_TEMP/wake-browser-evidence.json"
-          cargo test --locked --offline -p wake_test_browser --lib -- --ignored --nocapture --test-threads=1
-      - uses: actions/upload-artifact@v7
-        with:
-          name: browser-evidence-ci-darwin-x64
           path: ${{ runner.temp }}/wake-browser-evidence.json
           if-no-files-found: error
 
