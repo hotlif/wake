@@ -30,11 +30,51 @@ document.getElementById('root')!.append(main)`,
 mount(document.getElementById('root')!, <main><h1>Wake</h1><p>Ready</p></main>)`,
   decorated: `import { mount } from '@crab-dev/aot-dom'
 mount(document.getElementById('root')!, <main id="app" className="page"><h1 title="Hello">Wake</h1><p role="status" data-state="ok">Ready</p></main>)`,
+  defaults: `import { mount } from '@crab-dev/aot-dom'
+mount(document.getElementById('root')!, <main {...{id: 'app', title: 'covered'}} title="Hello" />)`,
+  layered: `import { mount } from '@crab-dev/aot-dom'
+mount(document.getElementById('root')!, <main id="old" {...{ "id": "app", "data-kind": "old" }}
+  {...{role: "main", "aria-label": "Inbox"}} data-kind="inbox" />)`,
+  layeredCounter: counter.replace('<button ', '<button id="old" {...{id: "save", "data-kind": "old"}} data-kind="save" {...{"aria-label": "Save", title: "old"}} title={count} ') +
+    `mount(document.getElementById('root')!, <Counter />)`,
   labeled: counter.replace('<button ', '<button className="primary" aria-label="Increment" ') +
     `mount(document.getElementById('root')!, <Counter />)`,
   counter: counter + `mount(document.getElementById('root')!, <Counter />)`,
   cell: counter.replaceAll('useState', 'useCell').replace('count + 1', 'count() + 1') +
     `mount(document.getElementById('root')!, <Counter />)`,
+  templateCards: `import {mount, useState} from '@crab-dev/aot-dom'
+function Card() {
+  const [n, set] = useState(0), [b, change] = useState(2)
+  return <article className="card" title={n+b}><header>Count</header><div><button onClick={()=>set(n?0:1)} data-x={n}>{n?b:0}</button><button onClick={()=>change(b+1)}>+</button></div><footer>{n+b}</footer></article>
+}
+mount(document.getElementById('root')!, <main><Card/><Card/></main>)`,
+  fixedInputs: `import { mount, useState } from '@crab-dev/aot-dom'
+function Pair() {
+  const [a, setA] = useState(1)
+  const [b, setB] = useState(2)
+  return <button title={a+b} data-delta={a ? b+1 : b-1}
+    onClick={() => { setA(a+1); setB(b+2) }}>{a+a+b}</button>
+}
+mount(document.getElementById('root')!, <Pair />)`,
+  switchingInputs: `import { mount, useState } from '@crab-dev/aot-dom'
+function Switch() {
+  const [first, choose] = useState(true)
+  const [a, setA] = useState(1)
+  const [b, setB] = useState(2)
+  return <div><button onClick={() => choose(first ? false : true)}>{first ? a : b}</button>
+    <button onClick={() => setA(a+1)}>A</button><button onClick={() => setB(b+1)}>B</button></div>
+}
+mount(document.getElementById('root')!, <Switch />)`,
+  mixedInputs: `import { mount, useState } from '@crab-dev/aot-dom'
+function Mixed() {
+  const [first, choose] = useState(true)
+  const [a, setA] = useState(1)
+  const [b, setB] = useState(2)
+  return <div><button title={a+b} onClick={() => choose(first ? false : true)}>{first ? a : b}</button>
+    <button title={first ? a : b} onClick={() => setA(a+1)}>{a+b}</button>
+    <button onClick={() => setB(b+1)}>B</button></div>
+}
+mount(document.getElementById('root')!, <Mixed />)`,
   computed: counter.replace('{count}', '{count + 1}') +
     `mount(document.getElementById('root')!, <Counter />)`,
   data: counter.replace('<button ', '<button data-count={count} ') +
@@ -98,7 +138,8 @@ function build(mode, name, source) {
   }
   const scripts = [...new Set(chunks)].map(read)
   const markers = {
-    microtask: 'queueMicrotask', progressive: 'Invalid frameBudgetMs', keyed: 'Duplicate key:', hooks: 'AOT DOM hook called outside',
+    ...(name === 'templateCards' ? { domTemplate: 'domTemplate', jsxObjects: 'jsxText', enumerate: 'Object.keys(' } : {}),
+    diagnostics: 'Repeated AOT DOM task', microtask: 'queueMicrotask', progressive: 'Invalid frameBudgetMs', keyed: 'Duplicate key:', hooks: 'AOT DOM hook called outside',
     events: 'requires a function', properties: 'defaultChecked', cells: 'Symbol("cell")',
     rowProxy: 'ownKeys(', hostTemplate: '.cloneNode(',
     composition: 'compositionstart', snapshotIndex: '.byKey.length', snapshotMoves: '.removedNodes.length',

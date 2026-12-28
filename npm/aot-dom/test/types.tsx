@@ -1,6 +1,6 @@
 import { createContext, createPortal, createTextCell, ErrorBoundary, type Child, type Component, type JSX, type TextCell,
   keyed, mount, useCell, useContext, useEffect, useList, useRef, useState } from '@crab-dev/aot-dom'
-import { jsxStatic, jsxStaticAttrs, jsxText, mountStatic, mountText, textState } from '@crab-dev/aot-dom/static'
+import { domTemplate, jsxStatic, jsxStaticAttrs, jsxText, mountDirect, mountStatic, mountText, textState } from '@crab-dev/aot-dom/static'
 import { jsxBasicAttrs, jsxRecord, jsxTemplate } from '@crab-dev/aot-dom/jsx-runtime'
 
 const shape = ['p', ['className', 0], 1] as const
@@ -19,9 +19,13 @@ jsxBasicAttrs('button', { className: 'primary', 'aria-label': 'add', onClick: ()
 // @ts-expect-error Only fixed text attributes are accepted.
 jsxStaticAttrs('div', { className: () => 'not fixed' })
 
+const compiledCard = domTemplate([0, 0, 1], [() => [() => 1], 0, 'span', 1, 0])
+mountDirect(document.body, compiledCard, [4])
+// @ts-expect-error Compiled templates require a matching scalar binding plan.
+mountText(document.body, compiledCard)
 mountText(document.body, jsxText(() => {
   const [count, set] = textState(0)
-  return jsxText('button', { onClick: () => set(n => n + 1), children: count })
+  return jsxText('button', { onclick: () => set(n => n + 1), children: count })
 }, {}))
 // @ts-expect-error Direct bindings require scalar state.
 textState({ count: 0 })

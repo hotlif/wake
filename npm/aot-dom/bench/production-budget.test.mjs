@@ -70,3 +70,41 @@ test('controlled input keeps composition without loading lists or select handlin
     assert.throws(() => checkProduction(input(['composition', marker]), limits), /explicit input/)
   }
 })
+
+test('development scheduler diagnostics must not survive production bundling', () => {
+  const limits = { cell: budget.native }
+  const cases = fixture().map(row => ({ ...row, name: 'cell', markers: ['diagnostics'] }))
+  assert.throws(() => checkProduction(cases, limits), /Unexpected helpers in explicit cell/)
+})
+
+test('layered spreads keep static and interactive entry points lightweight', () => {
+  for (const name of ['layered', 'layeredCounter']) {
+    const markers = name === 'layered' ? [] : ['microtask']
+    const cases = fixture().map(row => ({ ...row, name, markers }))
+    checkProduction(cases, { [name]: budget.native })
+    markers.push('hooks')
+    assert.throws(() => checkProduction(cases, { [name]: budget.native }), new RegExp('explicit ' + name))
+  }
+})
+
+test('scalar plans keep the microtask scheduler without general component hooks', () => {
+  for (const name of ['fixedInputs', 'switchingInputs', 'mixedInputs']) {
+    const cases = fixture().map(row => ({ ...row, name, markers: ['microtask'] }))
+    const limits = { [name]: budget.native }
+    checkProduction(cases, limits)
+    for (const markers of [[], ['microtask', 'hooks']]) {
+      cases[1].markers = markers
+      assert.throws(() => checkProduction(cases, limits), new RegExp('html ' + name))
+    }
+  }
+})
+
+test('the repeated card entry uses only the flat template renderer', () => {
+  const limits = { templateCards: budget.native }
+  const cases = fixture().map(row => ({ ...row, name: 'templateCards', markers: ['microtask', 'domTemplate'] }))
+  checkProduction(cases, limits)
+  for (const retained of [[], ['domTemplate', 'jsxObjects'], ['domTemplate', 'enumerate']]) {
+    cases[0].markers = ['microtask', ...retained]
+    assert.throws(() => checkProduction(cases, limits), /Expected a closed DOM template/)
+  }
+})

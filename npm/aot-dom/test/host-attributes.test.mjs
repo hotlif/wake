@@ -111,12 +111,11 @@ test('event aliases share a single listener per event and phase on every host pa
   }
 })
 
-test('the direct text path collapses event names with different casing', () => {
+test('the direct text path detaches the compiler-normalized event', () => {
   const root = document.createElement('main')
   const calls = []
   const close = mountText(root, jsxText('button', {
-    onKeyDown() { calls.push('shadowed') },
-    onKeydown() { calls.push('last') },
+    onkeydown() { calls.push('last') },
   }))
   const node = root.firstElementChild
   node.dispatchEvent(new Event('keydown'))

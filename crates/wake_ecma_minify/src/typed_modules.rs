@@ -1103,7 +1103,7 @@ fn repair_parser_lowered_import_bindings(
             let generated_helper = if static_dom {
                 matches!(
                     imported.as_str(),
-                    "jsxStatic" | "jsxStaticAttrs" | "jsxText"
+                    "jsxStatic" | "jsxStaticAttrs" | "jsxText" | "domTemplate"
                 )
             } else {
                 matches!(imported.as_str(), "jsx" | "jsxs" | "jsxDEV" | "Fragment")
