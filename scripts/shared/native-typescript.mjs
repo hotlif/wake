@@ -3,8 +3,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-// Resolve the platform binary from its compiler issuer. Lint's private AST
-// protocol and the diagnostic reference compiler deliberately differ.
+// Resolve the pinned native compiler from its issuer for both lint and conformance.
 export function nativeTypeScript(alias) {
   const pnp = createRequire(import.meta.url)('../../.pnp.cjs')
   const compiler = pnp.resolveToUnqualified(alias, fileURLToPath(import.meta.url))

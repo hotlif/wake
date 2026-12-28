@@ -6,8 +6,7 @@
 ## 运行
 
 按 [工程测试说明](../../engineering/TESTING.md) 安装锁定依赖并完成 `npm:build`、`native:build`。
-CI 的 Linux x64 和 Windows x64 npm 产物作业使用本次构建的原生绑定和仓库锁定的 TypeScript 7.1.2（`@typescript/checker`）。
-原生 Lint 的私有 AST 协议仍使用 `@typescript/native` 对应的 7.0.2。两者分别从自己的依赖解析平台二进制。
+CI 的 Linux x64 和 Windows x64 npm 产物作业使用本次构建的原生绑定。诊断对照和原生 Lint 均通过 `@typescript/native` 解析 TypeScript 7.1.2 的平台二进制。
 
 ```sh
 node scripts/conformance/check-typescript-checker.mjs
