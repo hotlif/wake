@@ -1,26 +1,13 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { platformDirectories } from '../shared/native-platforms.mjs'
+import { readTestRuntimeSources } from '../shared/test-runtime-sources.mjs'
 import { parseSyml } from '@yarnpkg/parsers'
 
 const root = resolve(import.meta.dirname, '../..')
 const cargo = readFileSync(resolve(root, 'Cargo.toml'), 'utf8')
-const cargoLock = readFileSync(resolve(root, 'Cargo.lock'), 'utf8')
 const cargoVersion = cargo.match(/^version = "([^"]+)"$/m)?.[1]
 if (!cargoVersion) throw new Error('Unable to read workspace Cargo version')
-
-function cargoPackage(name) {
-  const blocks = cargoLock.split(/\r?\n(?=\[\[package\]\])/)
-  const block = blocks.find((candidate) => (
-    candidate.match(/^name = "([^"]+)"$/m)?.[1] === name
-  ))
-  if (!block) throw new Error(`Cargo.lock is missing ${name}`)
-  return {
-    version: block.match(/^version = "([^"]+)"$/m)?.[1],
-    source: block.match(/^source = "([^"]+)"$/m)?.[1],
-    checksum: block.match(/^checksum = "([0-9a-f]+)"$/m)?.[1],
-  }
-}
 
 const publishedDirectories = [
   'npm/aot-dom',
@@ -75,37 +62,7 @@ for (const locked of Object.values(lock)) {
   }
 }
 
-const testRuntimeSources = JSON.parse(
-  readFileSync(resolve(root, 'engineering/test-runtime-sources.json'), 'utf8'),
-)
-if (testRuntimeSources.schemaVersion !== 2 || testRuntimeSources.contract !== 'ADR-0020') {
-  throw new Error('engineering/test-runtime-sources.json must use schema v2 and ADR-0020')
-}
-const requiredRustCrates = new Set(['deno_core', 'deno_v8', 'v8'])
-for (const source of testRuntimeSources.rustCrates ?? []) {
-  if (!requiredRustCrates.delete(source.name)) {
-    throw new Error(`Unexpected or duplicate test runtime crate ${source.name}`)
-  }
-  if (
-    source.registry !== 'https://crates.io' ||
-    !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(source.version) ||
-    !/^[0-9a-f]{64}$/.test(source.checksum) ||
-    source.license !== 'MIT'
-  ) {
-    throw new Error(`${source.name} must pin a crates.io version, checksum, and MIT license`)
-  }
-  const locked = cargoPackage(source.name)
-  if (
-    locked.version !== source.version ||
-    locked.source !== 'registry+https://github.com/rust-lang/crates.io-index' ||
-    locked.checksum !== source.checksum
-  ) {
-    throw new Error(`${source.name} Cargo.lock registry provenance does not match its manifest`)
-  }
-}
-if (requiredRustCrates.size) {
-  throw new Error(`Missing test runtime crates: ${[...requiredRustCrates].join(', ')}`)
-}
+const testRuntimeSources = readTestRuntimeSources(root)
 if (!/^deno_core\s*=\s*\{[^\n]*version\s*=\s*"=0\.414\.0"[^\n]*\}/m.test(cargo)) {
   throw new Error('deno_core must be an exact crates.io workspace dependency at 0.414.0')
 }
@@ -183,7 +140,7 @@ if (requiredTestSources.size) {
 }
 
 const test262 = JSON.parse(
-  readFileSync(resolve(root, 'engineering/test262-es2024.json'), 'utf8'),
+  readFileSync(resolve(root, 'engineering/manifests/test262-es2024.json'), 'utf8'),
 )
 if (
   test262.schemaVersion !== 1 ||
@@ -203,7 +160,7 @@ if (
   new Set(test262.selectedRoots).size !== test262.selectedRoots.length ||
   !Array.isArray(test262.excludedTests)
 ) {
-  throw new Error('engineering/test262-es2024.json is not an immutable ADR-0020 manifest')
+  throw new Error('engineering/manifests/test262-es2024.json is not an immutable ADR-0020 manifest')
 }
 if (
   new Set(test262.excludedTests).size !== test262.excludedTests.length ||

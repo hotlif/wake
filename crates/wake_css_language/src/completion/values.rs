@@ -205,9 +205,9 @@ impl Candidates<'_> {
             StaticValue::Keyframes(_) if matches!(property, "animation" | "animation-name") => {
                 ("Crab CSS keyframes", None)
             }
-            StaticValue::Variable { css, .. } => {
-                if let Some((_, fallback)) = css.split_once(", ")
-                    && !compatible(property, fallback.strip_suffix(')').unwrap_or(fallback))
+            StaticValue::Variable { fallback, .. } => {
+                if let Some(fallback) = fallback
+                    && !compatible(property, fallback)
                 {
                     return;
                 }

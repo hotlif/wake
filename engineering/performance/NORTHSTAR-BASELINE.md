@@ -1,7 +1,7 @@
 # Wake 性能审计与 Northstar 基线
 
 2026-12-19，UTC+8。生产源码取自 `canary` 的 `f6da3251bc801f2d9774cdba6d544bf402eda53c`。
-本文保留优化前的审计数据和当时的建议。两项 P0 的对照结果见 [PERFORMANCE.md 第 17 节](PERFORMANCE.md#17-northstar-增量映射和文件监听)。
+本文保留优化前的审计数据和当时的建议。两项 P0 的对照结果见 [PERFORMANCE.md 第 17 节](../PERFORMANCE.md#17-northstar-增量映射和文件监听)。
 下列数字用于同口径复测，不能直接作为其他机器的毫秒预算。
 
 ## 复测和判断
@@ -14,15 +14,15 @@ cargo bench --locked --offline -p wake_bundler --bench northstar -- --test
 cargo bench --locked --offline -p wake_bundler --bench northstar -- --save-baseline wake-base --noplot
 ```
 
-[输入](../fixtures/2k-modules/expected/project.json)是可执行的合成电商应用，有 2,000 个业务与基础模块、一个入口和 5,072 条静态边。
+[输入](../../fixtures/2k-modules/expected/project.json)是可执行的合成电商应用，有 2,000 个业务与基础模块、一个入口和 5,072 条静态边。
 源码树 SHA-256 为 `6ef55f8f99061c5f427c4200af083426a4c9dd6b400855d64f8457457ba2fe3e`。
-[基准](../crates/wake_bundler/benches/northstar.rs)读取生成的 JS 放入内存文件系统，使用 Rust 库默认分配器。
+[基准](../../crates/wake_bundler/benches/northstar.rs)读取生成的 JS 放入内存文件系统，使用 Rust 库默认分配器。
 每轮先写新内容，再从 `invalidate_paths` 计到 `build_current_ref` 返回。文件写入、请求构造、断言、磁盘、进程启动和浏览器渲染都在区间外。
 
 - `edit_config` 改版本号，`edit_16_operations` 按路径排序选前 16 个 API 模块并改 URL 版本。均启用压缩、摇树和死模块删除。每次编辑都产生新内容。
 - `dev_config` 和 `dev_config_map` 均关闭压缩并启用开发 JSX、CSS-in-JS 和代码分块，唯一差异是 Source Map。此对照隔离打包器成本，真实开发服务器另测。
 - 每种场景先构建，编辑，与新会话冷构建逐字节核对，再恢复并核对初始输出。映射打开时还要核对映射字节，开发两组生成的脚本必须相同。每轮断言无诊断、仅加载和更新 1 或 16 个模块、其余命中、零新增模块解析、拓扑与链接计划各复用一次。
-- [主 CI](../.github/workflows/ci.yml)运行上述测试模式。[性能工作流](../scripts/performance/run-performance.mjs)的 PR 和全量任务各生成一次输入，两端共用。基准文件、生成器、配置、校验脚本、快照、Cargo.lock 与 bench profile 参与历史身份。首次引入时只给旧版临时工作树补基准和 Cargo 注册项。相对回归策略见[测试说明](TESTING.md#5-benchmark-门禁)。
+- [主 CI](../../.github/workflows/ci.yml)运行上述测试模式。[性能工作流](../../scripts/performance/run-performance.mjs)的 PR 和全量任务各生成一次输入，两端共用。基准文件、生成器、配置、校验脚本、快照、Cargo.lock 与 bench profile 参与历史身份。首次引入时只给旧版临时工作树补基准和 Cargo 注册项。相对回归策略见[测试说明](../TESTING.md#5-benchmark-门禁)。
 - 在同一工作区对比下一次修改可用 `-- --baseline wake-base --noplot`。检查输入、编译器、构建选项和分配器是否相同。若耗时波动接近差异，交换运行次序再测。
 
 ## Windows x64 观测
@@ -70,13 +70,13 @@ Node 连接 `/__wake_live_reload` 收到 ready 后，修改版本号，等 reloa
 这是 Live Reload，未计浏览器执行和绘制，也未测保留组件状态的 HMR。
 
 另启一轮 `WAKE_TIMING=1`，后七次的 scan、codegen、emit 中位数分别为 1.4、7.9、53.8 ms。
-[监听器](../crates/wake_dev_server/src/lib.rs)每次通知后等待 75 ms 静默，连续事件会重新计时。
+[监听器](../../crates/wake_dev_server/src/lib.rs)每次通知后等待 75 ms 静默，连续事件会重新计时。
 其余时间还可能包括系统事件投递、监听目录处理、发布与通知。不能把 193 − 63 ms 全部归因于防抖。
 
 CLI 使用同一输入副本，复制 fixture 的 `wake.config.toml`，将 input/package.json 的 sideEffects 设为 `["entry.js"]`。
 在该目录下运行 `wake bundle input/entry.js --outfile dist/out.js --platform browser --format iife --config wake.config.toml --minify`。
 命中组追加 `--cache`。每次新进程，按组预热两次、计时七次、独立插桩三次、独立资源采样三次。
-资源采样复用 [resources.py](../benchmarks/bundlers/resources.py)，20 ms 间隔可能漏掉短峰。
+资源采样复用 [resources.py](../../benchmarks/bundlers/resources.py)，20 ms 间隔可能漏掉短峰。
 预热执行输出与源码 oracle 一致，每轮比对 SHA-256 `35cc092647cfd38736597142de05066f2b5f44ed10cfec4a7588e3c8127c6c7f`。
 
 | 本机 CLI | 进程耗时 | 采样峰值 RSS | scan（含 resolve） | codegen | finish |
@@ -108,7 +108,7 @@ CLI 使用同一输入副本，复制 fixture 的 `wake.config.toml`，将 input
 
 ### 运行时与分发
 
-- [浏览器用例](../npm/wake/test/federation-dynamic.browser.mjs)在本地 HTTP/2 对每轮请求模拟 300 ms 和共享 20 Mbps，
+- [浏览器用例](../../npm/wake/test/federation-dynamic.browser.mjs)在本地 HTTP/2 对每轮请求模拟 300 ms 和共享 20 Mbps，
   每个策略使用独立缓存，`WAKE_FEDERATION_SAMPLES=3`。计时从导航到 mount 完成。六个实例共享同一个示例，
   并非 Crab UI 的六个独立 Avatar 模块。正常、禁用缓存、no-store 的首个与全部就绪中位数分别为
   2,351.1 / 2,351.2、2,314.0 / 2,314.0、2,339.5 / 2,339.5 ms。每轮激活 10 个唯一资源，每个正文一次，
@@ -130,13 +130,13 @@ CLI 使用同一输入副本，复制 fixture 的 `wake.config.toml`，将 input
 
 | 优先级 | 源码与建议 | 预计空间、成本和证伪条件 |
 | --- | --- | --- |
-| P0 | [开发映射](../crates/wake_bundler/src/incremental/source_map.rs) 的 `attach_source_map` 为模块取出源码，`merge_bundle_map` 再复制内容并重算位置，`serialize_map` 重建偏移索引。先单独计时，再按模块内容和调试选项复用源位置、编码片段，重新计算变动后的生成偏移。 | 若消去映射差额的 25–50%，单次编辑约省 17–33 ms。成本高。若成本集中于不可复用的全局排序或序列化，应换目标。冷、热映射与脚本必须逐字节一致，覆盖换行、Unicode、列偏移和断点。 |
-| P0 | [开发服务](../crates/wake_dev_server/src/lib.rs) 分开记录首个事件、最后事件、重建、发布和通知。给单路径稳定写入尝试短静默窗，保留批量保存与重命名回退。 | 若单次保存可把 75 ms 降到 25–40 ms，理论可少等 35–50 ms。成本中等。若原子保存或连写引发重复刷新、读到半成品、漏事件或尾延迟增加则撤回。 |
-| P1 | [增量构建](../crates/wake_bundler/src/incremental.rs) 的 `refresh_stable_graph` 在锁内扫描全部 id，之后仍按 `ordered` 创建代码生成计划并按存活内容清理表。为脏 id 与计划准备增加计数，先分离路径克隆、任务校验和整包输出。 | 生产单编辑独立插桩中链接约 2 µs、codegen 约 9 ms。若减少后者 20–30%，约省 2–3 ms。成本较高。1k/2k 差异也可能来自输出长度，需固定输出大小并改变模块数复验，验证多入口、Worker、PnP 和结构变化。 |
-| P1 | [解析](../crates/wake_resolver/src/lib.rs) 在缓存探测前构造拥有所有权的 key，未命中后在锁外查文件。结合 [Windows 输出](../crates/wake_app/src/output.rs) 分别测元数据查询、句柄、验证、写入及同步。 | 缓存命中时 resolve 26.2 ms，finish 34.1 ms。若分别减少 15%，量级约 4 和 5 ms。成本中高。命中微基准每 10 项仅 10 µs，不能仅靠改锁预测收益。文件替换、重解析点和跨进程提交保护必须保持。 |
+| P0 | [开发映射](../../crates/wake_bundler/src/incremental/source_map.rs) 的 `attach_source_map` 为模块取出源码，`merge_bundle_map` 再复制内容并重算位置，`serialize_map` 重建偏移索引。先单独计时，再按模块内容和调试选项复用源位置、编码片段，重新计算变动后的生成偏移。 | 若消去映射差额的 25–50%，单次编辑约省 17–33 ms。成本高。若成本集中于不可复用的全局排序或序列化，应换目标。冷、热映射与脚本必须逐字节一致，覆盖换行、Unicode、列偏移和断点。 |
+| P0 | [开发服务](../../crates/wake_dev_server/src/lib.rs) 分开记录首个事件、最后事件、重建、发布和通知。给单路径稳定写入尝试短静默窗，保留批量保存与重命名回退。 | 若单次保存可把 75 ms 降到 25–40 ms，理论可少等 35–50 ms。成本中等。若原子保存或连写引发重复刷新、读到半成品、漏事件或尾延迟增加则撤回。 |
+| P1 | [增量构建](../../crates/wake_bundler/src/incremental.rs) 的 `refresh_stable_graph` 在锁内扫描全部 id，之后仍按 `ordered` 创建代码生成计划并按存活内容清理表。为脏 id 与计划准备增加计数，先分离路径克隆、任务校验和整包输出。 | 生产单编辑独立插桩中链接约 2 µs、codegen 约 9 ms。若减少后者 20–30%，约省 2–3 ms。成本较高。1k/2k 差异也可能来自输出长度，需固定输出大小并改变模块数复验，验证多入口、Worker、PnP 和结构变化。 |
+| P1 | [解析](../../crates/wake_resolver/src/lib.rs) 在缓存探测前构造拥有所有权的 key，未命中后在锁外查文件。结合 [Windows 输出](../../crates/wake_app/src/output.rs) 分别测元数据查询、句柄、验证、写入及同步。 | 缓存命中时 resolve 26.2 ms，finish 34.1 ms。若分别减少 15%，量级约 4 和 5 ms。成本中高。命中微基准每 10 项仅 10 µs，不能仅靠改锁预测收益。文件替换、重解析点和跨进程提交保护必须保持。 |
 | P1 | 对长测崩溃保留 Windows 符号及失败现场，分离新值和循环值、单线程和多线程，重复观察长会话内存。 | 成本中等，以复现率、私有内存平台值和每千次编辑增长量验收。若增长趋平，降低内存治理优先级。 |
-| P2 | [编译入口](../crates/wake_compiler/src/lib.rs) 和 [后端](../crates/wake_compiler_core/src/lib.rs) 补同一份 TSX 的分段计时。浏览器按[加载测试](../npm/wake/test/federation-dynamic.browser.mjs)继续拆分宿主引导和远端等待。 | 关闭缓存时 optimize 约 30 ms，若减少 10% 对应阶段约 3 ms。浏览器侧只有在确认消除一轮串行请求时才可预期约 300 ms。成本中等。测试页脚本加载、缓存策略和运行时执行应分开计。 |
-| P2 | 只消费构建能力的项目验证 [wake-core](../npm/wake-core/package.json) 兼容性。维持 AOT DOM 首屏体积和绑定写入检查。 | 本机两种安装组合压缩大小相差约 27.18 MB。需要测试主机、WASM 或完整运行时的用户不能直接切换。未观察到需要重写响应式调度的证据。 |
+| P2 | [编译入口](../../crates/wake_compiler/src/lib.rs) 和 [后端](../../crates/wake_compiler_core/src/lib.rs) 补同一份 TSX 的分段计时。浏览器按[加载测试](../../npm/wake/test/federation-dynamic.browser.mjs)继续拆分宿主引导和远端等待。 | 关闭缓存时 optimize 约 30 ms，若减少 10% 对应阶段约 3 ms。浏览器侧只有在确认消除一轮串行请求时才可预期约 300 ms。成本中等。测试页脚本加载、缓存策略和运行时执行应分开计。 |
+| P2 | 只消费构建能力的项目验证 [wake-core](../../npm/wake-core/package.json) 兼容性。维持 AOT DOM 首屏体积和绑定写入检查。 | 本机两种安装组合压缩大小相差约 27.18 MB。需要测试主机、WASM 或完整运行时的用户不能直接切换。未观察到需要重写响应式调度的证据。 |
 
 本轮没有测 macOS、Linux、50k 历史输入、完整业务站点或多小时驻留。上一轮 `78f949a` 的分配器和探针不同，
-这里的绝对耗时不能作为该轮优化的回退判据。相关历史口径见[性能记录](PERFORMANCE.md)。
+这里的绝对耗时不能作为该轮优化的回退判据。相关历史口径见[性能记录](../PERFORMANCE.md)。

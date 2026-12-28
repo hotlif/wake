@@ -41,12 +41,12 @@
   "scripts": {
     "build": "node ../../scripts/build/build-libraries.mjs css",
     "test": "node ../wake/test/run.mjs test/runtime.test.mjs && node --test test/realm.node.mjs",
-    "typecheck": "yarn exec pnpify tsc -p test/tsconfig.json",
+    "typecheck": "node ../../scripts/shared/typecheck.mjs test/tsconfig.json",
     "pack:check": "npm pack --dry-run"
   },
   "devDependencies": {
     "@yarnpkg/pnpify": "4.1.8",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "publishConfig": {
     "access": "public",

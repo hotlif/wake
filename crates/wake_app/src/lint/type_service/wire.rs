@@ -1,4 +1,4 @@
-//! Private TypeScript 7.0.2 AST wire v5 address adapter. No backend AST escapes this module.
+//! Private TypeScript 7.1.2 AST wire v10 address adapter. No backend AST escapes this module.
 //! The wire layout is verified against the installed native API, not a public Wake AST contract.
 use crate::WakeError;
 use std::collections::BTreeMap;
@@ -107,9 +107,46 @@ pub(super) struct PropertyDeclaration {
 pub(super) type PropertyPermissions = BTreeMap<u32, PropertyDeclaration>;
 pub(super) type EnumMemberValues = BTreeMap<u32, JsString>;
 
+/// Responses carry index.kind.#fileId.path, while requests only need index.#fileId.
+pub(super) struct Declaration<'a> {
+    pub index: u32,
+    pub kind: u32,
+    pub file_id: u64,
+    pub path: &'a Path,
+}
+
+pub(super) fn declaration_address(value: &serde_json::Value) -> Result<Declaration<'_>, WakeError> {
+    let malformed = || invalid("invalid declaration address");
+    let mut fields = value.as_str().ok_or_else(malformed)?.splitn(4, '.');
+    let mut number = || fields.next()?.parse::<u32>().ok().filter(|n| *n != 0);
+    let index = number().ok_or_else(malformed)?;
+    let kind = number().ok_or_else(malformed)?;
+    let file_id = fields
+        .next()
+        .and_then(|s| s.strip_prefix('#'))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n != 0)
+        .ok_or_else(malformed)?;
+    let path = Path::new(
+        fields
+            .next()
+            .filter(|s| !s.contains('\0'))
+            .ok_or_else(malformed)?,
+    );
+    if !path.is_absolute() {
+        return Err(malformed());
+    }
+    Ok(Declaration {
+        index,
+        kind,
+        file_id,
+        path,
+    })
+}
+
 pub(super) struct WireSource<'source> {
     source: &'source str,
-    path: String,
+    file_id: u64,
     nodes: Vec<NodeAddress>,
     addresses: Vec<u32>,
     children: Vec<u32>,
@@ -132,7 +169,7 @@ impl<'source> WireSource<'source> {
                 .ok_or_else(|| invalid("truncated wire word"))?;
             Ok(u32::from_le_bytes(value.try_into().expect("four bytes")))
         };
-        if word(0)? >> 24 != 5 {
+        if word(0)? >> 24 != 10 {
             return Err(invalid("unsupported AST wire version"));
         }
         let table = word(24)? as usize;
@@ -140,7 +177,11 @@ impl<'source> WireSource<'source> {
         let extended = word(32)? as usize;
         let structured = word(36)? as usize;
         let nodes = word(40)? as usize;
-        let sections_valid = 44 <= table
+        let file_id = u64::from(word(44)?) | (u64::from(word(48)?) << 32);
+        if file_id == 0 {
+            return Err(invalid("missing source file identity"));
+        }
+        let sections_valid = 64 <= table
             && table <= strings
             && strings <= extended
             && extended <= structured
@@ -288,7 +329,7 @@ impl<'source> WireSource<'source> {
         expression_roots.sort_unstable_by_key(|index| records[*index as usize].end);
         Ok(Self {
             source,
-            path: backend_path.to_owned(),
+            file_id,
             nodes: records,
             addresses,
             children,
@@ -312,7 +353,7 @@ impl<'source> WireSource<'source> {
         let readonly: std::collections::BTreeSet<_> = self
             .nodes
             .iter()
-            .filter(|node| node.kind == 148)
+            .filter(|node| node.kind == 147) // ReadonlyKeyword
             .map(|node| node.parent)
             .collect();
         self.nodes
@@ -320,7 +361,7 @@ impl<'source> WireSource<'source> {
             .enumerate()
             .filter_map(|(index, node)| {
                 if matches!(node.kind, 172 | 173 | 303 | 304) {
-                    // TypeScript 7.0.2 wire kind 10 is a string literal. A quoted property
+                    // TypeScript 7.1.2 wire kind 10 is a string literal. A quoted property
                     // name is a direct declaration child; computed and synthetic names are not.
                     let first = self
                         .children
@@ -366,7 +407,7 @@ impl<'source> WireSource<'source> {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| node.kind == 306) // TypeScript 7.0.2 EnumMember.
+            .filter(|(_, node)| node.kind == 306) // TypeScript 7.1.2 EnumMember.
             .filter_map(|(index, member)| {
                 let first = self
                     .children
@@ -439,8 +480,15 @@ impl<'source> WireSource<'source> {
         )
     }
 
+    pub(super) fn verify_file(&self, expected: u64) -> Result<(), WakeError> {
+        if self.file_id != expected {
+            return Err(invalid("declaration belongs to a different source file"));
+        }
+        Ok(())
+    }
+
     fn handle(&self, index: u32) -> String {
-        format!("{index}.{}.{}", self.nodes[index as usize].kind, self.path)
+        format!("{index}.#{}", self.file_id)
     }
 
     pub(super) fn address(&self, kind: u32, span: Span) -> Result<String, WakeError> {
@@ -658,13 +706,14 @@ mod tests {
         fn put(bytes: &mut [u8], offset: usize, value: u32) {
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
-        let offsets = 44;
+        let offsets = 64;
         let strings = offsets + 16;
         let extended = strings + source.len() + path.len();
         let structured = extended + 12;
         let nodes = structured;
         let mut bytes = vec![0; nodes + 3 * 28];
-        put(&mut bytes, 0, 5 << 24);
+        put(&mut bytes, 0, 10 << 24);
+        put(&mut bytes, 44, 7);
         for (field, value) in [
             (24, offsets),
             (28, strings),
@@ -697,6 +746,23 @@ mod tests {
     }
 
     #[test]
+    fn declaration_handles_preserve_dotted_paths_and_verify_the_exact_file() {
+        let path = std::env::temp_dir().join("nested.name.d.ts");
+        let raw = serde_json::json!(format!("2.214.#7.{}", path.display()));
+        let declaration = declaration_address(&raw).unwrap();
+        assert_eq!(declaration.path, path);
+        assert_eq!((declaration.index, declaration.kind), (2, 214));
+        let bytes = fixture("f(1)", path.to_str().unwrap(), 0, 4);
+        let source = WireSource::parse(&bytes, "f(1)", &path, true).unwrap();
+        source.verify_file(declaration.file_id).unwrap();
+        assert!(source.verify_file(8).is_err());
+        for bad in ["2.214.7.", "2.214.#0.", "2.214.", "0.214.#7."] {
+            let value = serde_json::json!(format!("{bad}{}", path.display()));
+            assert!(declaration_address(&value).is_err());
+        }
+    }
+
+    #[test]
     fn child_queries_require_the_original_parent_and_reject_ambiguous_or_outside_ranges() {
         let path = std::env::temp_dir().join("wire-children.ts");
         let mut bytes = fixture("f(1)", path.to_str().unwrap(), 0, 4);
@@ -714,15 +780,13 @@ mod tests {
         }
         let wire = WireSource::parse(&bytes, "f(1)", &path, true).unwrap();
         let call = Span::new(0, 4);
-        assert!(
-            wire.head_address(214, call, Span::new(0, 1))
-                .unwrap()
-                .starts_with("3.80.")
+        assert_eq!(
+            wire.head_address(214, call, Span::new(0, 1)).unwrap(),
+            "3.#7"
         );
-        assert!(
-            wire.child_address(214, call, Span::new(2, 3))
-                .unwrap()
-                .starts_with("4.9.")
+        assert_eq!(
+            wire.child_address(214, call, Span::new(2, 3)).unwrap(),
+            "4.#7"
         );
         assert!(wire.child_address(214, call, Span::new(2, 4)).is_err());
         assert!(wire.child_address(214, call, Span::new(0, 5)).is_err());
@@ -790,7 +854,7 @@ mod tests {
         let wire = WireSource::parse(&bytes, source, &path, true).unwrap();
         let span = wake_common::Span::new(start as u32, end as u32);
         let address = wire.address(214, span).unwrap();
-        assert!(address.starts_with("2.214."));
+        assert_eq!(address, "2.#7");
         assert!(wire.address(214, Span::new(4, end as u32)).is_err());
         assert!(
             wire.address(

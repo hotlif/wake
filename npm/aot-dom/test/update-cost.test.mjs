@@ -901,3 +901,49 @@ test('effect jobs share their scheduler and keep independent cleanup state', () 
   } finally { stop() }
   assert.deepEqual(releases, [[2, 0], [1, 0], [2, 2]])
 })
+
+test('retained rows write only changed attributes and release listeners on every unmount', () => {
+  const root = document.createElement('main')
+  let replace, clicks = 0
+  function App() {
+    const [items, set] = useCell([])
+    replace = set
+    return () => items().map(({ id, title }) => jsx('button', {
+      title, onClick: () => { clicks++ },
+    }, id))
+  }
+  for (let round = 0; round < 10; round++) {
+    const stop = mount(root, jsx(App, {}))
+    const a = { id: 1, title: 'a' }, b = { id: 2, title: 'b' }
+    const set = rows => flushSync(() => replace(rows))
+    let first
+    try {
+      set([a, b])
+      first = root.firstElementChild
+      const last = root.lastElementChild
+      const writes = []
+      for (const node of [first, last]) {
+        const original = node.setAttribute
+        node.setAttribute = function (name, value) {
+          writes.push([name, value])
+          return original.call(this, name, value)
+        }
+      }
+      set([{ ...a }, { ...b }])
+      set([b, a])
+      assert.equal(root.firstElementChild, last)
+      assert.equal(root.lastElementChild, first)
+      assert.deepEqual(writes, [])
+      set([{ ...a, title: 'next' }])
+      assert.equal(root.firstElementChild, first)
+      assert.deepEqual(writes, [['title', 'next']])
+      last.click()
+      first.click()
+      replace([b])
+    } finally { stop() }
+    first.click()
+    flushSync()
+    assert.equal(clicks, round + 1)
+    assert.equal(root.childNodes.length, 0)
+  }
+})

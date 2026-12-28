@@ -179,6 +179,10 @@ const devDependencies = Object.fromEntries(
   }),
 )
 
+// npm ci --omit=optional also omits TypeScript 7's native compiler.
+// Require only the host binary for the consumer's typecheck.
+devDependencies[`@typescript/typescript-${process.platform}-${process.arch}`] = devDependencies.typescript
+
 mkdirSync(join(project, 'packages/app/src'), { recursive: true })
 mkdirSync(join(project, 'packages/shared'), { recursive: true })
 writeFileSync(join(project, 'package.json'), `${JSON.stringify({

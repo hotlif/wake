@@ -45,7 +45,7 @@ fn stored_zip(name: &str, text: &str) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires WAKE_LINT_TYPESCRIPT_EXE pointing to installed native TypeScript 7.0.2"]
+#[ignore = "requires WAKE_LINT_TYPESCRIPT_EXE pointing to installed native TypeScript 7.1.2"]
 fn native_type_queries_read_virtual_zip_peers_and_watch_the_physical_archive() {
     use super::super::transport::{Limits, Session};
     let executable =
@@ -105,14 +105,14 @@ fn native_type_queries_read_virtual_zip_peers_and_watch_the_physical_archive() {
         .unwrap();
     let snapshot = service
         .request(
-            "updateSnapshot",
+            "createSnapshot",
             json!({"openProjects":[root.join("tsconfig.json")]}),
             |method, path| fs.callback(method, path),
         )
         .unwrap();
     for (name, expected) in [("first", "number"), ("second", "string")] {
-        let typed = service.request("getTypeAtPosition", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["id"],"file":root.join("a.ts"),"position":source.rfind(name).unwrap()}), |method,path| fs.callback(method,path)).unwrap();
-        let kind = service.request("typeToString", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["id"],"type":typed["id"]}), |method,path| fs.callback(method,path)).unwrap();
+        let typed = service.request("getTypeAtPosition", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["handle"],"file":root.join("a.ts"),"position":source.rfind(name).unwrap()}), |method,path| fs.callback(method,path)).unwrap();
+        let kind = service.request("typeToString", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["handle"],"type":typed["id"]}), |method,path| fs.callback(method,path)).unwrap();
         assert_eq!(kind, expected);
         let logical = normalize(&root.join(location(name)).join("index.d.ts"));
         assert_eq!(
@@ -178,7 +178,7 @@ fn corrupted_archives_and_invalid_source_bytes_cannot_be_reported_as_absent() {
 }
 
 #[test]
-#[ignore = "requires WAKE_LINT_TYPESCRIPT_EXE pointing to installed native TypeScript 7.0.2"]
+#[ignore = "requires WAKE_LINT_TYPESCRIPT_EXE pointing to installed native TypeScript 7.1.2"]
 fn native_type_queries_keep_shared_external_packages_separate_between_projects() {
     use super::super::transport::{Limits, Session};
     let executable =
@@ -230,7 +230,7 @@ fn native_type_queries_keep_shared_external_packages_separate_between_projects()
         .unwrap();
     let snapshot = service
         .request(
-            "updateSnapshot",
+            "createSnapshot",
             json!({"openProjects":[one.join("tsconfig.json"),two.join("tsconfig.json")]}),
             |method, path| fs.callback(method, path),
         )
@@ -250,7 +250,7 @@ fn native_type_queries_keep_shared_external_packages_separate_between_projects()
                     == key(&root.join("tsconfig.json"))
             })
             .unwrap();
-        let params = json!({"snapshot":snapshot["snapshot"],"project":project["id"],"file":root.join("a.ts"),"position":source.rfind("value").unwrap()});
+        let params = json!({"snapshot":snapshot["snapshot"],"project":project["handle"],"file":root.join("a.ts"),"position":source.rfind("value").unwrap()});
         let typed = service
             .request("getTypeAtPosition", params.clone(), |method, path| {
                 fs.callback(method, path)
@@ -259,7 +259,7 @@ fn native_type_queries_keep_shared_external_packages_separate_between_projects()
         let kind = service
             .request(
                 "typeToString",
-                json!({"snapshot":snapshot["snapshot"],"project":project["id"],"type":typed["id"]}),
+                json!({"snapshot":snapshot["snapshot"],"project":project["handle"],"type":typed["id"]}),
                 |method, path| fs.callback(method, path),
             )
             .unwrap();

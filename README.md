@@ -38,8 +38,8 @@ Wake 默认执行内置 TypeScript 检查，项目可保留 `tsc --noEmit` 做�
 
 ## 文档与源码贡献
 
-用户文档从 [Wake 首页](docs/index.mdx)阅读。贡献者先阅读 [工程入口](engineering/README.md)
-和 [测试与门禁](engineering/TESTING.md)。首次检出后，先运行 `corepack yarn install --immutable`
+用户文档从 [Wake 首页](docs/index.mdx)阅读。贡献者可从[工程目录](engineering/README.md)定位模块，按[路线图](engineering/ROADMAP.md)选择任务，
+再查阅[测试与门禁](engineering/TESTING.md)。首次检出后，先运行 `corepack yarn install --immutable`
 和 `corepack yarn npm:build`，生成三个 npm 包的 `dist/`，再运行 Rust 测试或类型检查。
 只构建文档站时，安装依赖后可直接运行 `corepack yarn docs:build`。该命令会先构建本地
 CSS、AOT DOM 和 Wake 模块，再将站点输出到 `docs-dist/`。

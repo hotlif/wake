@@ -14,7 +14,7 @@ import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 
 const workspace = resolve(import.meta.dirname, '../..')
-const manifestPath = resolve(workspace, 'engineering/test262-es2024.json')
+const manifestPath = resolve(workspace, 'engineering/manifests/test262-es2024.json')
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
 const cache = resolve(workspace, 'target/test262-conformance')
 const archive = resolve(cache, `${manifest.commit}.tar.gz`)

@@ -7,6 +7,8 @@
 
 mod aot;
 
+use crate::css_metadata;
+
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -204,6 +206,7 @@ struct LibraryModule {
     runtime: bool,
     dependencies: Vec<LibraryDependency>,
     parsed: ParsedModule,
+    css_metadata: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +222,7 @@ pub struct LibraryJavaScriptOutput {
     pub entry: String,
     pub modules: Vec<LibraryOutputModule>,
     pub css: Option<String>,
+    pub css_metadata: Option<String>,
     pub runtime_module_count: usize,
     pub analysis_module_count: usize,
 }
@@ -367,12 +371,16 @@ impl LibraryGraph {
                     let same_workspace_scope = package_scope
                         .as_deref()
                         .is_some_and(|scope| package.starts_with(scope));
-                    let analysis_target = if !wake_css_in_js::is_css_in_js_source(package)
-                        && (analysis_packages.contains(package) || same_workspace_scope)
-                    {
+                    let analysis_target = if !wake_css_in_js::is_css_in_js_source(package) {
                         resolver
                             .resolve_module(&specifier, issuer)
                             .ok()
+                            .filter(|resolved| {
+                                same_workspace_scope
+                                    || analysis_packages.contains(package)
+                                    || css_metadata::path(&resolved.path)
+                                        .is_some_and(|path| fs.is_file(&path))
+                            })
                             .map(|resolved| {
                                 assign_module(
                                     resolved.identity,
@@ -429,6 +437,11 @@ impl LibraryGraph {
             modules.insert(
                 id,
                 LibraryModule {
+                    css_metadata: if runtime_request {
+                        None
+                    } else {
+                        css_metadata::read(fs.as_ref(), &path)
+                    },
                     path,
                     runtime: runtime_request,
                     dependencies,
@@ -524,7 +537,7 @@ impl LibraryGraph {
 
         let mut ids = output_paths.keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();
-        let scopes = self.css_scopes();
+        let (scopes, entry_exports) = self.css_scopes();
         let mut output = Vec::with_capacity(ids.len());
         let mut css = String::new();
         for id in ids {
@@ -602,13 +615,19 @@ impl LibraryGraph {
         Ok(LibraryJavaScriptOutput {
             entry: format!("index.{extension}"),
             css: (!css.is_empty()).then_some(css),
+            css_metadata: css_metadata::encode(&entry_exports),
             runtime_module_count: output.len(),
             analysis_module_count: self.modules.len().saturating_sub(output.len()),
             modules: output,
         })
     }
 
-    fn css_scopes(&self) -> FxHashMap<u32, wake_css_in_js::value::Scope> {
+    fn css_scopes(
+        &self,
+    ) -> (
+        FxHashMap<u32, wake_css_in_js::value::Scope>,
+        wake_css_in_js::StaticExports,
+    ) {
         let mut order = Vec::with_capacity(self.modules.len());
         let mut state = FxHashMap::default();
         let mut roots = self.modules.keys().copied().collect::<Vec<_>>();
@@ -684,11 +703,17 @@ impl LibraryGraph {
                     },
                 )
             });
+            if let Some(metadata) = &module.css_metadata {
+                css_metadata::restore(&mut exports, metadata);
+            }
             wake_transform_css_in_js::check_exports(&mut exports, blocked.contains(&id));
             exports_of.insert(id, exports);
             scopes.insert(id, scope);
         }
-        scopes
+        (
+            scopes,
+            exports_of.remove(&self.entry_id).unwrap_or_default(),
+        )
     }
 
     fn css_seed(&self, path: &Path) -> String {

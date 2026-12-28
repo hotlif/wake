@@ -231,7 +231,7 @@ fn conformance(environment: &str) {
     })
     .unwrap();
     assert!(result.success, "{result:#?}");
-    assert_eq!(result.counts.tests.passed, 46, "{result:#?}");
+    assert_eq!(result.counts.tests.passed, 47, "{result:#?}");
     if environment == "browser" {
         assert!(!result.environment.browser.unwrap().version.is_empty());
     }

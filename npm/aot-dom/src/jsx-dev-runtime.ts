@@ -1,6 +1,6 @@
 import type { Cleanup, Key } from '../types/index.js'
 import type { Root, HotSnapshot } from './reactivity.js'
-import { addCleanup, commit, inside, scope } from './scope.js'
+import { addCleanup, commit, inside, inspectUpdates, scope } from './scope.js'
 import {
   jsx, anchor, applySelection, attach, attribute, createFactory, element, elementChildren,
   eventName, factory, hasOwn, html, insert, rangeParent, propSource, release, removeOwned, render
@@ -11,7 +11,22 @@ export { hookArgs } from './hook-inputs.js'
 
 const componentKey = Symbol.for('wake.aot.hot')
 
+// A single effect can keep scheduling itself across microtasks, or through
+// other effects. Count jobs separately so even a large list can settle.
+let runs: WeakMap<object, number> | undefined
+function inspect(job, owner) {
+  if (!job) { runs = undefined; return }
+  const counts = runs ??= new WeakMap()
+  const count = (counts.get(job) ?? 0) + 1
+  if (count > 100) {
+    const phase = typeof job === 'function' ? 'measurement' : job.phase ?? (job.prepare ? 'input' : 'binding')
+    throw new Error(`Repeated AOT DOM task ${job.order ?? job.name} in ${phase}, scope ${owner?.order} (${count} runs)`)
+  }
+  counts.set(job, count)
+}
+
 export function jsxDEV(type, props, key?) {
+  inspectUpdates(inspect)
   if (typeof type === 'string') return jsxDevHost(type, props, key)
   const boundary = typeof type === 'function' && type[componentKey]
   if (boundary) {

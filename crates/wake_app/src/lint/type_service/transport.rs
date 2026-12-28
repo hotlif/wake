@@ -180,7 +180,7 @@ impl Session {
         command
             .args(["--api", "--async", "--cwd"])
             .arg(root)
-            .arg("--callbacks=readFile,fileExists,directoryExists,getAccessibleEntries,realpath")
+            .arg("--callbacks=stat:fakeStat,writeFile:error,removeFile:error,readFile,fileExists,directoryExists,getAccessibleEntries,realpath")
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -368,7 +368,14 @@ impl Session {
                 {
                     return Err(failure("invalid filesystem callback"));
                 }
-                let result = callback(method, &message["params"])?;
+                let value = callback(method, &message["params"])?;
+                let result = if method != "readFile" {
+                    json!({"kind":"value","value":value})
+                } else if value["content"].is_null() {
+                    json!({"kind":"missing"})
+                } else {
+                    json!({"kind":"value","value":value["content"]})
+                };
                 self.send(&json!({"jsonrpc":"2.0", "id":message["id"], "result":result}))?;
             } else {
                 if message["id"].as_u64() != Some(id)
@@ -455,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires WAKE_LINT_TYPESCRIPT_EXE pointing to the installed native TypeScript 7.0.2"]
+    #[ignore = "requires WAKE_LINT_TYPESCRIPT_EXE pointing to the installed native TypeScript 7.1.2"]
     fn native_stdio_queries_snapshots_and_reaps_the_owned_process_on_timeout_and_cancel() {
         use crate::CancellationToken;
         use std::time::Duration;
@@ -475,7 +482,10 @@ mod tests {
                 panic!("initialize must not query filesystem")
             })
             .unwrap();
-        assert!(initialized["useCaseSensitiveFileNames"].is_boolean());
+        assert!(matches!(
+            initialized["caseSensitivity"].as_u64(),
+            Some(0 | 1)
+        ));
         let config = root
             .path()
             .join("tsconfig.json")
@@ -498,7 +508,7 @@ mod tests {
         let mut callbacks = 0;
         let snapshot = service
             .request(
-                "updateSnapshot",
+                "createSnapshot",
                 serde_json::json!({"openProjects":[config]}),
                 |method, path| {
                     callbacks += 1;
@@ -517,7 +527,7 @@ mod tests {
             )
             .unwrap();
         assert!(callbacks > 0);
-        let project = snapshot["projects"][0]["id"].clone();
+        let project = snapshot["projects"][0]["handle"].clone();
         let snapshot = snapshot["snapshot"].clone();
         let typed = service.request("getTypeAtPosition", serde_json::json!({"snapshot":snapshot,"project":project,"file":source,"position":6}), |_, _| panic!("snapshot must retain source")).unwrap();
         assert!(typed["id"].is_u64(), "{typed}");
@@ -536,7 +546,7 @@ mod tests {
             &bytes,
             source_text,
             Path::new(&source),
-            initialized["useCaseSensitiveFileNames"].as_bool().unwrap(),
+            initialized["caseSensitivity"].as_u64().unwrap() == 1,
         )
         .unwrap();
         let span = wake_common::Span::new(

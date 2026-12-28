@@ -88,8 +88,8 @@ test('direct text writes batch, preserve nodes and release pending work per moun
   function Pair() {
     const [read, set] = textState(1)
     const [label, rename] = textState('count')
-    return h('button', { className: 'counter', 'aria-label': 'add',
-      onClick: () => { calls++; set(read() + 1); set(n => n * 2); rename('total') },
+    return h('button', { class: 'counter', 'aria-label': 'add',
+      onclick: () => { calls++; set(read() + 1); set(n => n * 2); rename('total') },
       children: [label, ':', read, '/', h('b', { children: read })],
     })
   }

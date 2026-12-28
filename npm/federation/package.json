@@ -27,7 +27,7 @@
   "scripts": {
     "build": "node ../../scripts/build/build-libraries.mjs federation",
     "test": "node --test test/federation-components.test.mjs",
-    "typecheck": "yarn run -T pnpify tsc -p tsconfig.json && yarn run -T pnpify tsc -p test/tsconfig.json",
+    "typecheck": "node ../../scripts/shared/typecheck.mjs tsconfig.json test/tsconfig.json",
     "test:browser": "node --test test/dependency-center.browser.mjs test/federation-components.browser.mjs test/federation-auto.browser.mjs"
   },
   "publishConfig": {

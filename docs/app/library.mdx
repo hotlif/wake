@@ -35,6 +35,10 @@ npx wake library build . --entry src/index.ts
 
 输出入口为 `esm/index.mjs`、`cjs/index.cjs` 和 `declarations/index.d.ts`；存在静态样式时再生成 `css/index.css`。本地模块保持真实模块图，不保证只生成这三个文件。应包含各目录中被入口引用的辅助文件。
 
+入口导出 `createVar` 变量时，构建还会生成 `css/index.meta.json`。即使没有 `index.css`，也要把 `css/` 目录随包发布。下游 Wake 从 `esm/index.mjs` 读取导出时会自动加载这份元数据，无需在 JavaScript 中导入。请一起更新这两个目录。
+
+支持直接导出变量，也支持静态对象和数组中的变量，例如 `colors.primary` 和 `palette[0]`。如果手动调整入口布局，`esm/colors.mjs` 和 `dist/colors.mjs` 对应同级包目录下的 `css/colors.meta.json`。每个入口发布自己的元数据。
+
 将以下字段合并进包清单，填写自己的包名与版本：
 
 ```json title="package.json 发布字段"
