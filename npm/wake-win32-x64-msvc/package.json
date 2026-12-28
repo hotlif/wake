@@ -1,6 +1,6 @@
 {
   "name": "@crab-dev/wake-win32-x64-msvc",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Wake CLI, Node binding and test host for win32-x64-msvc",
   "license": "MIT",
   "repository": {
