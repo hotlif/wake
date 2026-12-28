@@ -1718,3 +1718,62 @@ fn css_in_js_reloads_published_variable_metadata() {
         assert!(render(Some(invalid.into())).contains("color: --token"));
     }
 }
+
+#[test]
+fn css_in_js_reloads_nested_metadata_without_trusting_mutated_tokens() {
+    let path = "node_modules/tokens/css/colors.meta.json";
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "node_modules/tokens/package.json",
+            r#"{"type":"module","exports":"./esm/colors.mjs"}"#,
+        ),
+        (
+            "node_modules/tokens/esm/colors.mjs",
+            "export const colors = { palette: ['--primary', '--primary'] };",
+        ),
+        ("src/edit.js", "export {};"),
+        (
+            "src/index.js",
+            r#"import './edit.js';
+            import {css} from '@crab-dev/css';
+            import {colors} from 'tokens';
+            export const box = css`color: ${colors.palette[0]}; --plain: ${colors.palette[1]};`;"#,
+        ),
+    ]));
+    let mut session = crate::BuildSession::new(
+        fs.clone(),
+        crate::BuildOptions {
+            css_in_js: true,
+            extract_css: true,
+            ..Default::default()
+        },
+    );
+    let request = crate::BuildRequest::new("src/index.js");
+    for fallback in ["red", "blue"] {
+        let metadata = serde_json::json!({
+            "version": 1,
+            "variables": {"colors": {"members": {"palette": {"members": {
+                "0": {"key": "--primary", "fallback": fallback}
+            }}}}}
+        });
+        fs.insert(path, metadata.to_string());
+        session.invalidate_paths(&[path.into()], false);
+        let out = session.build_current(request.clone());
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let asset = out.assets.iter().find(|a| a.is_css).unwrap();
+        let css = std::str::from_utf8(&asset.bytes).unwrap();
+        assert!(
+            css.contains(&format!("color: var(--primary, {fallback})")),
+            "{css}"
+        );
+        assert!(css.contains("--plain: --primary"), "{css}");
+    }
+    fs.insert(
+        "src/edit.js",
+        "import {colors} from 'tokens'; colors.palette[0]='green';",
+    );
+    session.invalidate_paths(&["src/edit.js".into()], true);
+    assert!(session.build_current(request).has_errors());
+}

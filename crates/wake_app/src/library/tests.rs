@@ -714,3 +714,53 @@ fn library_css_variables_survive_package_boundaries() {
     tokens.build_library().unwrap();
     assert!(!tokens.path("css/index.meta.json").exists());
 }
+
+#[test]
+fn library_css_variables_in_objects_and_arrays_follow_the_resolved_entry() {
+    let tokens = Fixture::new();
+    tokens.write(
+        "package.json",
+        r#"{"name":"@theme/tokens","type":"module"}"#,
+    );
+    tokens.write(
+        "src/index.ts",
+        r#"
+        import {createVar, type CSSVar} from '@crab-dev/css';
+        const primary = createVar('red');
+        const surface = createVar(primary);
+        export const colors: {primary: CSSVar, palette: CSSVar[], label: string} =
+            { primary, palette: [surface], label: '--plain' };
+    "#,
+    );
+    tokens.build_library().unwrap();
+    let consumer = Fixture::new();
+    consumer.write("package.json", r#"{"name":"@demo/button","type":"module"}"#);
+    consumer.write(
+        "node_modules/@theme/tokens/package.json",
+        r#"{"name":"@theme/tokens","type":"module","exports":"./dist/colors.mjs"}"#,
+    );
+    consumer.write(
+        "node_modules/@theme/tokens/dist/colors.mjs",
+        &fs::read_to_string(tokens.path("esm/index.mjs")).unwrap(),
+    );
+    consumer.write(
+        "node_modules/@theme/tokens/css/colors.meta.json",
+        &fs::read_to_string(tokens.path("css/index.meta.json")).unwrap(),
+    );
+    consumer.write("src/index.ts", r#"
+        import {css} from '@crab-dev/css';
+        import {colors as theme} from '@theme/tokens';
+        export const box: string = css`color: ${theme.primary}; background: ${theme.palette[0]}; --label: ${theme.label};`;
+    "#);
+    consumer.build_library().unwrap();
+    let css = fs::read_to_string(consumer.path("css/index.css")).unwrap();
+    assert!(
+        css.contains("color: var(--crab-css-primary_") && css.contains(", red);"),
+        "{css}"
+    );
+    assert!(
+        css.contains("background: var(--crab-css-surface_") && css.contains(", red));"),
+        "{css}"
+    );
+    assert!(css.contains("--label: --plain"), "{css}");
+}

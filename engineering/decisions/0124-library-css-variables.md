@@ -11,7 +11,8 @@
 
 `wake_bundler` 从入口静态导出生成版本 1 的 `css/index.meta.json`，`wake_app` 将其与现有库产物一起提交。
 `variables` 按公开导出名索引，每项记录属性名 `key` 和已经求值的 CSS 默认值 `fallback`，无默认值用 `null`。
-消费方根据实际解析到的 `esm/index.mjs` 定位文件，在传播导出前核对名称和字符串值，再恢复静态变量。
+对象和数组通过 `members` 递归记录含变量的成员，键为属性名或数组下标。只恢复 JavaScript 已证明的静态值，沿用原有的逃逸与写入检查。
+消费方根据实际解析到的 `esm/<入口>.mjs` 或 `dist/<入口>.mjs` 定位 `css/<入口>.meta.json`，在传播导出前核对名称和字符串值，再恢复静态变量。
 
 ## Invariants
 

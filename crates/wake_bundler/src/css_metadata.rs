@@ -1,28 +1,57 @@
-//! Library CSS variables travel alongside the ESM entry. Never infer a
-//! variable from a string prefix or from a matching value in another export.
-use std::collections::BTreeMap;
+//! CSS 变量跟随解析后的库入口。只恢复静态求值已确认的导出及其成员，
+//! 不根据字符串前缀推断变量，也不从元数据构造新的对象或冻结标记。
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use wake_common::FileSystem;
 use wake_css_in_js::{StaticExports, StaticValue};
 
 pub(crate) fn path(entry: &Path) -> Option<PathBuf> {
-    if !entry.ends_with("esm/index.mjs") {
+    let directory = entry.parent()?;
+    if !matches!(directory.file_name()?.to_str()?, "esm" | "dist")
+        || !matches!(entry.extension()?.to_str()?, "mjs" | "js")
+    {
         return None;
     }
-    let root = entry.parent()?.parent()?;
-    Some(root.join("css/index.meta.json"))
+    Some(
+        directory
+            .parent()?
+            .join("css")
+            .join(entry.with_extension("meta.json").file_name()?),
+    )
+}
+
+fn describe(value: &StaticValue) -> Option<Value> {
+    let members: Map<String, Value> = match value {
+        StaticValue::Variable { key, fallback } => {
+            return Some(json!({ "key": key, "fallback": fallback }));
+        }
+        StaticValue::Checked(inner) | StaticValue::Frozen(inner) => return describe(inner),
+        StaticValue::Obj(entries) => entries
+            .iter()
+            .filter_map(|(name, child)| Some((name.clone(), describe(child)?)))
+            .collect(),
+        StaticValue::Arr(entries) => entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, child)| Some((index.to_string(), describe(child)?)))
+            .collect(),
+        _ => return None,
+    };
+    if members.is_empty() {
+        return None;
+    }
+    let mut record = Map::new();
+    record.insert("members".into(), Value::Object(members));
+    Some(Value::Object(record))
 }
 
 pub(crate) fn encode(exports: &StaticExports) -> Option<String> {
-    let mut variables = BTreeMap::new();
-    for (name, value) in exports {
-        if let StaticValue::Variable { key, fallback } = value {
-            variables.insert(name, json!({"key":key, "fallback":fallback}));
-        }
-    }
-    (!variables.is_empty()).then(|| json!({"version":1, "variables":variables}).to_string())
+    let variables: Map<String, Value> = exports
+        .iter()
+        .filter_map(|(name, value)| Some((name.clone(), describe(value)?)))
+        .collect();
+    (!variables.is_empty()).then(|| json!({"version": 1, "variables": variables}).to_string())
 }
 
 pub(crate) fn read(fs: &dyn FileSystem, entry: &Path) -> Option<Value> {
@@ -31,23 +60,42 @@ pub(crate) fn read(fs: &dyn FileSystem, entry: &Path) -> Option<Value> {
     (metadata["version"] == 1 && metadata["variables"].is_object()).then_some(metadata)
 }
 
+fn restore_value(value: &mut StaticValue, record: &Value) {
+    match value {
+        StaticValue::Str(key) if record["key"].as_str() == Some(key) && key.starts_with("--") => {
+            let fallback = match record.get("fallback") {
+                Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                _ => return,
+            };
+            *value = StaticValue::Variable {
+                key: std::mem::take(key),
+                fallback,
+            };
+        }
+        StaticValue::Checked(inner) | StaticValue::Frozen(inner) => restore_value(inner, record),
+        StaticValue::Obj(entries) => {
+            for (name, child) in entries {
+                if let Some(member) = record["members"].get(name.as_str()) {
+                    restore_value(child, member);
+                }
+            }
+        }
+        StaticValue::Arr(entries) => {
+            for (index, child) in entries.iter_mut().enumerate() {
+                if let Some(member) = record["members"].get(index.to_string()) {
+                    restore_value(child, member);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn restore(exports: &mut StaticExports, metadata: &Value) {
     for (name, value) in exports {
-        let StaticValue::Str(key) = value else {
-            continue;
-        };
-        let variable = &metadata["variables"][name.as_str()];
-        if variable["key"].as_str() != Some(key.as_str()) || !key.starts_with("--") {
-            continue;
+        if let Some(record) = metadata["variables"].get(name.as_str()) {
+            restore_value(value, record);
         }
-        let fallback = match variable.get("fallback") {
-            Some(Value::Null) => None,
-            Some(Value::String(value)) => Some(value.clone()),
-            _ => continue,
-        };
-        *value = StaticValue::Variable {
-            key: std::mem::take(key),
-            fallback,
-        };
     }
 }
