@@ -17,7 +17,6 @@ import {
   checkYarnRepository,
   parseRepositoryFiles,
   parseCargoTreePackages,
-  parseCargoLock,
   validateAdrs,
   validateCargoManifestSources,
   validateCargoProvenance,
@@ -26,6 +25,7 @@ import {
   validatePolicy,
   validateRepositorySources,
 } from './check-architecture.mjs'
+import { parseCargoLock } from '../shared/cargo-lock.mjs'
 import { validateSkill, validateSkills } from './check-skills.mjs'
 
 const workspaceRoot = fileURLToPath(new URL('../../', import.meta.url))
@@ -1480,7 +1480,7 @@ test('ordinary browser updates retain the ADR 0030 Live Reload fallback', () => 
     'docs/reference/node-api/dev-server.mdx',
     'engineering/ARCHITECTURE.md',
     'engineering/DESIGN.md',
-    'engineering/PLAN.md',
+    'engineering/history/PLAN.md',
   ].map((path) => [
     path,
     path === 'crates/wake_cli/src/dashboard.rs'
@@ -1575,7 +1575,7 @@ test('active test kernel contains one versioned Wake result wire', () => {
 })
 
 test('embedded V8 conformance uses one immutable selected Test262 ES2024 manifest', () => {
-  const manifest = JSON.parse(readWorkspace('engineering/test262-es2024.json'))
+  const manifest = JSON.parse(readWorkspace('engineering/manifests/test262-es2024.json'))
   assert.equal(manifest.contract, 'ADR-0020')
   assert.equal(manifest.target, 'ES2024')
   assert.match(manifest.commit, /^[0-9a-f]{40}$/)
@@ -1594,7 +1594,6 @@ test('embedded V8 conformance uses one immutable selected Test262 ES2024 manifes
   assert.match(runner, /'--offline'/)
   const ci = readWorkspace('.github/workflows/ci.yml')
   assert.match(ci, /node scripts\/conformance\/run-test262\.mjs/)
-  assert.match(ci, /node --test scripts\/build\/rusty-v8-archive-path\.test\.mjs/)
   assert.match(ci, /prepare-rusty-v8\.mjs --target x86_64-unknown-linux-gnu/)
   assert.match(ci, /browser-conformance:/)
   for (const platform of [
@@ -1612,7 +1611,7 @@ test('embedded V8 conformance uses one immutable selected Test262 ES2024 manifes
 })
 
 test('system browser evidence separates experimental publication from stable readiness', () => {
-  const manifest = JSON.parse(readWorkspace('engineering/system-browser-conformance.json'))
+  const manifest = JSON.parse(readWorkspace('engineering/manifests/system-browser-conformance.json'))
   assert.equal(manifest.schemaVersion, 3)
   assert.equal(manifest.contract, 'ADR-0020')
   assert.equal(manifest.scope, 'ci-release-browser-evidence')
@@ -1703,6 +1702,23 @@ test('system browser evidence separates experimental publication from stable rea
   )
 })
 
+test('engineering checks can run before staging a Node addon', () => {
+  const scripts = JSON.parse(readWorkspace('package.json')).scripts
+  assert.match(scripts['architecture:test'], /^node npm\/wake\/dist\/bin\/wake\.mjs test --root scripts\/architecture /)
+  const docs = readWorkspace('scripts/docs/test-docs-ui.mjs')
+  assert.ok(docs.includes("'npm/wake/dist/bin/wake.mjs', 'test'"))
+  assert.ok(docs.includes("'dev-loader.test.mjs'"))
+  const tests = scripts['scripts:test'].split(' ')
+  for (const name of [
+    'build/rusty-v8-archive-path',
+    'build/profile-shared-native',
+    'conformance/module-hot',
+    'shared/test-runtime-sources',
+  ]) {
+    assert.ok(tests.includes(`scripts/${name}.test.mjs`), name)
+  }
+})
+
 test('architecture CI fetches the complete lock graph before its offline target-all check', () => {
   const ci = readWorkspace('.github/workflows/ci.yml')
   const start = ci.indexOf('  architecture:')
@@ -1712,12 +1728,13 @@ test('architecture CI fetches the complete lock graph before its offline target-
   const job = ci.slice(start, end)
   const markers = [
     'corepack yarn install --immutable --check-cache',
-    'node --test scripts/build/rusty-v8-archive-path.test.mjs',
+    'corepack yarn scripts:test',
     'cargo fetch --locked',
     'node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu',
     'cargo build -p wake_test_host -p wake_cli --locked --offline',
     'corepack yarn release:check',
-    './target/debug/wake test --root scripts/architecture check-architecture.test.mjs --serial',
+    'corepack yarn architecture:test',
+    'corepack yarn docs:ui:test',
     'corepack yarn architecture:check',
   ]
   let previous = -1
@@ -1768,11 +1785,8 @@ test('Node tests load the local addon and startup uses the workspace PnP loaders
   assert.match(manifest.scripts['test:addon'], /^node --import \.\/test\/select-built-native\.mjs /)
   const launcher = readWorkspace('npm/wake/test/run.mjs')
   assert.match(launcher, /import '\.\/select-built-native\.mjs'[\s\S]*await import\('\.\.\/dist\/bin\/wake\.mjs'\)/)
-  const root = JSON.parse(readWorkspace('package.json')).scripts
-  assert.match(root['architecture:test'], /^node npm\/wake\/test\/run\.mjs /)
   assert.match(readWorkspace('npm/css/package.json'), /node \.\.\/wake\/test\/run\.mjs /)
   assert.match(readWorkspace('npm/aot-dom/test/run.mjs'), /\.\.\/\.\.\/wake\/test\/run\.mjs/)
-  assert.match(readWorkspace('scripts/architecture/test-docs-ui.mjs'), /npm\/wake\/test\/run\.mjs/)
   for (const marker of ['.pnp.cjs', '.pnp.loader.mjs', 'pathToFileURL', "'--experimental-loader'"]) {
     assert.match(startupCheck, new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   }

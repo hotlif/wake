@@ -28,7 +28,7 @@ Windows 官方清单路径仅允许 Windows2025 与 Windows2025-VS2026 两种已
 - [官方 Windows 镜像清单](https://github.com/actions/runner-images/blob/c240f76fa0dd523af7376dbe8480964a3cb0af47/images/windows/Windows2025-VS2026-Readme.md)：
   镜像 20260907.229.1，Chrome 152.0.7977.83、Edge 152.0.4191.66。
 - [发布诊断](https://github.com/hotlif/wake/actions/runs/34556149161)：实际浏览器测试成功，旧版本准入检查失败。
-- `engineering/system-browser-conformance.json` 保留 151 的原始证据并新增 152 清单。
+- `engineering/manifests/system-browser-conformance.json` 保留 151 的原始证据并新增 152 清单。
 
 ## Consequences
 

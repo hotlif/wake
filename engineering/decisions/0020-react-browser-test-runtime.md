@@ -58,7 +58,7 @@ React DOM 求值前安装，保持同 realm 构造函数标识，设置 `IS_REAC
 浏览器环境启动或附加到显式选择的 Chrome、Edge 或 Chromium 可执行文件。一个浏览器进程可以复用，
 但每个套件都获得新的 BrowserContext 和页面。可执行文件标识与版本属于诊断、结果和缓存标识的一部分。
 浏览器二进制文件不放入 Wake 现有平台包；CI 提供并固定用于发布证据的浏览器。
-`engineering/system-browser-conformance.json` 架构 v3 将两类声明分开。实验性发布证据遵循已审查的
+`engineering/manifests/system-browser-conformance.json` 架构 v3 将两类声明分开。实验性发布证据遵循已审查的
 托管 runner 清单：Windows x64 对 Chromium 主版本 151、Linux x64 对已审查主版本 151 或 152 运行阻塞式一致性；
 macOS x64 在托管 runner 滚动切换期间对具备不可变官方清单证据的已审查主版本 150 或 151、
 macOS arm64 对已审查的主版本 150 或 152 运行阻塞式功能浏览器冒烟测试，

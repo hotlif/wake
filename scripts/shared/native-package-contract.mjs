@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PLATFORM_CONTRACTS } from './native-platforms.mjs'
+import { readTestRuntimeSources } from './test-runtime-sources.mjs'
 
 const require = createRequire(import.meta.url)
 const workspaceRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)))
@@ -20,23 +21,6 @@ export const NATIVE_MANIFEST_FILE = 'native-manifest.json'
 export const NATIVE_SBOM_FILE = 'sbom.spdx.json'
 export const THIRD_PARTY_LICENSE_FILE = 'THIRD_PARTY_LICENSES.txt'
 
-const TEST_RUNTIME_SOURCES = 'engineering/test-runtime-sources.json'
-
-function requiredMatch(source, expression, description) {
-  const value = source.match(expression)?.[1]
-  if (!value) throw new Error(`Unable to read ${description}`)
-  return value
-}
-
-function packageBlock(lock, name) {
-  const blocks = lock.split(/\r?\n(?=\[\[package\]\])/)
-  const block = blocks.find((candidate) => (
-    candidate.match(/^name = "([^"]+)"$/m)?.[1] === name
-  ))
-  if (!block) throw new Error(`Cargo.lock is missing ${name}`)
-  return block
-}
-
 export function sha256(value) {
   return createHash('sha256').update(value).digest('hex')
 }
@@ -52,38 +36,16 @@ export function platformContract(packageName) {
 }
 
 export function readEngineProvenance(root, contract) {
-  const cargoLock = readFileSync(resolve(root, 'Cargo.lock'), 'utf8')
   const packageManifest = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
   const yarnLock = parseSyml(readFileSync(resolve(root, 'yarn.lock'), 'utf8'))
-  const testRuntimeSources = JSON.parse(
-    readFileSync(resolve(root, TEST_RUNTIME_SOURCES), 'utf8'),
-  )
-  if (
-    testRuntimeSources.schemaVersion !== 2 ||
-    testRuntimeSources.contract !== 'ADR-0020'
-  ) {
-    throw new Error('Test runtime provenance must use ADR-0020 schema v2')
-  }
+  const testRuntimeSources = readTestRuntimeSources(root)
   const runtimeCrate = (name) => {
-    const provenance = testRuntimeSources.rustCrates?.find((entry) => entry.name === name)
-    if (!provenance) throw new Error(`Test runtime provenance is missing crate ${name}`)
-    const locked = packageBlock(cargoLock, name)
-    const version = requiredMatch(locked, /^version = "([^"]+)"$/m, `${name} version`)
-    const source = requiredMatch(locked, /^source = "([^"]+)"$/m, `${name} source`)
-    const checksum = requiredMatch(locked, /^checksum = "([0-9a-f]{64})"$/m, `${name} checksum`)
-    if (
-      provenance.registry !== 'https://crates.io' ||
-      version !== provenance.version ||
-      source !== 'registry+https://github.com/rust-lang/crates.io-index' ||
-      checksum !== provenance.checksum
-    ) {
-      throw new Error(`${name} must come from the checksummed crates.io Cargo.lock entry`)
-    }
+    const provenance = testRuntimeSources.rustCrates.find((entry) => entry.name === name)
     return Object.freeze({
       name,
-      version,
+      version: provenance.version,
       license: provenance.license,
-      crateSha256: checksum,
+      crateSha256: provenance.checksum,
       vcsCommit: provenance.vcsCommit ?? null,
     })
   }
