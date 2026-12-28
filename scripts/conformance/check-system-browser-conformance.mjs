@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 const root = resolve(import.meta.dirname, '../..')
 export const systemBrowserConformanceManifestPath = resolve(
   root,
-  'engineering/system-browser-conformance.json',
+  'engineering/manifests/system-browser-conformance.json',
 )
 
 export const systemBrowserTargetIds = [

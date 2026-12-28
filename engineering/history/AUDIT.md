@@ -3,7 +3,7 @@
 基线：tag `v0.1.14` / commit `cd1c447`，复核日期 2026-08-12。结论来自仓库结构、清单、实现、测试和 workflow；没有运行数据支持的判断标记为“风险”而不是缺陷。
 
 本文是历史审计快照。下文的 crate 数量、版本、能力与风险均以各节标注的基线为准，不能视为当前盘点。
-当前架构见 [ARCHITECTURE.md](ARCHITECTURE.md)，未完成事项和验收条件见 [ROADMAP.md](ROADMAP.md)。
+当前架构见 [ARCHITECTURE.md](../ARCHITECTURE.md)，未完成事项和验收条件见 [ROADMAP.md](../ROADMAP.md)。
 
 ## 1. 已验证事实
 

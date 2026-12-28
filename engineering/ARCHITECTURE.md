@@ -367,7 +367,7 @@ docs source_dir
 Site 模式生成页面、导航、搜索索引和静态子路由外壳。Components 模式只要求 `.demo.tsx`，以 hash 保存 Demo、非默认 Args、显式 unset 字段和视口状态，因此不要求托管端重写深链接。
 
 页面身份只从 `PageIdentity` 派生。文件系统 shell 使用 decoded route，registry、history 和 pathname
-lookup 使用逐段 RFC 3986 canonical encoded route；共享 runtime codec 同时供 `scripts/architecture/check-docs.mjs`
+lookup 使用逐段 RFC 3986 canonical encoded route；共享 runtime codec 同时供 `scripts/docs/check-docs.mjs`
 消费，禁止各层再实现一套 slug 规则。非 UTF-8 页面段或 normal component 内反斜杠直接诊断，不能
 lossy 转成分隔符。Heading metadata 与 renderer 只消费
 同一个 `HeadingPlan`。ESM 只由 markdown `MdxjsEsm` node 和 Wake ECMA dependency/token span 重写，
