@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0
+
+### Minor Changes
+
+- 481fe2a: Rename `wake-polyfill` to `@crab-dev/wake-polyfill`. Applications using `polyfill = "usage"` must install the scoped package as a runtime dependency. Update explicit imports to `@crab-dev/wake-polyfill/<module>`.
+
+### Patch Changes
+
+- @crab-dev/aot-dom@0.7.0
+  - @crab-dev/css@0.7.0
+
 ## 0.6.1
 
 ### Patch Changes
