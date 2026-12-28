@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { withParser } from '../shared/typescript-ast.mjs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -7,9 +7,9 @@ import { pathToFileURL } from 'node:url'
 // imports and the element tags retained by bundled React runtimes instead.
 export function hasReactRuntime(code) {
   if (!code.includes('react')) return false
-  const ts = createRequire(import.meta.url)('typescript')
-  const file = ts.createSourceFile('chunk.js', code, ts.ScriptTarget.Latest)
-  const isReact = node => node && ts.isStringLiteralLike(node) && /^react(?:-dom)?(?:\/|$)/.test(node.text)
+  return withParser((ts, parse) => {
+  const literal = node => ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
+  const isReact = node => node && literal(node) && /^react(?:-dom)?(?:\/|$)/.test(node.text)
   function visit(node) {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && isReact(node.moduleSpecifier)) return true
     if (ts.isCallExpression(node)) {
@@ -19,11 +19,12 @@ export function hasReactRuntime(code) {
           && isReact(arg)) return true
       if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'for'
           && ts.isIdentifier(callee.expression) && callee.expression.text === 'Symbol'
-          && arg && ts.isStringLiteralLike(arg) && /^react\.(?:transitional\.element|element|portal)$/.test(arg.text)) return true
+          && arg && literal(arg) && /^react\.(?:transitional\.element|element|portal)$/.test(arg.text)) return true
     }
-    return ts.forEachChild(node, visit)
+    return node.forEachChild(visit)
   }
-  return visit(file) === true
+  return parse('chunk.js', code, visit) === true
+  })
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

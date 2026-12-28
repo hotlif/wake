@@ -173,7 +173,7 @@
   },
   "scripts": {
     "clean": "node scripts/clean.mjs",
-    "compile": "node scripts/clean.mjs && yarn exec pnpify tsc -p tsconfig.json --noEmit && node scripts/build.mjs",
+    "compile": "node scripts/clean.mjs && node ../../scripts/shared/typecheck.mjs tsconfig.json && node scripts/build.mjs",
     "check": "yarn compile && node scripts/run-wake-tests.mjs test/manifest.test.mjs",
     "package:vsix": "yarn compile && node scripts/package-vsix.mjs",
     "test:extension": "yarn compile && node test/run-extension-host.mjs",
@@ -188,7 +188,7 @@
     "@vscode/test-electron": "3.1.0",
     "@vscode/vsce": "4.1.1",
     "@yarnpkg/pnpify": "4.1.8",
-    "typescript": "6.0.3",
+    "typescript": "7.1.2",
     "vscode-css-languageservice": "6.3.10"
   }
 }

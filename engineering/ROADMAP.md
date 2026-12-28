@@ -129,7 +129,7 @@ bundler 冷热缓存和普通 Unicode 请求有回归，PnP 的非 ASCII 文件�
 - 已修复（2026-09-15）：`parse_declaration_facts` 在 ADR 0040 的 parser-owned 模型中处理普通函数、
   arrow、方法、构造器及嵌套解构参数的默认值，保留类型注解并从实现声明模板删除可执行初始化器；
   重载签名同样去除默认值，避免生成触发 TS2371 的 `.d.ts`。对应 parser 回归已覆盖。
-- TS7 / PnP：已修复并验证 TS7.0.2 compatibility fixture（`scripts/conformance/check-typescript-7.mjs`）通过；
+- TS7 / PnP：已验证 TS7.1.2 compatibility fixture（`scripts/conformance/check-typescript-7.mjs`）通过；
   Yarn lock/provenance 检查也通过。2026-10-22 在本机用缓存的 Yarn 4.16.0 运行
   `check-pnp-conformance.mjs`，原有任意 zip 包、压缩级别、peer/virtual、fallback 等差分矩阵通过。
   新增独立类型 fixture 的 `--local-entries-only` 离线模式通过：共享 tsconfig、Wake 声明投影包及

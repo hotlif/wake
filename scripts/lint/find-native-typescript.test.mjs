@@ -36,3 +36,10 @@ test('rejects GitHub environment export without GITHUB_ENV', () => {
     /--github-env requires GITHUB_ENV/,
   )
 })
+
+test('lint and diagnostic conformance share the pinned TypeScript 7.1.2 binary', async () => {
+  const { checkerCompiler } = await import('../shared/native-typescript.mjs')
+  const lint = execFileSync(process.execPath, [script], { encoding: 'utf8' }).trim()
+  assert.equal(execFileSync(lint, ['--version'], { encoding: 'utf8' }).trim(), 'Version 7.1.2')
+  assert.equal(checkerCompiler(), lint)
+})
