@@ -719,15 +719,13 @@ mod tests {
         }
         let wire = WireSource::parse(&bytes, "f(1)", &path, true).unwrap();
         let call = Span::new(0, 4);
-        assert!(
-            wire.head_address(214, call, Span::new(0, 1))
-                .unwrap()
-                .starts_with("3.80.")
+        assert_eq!(
+            wire.head_address(214, call, Span::new(0, 1)).unwrap(),
+            "3.#7"
         );
-        assert!(
-            wire.child_address(214, call, Span::new(2, 3))
-                .unwrap()
-                .starts_with("4.9.")
+        assert_eq!(
+            wire.child_address(214, call, Span::new(2, 3)).unwrap(),
+            "4.#7"
         );
         assert!(wire.child_address(214, call, Span::new(2, 4)).is_err());
         assert!(wire.child_address(214, call, Span::new(0, 5)).is_err());
