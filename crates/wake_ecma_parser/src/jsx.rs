@@ -19,7 +19,8 @@
 //!   {fileName,lineNumber,columnNumber}, this)`（对齐 tsc 的开发期 automatic JSX 转换），
 //!   供开发工具显示组件栈。
 //!
-//! 默认 AOT DOM 的展开属性在生产与开发模式都按源码顺序分段。例如
+//! 生产模式可将原生标签中多段静态字符串展开值并入普通属性，见 fold_host_spreads。
+//! 其他 AOT DOM 展开属性按源码顺序分段。例如
 //! `<Box a={x} {...p} b={y}>{z}</Box>` 的第二个参数为
 //! `_mergeProps({ a: x }, p, { b: y, children: z })`。相邻的展开源之间不生成空对象。
 //! 只有存在展开属性时才从同一 JSX 入口按需导入 `mergeProps`。展开表达式在这里原样保留，
@@ -825,6 +826,69 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         self.source_end(self.prev_end);
     }
 
+    // mergeProps keeps the last source for each name, in the order of the
+    // winning sources. Walk backwards and commit only after every source
+    // has passed validation. Component props can expose the source itself.
+    fn fold_host_spreads(&self, members: &mut wake_ecma_ast::AVec<'a, ObjectMember<'a>>) {
+        if !members.iter().any(|m| matches!(m, ObjectMember::Spread(_))) {
+            return;
+        }
+        let mut seen = wake_common::FxHashMap::default();
+        let mut folded = self.new_vec();
+        let mut group = 0;
+        for member in members.iter().rev() {
+            let spread = matches!(member, ObjectMember::Spread(_));
+            let properties = match member {
+                ObjectMember::Property(_) => std::slice::from_ref(member),
+                ObjectMember::Spread(s) => {
+                    let Expression::Object(object) = s.argument else {
+                        return;
+                    };
+                    group += 1;
+                    object.properties.as_slice()
+                }
+            };
+            for field in properties.iter().rev() {
+                let ObjectMember::Property(p) = field else {
+                    return;
+                };
+                // Only literal data can move out of a spread or disappear
+                // under an override. Explicit live bindings stay in place.
+                let fixed = fixed_attribute(self.interner, p);
+                if !fixed {
+                    if spread {
+                        return;
+                    }
+                    let click = matches!(p.key, PropertyKey::Ident(id)
+                        if self.interner.with_resolved(id.name, |name| name == "onClick"))
+                        && matches!(p.value, Expression::Arrow(_) | Expression::Function(_));
+                    if !click && !scalar_attribute(self.interner, p, true) {
+                        return;
+                    }
+                }
+                let name = match p.key {
+                    PropertyKey::Ident(id) => self.interner.intern_js_from_atom(id.name),
+                    PropertyKey::String(key) => key.value,
+                    _ => return,
+                };
+                if let Some(later) = seen.insert(name, group) {
+                    // Duplicate keys in one object keep their first enumeration
+                    // position, unlike overrides across source objects.
+                    if !fixed || later == group {
+                        return;
+                    }
+                } else {
+                    folded.push(ObjectMember::Property(p));
+                }
+            }
+            if spread {
+                group += 1;
+            }
+        }
+        folded.reverse();
+        *members = folded;
+    }
+
     /// 降级为 automatic runtime 调用：
     /// - children 归入 props 的 `children`（1 个直接放，≥2 个放数组用 `_jsxs`）；
     /// - `key` 作为第 3 个实参。
@@ -881,6 +945,12 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                 props,
                 children,
             });
+        }
+        if !self.options.jsx_dev
+            && self.options.jsx_import_source == "@crab-dev/aot-dom"
+            && matches!(type_expr, Expression::StringLiteral(_))
+        {
+            self.fold_host_spreads(&mut members);
         }
         let use_jsxs = wake_transform_jsx::append_children(
             self.arena,
@@ -1750,8 +1820,9 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             if mode == BasicMode::Fields {
                 return Some("jsxFields");
             }
-            if self.specialize_text_mount(body, mode == BasicMode::Scalar) {
-                return Some("jsxText");
+            let mut factory = "jsxText";
+            if self.specialize_text_mount(body, mode == BasicMode::Scalar, &mut factory) {
+                return Some(factory);
             }
             match mode {
                 BasicMode::Plain => return Some("jsxBasic"),
@@ -1862,7 +1933,10 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
         factory: Option<&'static str>,
         hooks: bool,
     ) -> (Statement<'a>, Dependency) {
-        let static_mount = matches!(factory, Some("jsxStatic" | "jsxStaticAttrs" | "jsxText"));
+        let static_mount = matches!(
+            factory,
+            Some("jsxStatic" | "jsxStaticAttrs" | "jsxText" | "domTemplate")
+        );
         let runtime = self.automatic_jsx_runtime();
         let specifier = if static_mount {
             STATIC_DOM.to_owned()

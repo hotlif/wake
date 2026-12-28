@@ -96,6 +96,8 @@ pub struct Plan<'a> {
     pub live_owners: FxHashSet<Span>,
     pub computations: FxHashSet<Span>,
     pub getters: FxHashSet<Span>,
+    /// Native names for properties of compiler-selected jsxText calls only.
+    pub dom_keys: FxHashMap<Span, Ident>,
     /// Getter bodies that need a shared reader allocated with the containing object.
     pub cached_fields: FxHashSet<Span>,
     bindings: Vec<(Span, String)>,
@@ -550,7 +552,9 @@ pub fn analyze_with_imports<'a>(
             };
             let name = interner.resolve(id.name);
             let api = match name.as_str() {
-                "jsxText" if path == "@crab-dev/aot-dom/static" && import.span.is_dummy() => {
+                "jsxText" | "domTemplate"
+                    if path == "@crab-dev/aot-dom/static" && import.span.is_dummy() =>
+                {
                     text_mount = true;
                     targeted = true;
                     Api::Jsx
@@ -673,6 +677,7 @@ pub fn analyze_with_imports<'a>(
         }
     }
     let mut builder = Builder {
+        text_mount,
         model,
         facts,
         interner,
@@ -808,6 +813,7 @@ struct Scalar<'a> {
 }
 
 struct Builder<'i, 'a> {
+    text_mount: bool,
     model: &'i SemanticModel,
     facts: Facts,
     interner: &'i Interner,
@@ -1575,6 +1581,32 @@ impl<'a> Builder<'_, 'a> {
                 PropertyKey::String(_) => String::new(),
                 _ => continue,
             };
+            if self.text_mount && jsx {
+                // Canonical keys let the object literal itself select the last
+                // handler when several spellings refer to the same event.
+                let canonical = |key: &str| match key {
+                    "className" => Some(self.interner.intern("class")),
+                    "htmlFor" => Some(self.interner.intern("for")),
+                    event if event.starts_with("on") => {
+                        Some(self.interner.intern(&event.to_ascii_lowercase()))
+                    }
+                    _ => None,
+                };
+                let (span, native) = match p.key {
+                    PropertyKey::Ident(id) => (id.span, canonical(&name)),
+                    PropertyKey::String(key) => (
+                        key.span,
+                        self.interner
+                            .resolve_js(key.value)
+                            .as_str()
+                            .and_then(canonical),
+                    ),
+                    _ => continue,
+                };
+                if let Some(atom) = native {
+                    self.plan.dom_keys.insert(p.span, Ident::new(span, atom));
+                }
+            }
             // Evaluate callback factories where the JSX value is built.
             // An explicit reader call retrieves a replaceable handler instead.
             if jsx

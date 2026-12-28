@@ -218,6 +218,42 @@ test('a cold template group builds its 32-row seed in logarithmically many clone
   } finally { list.stop() }
 })
 
+test('two full template groups and a tail commit together with independent text bindings', () => {
+  const { root, set, stop } = fixture(0)
+  const data = Array.from({ length: 65 }, (_, id) => ({ id, label: createTextCell(String(id)) }))
+  const marker = root.lastChild
+  const before = marker.before
+  const batches = []
+  try {
+    marker.before = function (...roots) {
+      batches.push(roots.map(node => node.nodeType === 11 ? node.childNodes.length : 1))
+      return before.apply(this, roots)
+    }
+    flushSync(() => set(data))
+    assert.deepEqual(batches, [[32, 32, 1]])
+    const nodes = Array.from(root.children)
+    const replacement = createTextCell('new')
+    flushSync(() => set(data.map(item => item.id === 32 ? { id: 32, label: replacement } : item)))
+    flushSync(() => {
+      data[31].label.set('left')
+      data[32].label.set('stale')
+      data[64].label.set('tail')
+    })
+    assert.equal(nodes[31].textContent, 'left')
+    assert.equal(nodes[32].textContent, 'new')
+    assert.equal(nodes[64].textContent, 'tail')
+    assert.equal(root.children[32], nodes[32])
+    assert.equal(batches.length, 1)
+    assert.ok(!data[32].label[cell].subscriber)
+    flushSync(() => set([]))
+    assert.ok(!replacement[cell].subscriber)
+    assert.ok(data.every(item => !item.label[cell].subscriber))
+  } finally {
+    marker.before = before
+    stop()
+  }
+})
+
 test('template rows share mounting and click operations across bulk and individual mounts', () => {
   const { items, root, set, data, stop } = fixture(32)
   try {

@@ -863,7 +863,7 @@ fn closed_scalar_mounts_require_proven_local_expressions_and_simple_hosts() {
         let code = compile(&input);
         assert!(
             code.contains("jsxText as ")
-                && code.contains("mountScalar as show")
+                && code.contains("mountDirect as show")
                 && code.contains("scalarState as init")
                 && code.contains("set(n() + 1)")
                 && !code.contains("jsx-runtime"),
@@ -902,6 +902,8 @@ fn closed_scalar_mounts_require_proven_local_expressions_and_simple_hosts() {
         let code = compile(&changed);
         assert!(
             !code.contains("mountScalar")
+                && !code.contains("mountDirect")
+                && !code.contains("mountMixed")
                 && !code.contains("mountText")
                 && !code.contains("jsxBasic"),
             "{changed}: {code}"
@@ -1408,4 +1410,298 @@ fn hook_fields_do_not_defer_effectful_calls_or_capture_ordinary_component_return
     );
     assert!(code.contains("return result()"), "{code}");
     assert_eq!(code.matches("_derive(").count(), 2, "{code}");
+}
+
+#[test]
+fn literal_host_defaults_fold_before_live_bindings_only_when_proven_safe() {
+    let source = r#"import {useState} from '@crab-dev/aot-dom'
+    export function App() {
+        const [label] = useState('live')
+        return <span {...{id: 'row', title: 'covered'}} title={label}>{label}</span>
+    }"#;
+    let code = compile(source);
+    assert!(
+        !code.contains("mergeProps") && !code.contains("covered"),
+        "{code}"
+    );
+    assert!(code.contains("row") && code.contains("label"), "{code}");
+    let dev = transpile_module(
+        SourceText::new("app.tsx", source),
+        &TranspileOptions::new(Language::TypeScript).with_jsx(AutomaticJsxOptions::development()),
+    )
+    .unwrap();
+    assert!(dev.code().contains("mergeProps"));
+    for element in [
+        "<Widget {...{title:'x'}} />",
+        "<span {...defaults} />",
+        "<span {...{[name]:'x'}} />",
+        "<span {...{get title(){return this.id}}} title='x' />",
+        "<span {...{title:log()}} title='x' />",
+        "<span {...{className:'x'}} class='y' />",
+        "<span {...{title:'x'}} {...other} />",
+        "<span {...{__proto__: other}} />",
+    ] {
+        let code = compile(&format!("export function App(){{return {element}}}"));
+        assert!(code.contains("mergeProps"), "{element}: {code}");
+    }
+}
+
+#[test]
+fn host_spreads_preserve_winning_keys_and_explicit_bindings() {
+    let source = r#"import { mount, useState } from '@crab-dev/aot-dom'
+    function App() {
+        const [count, set] = useState(0)
+        return <button id="old-id" {...{ "id": "save", "data-kind": "old-kind", role: "button" }}
+            data-kind="save" {...{ "aria-label": "Save", title: "old-title" }}
+            title={count} onClick={() => set(count + 1)}>{count}</button>
+    }
+    mount(document.getElementById("root"), <App />)"#;
+    let code = compile(source);
+    assert!(code.contains("@crab-dev/aot-dom/static"), "{code}");
+    for discarded in ["mergeProps", "old-id", "old-kind", "old-title"] {
+        assert!(!code.contains(discarded), "{code}");
+    }
+    for retained in ["aria-label", "data-kind", "onclick", "save", "role"] {
+        assert!(code.contains(retained), "{code}");
+    }
+    // Explicit expressions are evaluated in order, including those before
+    // the first spread. Only the shadowed string literal can disappear.
+    let ordered = compile(
+        r#"export function view() {
+        return <div title={first()} {...{id:"old", "data-tag":"tag"}} role={second()} {...{id:"last"}} />
+    }"#,
+    );
+    assert!(
+        !ordered.contains("mergeProps") && !ordered.contains("old"),
+        "{ordered}"
+    );
+    let mut rest = ordered.as_str();
+    for token in ["first()", "data-tag", "second()", "last"] {
+        assert_eq!(ordered.matches(token).count(), 1, "{ordered}");
+        rest = rest.split_once(token).expect("source order").1;
+    }
+    let segment = (0..100)
+        .map(|n| format!("'data-k{n}':'a',"))
+        .collect::<String>();
+    let code = compile(&format!(
+        "export const node = <div role='row' {{...{{{segment}}}}} data-k99='tail'/>"
+    ));
+    assert!(
+        !code.contains("mergeProps") && code.contains("tail"),
+        "{code}"
+    );
+    assert_eq!(code.matches("data-k99").count(), 1, "{code}");
+}
+
+#[test]
+fn mixed_host_spreads_bail_out_without_losing_effects() {
+    for element in [
+        "<div title={effect()} {...{title:'last'}} />",
+        "<div {...{id:'x'}} title={effect()} {...{'title':'last'}} />",
+        "<div {...{id:'x'}} {...{get title(){return this.id}}} />",
+        "<div {...{id:'x'}} {...{[name]:'last'}} />",
+        "<div {...{title:'a',id:'b','title':'c'}} />",
+        "<div {...{'data-x':'x'}} {...other} />",
+        "<div {...{className:'x'}} class='other' />",
+        "<div {...{title:'x'}} ref={callback} />",
+        "<Widget {...{'data-x':'x'}} {...{id:'y'}} />",
+    ] {
+        let code = compile(&format!("export function App(){{return {element}}}"));
+        assert!(code.contains("mergeProps"), "{element}: {code}");
+        assert_eq!(
+            code.matches("effect()").count(),
+            element.matches("effect()").count(),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn scalar_mount_marks_only_stable_dom_inputs() {
+    let source = r#"import {mount as show, useState as init} from '@crab-dev/aot-dom';
+        function Counter() {
+            const [a, setA] = init(1), [b, setB] = init(2)
+            return <button title={a+b} onClick={()=>setA(a ? b : a)}>{a+a+b}</button>
+        }
+        show(root,<Counter/>)"#;
+    for (expression, fixed) in [
+        ("a+a+b", true),
+        ("a ? 'yes' : 'no'", true),
+        ("a ? b+1 : b-1", true),
+        ("(a ? a : b) + b", true),
+        ("a ? a : b", false),
+        ("a ? b ? a : 0 : 0", false),
+    ] {
+        let code = compile(&source.replace("a+a+b", expression));
+        let helper = if fixed {
+            "mountDirect as show"
+        } else {
+            "mountMixed as show"
+        };
+        assert!(code.contains(helper), "{code}");
+    }
+    let code = compile(&source.replace("title={a+b}", "title={a ? b : 0}"));
+    assert!(code.contains("mountMixed as show"), "{code}");
+    let switching = compile(
+        &source
+            .replace("title={a+b}", "")
+            .replace("a+a+b", "a ? a : b"),
+    );
+    assert!(
+        switching.contains("mountMixed as show") && switching.contains(", [0])"),
+        "{switching}"
+    );
+    // Per-component plans must distinguish signals with the same local names.
+    let nested = source.replace(
+        "show(root,<Counter/>)",
+        r#"
+        function Other() {
+            const [a, setA] = init(1), [b, setB] = init(2)
+            return <span>{a ? b : 0}</span>
+        }
+        show(root,<div><Other/><Counter/></div>)"#,
+    );
+    let code = compile(&nested);
+    assert!(code.contains(", [0, 12, 2, 3, 13, 2, 3])"), "{code}");
+}
+
+#[test]
+fn mixed_bindings_follow_render_order_per_component_instance() {
+    let source = r#"import {mount, useState} from '@crab-dev/aot-dom'
+    function Pair() {
+        const [a, setA] = useState(0), [b, setB] = useState(2)
+        return <div title={a ? b : 0}><button onClick={()=>setA(a+1)} title={a+b}>
+            {1+2}{a ? b : 0}/{b}
+        </button></div>
+    }
+    mount(root, <main id="root"><Pair/><Pair/></main>)"#;
+    let code = compile(source);
+    // Per instance: conditional text, direct text, button title, div title.
+    // Literal children and listeners have no binding. The root id is last.
+    assert!(
+        code.contains(", [0, 8, 1, 13, 0, 1, 1, 0, 8, 3, 13, 2, 3, 1, 5])"),
+        "{code}"
+    );
+    for changed in [
+        source.replace("title={a+b}", "title={a+b} title={a ? b : 0}"),
+        source.replace("{1+2}", "<Pair/>"),
+        source.replace("<Pair/><Pair/>", &"<Pair/>".repeat(1024)),
+    ] {
+        let code = compile(&changed);
+        assert!(
+            code.contains("mountScalar as mount")
+                && !code.contains(", false,")
+                && !code.contains(", true);"),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn direct_subscriptions_deduplicate_and_offset_component_local_sources() {
+    let source = r#"import {mount, useState as state} from '@crab-dev/aot-dom'
+    function Child() {
+        const [n, set] = state(2)
+        return <span title={n+n}>{n}</span>
+    }
+    function Parent() {
+        const [a, setA] = state(0), [b, setB] = state(3)
+        return <div title={b+a+a}><Child/>{a ? b : a}<Child/></div>
+    }
+    mount(root, <Parent/>)"#;
+    let code = compile(source);
+    assert!(
+        code.contains(", [8, 2, 9, 2, 0, 8, 3, 9, 3, 13, 0, 1]"),
+        "{code}"
+    );
+    let fixed = compile(&source.replace("a ? b : a", "a ? b : b + 1"));
+    assert!(
+        fixed.contains(", [8, 2, 9, 2, 12, 0, 1, 8, 3, 9, 3, 13, 0, 1]"),
+        "{fixed}"
+    );
+}
+
+#[test]
+fn scalar_dom_instructions_encode_writers_and_inline_inputs() {
+    let code = compile(
+        r#"import {mount, useState} from '@crab-dev/aot-dom'
+        function App() {
+            const [a, setA] = useState(0), [b, setB] = useState(1)
+            return <button className="btn" disabled={a>b} aria-label={a} data-x={b} title={a?b:0}>{b+b}</button>
+        }
+        mount(root, <App/>)"#,
+    );
+    // Text, constant class, disabled, two string attributes, switching title.
+    assert!(code.contains("mountMixed as mount"), "{code}");
+    assert!(
+        code.contains(", [8, 1, 5, 14, 0, 1, 11, 0, 11, 1, 1])"),
+        "{code}"
+    );
+}
+
+#[test]
+fn closed_host_keys_are_canonical_before_dom_creation() {
+    let src = r#"import {mount, useState} from '@crab-dev/aot-dom'
+    function App() {
+        const [n, set] = useState(0)
+        return <label className="row" htmlFor={n} onKeyDown={()=>set(1)} onKeydown={()=>set(2)}>{n+1}</label>
+    }
+    mount(root,<App/>)"#;
+    let code = compile(src);
+    assert!(code.contains("mountDirect as mount"), "{code}");
+    assert!(
+        code.contains("class: ") && code.contains("get for()"),
+        "{code}"
+    );
+    assert_eq!(code.matches("onkeydown:").count(), 2, "{code}");
+    let ordinary = compile(&src.replace("function App", "export function App"));
+    assert!(
+        ordinary.contains("className")
+            && ordinary.contains("htmlFor")
+            && ordinary.contains("onKeyDown"),
+        "{ordinary}"
+    );
+}
+
+#[test]
+fn closed_templates_share_structure_and_address_nodes_without_jsx_objects() {
+    let input = r#"import {mount, useState} from '@crab-dev/aot-dom'
+    function Card() {
+        const [n, set] = useState(0)
+        return <article className="card"><header>Count</header><div><button onClick={()=>set(n+1)} data-x={n}>{n+1}</button></div><footer>{n}</footer></article>
+    }
+    mount(root, <main><Card/><Card/></main>)"#;
+    let code = compile(input);
+    assert!(
+        code.contains("domTemplate as ") && !code.contains("jsxText"),
+        "{code}"
+    );
+    assert_eq!(code.matches("\"article\"").count(), 1, "{code}");
+    assert!(
+        !code.contains("children:") && !code.contains("get \"data-x\""),
+        "{code}"
+    );
+    assert!(code.contains("() => n() + 1"), "{code}");
+    // Block 1 is called twice from the same parent. Static class writes
+    // must not consume a subscription, even in the second instance.
+    assert!(code.contains(r#"[0, 0, "main", 1, 1, 1, 1]"#), "{code}");
+    assert!(
+        code.contains(r#"4, "@", "click", 4, ":", "data-x""#),
+        "{code}"
+    );
+    assert!(
+        code.contains(", [8, 0, 11, 0, 8, 0, 8, 1, 11, 1, 8, 1])"),
+        "{code}"
+    );
+    let single = input.replace("<Card/><Card/>", "<Card/>");
+    assert!(compile(&single).contains("domTemplate as "));
+    assert!(!compile(&single.replace("<footer>{n}</footer>", "")).contains("domTemplate"));
+    for changed in [
+        input.replace("data-x={n}", "title={n} title={n+1}"),
+        input.replace("data-x={n}", "ref={n}"),
+        input.replace("data-x={n}", "onclick={()=>set(2)}"),
+        input.replace("{n+1}", "{external(n)}"),
+    ] {
+        assert!(!compile(&changed).contains("domTemplate"));
+    }
 }
