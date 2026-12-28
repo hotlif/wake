@@ -72,7 +72,7 @@ Docgen 会保留递归类型解析的实际读取清单；固定输出若与入�
 ## 构建可安装的包
 
 `build` 生成 `esm/index.mjs`、`cjs/index.cjs`、`declarations/index.d.ts`，有静态样式时再生成
-`css/index.css`。裸包保持 external，本地源码进入真实 ESM/CJS 保留模块图。全部输出先在包根的
+`css/index.css`。入口导出 CSS 变量时还会生成 `css/index.meta.json`，发布时需保留该文件。裸包保持 external，本地源码进入真实 ESM/CJS 保留模块图。全部输出先在包根的
 临时 staging 中完成，随后通过备份交换一次提交；扫描、CSS、声明或写盘失败会保留上一份四目录。
 首版声明后端保留模块化 `.d.ts` 辅助文件，公开值缺少显式可证明类型时严格失败，不降级为 `any`。
 
