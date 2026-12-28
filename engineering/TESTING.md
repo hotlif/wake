@@ -510,7 +510,7 @@ PR 使用 GitHub 测试合并提交与第一父提交之间的完整差异。重
 文档说明只校验内容，站点输入增加生产构建。Rust 源码按 Cargo 工作区反向依赖选择测试包，
 Windows 独立运行 V8 目标。Yarn 包按工作区依赖和跨语言集成关系选择构建、类型、消费和浏览器检查。
 公共构建配置、未知输入、空差异、依赖分析失败和标题含 `[full ci]` 的 PR 恢复完整检查。
-定时任务和手动 CI 跑全量。canary 继续执行发布所需的完整主 CI。发布工作流调用的 macOS 专项不裁剪。
+普通 PR 按依赖选择 Miri、Loom 和 Test262。定时任务和手动 CI 跑全量。canary 继续执行发布所需的完整主 CI。发布工作流调用的 macOS 专项不裁剪。
 
 在本地用 `node scripts/ci/plan.mjs --paths README.md` 查看计划，或用 `--diff BASE HEAD` 对比两棵提交树。
 用 `node --test scripts/ci/*.test.mjs` 验证分类、依赖闭包、产物前置条件和全量回退。
@@ -524,8 +524,8 @@ Windows 独立运行 V8 目标。Yarn 包按工作区依赖和跨语言集成关
 | Docs 页面 | JS 构建、链接和生产站点 |
 | AOT DOM 行为测试 | Linux 上执行 DOM 和 CSS 测试、类型检查 |
 | AOT DOM 或 CSS 的 src | 增加打包、体积、浏览器、打包器集成和下游验证。公共声明变更还会验证原生消费包 |
-| Rust 集成测试 | 对应包的 Linux 和 Windows 测试、工作区格式与 Clippy、架构及相关专项检查 |
-| 锁文件、CI 配置、共享编译核心 | 完整常规 PR 矩阵 |
+| Rust 集成测试 | 对应包的测试、格式、Clippy 和架构检查。仅改 CSS、CSS 语言、ECMA AST 或解析器的可移植测试时只跑 Linux |
+| 锁文件、CI 配置 | 完整常规 PR 矩阵 |
 
 `.github/workflows/ci.yml` 当前包含：
 
@@ -540,7 +540,7 @@ Windows 独立运行 V8 目标。Yarn 包按工作区依赖和跨语言集成关
 | `browser-conformance` | Windows、Linux / Rust 1.100.1 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、Linux ARM64 reviewed unavailable 证据 |
 | `macos-smoke` | 涉及浏览器的普通 PR、canary 推送 / macOS Intel | 启动镜像预装的 Chrome for Testing，校验真实浏览器身份和版本，运行 CDP 测试并上传证据 |
 | `macos-browser` | 完整 CI / macOS x64、arm64 | 两种架构均执行浏览器身份、CDP、Worker WASM、AOT DOM、截图、Federation 和覆盖率检查 |
-| `browser-stable-readiness` | Ubuntu / Node 26 | 验证五平台共享 exact-major readiness 仍明确 blocked，避免把 experimental 证据误标为 stable |
+| `browser-conformance` 的 Linux x64 步骤 | Ubuntu / Node 26 | 验证五平台共享 exact-major readiness 仍明确 blocked，避免把 experimental 证据误标为 stable |
 | `typescript-7` | Ubuntu、Windows / Node 26 + TypeScript 7 | TS7 CLI 版本、严格类型与 TS/TSX 兼容 fixture |
 | `miri` | Ubuntu / nightly | `wake_ecma_ast` 和 `wake_dataflow_engine` 手写 unsafe/内存模型 |
 | `loom` | Ubuntu / Rust 1.100.1 | single-flight 线程交错 |
@@ -550,7 +550,7 @@ Windows 独立运行 V8 目标。Yarn 包按工作区依赖和跨语言集成关
 | `npm-package-artifacts` | Windows、Linux x64 / Node 26 | 构建共享引擎、测试宿主和启动器。Windows 复用本轮产物运行 API、类型、启动和 PnP Components 检查，两个平台均打包两种发行包并记录所测 Git 版本 |
 | `npm-consumer` | Windows、Linux x64 / Node 26 | 在仓库外验证两种发行包的默认安装、平台选择和原生启动，再验证 npm lock、全新 `npm ci` 与经典解析 |
 | `docs` | Ubuntu / Node 26 | 文档链接检查和生产构建 |
-| `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | PR 与 canary 并行验证语言核心和 Extension Host。扩展标签和手动运行另做五平台 VSIX 打包与归档检查 |
+| `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | PR 与 canary 并行验证语言核心和 Extension Host。主 CI 覆盖的架构和发布检查只执行一次。扩展标签和手动运行另做五平台 VSIX 打包与归档检查 |
 
 普通 PR 和 `canary` 推送的 macOS 任务仅在 Intel 上跑浏览器驱动冒烟测试，无需构建内嵌 V8、下载 JS 或 WASM 产物。
 每周六 02:23 UTC 运行完整 CI，包含双架构 macOS 浏览器测试及 ARM64 原生 lint。
@@ -561,16 +561,17 @@ Windows 独立运行 V8 目标。Yarn 包按工作区依赖和跨语言集成关
 Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主版本 26，不再自动验证 22.14 和 24。
 `npm-package-artifacts` 用 `native:build --ci` 在同一 Cargo 调用中构建共享引擎和启动器。
 Linux 同时构建测试宿主，Windows 单独构建静态运行库的测试宿主。
-CI 的 `release` 构建关闭跨 crate LTO。Windows 设置 `opt-level=0`，Linux 设置 `opt-level=1` 以满足解包体积限制。
+CI 的 `release` 构建关闭跨 crate LTO。Windows 和 Linux 的原生打包任务都使用 `opt-level="s"` 和单代码生成单元。
+单改 TypeScript checker 脚本或基线时只在 Linux 验证原生绑定。打包和消费共用平台矩阵，直接使用通过检查的 tarball。
 两个平台均使用本轮暂存的启动器，禁止通过 `WAKE_CLI_PATH` 绕开测试。
-发布流程独立构建并审计正式包。共享引擎和启动器使用 Fat LTO、`opt-level=3` 和单代码生成单元，
+发布流程独立构建并审计正式包。打包检查在消费验证时输出所需归档，正式发布时输出所有指定归档，本地默认只做 dry-run。共享引擎和启动器使用 Fat LTO、`opt-level=3` 和单代码生成单元，
 Windows 测试宿主使用 `test-host`，继承发行配置并设置 `opt-level="s"`。其他平台的
 测试宿主使用 Thin LTO。WASM 和性能基准仍使用原有 profile。
 原生打包和浏览器任务与 JS、WASM 构建同时进入队列。前者先构建原生文件，后者先验证系统浏览器和 CDP。
 Rust 测试与原生 lint 也同时进入队列，先准备工具链和 Cargo 依赖，lint 还会预先构建 CLI 和语言服务器。
 下载前按本次运行和尝试编号确认所需上游成功。原生打包与浏览器任务需要 JS 和 WASM，Rust 测试和 lint 只需要 JS。
 上游失败或等待超过 15 分钟时任务失败。
-Linux ARM64 仅记录浏览器不可用的证据。五平台 stable readiness 只读取仓库清单，独立运行。
+Linux x64 同时生成 Linux ARM64 不可用记录和五平台 stable readiness 报告，保留独立的证据文件。
 浏览器 CI 单独编译 `wake_browser`，防止 `wake_test` 的依赖特性改变原生与 WASM 的构建标识。Intel macOS 省去调试符号。
 CI 和 Performance 只在 canary 写入 Rust 依赖缓存。PR 读取基线缓存，避免在每个 PR 的合并引用下重复保存。
 缓存未命中时仍按锁文件构建。不同平台、工具链和编译配置保留各自的缓存键。

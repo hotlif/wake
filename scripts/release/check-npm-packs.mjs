@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import assert from 'node:assert/strict'
@@ -92,8 +92,9 @@ for (const [name, dependencyVersion] of Object.entries(
 
 // `npm pack` is intentionally a publication-consumer compatibility check. When this script is
 // launched by Yarn, npm_execpath points at Yarn and must not be reused as though it were npm.
+const artifactMode = process.env.WAKE_PACK_ARTIFACTS
+assert.ok(!artifactMode || ['consumer', 'all'].includes(artifactMode), 'Unknown WAKE_PACK_ARTIFACTS mode')
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-const npmPrefix = []
 
 for (const { directory, value: packageManifest } of manifests) {
   const isWake = directory === wakePackageDir
@@ -108,9 +109,13 @@ for (const { directory, value: packageManifest } of manifests) {
   const nativeVerification = isJavaScript || addon
     ? undefined
     : verifyNativePackage(resolve(root, directory))
+  // Release jobs archive every target. CI installs just the runtime and host packages.
+  const consumer = isWake || isDom || isCss || core || addon || nativeVerification !== undefined
+  const publishArtifact = artifactMode === 'all' || (artifactMode === 'consumer' && consumer)
+  const destination = publishArtifact ? ['--pack-destination', '../../artifacts'] : ['--dry-run']
   const output = execFileSync(
     npmCommand,
-    [...npmPrefix, 'pack', '--dry-run', '--ignore-scripts', '--json'],
+    ['pack', ...destination, '--ignore-scripts', '--json'],
     {
       cwd: resolve(root, directory),
       encoding: 'utf8',
@@ -118,6 +123,10 @@ for (const { directory, value: packageManifest } of manifests) {
     },
   )
   const [pack] = JSON.parse(output)
+  if (publishArtifact) {
+    const archive = resolve(root, 'artifacts', pack.filename)
+    assert.equal(statSync(archive).size, pack.size, 'Packed archive size mismatch: ' + directory)
+  }
   const files = pack.files.map((file) => file.path)
   const nativeFiles = files.filter((file) => file.endsWith('.node'))
   if (isJavaScript && (nativeFiles.length !== 0 || files.some(file => /(?:^|\/)wake(?:\.exe)?$/.test(file)))) {

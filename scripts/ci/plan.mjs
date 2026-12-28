@@ -3,7 +3,7 @@ import { appendFileSync, readFileSync } from 'node:fs'
 import { relative, dirname } from 'node:path'
 
 const all = ['js', 'native', 'wasm', 'browser', 'rust', 'lint', 'architecture', 'docs', 'css',
-  'types', 'memory', 'bench', 'syntax', 'performance', 'full']
+  'types', 'test262', 'miri', 'loom', 'bench', 'syntax', 'performance', 'full']
 const v8 = ['wake_ecma_vm', 'wake_js_runtime', 'wake_test', 'wake_test_host']
 const read = path => JSON.parse(readFileSync(path, 'utf8'))
 
@@ -51,11 +51,20 @@ function yarnGraph() {
   return { graph, directories }
 }
 
-function matrix(crates) {
+function nativeMatrix(linuxOnly = false) {
+  const include = [{ os: 'ubuntu-latest', target: 'x86_64-unknown-linux-gnu',
+    platform: 'linux-x64-gnu', package_dir: 'wake-linux-x64-gnu' }]
+  if (!linuxOnly) include.push({ os: 'windows-latest', target: 'x86_64-pc-windows-msvc',
+    platform: 'win32-x64-msvc', package_dir: 'wake-win32-x64-msvc' })
+  return { include }
+}
+
+function matrix(crates, linuxOnly = false) {
   const flags = names => names.map(name => '-p ' + name).join(' ')
   const windows = { os: 'windows-latest', target: 'x86_64-pc-windows-msvc' }
   const include = [{ os: 'ubuntu-latest', target: 'x86_64-unknown-linux-gnu',
     packages: crates ? flags(crates) : '--workspace' }]
+  if (linuxOnly) return { include }
   const regular = crates ? flags(crates.filter(name => !v8.includes(name)))
     : '--workspace ' + v8.map(name => '--exclude ' + name).join(' ')
   const host = flags(crates ? crates.filter(name => v8.includes(name)) : v8)
@@ -65,7 +74,7 @@ function matrix(crates) {
 }
 
 function complete(reason) {
-  return { jobs: all, tests: matrix(), packages: [], reason }
+  return { jobs: all, tests: matrix(), native: nativeMatrix(), packages: [], reason }
 }
 
 export function plan(paths, { full = false } = {}) {
@@ -113,18 +122,22 @@ export function plan(paths, { full = false } = {}) {
     const impacted = affected(graph, sources)
     crates = [...new Set([...impacted, ...tests])].sort()
     add('rust', 'architecture')
+    if (crates.includes('wake_dataflow_engine')) add('loom', 'miri')
+    if (crates.includes('wake_ecma_ast')) add('miri')
     if (sources.length) {
       // CLI fixtures, bundled runtimes and generated inputs are not all Cargo edges.
       if (['wake_bundler', 'wake_compiler', 'wake_compiler_core', 'wake_common',
         'wake_dataflow_engine', 'wake_resolver', 'wake_ecma_parser'].some(n => impacted.has(n))) {
-        return complete('Shared compiler or runtime dependency')
+        const result = complete('Shared compiler or runtime dependency')
+        result.jobs = all.filter(job => !['miri', 'loom'].includes(job) || jobs.has(job))
+        return result
       }
       if (impacted.has('wake_node') || impacted.has('wake_cli') || impacted.has('wake_launcher')) {
         add('native', 'browser', 'performance', 'bench', 'types', 'docs', 'css')
       }
       if (impacted.has('wake_browser') || crates.some(n => n.startsWith('wake_test'))) add('browser')
       if (impacted.has('wake_lint_lsp') || impacted.has('wake_app')) add('lint')
-      if (impacted.has('wake_ecma_vm') || impacted.has('wake_js_runtime')) add('memory')
+      if (impacted.has('wake_ecma_vm') || impacted.has('wake_js_runtime')) add('test262')
       if (crates.some(n => n.startsWith('wake_css'))) add('css')
       if (impacted.has('wake_docs')) add('docs')
     }
@@ -144,12 +157,20 @@ export function plan(paths, { full = false } = {}) {
     if (roots.includes('@crab-dev/wake-polyfill')) add('polyfill', 'native', 'browser')
     if (roots.includes('@crab-dev/wake-lint-sdk')) add('lint', 'native')
   }
+  if (jobs.has('bench')) jobs.delete('perf-tests')
   if (jobs.has('performance')) add('native')
   if (jobs.has('native') || jobs.has('browser')) add('wasm')
   if (jobs.has('native')) jobs.delete('dom-tests')
   if ([...jobs].some(j => !['content', 'perf-tests'].includes(j))) add('js')
   if (jobs.has('docs')) jobs.delete('content')
-  return { jobs: [...jobs].sort(), packages, tests: matrix(crates), reason: 'Changed paths: ' + paths.length }
+  const checkerOnly = paths.every(path => path === 'scripts/conformance/check-typescript-checker.mjs' ||
+    path.startsWith('conformance/typescript-checker/'))
+  // Keep both runners for filesystem, process, runtime and other platform-sensitive suites.
+  const portableTests = tests.length > 0 && !sources.length &&
+    tests.every(name => ['wake_css_language', 'wake_css', 'wake_ecma_ast', 'wake_ecma_parser'].includes(name)) &&
+    !paths.some(path => /windows|win32|msvc|platform|native|path|file_system/i.test(path))
+  return { jobs: [...jobs].sort(), packages, tests: matrix(crates, portableTests),
+    native: nativeMatrix(checkerOnly), reason: 'Changed paths: ' + paths.length }
 }
 
 function select(args) {
@@ -180,10 +201,11 @@ if (import.meta.main) {
   }
   console.log(JSON.stringify(result, null, 2))
   if (process.env.GITHUB_OUTPUT) {
-    for (const key of ['jobs', 'tests']) appendFileSync(process.env.GITHUB_OUTPUT, key + '=' + JSON.stringify(result[key]) + '\n')
+    for (const key of ['jobs', 'tests', 'native']) appendFileSync(process.env.GITHUB_OUTPUT, key + '=' + JSON.stringify(result[key]) + '\n')
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
       '### CI selection', result.reason, 'Jobs: ' + result.jobs.join(', '),
       'Rust: ' + (result.jobs.includes('rust') ? result.tests.include[0].packages : 'skipped'),
+      'Native: ' + (result.jobs.includes('native') ? result.native.include.map(row => row.platform).join(', ') : 'skipped'),
       'Yarn: ' + (result.packages.join(', ') || 'see jobs'), '',
     ].join('\n\n'))
   }

@@ -8,6 +8,8 @@ on:
     outputs:
       jobs:
         value: ${{ jobs.select.outputs.jobs }}
+      native:
+        value: ${{ jobs.select.outputs.native }}
       tests:
         value: ${{ jobs.select.outputs.tests }}
 
@@ -19,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       jobs: ${{ steps.plan.outputs.jobs }}
+      native: ${{ steps.plan.outputs.native }}
       tests: ${{ steps.plan.outputs.tests }}
     steps:
       - uses: actions/checkout@v7

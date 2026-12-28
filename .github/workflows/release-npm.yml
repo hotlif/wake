@@ -281,9 +281,8 @@ jobs:
       - run: node scripts/build/stage-core.mjs ${{ matrix.suffix }}
       - run: corepack yarn npm:pack:check
         env:
+          WAKE_PACK_ARTIFACTS: all
           WAKE_PACK_TARGETS: npm/${{ matrix.package_dir }},npm/wake-core-${{ matrix.suffix }}
-      - run: npm pack ./npm/wake-core-${{ matrix.suffix }} --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts
       - uses: actions/upload-artifact@v7
         with:
           name: npm-${{ matrix.suffix }}
@@ -371,9 +370,8 @@ jobs:
       - run: node scripts/build/stage-core.mjs ${{ matrix.suffix }}
       - run: corepack yarn npm:pack:check
         env:
+          WAKE_PACK_ARTIFACTS: all
           WAKE_PACK_TARGETS: npm/${{ matrix.package_dir }},npm/wake-core-${{ matrix.suffix }}
-      - run: npm pack ./npm/wake-core-${{ matrix.suffix }} --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts
       - uses: actions/upload-artifact@v7
         with:
           name: npm-${{ matrix.suffix }}
@@ -405,15 +403,8 @@ jobs:
       - run: node scripts/build/stage-core.mjs
       - run: corepack yarn npm:pack:check
         env:
+          WAKE_PACK_ARTIFACTS: all
           WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/wake-lint-sdk,npm/dependencies,npm/federation,npm/wake-core
-      - run: npm pack ./npm/wake-core --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/wake --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/css --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/wake-polyfill --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/dependencies --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/federation --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/wake-lint-sdk --ignore-scripts --pack-destination artifacts
       - uses: actions/upload-artifact@v7
         with:
           name: npm-javascript

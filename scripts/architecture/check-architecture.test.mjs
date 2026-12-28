@@ -1599,7 +1599,6 @@ test('embedded V8 conformance uses one immutable selected Test262 ES2024 manifes
   for (const platform of [
     'windows-latest',
     'ubuntu-24.04',
-    'ubuntu-24.04-arm',
     'macos-15',
     'macos-15-intel',
   ]) {
@@ -1664,9 +1663,11 @@ test('system browser evidence separates experimental publication from stable rea
   assert.match(identityExample, /WAKE_SYSTEM_BROWSER_PATH/)
   assert.match(ci, /check-system-browser-conformance\.mjs/)
   assert.match(ci, /--identity/)
-  assert.match(ci, /--unavailable true/)
+  assert.match(ci, /--target linux-arm64-gnu --unavailable true/)
+  assert.match(ci, /name: browser-evidence-ci-linux-arm64-gnu/)
+  assert.doesNotMatch(ci, /ubuntu-24\.04-arm/)
   assert.match(ci, /--stable-readiness blocked/)
-  assert.match(ci, /browser-stable-readiness:/)
+  assert.match(ci, /name: browser-stable-readiness-ci/)
   assert.match(ci, /WAKE_SYSTEM_BROWSER_PATH: \$\{\{ matrix\.browser_path \}\}/)
   for (const browserPath of [
     'C:/Program Files/Google/Chrome/Application/chrome.exe',

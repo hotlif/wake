@@ -91,6 +91,8 @@ jobs:
       version: ${{ steps.extension-version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
@@ -125,7 +127,12 @@ jobs:
       - run: corepack yarn npm:build
         env:
           WAKE_CLI: ./target/release/wake
+      # Standalone tag and manual builds have no main CI to supply these checks.
+      - id: scope
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/canary')
+        run: node scripts/ci/plan.mjs
       - run: corepack yarn release:check
+        if: ${{ !contains(fromJSON(steps.scope.outputs.jobs || '[]'), 'architecture') }}
       - run: corepack yarn workspace crab-css check
         env:
           WAKE_BIN: ${{ github.workspace }}/target/release/wake
@@ -138,6 +145,7 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
       - run: corepack yarn architecture:check
+        if: ${{ !contains(fromJSON(steps.scope.outputs.jobs || '[]'), 'architecture') }}
 
   extension-host:
     runs-on: ubuntu-24.04
