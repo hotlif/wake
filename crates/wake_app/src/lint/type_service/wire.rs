@@ -1,4 +1,4 @@
-//! Private TypeScript 7.0.2 AST wire v5 address adapter. No backend AST escapes this module.
+//! Private TypeScript 7.1.2 AST wire v10 address adapter. No backend AST escapes this module.
 //! The wire layout is verified against the installed native API, not a public Wake AST contract.
 use crate::WakeError;
 use std::collections::BTreeMap;
@@ -109,7 +109,7 @@ pub(super) type EnumMemberValues = BTreeMap<u32, JsString>;
 
 pub(super) struct WireSource<'source> {
     source: &'source str,
-    path: String,
+    file_id: u64,
     nodes: Vec<NodeAddress>,
     addresses: Vec<u32>,
     children: Vec<u32>,
@@ -132,7 +132,7 @@ impl<'source> WireSource<'source> {
                 .ok_or_else(|| invalid("truncated wire word"))?;
             Ok(u32::from_le_bytes(value.try_into().expect("four bytes")))
         };
-        if word(0)? >> 24 != 5 {
+        if word(0)? >> 24 != 10 {
             return Err(invalid("unsupported AST wire version"));
         }
         let table = word(24)? as usize;
@@ -140,7 +140,11 @@ impl<'source> WireSource<'source> {
         let extended = word(32)? as usize;
         let structured = word(36)? as usize;
         let nodes = word(40)? as usize;
-        let sections_valid = 44 <= table
+        let file_id = u64::from(word(44)?) | (u64::from(word(48)?) << 32);
+        if file_id == 0 {
+            return Err(invalid("missing source file identity"));
+        }
+        let sections_valid = 64 <= table
             && table <= strings
             && strings <= extended
             && extended <= structured
@@ -288,7 +292,7 @@ impl<'source> WireSource<'source> {
         expression_roots.sort_unstable_by_key(|index| records[*index as usize].end);
         Ok(Self {
             source,
-            path: backend_path.to_owned(),
+            file_id,
             nodes: records,
             addresses,
             children,
@@ -320,7 +324,7 @@ impl<'source> WireSource<'source> {
             .enumerate()
             .filter_map(|(index, node)| {
                 if matches!(node.kind, 172 | 173 | 303 | 304) {
-                    // TypeScript 7.0.2 wire kind 10 is a string literal. A quoted property
+                    // TypeScript 7.1.2 wire kind 10 is a string literal. A quoted property
                     // name is a direct declaration child; computed and synthetic names are not.
                     let first = self
                         .children
@@ -366,7 +370,7 @@ impl<'source> WireSource<'source> {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| node.kind == 306) // TypeScript 7.0.2 EnumMember.
+            .filter(|(_, node)| node.kind == 306) // TypeScript 7.1.2 EnumMember.
             .filter_map(|(index, member)| {
                 let first = self
                     .children
@@ -440,7 +444,7 @@ impl<'source> WireSource<'source> {
     }
 
     fn handle(&self, index: u32) -> String {
-        format!("{index}.{}.{}", self.nodes[index as usize].kind, self.path)
+        format!("{index}.#{}", self.file_id)
     }
 
     pub(super) fn address(&self, kind: u32, span: Span) -> Result<String, WakeError> {
@@ -658,13 +662,14 @@ mod tests {
         fn put(bytes: &mut [u8], offset: usize, value: u32) {
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
-        let offsets = 44;
+        let offsets = 64;
         let strings = offsets + 16;
         let extended = strings + source.len() + path.len();
         let structured = extended + 12;
         let nodes = structured;
         let mut bytes = vec![0; nodes + 3 * 28];
-        put(&mut bytes, 0, 5 << 24);
+        put(&mut bytes, 0, 10 << 24);
+        put(&mut bytes, 44, 7);
         for (field, value) in [
             (24, offsets),
             (28, strings),
@@ -790,7 +795,7 @@ mod tests {
         let wire = WireSource::parse(&bytes, source, &path, true).unwrap();
         let span = wake_common::Span::new(start as u32, end as u32);
         let address = wire.address(214, span).unwrap();
-        assert!(address.starts_with("2.214."));
+        assert_eq!(address, "2.#7");
         assert!(wire.address(214, Span::new(4, end as u32)).is_err());
         assert!(
             wire.address(

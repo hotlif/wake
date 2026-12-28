@@ -21,7 +21,7 @@ pub(super) struct ProjectId {
 }
 
 struct Project {
-    id: String,
+    handle: u64,
     config: PathBuf,
     files: BTreeMap<PathBuf, PathBuf>,
 }
@@ -86,9 +86,11 @@ impl TypeProject {
         let initialized = process.request("initialize", Value::Null, |method, path| {
             filesystem.callback(method, path)
         })?;
-        let case_sensitive = initialized["useCaseSensitiveFileNames"]
-            .as_bool()
-            .ok_or_else(|| failure("invalid initialize response"))?;
+        let case_sensitive = match initialized["caseSensitivity"].as_u64() {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Err(failure("invalid initialize response")),
+        };
         if key(&absolute(&initialized["currentDirectory"])?, case_sensitive)
             != key(root, case_sensitive)
         {
@@ -102,7 +104,7 @@ impl TypeProject {
             return Err(failure("duplicate configuration paths"));
         }
         let response = process.request(
-            "updateSnapshot",
+            "createSnapshot",
             json!({"openProjects":configurations}),
             |method, path| filesystem.callback(method, path),
         )?;
@@ -115,6 +117,7 @@ impl TypeProject {
             .ok_or_else(|| failure("invalid or oversized project list"))?;
         let mut projects = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut handles = BTreeSet::new();
         let mut files = 0usize;
         for entry in entries {
             let config = absolute(&entry["configFileName"])?;
@@ -122,18 +125,19 @@ impl TypeProject {
             let config_key = key(&config, case_sensitive);
             if key(&id, case_sensitive) != config_key
                 || !seen.insert(config_key)
-                || !entry["compilerOptions"].is_object()
+                || !entry["parsedCommandLine"]["options"].is_object()
             {
                 return Err(failure("invalid or duplicate project identity"));
             }
-            let roots = entry["rootFiles"]
+            let roots = entry["parsedCommandLine"]["fileNames"]
                 .as_array()
                 .filter(|paths| paths.len() <= 100_000)
                 .ok_or_else(|| failure("invalid project root list"))?;
             for path in roots {
                 absolute(path)?;
             }
-            let id = entry["id"].as_str().expect("validated path").to_owned();
+            let id = entry["handle"].as_u64().filter(|id| handles.insert(*id))
+                .ok_or_else(|| failure("invalid or duplicate project handle"))?;
             for (method, label) in [
                 ("getConfigFileParsingDiagnostics", "configuration"),
                 ("getGlobalDiagnostics", "global environment"),
@@ -175,7 +179,7 @@ impl TypeProject {
                 .map(|value| absolute(value).map(|path| (key(&path, case_sensitive), path)))
                 .collect::<Result<BTreeMap<_, _>, _>>()?;
             projects.push(Project {
-                id,
+                handle: id,
                 config,
                 files: names,
             });
@@ -246,7 +250,7 @@ impl TypeProject {
         method: &str,
         mut params: Value,
     ) -> Result<Value, WakeError> {
-        let id = self.selected(project)?.id.clone();
+        let id = self.selected(project)?.handle;
         let fields = params
             .as_object_mut()
             .ok_or_else(|| failure("query parameters must be an object"))?;

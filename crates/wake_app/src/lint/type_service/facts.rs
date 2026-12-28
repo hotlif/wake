@@ -399,7 +399,7 @@ impl Collector<'_> {
     fn property_readonly(&mut self, property: &Value) -> Result<Option<bool>, WakeError> {
         let symbol_flags = flags(&property["flags"])?;
         let check_flags = flags(&property["checkFlags"])?;
-        // Pinned TypeScript 7.0.2 CheckFlags.Readonly and Mapped describe effective permissions,
+        // Pinned TypeScript 7.1.2 CheckFlags.Readonly and Mapped describe effective permissions,
         // including +/-readonly and key remapping. Their declarations may retain the old modifier
         // or be absent, so do not fall back to source modifiers for those symbols.
         if check_flags & 8 != 0 {

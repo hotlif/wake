@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use wake_common::{FileSystem, fs::normalize};
 use wake_resolver::{ResolutionEnvironment, ResolveOptions};
 
-const VERSION: &str = "7.0.2";
+const VERSION: &str = "7.1.2";
 
 #[derive(Debug)]
 pub(super) struct Backend {
@@ -201,11 +201,11 @@ mod tests {
                     if fault == "undeclared" {
                         "{}".to_owned()
                     } else {
-                        json!({"devDependencies":{"compiler-alias":"npm:typescript@7.0.2"}})
+                        json!({"devDependencies":{"compiler-alias":"npm:typescript@7.1.2"}})
                             .to_string()
                     },
                 );
-                let compiler_metadata = json!({"name":if fault == "compiler-name" {"other"}else{"typescript"},"version":if fault == "compiler-version" {"6.0.2"}else{"7.0.2"},"optionalDependencies":{&package:if fault == "dependency-version"{"7.0.1"}else{"7.0.2"}}});
+                let compiler_metadata = json!({"name":if fault == "compiler-name" {"other"}else{"typescript"},"version":if fault == "compiler-version" {"6.0.2"}else{"7.1.2"},"optionalDependencies":{&package:if fault == "dependency-version"{"7.0.1"}else{"7.1.2"}}});
                 disk.insert(
                     compiler.join("package.json"),
                     if fault == "oversized" {
@@ -214,7 +214,7 @@ mod tests {
                         compiler_metadata.to_string()
                     },
                 );
-                disk.insert(platform.join("package.json"), json!({"name":if fault == "platform-name" {"wrong"}else{&package},"version":if fault == "platform-version"{"7.0.1"}else{"7.0.2"},"os":[if fault=="platform-os"{"wrong"}else{npm_os}],"cpu":[if fault=="platform-cpu"{"wrong"}else{npm_cpu}]}).to_string());
+                disk.insert(platform.join("package.json"), json!({"name":if fault == "platform-name" {"wrong"}else{&package},"version":if fault == "platform-version"{"7.0.1"}else{"7.1.2"},"os":[if fault=="platform-os"{"wrong"}else{npm_os}],"cpu":[if fault=="platform-cpu"{"wrong"}else{npm_cpu}]}).to_string());
                 if fault != "missing-executable" {
                     disk.insert(&executable, "native executable fixture");
                 }
@@ -286,13 +286,13 @@ mod tests {
             .unwrap();
         let snapshot = service
             .request(
-                "updateSnapshot",
+                "createSnapshot",
                 json!({"openProjects":[config]}),
                 |method, path| fs.callback(method, path),
             )
             .unwrap();
         let params =
-            json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["id"]});
+            json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["handle"]});
         for method in [
             "getConfigFileParsingDiagnostics",
             "getGlobalDiagnostics",
@@ -308,7 +308,7 @@ mod tests {
                 "{method}: {diagnostics}"
             );
         }
-        let encoded = service.request("getSourceFile", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["id"],"file":file}), |method,path| fs.callback(method,path)).unwrap();
+        let encoded = service.request("getSourceFile", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["handle"],"file":file}), |method,path| fs.callback(method,path)).unwrap();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(encoded["data"].as_str().unwrap())
             .unwrap();
@@ -316,7 +316,7 @@ mod tests {
             &bytes,
             source,
             &file,
-            initialized["useCaseSensitiveFileNames"].as_bool().unwrap(),
+            initialized["caseSensitivity"].as_u64().unwrap() == 1,
         )
         .unwrap();
         let address = wire
@@ -328,8 +328,8 @@ mod tests {
                 ),
             )
             .unwrap();
-        let typed = service.request("getTypeAtLocation", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["id"],"location":address}), |method,path| fs.callback(method,path)).unwrap();
-        assert_eq!(service.request("typeToString", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["id"],"type":typed["id"]}), |method,path| fs.callback(method,path)).unwrap(), "Promise<number>");
+        let typed = service.request("getTypeAtLocation", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["handle"],"location":address}), |method,path| fs.callback(method,path)).unwrap();
+        assert_eq!(service.request("typeToString", json!({"snapshot":snapshot["snapshot"],"project":snapshot["projects"][0]["handle"],"type":typed["id"]}), |method,path| fs.callback(method,path)).unwrap(), "Promise<number>");
         assert!(
             fs.observed_paths()
                 .iter()
@@ -370,11 +370,9 @@ mod tests {
             root
         );
         service.shutdown();
-        assert!(
-            Backend::locate(&environment, &root, "typescript")
-                .unwrap_err()
-                .message
-                .contains("7.0.2")
+        assert_eq!(
+            Backend::locate(&environment, &root, "typescript").unwrap().executable,
+            backend.executable
         );
     }
 }
