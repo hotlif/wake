@@ -430,7 +430,7 @@ test('Changesets and the publisher cover exactly the public Wake npm packages', 
   const main = JSON.parse(read('npm/wake/package.json'))
   const order = publicationOrder(main)
   assert.deepEqual(order.toSorted(), names)
-  assert.equal(archiveName('wake-polyfill', '1.2.3'), 'wake-polyfill-1.2.3.tgz')
+  assert.equal(archiveName('@crab-dev/wake-polyfill', '1.2.3'), 'crab-dev-wake-polyfill-1.2.3.tgz')
   assert.equal(archiveName(main.name, '1.2.3'), 'crab-dev-wake-1.2.3.tgz')
   assert.deepEqual(order.slice(-6), ['@crab-dev/dependencies', '@crab-dev/css', '@crab-dev/aot-dom', '@crab-dev/wake-lint-sdk', main.name, '@crab-dev/federation'])
 })

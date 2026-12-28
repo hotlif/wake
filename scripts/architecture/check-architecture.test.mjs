@@ -196,11 +196,11 @@ function beforeCfgTestModule(source, repositoryPath) {
   return source.slice(0, marker.index)
 }
 
-test('parser cache identity covers erased type dependencies', () => {
+test('parser cache identity covers scoped polyfill imports', () => {
   assert.match(
     readWorkspace('crates/wake_ecma_parser/src/lib.rs'),
-    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-ecma-parser-v67"/,
-    'erased wildcard type requests must invalidate parsed modules',
+    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-ecma-parser-v68"/,
+    'scoped polyfill imports must invalidate parsed modules',
   )
 })
 

@@ -67,7 +67,7 @@ pub fn inject<'a>(
     imports.extend_from_slice(&program.body[..directives]);
     let mut edges = Vec::with_capacity(deps.len() + modules.len());
     for (module, origin) in modules {
-        let specifier = format!("wake-polyfill/{module}");
+        let specifier = format!("@crab-dev/wake-polyfill/{module}");
         if deps
             .iter()
             .any(|d| d.kind == DependencyKind::Import && d.specifier.as_str() == Some(&specifier))

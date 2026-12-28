@@ -1522,6 +1522,7 @@ node --import ./npm/wake/test/select-built-native.mjs scripts/performance/check-
 ### PR 的 npm 安装与启动对比
 
 Performance 在 Windows x64 和 Linux x64 glibc 分别复用 CI 的 `npm-consumer-<平台>`。
+同一提交匹配多轮 CI 时，排除已取消的运行，按运行 ID 选择最新一轮。等待该轮对应平台的产物，不回退到旧包。
 对照为目标分支提交，候选为 CI 实际检出的 PR 合并提交。保留源 PR 头、目标提交、合并提交和两侧
 CI 运行编号。相同平台的两侧在同一 runner 上测量，禁止跨平台或把 CI 的非 LTO 构建与发布构建混比。
 旧 CI 若只存了完整版，则用同一提交的 `stage-core.mjs`、完整版 JS 和原生绑定重新打包 Core。

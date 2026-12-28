@@ -15,7 +15,7 @@
     "native:build": "node scripts/build/build-native.mjs",
     "browser:build": "node scripts/build/build-browser.mjs",
     "npm:build:check": "node scripts/build/build-libraries.mjs --check && node --test scripts/build/build-libraries.test.mjs",
-    "npm:test": "yarn workspaces foreach -A --include '@crab-dev/*' --include wake-polyfill run test",
+    "npm:test": "yarn workspaces foreach -A --include '@crab-dev/*' run test",
     "npm:typecheck": "yarn npm:typecheck:src && yarn workspaces foreach -A --include '@crab-dev/*' run typecheck",
     "npm:typecheck:src": "node scripts/shared/typecheck.mjs npm/css/tsconfig.json npm/aot-dom/tsconfig.json npm/wake/tsconfig.json npm/wake/tsconfig.workers.json",
     "docs:dev": "cargo run -q -p wake_cli -- docs dev .",
@@ -40,6 +40,7 @@
   "devDependencies": {
     "@changesets/cli": "3.2.0",
     "@crab-dev/wake": "workspace:*",
+    "@crab-dev/wake-polyfill": "workspace:*",
     "@napi-rs/cli": "3.12.0",
     "@types/node": "^26.6.12",
     "@typescript/native": "npm:typescript@7.1.2",
@@ -51,7 +52,6 @@
     "entities": "7.0.1",
     "happy-dom": "21.0.4",
     "typescript": "7.1.2",
-    "wake-polyfill": "workspace:*",
     "whatwg-mimetype": "3.0.0",
     "ws": "8.23.2"
   },

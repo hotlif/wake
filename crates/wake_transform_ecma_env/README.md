@@ -39,7 +39,7 @@ ES2023 在当前 Babel 清单中没有独立语法转换。正则转换共用 `r
 
 - Chrome 69 已具备的语法始终原生输出。比基线更旧的版本号仍可查询，但不会恢复旧版转换。已删除的转换名称不能用于 include 或 exclude。
 - 类字段转换仍有边界，包括装饰器、动态键和私有访问器。请用实际源码验证输出。
-- API 补丁由 [wake-polyfill](../../npm/wake-polyfill/README.md) 单独提供。
+- API 补丁由 [@crab-dev/wake-polyfill](../../npm/wake-polyfill/README.md) 单独提供。
 - 显式排除某项转换可能阻止依赖它的组合降级。兼容矩阵与测试用例都不代表某一旧浏览器上完整应用的运行保证。
 
 ## 扩展

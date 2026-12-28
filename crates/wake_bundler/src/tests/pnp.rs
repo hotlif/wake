@@ -412,9 +412,9 @@ fn pnp_bundle_runs_in_node() {
 fn only_injected_polyfills_use_the_application_pnp_issuer() {
     let data = r#"{"enableTopLevelFallback":false,"fallbackExclusionList":[],"fallbackPool":[],
       "packageRegistryData":[
-        [null,[[null,{"packageLocation":"./","packageDependencies":[["lib","1"],["wake-polyfill","1"]],"linkType":"SOFT"}]]],
+        [null,[[null,{"packageLocation":"./","packageDependencies":[["lib","1"],["@crab-dev/wake-polyfill","1"]],"linkType":"SOFT"}]]],
         ["lib",[["1",{"packageLocation":"./store/lib/","packageDependencies":[["lib","1"]],"linkType":"HARD"}]]],
-        ["wake-polyfill",[["1",{"packageLocation":"./store/polyfill/","packageDependencies":[["wake-polyfill","1"]],"linkType":"HARD"}]]]
+        ["@crab-dev/wake-polyfill",[["1",{"packageLocation":"./store/polyfill/","packageDependencies":[["@crab-dev/wake-polyfill","1"]],"linkType":"HARD"}]]]
       ]}"#;
     let fs = Arc::new(MemoryFileSystem::from_files([
         (
@@ -432,7 +432,7 @@ fn only_injected_polyfills_use_the_application_pnp_issuer() {
         ),
         (
             "store/polyfill/package.json",
-            r#"{"name":"wake-polyfill","exports":{"./*":"./*.js"}}"#.into(),
+            r#"{"name":"@crab-dev/wake-polyfill","exports":{"./*":"./*.js"}}"#.into(),
         ),
         (
             "store/polyfill/es.object.has-own.js",
@@ -461,7 +461,7 @@ fn only_injected_polyfills_use_the_application_pnp_issuer() {
     assert_eq!(b.task_exec_count(), 0);
     fs.insert(
         "store/lib/index.js",
-        "import 'wake-polyfill/es.object.has-own';",
+        "import '@crab-dev/wake-polyfill/es.object.has-own';",
     );
     let out = b.build(Path::new("src/index.js"));
     assert!(

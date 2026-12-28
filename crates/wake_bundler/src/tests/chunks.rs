@@ -847,11 +847,11 @@ fn polyfill_dependencies_stay_in_the_lazy_chunk_and_follow_target_changes() {
             "export function run(){return [2,1].toSorted().join(',')}",
         ),
         (
-            "node_modules/wake-polyfill/package.json",
-            r#"{"name":"wake-polyfill","exports":{"./*":"./modules/*.js"},"sideEffects":true}"#,
+            "node_modules/@crab-dev/wake-polyfill/package.json",
+            r#"{"name":"@crab-dev/wake-polyfill","exports":{"./*":"./modules/*.js"},"sideEffects":true}"#,
         ),
         (
-            "node_modules/wake-polyfill/modules/es.array.to-sorted.js",
+            "node_modules/@crab-dev/wake-polyfill/modules/es.array.to-sorted.js",
             "globalThis.patchHits=(globalThis.patchHits||0)+1;Array.prototype.toSorted=function(){return this.slice().sort()}",
         ),
     ]);
@@ -898,7 +898,7 @@ fn polyfill_dependencies_stay_in_the_lazy_chunk_and_follow_target_changes() {
 }
 
 #[test]
-#[ignore = "set WAKE_POLYFILL_FIXTURE to a project with wake-polyfill and core-js installed"]
+#[ignore = "set WAKE_POLYFILL_FIXTURE to a project with @crab-dev/wake-polyfill and core-js installed"]
 fn real_polyfill_runtime() {
     let root = PathBuf::from(std::env::var_os("WAKE_POLYFILL_FIXTURE").unwrap());
     for minify in [false, true] {
@@ -940,11 +940,11 @@ fn browser_polyfills_check_native_support_before_loading() {
     let fs = MemoryFileSystem::from_files([
         ("index.js", "globalThis.result=[1].toSorted()[0]"),
         (
-            "node_modules/wake-polyfill/package.json",
-            r#"{"name":"wake-polyfill","exports":{"./*":"./modules/*.js"},"sideEffects":true}"#,
+            "node_modules/@crab-dev/wake-polyfill/package.json",
+            r#"{"name":"@crab-dev/wake-polyfill","exports":{"./*":"./modules/*.js"},"sideEffects":true}"#,
         ),
         (
-            "node_modules/wake-polyfill/modules/es.array.to-sorted.js",
+            "node_modules/@crab-dev/wake-polyfill/modules/es.array.to-sorted.js",
             "import 'core-js/modules/es.array.to-sorted.js'",
         ),
         ("node_modules/core-js/package.json", r#"{"name":"core-js"}"#),

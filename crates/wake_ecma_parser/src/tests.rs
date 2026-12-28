@@ -2190,9 +2190,17 @@ fn runtime_polyfills_are_module_local_and_scope_aware() {
     assert_eq!(
         dependencies("70", true, source),
         [
-            "wake-polyfill/es.array.to-sorted",
-            "wake-polyfill/es.promise.all-settled"
+            "@crab-dev/wake-polyfill/es.array.to-sorted",
+            "@crab-dev/wake-polyfill/es.promise.all-settled"
         ]
+    );
+    assert_eq!(
+        dependencies(
+            "70",
+            true,
+            "import '@crab-dev/wake-polyfill/es.array.to-sorted'; [2,1].toSorted();"
+        ),
+        ["@crab-dev/wake-polyfill/es.array.to-sorted"]
     );
     assert!(dependencies("70", false, source).is_empty());
     assert!(dependencies("120", true, "Promise.allSettled([]);").is_empty());
@@ -2206,7 +2214,7 @@ fn runtime_polyfills_are_module_local_and_scope_aware() {
     );
     assert_eq!(
         dependencies("70", true, "const {groupBy}=Object; Object['groupBy']([]);"),
-        ["wake-polyfill/es.object.group-by"]
+        ["@crab-dev/wake-polyfill/es.object.group-by"]
     );
 }
 
@@ -2250,10 +2258,8 @@ fn polyfill_usage_above_chrome_69() {
         );
         assert!(!parsed.has_errors(), "{source} {:?}", parsed.diagnostics);
         assert!(
-            parsed
-                .dependencies
-                .iter()
-                .any(|d| d.specifier.as_str() == Some(format!("wake-polyfill/{module}").as_str())),
+            parsed.dependencies.iter().any(|d| d.specifier.as_str()
+                == Some(format!("@crab-dev/wake-polyfill/{module}").as_str())),
             "{source} {module} {:?}",
             parsed.dependencies
         );
@@ -2292,7 +2298,7 @@ fn polyfills_skip_unreachable_uses_and_shadowed_loop_names() {
                 .specifier
                 .as_str()
                 .unwrap()
-                .starts_with("wake-polyfill/")),
+                .starts_with("@crab-dev/wake-polyfill/")),
             "{source} {:?}",
             parsed.dependencies
         );
@@ -2324,7 +2330,7 @@ fn every_runtime_entry_has_a_usage_or_prerequisite() {
             },
         );
         assert!(!result.has_errors(), "{source} {:?}", result.diagnostics);
-        let expected = format!("wake-polyfill/{module}");
+        let expected = format!("@crab-dev/wake-polyfill/{module}");
         if !result
             .dependencies
             .iter()

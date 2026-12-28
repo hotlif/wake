@@ -121,6 +121,18 @@ test('select the right CI run for the PR, repository and revision, including a f
   assert.throws(() => validateRevision({ baseSha, headSha, revision }, baseSha, headSha, headSha))
 })
 
+test('duplicate CI runs for one head use the newest non-cancelled run in either API order', () => {
+  const options = { event: 'pull_request', sha: headSha, repo: 123, number: 38, branch: 'feature' }
+  const run = { event: options.event, head_sha: headSha, head_repository: { id: 123 },
+    head_branch: options.branch, pull_requests: [{ number: 38 }] }
+  const cancelled = { ...run, id: 49, conclusion: 'cancelled' }
+  const current = { ...run, id: 48, status: 'in_progress' }
+  const old = { ...run, id: 47, conclusion: 'success' }
+  assert.equal(pickRun([cancelled, current, old], options), current)
+  assert.equal(pickRun([old, current, cancelled], options), current)
+  assert.equal(pickRun([cancelled], options), undefined)
+})
+
 test('CI selection waits for the exact platform, never blocks on a missing base, requires the head', async () => {
   const ref = { sha: headSha, repo: { id: 7 }, ref: 'feature' }
   const name = 'npm-consumer-win32-x64-msvc'
