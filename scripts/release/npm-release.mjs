@@ -70,7 +70,7 @@ export async function waitForArchive(name, version, integrity, pause = delay) {
   const start = Date.now()
   // npm may acknowledge the upload several minutes before it serves the version.
   // Bound the cumulative backoff and never resend an accepted archive here.
-  let remaining = 10 * 60 * 1000
+  let remaining = 20 * 60 * 1000
   let backoff = 1000
   for (let attempt = 0; ; attempt++) {
     if (await registryHasArchive(name, version, integrity, `${start}-${attempt}`)) return

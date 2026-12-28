@@ -614,7 +614,7 @@ test('publication waits for exact platform bytes before dependent packages', asy
   lookup.mock.mockImplementation(async () => new Response(null, { status: 404 }))
   delays.length = 0
   await assert.rejects(wait(), /not visible/)
-  assert.equal(delays.reduce((sum, value) => sum + value, 0), 600000)
+  assert.equal(delays.reduce((sum, value) => sum + value, 0), 1200000)
   delays.length = 0
   lookup.mock.mockImplementation(async () => new Response(null, { status: 403 }))
   await assert.rejects(wait(), /403/)
@@ -627,11 +627,11 @@ test('post-publish verification tolerates a delayed registry update without reus
   t.mock.method(globalThis, 'fetch', async url => {
     const stale = urls.has(url)
     urls.add(url)
-    if (stale || elapsed < 193000) return new Response(null, { status: 404 })
+    if (stale || elapsed < 915000) return new Response(null, { status: 404 })
     return Response.json({ dist: { integrity: 'sha512-ok' } })
   })
   await waitForArchive('@crab-dev/wake-darwin-arm64', '0.7.0', 'sha512-ok', async ms => { elapsed += ms })
-  assert.ok(elapsed >= 193000 && elapsed <= 223000)
+  assert.ok(elapsed >= 915000 && elapsed <= 945000)
 })
 
 test('incremental PRs select the same scope in CI, syntax and performance', () => {
