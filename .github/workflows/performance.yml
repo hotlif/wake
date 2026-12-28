@@ -71,6 +71,8 @@ jobs:
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
       - name: Test performance report and history policy
+        # Push and PR tests are owned by CI (quick or bench-smoke).
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: node --test scripts/performance/*.test.mjs
       - name: Compare benchmarks and validate outputs
         id: performance
@@ -141,29 +143,10 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  # Wait on one Linux runner, in parallel with Criterion. Do not occupy a
-  # Windows runner until both platform archives are available.
-  npm-ready:
-    needs: plan
-    if: github.event_name == 'pull_request' && contains(fromJSON(needs.plan.outputs.jobs), 'performance')
-    runs-on: ubuntu-latest
-    timeout-minutes: 50
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 26
-          check-latest: true
-      - run: node scripts/performance/npm-artifacts.mjs --wait
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-
   npm:
     name: npm comparison / ${{ matrix.platform }}
-    needs: npm-ready
+    needs: benchmark
+    if: github.event_name == 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -235,11 +218,3 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
-
-  gate:
-    name: key performance gate
-    needs: [plan, benchmark, npm]
-    if: always() && github.event_name == 'pull_request' && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'performance')
-    runs-on: ubuntu-latest
-    steps:
-      - run: test "${{ needs.benchmark.result }}" = success && test "${{ needs.npm.result }}" = success

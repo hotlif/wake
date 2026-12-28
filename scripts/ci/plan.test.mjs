@@ -88,3 +88,26 @@ test('syntax tooling and ignored browser fixtures keep their dedicated checks', 
   assert.ok(select('tools/wake_conformance/src/lib.rs').includes('syntax'))
   assert.ok(select('crates/wake_test/tests/aot_dom_conformance.rs').includes('browser'))
 })
+
+test('only isolated checker edits use a single native platform', () => {
+  const checker = 'scripts/conformance/check-typescript-checker.mjs'
+  assert.deepEqual(plan([checker]).native.include.map(row => row.platform), ['linux-x64-gnu'])
+  for (const other of ['Cargo.lock', 'npm/aot-dom/test/spread.test.mjs', 'crates/wake_cli/src/main.rs']) {
+    assert.equal(plan([checker, other]).native.include.length, 2)
+  }
+})
+
+test('platform and memory model changes retain their dedicated checks', () => {
+  assert.equal(plan(['crates/wake_css_language/src/tests.rs']).tests.include.length, 1)
+  assert.equal(plan(['crates/wake_css_language/tests/windows.rs']).tests.include.length, 2)
+  assert.ok(select('crates/wake_dataflow_engine/tests/loom_single_flight.rs').includes('loom'))
+  assert.ok(select('crates/wake_ecma_ast/src/lib.rs').includes('miri'))
+  assert.ok(!select('crates/wake_bundler/src/lib.rs').includes('loom'))
+  assert.ok(select('Cargo.lock').includes('loom'))
+})
+
+test('a benchmark change owns the performance unit tests even in a mixed PR', () => {
+  const jobs = select('crates/wake_css_language/benches/styles.rs', 'scripts/performance/summary.test.mjs')
+  assert.ok(jobs.includes('bench'))
+  assert.ok(!jobs.includes('perf-tests'))
+})

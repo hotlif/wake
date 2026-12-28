@@ -146,7 +146,7 @@ test('daily canary and ordinary PRs need only Intel CDP, with full macOS on sche
   assert.ok(!smoke.steps.some(step => step.uses?.startsWith('actions/download-artifact@')))
   const browser = jobs['browser-conformance']
   assert.deepEqual(browser.strategy.matrix.include.map(row => row.target),
-    ['win32-x64-msvc', 'linux-x64-gnu', 'linux-arm64-gnu'])
+    ['win32-x64-msvc', 'linux-x64-gnu'])
   const full = jobs['macos-browser']
   assert.equal(full.if, `inputs.release_macos || ${fullCI}`)
   assert.deepEqual(full.strategy.matrix.include.map(row => row.target).sort(), ['darwin-arm64', 'darwin-x64'])
@@ -214,13 +214,17 @@ test('CI builds each native package and the portable WASM once and compiles only
       const download = steps.findIndex(step => step.with?.name === artifact)
       assert.ok(download > gate)
       assert.equal(steps[gate].if, name === 'browser-conformance'
-        ? `${steps[download].if} && !inputs.release_macos` : steps[download].if)
+        ? "${{ !inputs.release_macos }}" : steps[download].if)
       assert.equal(steps[download].with['run-id'], undefined)
     }
     assert.ok(jobs[name].steps.some(step => step.uses?.startsWith('actions/download-artifact@')
       && step.with.name === 'browser-compiler' && step.with.path === 'npm/wake/dist/browser'))
   }
-  assert.equal(jobs['browser-stable-readiness'].needs, 'plan')
+  assert.equal(jobs['browser-stable-readiness'], undefined)
+  const browserSteps = jobs['browser-conformance'].steps
+  for (const name of ['browser-stable-readiness-ci', 'browser-evidence-ci-linux-arm64-gnu']) {
+    assert.equal(browserSteps.find(step => step.with?.name === name).if, "matrix.target == 'linux-x64-gnu'")
+  }
   const worker = jobs['browser-conformance'].steps.find(step => step.name === 'Worker WASM and local preview conformance')
   assert.equal(worker.run, 'cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1')
   const packages = jobs['npm-package-artifacts']
@@ -228,7 +232,7 @@ test('CI builds each native package and the portable WASM once and compiles only
   assert.equal(packages.env.CARGO_PROFILE_RELEASE_OPT_LEVEL, 's')
   assert.equal(packages.env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS, '1')
   assert.doesNotMatch(read('.github/workflows/release-npm.yml'), /CARGO_PROFILE_RELEASE_(LTO|OPT_LEVEL|CODEGEN_UNITS)|native:build --ci/)
-  assert.deepEqual(packages.strategy.matrix.include.map(row => row.platform).sort(), ['linux-x64-gnu', 'win32-x64-msvc'])
+  assert.deepEqual(plan([]).native.include.map(row => row.platform).sort(), ['linux-x64-gnu', 'win32-x64-msvc'])
   for (const command of ['corepack yarn workspace @crab-dev/wake test', 'corepack yarn pnp:components:check']) {
     assert.equal(packages.steps.find(step => step.run === command).if, "matrix.platform == 'win32-x64-msvc'")
   }
@@ -315,17 +319,17 @@ test('browser conformance targets the MSVC runtime only for Windows V8 tests', (
   }
 })
 
-test('the performance gate requires both PR shards and both native package comparisons', () => {
+test('both npm comparisons follow the PR shards without a polling or aggregation job', () => {
   const { benchmark, npm, gate } = workflow('performance').jobs
   assert.match(benchmark.strategy.matrix.shard, /'pull_request' && '\["core","bundler"\]' \|\| '\["all"\]'/)
   assert.ok(benchmark.steps.some(step => step.run?.includes('--shard "${{ matrix.shard }}"')))
   assert.deepEqual(npm.strategy.matrix.include.map(row => row.platform).sort(), ['linux-x64-gnu', 'win32-x64-msvc'])
-  assert.deepEqual(gate.needs, ['plan', 'benchmark', 'npm'])
-  assert.equal(npm.needs, 'npm-ready')
-  assert.equal(workflow('performance').jobs['npm-ready'].needs, 'plan')
-  assert.match(gate.if, /needs.plan.outputs.jobs/)
-  assert.match(gate.steps[0].run, /needs\.benchmark\.result.*= success/)
-  assert.match(gate.steps[0].run, /needs\.npm\.result.*= success/)
+  assert.equal(gate, undefined)
+  assert.equal(workflow('performance').jobs['npm-ready'], undefined)
+  assert.equal(npm.needs, 'benchmark')
+  assert.equal(npm.if, "github.event_name == 'pull_request'")
+  assert.ok(npm.steps.some(step => step.run?.includes('npm-artifacts.mjs')))
+  assert.match(benchmark.steps.find(step => step.run?.includes('scripts/performance/*.test.mjs')).if, /schedule/)
 })
 
 const rustCache = job => job.steps.find(step => step.uses?.startsWith('Swatinem/rust-cache@'))?.with
@@ -539,8 +543,13 @@ test('PR and release exercise both default installations without redirecting the
   const ci = workflow('ci').jobs
   const producer = ci['npm-package-artifacts'].steps.map(step => step.run ?? '').join('\n')
   assert.doesNotMatch(producer, /WAKE_CLI_PATH/)
-  assert.match(producer, /npm pack \.\/npm\/wake-core /)
-  assert.match(producer, /npm pack \.\/npm\/wake-core-\$\{\{ matrix\.platform \}\}/)
+  const pack = ci['npm-package-artifacts'].steps.find(step => step.run === 'corepack yarn npm:pack:check')
+  assert.equal(pack.env.WAKE_PACK_ARTIFACTS, 'consumer')
+  assert.ok(pack.env.WAKE_PACK_TARGETS.includes('npm/wake-core,npm/wake-core-${{ matrix.platform }}'))
+  assert.doesNotMatch(producer, /npm pack /)
+  for (const name of ['npm-package-artifacts', 'npm-consumer']) {
+    assert.equal(ci[name].strategy.matrix, '${{ fromJSON(needs.plan.outputs.native) }}')
+  }
   assert.match(producer, /artifacts\/revision\.json/)
   const smoke = ci['npm-consumer'].steps.find(step => step.run?.includes('check-default-install.mjs'))
   assert.ok(smoke)
@@ -587,9 +596,16 @@ test('AOT DOM is built, audited and installed from the same local release as Wak
   const identity = '@crab-dev/aot-dom'
   assert.equal(main.dependencies[identity], main.version)
   assert.ok(publicationOrder(main).indexOf(identity) >= 0)
-  for (const path of ['.github/workflows/release-npm.yml', '.github/workflows/ci.yml']) {
-    const workflow = read(path)
-    assert.match(workflow, /npm pack \.\/npm\/aot-dom --ignore-scripts --pack-destination artifacts/)
+  assert.match(read('.github/workflows/ci.yml'), /WAKE_PACK_TARGETS: npm\/css,npm\/wake,npm\/aot-dom/)
+  const release = workflow('release-npm').jobs
+  for (const name of ['pack-root', 'build-native', 'build-linux']) {
+    const steps = release[name].steps
+    const pack = steps.find(step => step.run === 'corepack yarn npm:pack:check')
+    assert.equal(pack.env.WAKE_PACK_ARTIFACTS, 'all')
+    assert.equal(pack.env.WAKE_PACK_TARGETS, name === 'pack-root'
+      ? 'npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/wake-lint-sdk,npm/dependencies,npm/federation,npm/wake-core'
+      : 'npm/${{ matrix.package_dir }},npm/wake-core-${{ matrix.suffix }}')
+    assert.ok(!steps.some(step => step.run?.startsWith('npm pack ')))
   }
   const consumer = read('scripts/release/check-npm-consumer.mjs')
   assert.match(consumer, /'@crab-dev\/aot-dom': fileDependency\(project, archives\.dom\)/)
@@ -672,5 +688,16 @@ test('incremental PRs select the same scope in CI, syntax and performance', () =
     if (['plan', 'macos-browser', 'npm-consumer'].includes(name)) continue
     assert.match(job.if, /needs.plan.outputs.jobs/, name)
     assert.ok([job.needs].flat().includes('plan'), name)
+  }
+})
+
+test('VS Code runs standalone release checks unless main CI covers them', () => {
+  const steps = workflow('vscode-css').jobs.verify.steps
+  const selection = steps.find(step => step.id === 'scope')
+  assert.match(selection.if, /pull_request/)
+  assert.match(selection.if, /refs\/heads\/canary/)
+  for (const task of ['release:check', 'architecture:check']) {
+    const check = steps.find(step => step.run === 'corepack yarn ' + task)
+    assert.match(check.if, /!contains.*steps.scope.outputs.jobs.*architecture/)
   }
 })

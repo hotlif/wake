@@ -1643,7 +1643,7 @@ schema 13，超过时写 schema 14。详见 [ADR 0101](decisions/0101-module-cac
 独立 [Performance 工作流](../.github/workflows/performance.yml) 按 CI 变更计划选择关键 benchmark。
 仅改说明文档或独立测试时跳过无关基准。定时、手动、未知改动与 `[full ci]` PR 保留对应完整检查。
 需要测量的 PR 并行运行 `core`（词法、解析、lint、编译和增量引擎）与 `bundler`（打包和等价探针），
-同时由一个 Linux 任务等待两平台的 CI 产物，齐备后直接启动两组 [npm 对比](#pr-的-npm-安装与启动对比)。所有任务都成功才通过。
+分片成功后由比较任务直接查找同一提交的 CI 产物，执行两组 [npm 对比](#pr-的-npm-安装与启动对比)。所有任务都成功才通过。
 每组在同一台机器上先测目标分支提交，再测 PR 提交。定时和手动全量任务仍生成单份报告。两端的基准和等价探针使用独立的 Cargo 产物目录。
 初测、对照和复测使用同一套 Criterion 参数，原始输出分别保存在 artifact 的
 `criterion/base`、`criterion/head` 和 `criterion/retest`。报告从各自的样本计算变化。
@@ -1668,7 +1668,7 @@ PR 的打包分片额外运行 [Northstar CLI 和开发服务](../scripts/perfor
 [评论工作流](../.github/workflows/performance-comment.yml)进入默认分支后生效。测量工作流只读，
 评论工作流仅运行默认分支代码，按运行编号读取两个基准分片和两个 npm 平台的 JSON，检查提交和指标，更新机器人自己的评论。
 较早提交的任务完成时若 PR 已更新则跳过。±5% 内显示基本不变，超出后区间重叠或复测方向不同显示不确定。
-工作流须能写 PR 评论。若需阻止未通过的 PR 合并，在仓库规则中要求 `key performance gate`。
+工作流须能写 PR 评论。基准分片和两平台 npm 对比直接报告各自状态，任一失败都会使 Performance 工作流失败。
 
 每次推送到 `canary`、每周一 03:17 UTC 和手动触发时运行完整趋势测试，对比选中提交及其第一父提交。
 完整趋势运行的跨运行记录以 `performance-full-<run id>` 原始 artifact 为审计来源；另外保存仅含

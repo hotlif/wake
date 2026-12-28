@@ -1,3 +1,4 @@
+import { plan } from '../ci/plan.mjs'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
@@ -103,6 +104,13 @@ function escapeRegExp(value) {
 function requireBrowserMatrix(name, source, { targetKey, runnerKey, rustTargetKey }) {
   for (const [target, targetPolicy] of Object.entries(browserManifest.targets)) {
     const policy = targetPolicy.experimental
+    if (targetKey === 'target' && policy.mode === 'unavailable') {
+      requireJobMarkers(name, source, [
+        '--target ' + target + ' --unavailable true',
+        'name: browser-evidence-ci-' + target,
+      ])
+      continue
+    }
     const lines = [
       `- ${targetKey}: ${target}`,
       `${runnerKey}: ${targetPolicy.runner}`,
@@ -195,7 +203,7 @@ requireOrderedJobMarkers('verify', verifyJob.source, [
   'name: browser-compiler',
 ])
 requireOrderedJobMarkers('pack-root', packRootJob.source, [
-  'name: browser-compiler', 'path: npm/wake/dist/browser', 'corepack yarn npm:pack:check', 'npm pack ./npm/wake ',
+  'name: browser-compiler', 'path: npm/wake/dist/browser', 'corepack yarn npm:pack:check', 'WAKE_PACK_ARTIFACTS: all',
 ])
 requireOrderedJobMarkers('ci browser-compiler', ciJob('browser-compiler').source, [
   'targets: wasm32-unknown-unknown',
@@ -254,8 +262,7 @@ if (ciYarnPnpJob.source.includes('npm ci')) {
 }
 let npmArtifactMarkerIndex = -1
 for (const marker of [
-  'platform: win32-x64-msvc',
-  'platform: linux-x64-gnu',
+  'matrix: ${{ fromJSON(needs.plan.outputs.native) }}',
   'corepack yarn install --immutable --check-cache',
   'cargo fetch --locked',
   'node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.target }}',
@@ -268,6 +275,8 @@ for (const marker of [
   'name: browser-compiler',
   'path: npm/wake/dist/browser',
   'corepack yarn npm:pack:check',
+  'WAKE_PACK_ARTIFACTS: consumer',
+  'WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/dependencies,npm/federation,npm/${{ matrix.package_dir }},npm/wake-core,npm/wake-core-${{ matrix.platform }}',
   'corepack yarn workspace @crab-dev/wake test\n',
   'node --test npm/css/test/realm.node.mjs',
   'corepack yarn workspace @crab-dev/wake typecheck',
@@ -275,12 +284,6 @@ for (const marker of [
   'corepack yarn workspace @crab-dev/aot-dom typecheck',
   'node scripts/performance/check-startup.mjs',
   'corepack yarn pnp:components:check',
-  'npm pack ./npm/wake --ignore-scripts --pack-destination artifacts',
-  'npm pack ./npm/css --ignore-scripts --pack-destination artifacts',
-  'npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts',
-  'npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts',
-  'npm pack ./npm/wake-core --ignore-scripts --pack-destination artifacts',
-  'npm pack ./npm/wake-core-${{ matrix.platform }} --ignore-scripts --pack-destination artifacts',
   'node scripts/release/pack-npm-lock-platforms.mjs --artifacts artifacts --exclude ${{ matrix.platform }}',
   'artifacts/revision.json',
   'name: npm-consumer-${{ matrix.platform }}',
@@ -296,10 +299,9 @@ if (ciNpmPackageArtifactsJob.source.includes('cargo fetch --locked --target')) {
 }
 
 for (const marker of [
-  'needs: npm-package-artifacts',
-  'platform: win32-x64-msvc',
+  'needs: [plan, npm-package-artifacts]',
+  'matrix: ${{ fromJSON(needs.plan.outputs.native) }}',
   'node-version: 26',
-  'platform: linux-x64-gnu',
   'name: npm-consumer-${{ matrix.platform }}',
   'Clean npm ci consumer outside the PnP source tree',
   'node scripts/release/check-default-install.mjs ${{ matrix.platform }}',
@@ -311,13 +313,14 @@ for (const marker of [
     throw new Error(`ci.yml npm-consumer is missing contract marker ${marker}`)
   }
 }
-for (const row of [
-  ["os: windows-latest", 'platform: win32-x64-msvc'],
-  ["os: ubuntu-latest", 'platform: linux-x64-gnu'],
+const nativePlatforms = plan([]).native.include
+for (const [os, platform, target] of [
+  ['windows-latest', 'win32-x64-msvc', 'x86_64-pc-windows-msvc'],
+  ['ubuntu-latest', 'linux-x64-gnu', 'x86_64-unknown-linux-gnu'],
 ]) {
-  const pattern = new RegExp(row.map(escapeRegExp).join('\\r?\\n\\s+'))
-  if (!pattern.test(ciNpmConsumerJob.source)) {
-    throw new Error(`ci.yml npm-consumer is missing matrix row ${row.join(' / ')}`)
+  if (!nativePlatforms.some(row => row.os === os && row.platform === platform &&
+    row.target === target && row.package_dir === 'wake-' + platform)) {
+    throw new Error('Missing CI package and consumer platform ' + platform)
   }
 }
 for (const forbidden of ['corepack', 'yarn install', 'cargo ', 'npm pack', 'WAKE_NATIVE_PATH', 'WAKE_CLI_PATH']) {
@@ -549,19 +552,18 @@ requireBrowserMatrix('release-npm.yml smoke', registrySmokeJob.source, {
   runnerKey: 'runner',
 })
 requireJobMarkers('ci browser-conformance', ciBrowserJob, [
-  "matrix.browser_evidence == 'unavailable'",
-  "matrix.browser_evidence != 'unavailable'",
+  "if: matrix.target == 'linux-x64-gnu'",
+  'node scripts/conformance/check-system-browser-conformance.test.mjs',
   'cargo test --locked --offline -p wake_test_browser --lib -- --ignored --nocapture --test-threads=1',
   'cargo test --locked --offline -p wake_test ${{ matrix.v8_target }} --lib -- --ignored --nocapture --test-threads=1',
   '--identity "$identity" > "$RUNNER_TEMP/wake-browser-evidence.json"',
-  '--unavailable true > "$RUNNER_TEMP/wake-browser-evidence.json"',
   'browser-evidence-ci-${{ matrix.target }}',
 ])
 if (ciBrowserJob.includes('continue-on-error')) {
   throw new Error('CI browser evidence must never continue on error')
 }
 for (const marker of [
-  'browser-stable-readiness:',
+  'name: browser-evidence-ci-linux-arm64-gnu',
   '--stable-readiness blocked > "$RUNNER_TEMP/wake-browser-stable-readiness.json"',
   'browser-stable-readiness-ci',
 ]) {

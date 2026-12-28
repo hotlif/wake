@@ -152,16 +152,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            platform: win32-x64-msvc
-            package_dir: wake-win32-x64-msvc
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            platform: linux-x64-gnu
-            package_dir: wake-linux-x64-gnu
+      matrix: ${{ fromJSON(needs.plan.outputs.native) }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -203,7 +194,8 @@ jobs:
         run: node scripts/conformance/check-typescript-checker.mjs --report
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/dependencies,npm/federation,npm/${{ matrix.package_dir }},npm/wake-core
+          WAKE_PACK_ARTIFACTS: consumer
+          WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/dependencies,npm/federation,npm/${{ matrix.package_dir }},npm/wake-core,npm/wake-core-${{ matrix.platform }}
       - if: matrix.platform == 'win32-x64-msvc'
         run: corepack yarn workspace @crab-dev/wake test
       - if: matrix.platform == 'win32-x64-msvc'
@@ -219,12 +211,6 @@ jobs:
       - name: Verify Components under Yarn PnP
         if: matrix.platform == 'win32-x64-msvc'
         run: corepack yarn pnp:components:check
-      - run: npm pack ./npm/wake --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/css --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/aot-dom --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/${{ matrix.package_dir }} --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/wake-core --ignore-scripts --pack-destination artifacts
-      - run: npm pack ./npm/wake-core-${{ matrix.platform }} --ignore-scripts --pack-destination artifacts
       - name: Pack non-host platform metadata for npm lock generation
         run: node scripts/release/pack-npm-lock-platforms.mjs --artifacts artifacts --exclude ${{ matrix.platform }}
       - name: Record the checkout measured by the package comparison
@@ -244,16 +230,11 @@ jobs:
 
   npm-consumer:
     name: npm consumer / ${{ matrix.platform }} / Node 26
-    needs: npm-package-artifacts
+    needs: [plan, npm-package-artifacts]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform: win32-x64-msvc
-          - os: ubuntu-latest
-            platform: linux-x64-gnu
+      matrix: ${{ fromJSON(needs.plan.outputs.native) }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -474,7 +455,7 @@ jobs:
 
   test262-es2024:
     needs: [plan, yarn-pnp]
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'memory')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'test262')
     name: selected Test262 ES2024 / embedded V8
     runs-on: ubuntu-latest
     steps:
@@ -521,10 +502,6 @@ jobs:
             browser_evidence: reviewed-major-conformance
             browser_majors: '151,152,155,156,157,158'
             browser_path: /usr/bin/google-chrome
-          - target: linux-arm64-gnu
-            os: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-gnu
-            browser_evidence: unavailable
     env:
       WAKE_SYSTEM_BROWSER_PATH: ${{ matrix.browser_path }}
     steps: &browser-steps
@@ -534,33 +511,44 @@ jobs:
           node-version: 26
           check-latest: true
       - uses: dtolnay/rust-toolchain@1.100.1
-        if: matrix.browser_evidence != 'unavailable'
       - name: Omit debug symbols on the Intel macOS browser runner
         if: matrix.target == 'darwin-x64'
         run: echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
-        if: matrix.browser_evidence != 'unavailable'
         with:
           key: browser-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/canary' }}
-      - if: matrix.browser_evidence != 'unavailable'
-        run: npm install --global corepack@0.37.0 --force
-      - if: matrix.browser_evidence != 'unavailable'
-        run: corepack yarn install --immutable --check-cache
-      - run: node scripts/conformance/check-system-browser-conformance.test.mjs
-      - name: Record reviewed browser unavailability
-        if: matrix.browser_evidence == 'unavailable'
+      - run: npm install --global corepack@0.37.0 --force
+      - run: corepack yarn install --immutable --check-cache
+      - name: Check browser policy and record unavailable ARM64 evidence
+        if: matrix.target == 'linux-x64-gnu'
+        shell: bash
+        run: |
+          node scripts/conformance/check-system-browser-conformance.test.mjs
+          node scripts/conformance/check-system-browser-conformance.mjs --target linux-arm64-gnu --unavailable true > "$RUNNER_TEMP/wake-arm64.json"
+      - name: Upload ARM64 policy evidence
+        if: matrix.target == 'linux-x64-gnu'
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-evidence-ci-linux-arm64-gnu
+          path: ${{ runner.temp }}/wake-arm64.json
+          if-no-files-found: error
+      - name: Prove five-target shared exact-major readiness is blocked
+        if: matrix.target == 'linux-x64-gnu'
         shell: bash
         run: |
           node scripts/conformance/check-system-browser-conformance.mjs \
-            --target "${{ matrix.target }}" \
-            --unavailable true > "$RUNNER_TEMP/wake-browser-evidence.json"
-      - if: matrix.browser_evidence != 'unavailable'
-        run: cargo fetch --locked --target ${{ matrix.rust_target }}
-      - if: matrix.browser_evidence != 'unavailable'
-        run: node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.rust_target }}
+            --stable-readiness blocked > "$RUNNER_TEMP/wake-browser-stable-readiness.json"
+      - name: Upload stable readiness evidence
+        if: matrix.target == 'linux-x64-gnu'
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-stable-readiness-ci
+          path: ${{ runner.temp }}/wake-browser-stable-readiness.json
+          if-no-files-found: error
+      - run: cargo fetch --locked --target ${{ matrix.rust_target }}
+      - run: node scripts/build/prepare-rusty-v8.mjs --target ${{ matrix.rust_target }}
       - name: Require the reviewed post-CDP system browser identity
-        if: matrix.browser_evidence != 'unavailable'
         shell: bash
         run: |
           set -euo pipefail
@@ -572,47 +560,39 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
       - name: CDP transport against the installed system browser
-        if: matrix.browser_evidence != 'unavailable'
         run: cargo test --locked --offline -p wake_test_browser --lib -- --ignored --nocapture --test-threads=1
         env:
           CARGO_NET_OFFLINE: "true"
       - name: Require successful JS and WASM builds from this run
-        if: matrix.browser_evidence != 'unavailable' && !inputs.release_macos
+        if: ${{ !inputs.release_macos }}
         timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/build/wait-for-ci-builds.mjs
       - uses: actions/download-artifact@v8
-        if: matrix.browser_evidence != 'unavailable'
         with:
           name: wake-js-libraries
           path: npm
       - uses: actions/download-artifact@v8
-        if: matrix.browser_evidence != 'unavailable'
         with:
           name: browser-compiler
           path: npm/wake/dist/browser
       - name: Worker WASM and local preview conformance
-        if: matrix.browser_evidence != 'unavailable'
         run: cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1
         env:
           WAKE_BROWSER_WASM_PATH: ${{ github.workspace }}/npm/wake/dist/browser/wake_browser.wasm
       - name: AOT DOM, input, source-map and screenshot conformance
-        if: matrix.browser_evidence != 'unavailable'
         run: cargo test --locked --offline -p wake_test ${{ matrix.v8_target }} --lib -- --ignored --nocapture --test-threads=1
         env: &v8-test-env
           CARGO_NET_OFFLINE: "true"
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -Ctarget-feature=+crt-static -Dlinker-messages
       - name: AOT DOM fast and browser adapter conformance
-        if: matrix.browser_evidence != 'unavailable'
         run: cargo test --locked --offline -p wake_test ${{ matrix.v8_target }} --test aot_dom_conformance -- --ignored --nocapture --test-threads=1
         env: *v8-test-env
       - name: Wake Federation host and remote Chromium E2E
-        if: matrix.browser_evidence != 'unavailable'
         run: cargo test --locked --offline -p wake_test ${{ matrix.v8_target }} --test federation_chromium -- --ignored --nocapture --test-threads=1
         env: *v8-test-env
       - name: Browser TSX V8 coverage reports and thresholds
-        if: matrix.browser_evidence != 'unavailable'
         run: cargo test --locked --offline -p wake_test ${{ matrix.v8_target }} --test browser_coverage_conformance -- --ignored --nocapture
         env: *v8-test-env
       - name: Build Docs Demo test host and CLI
@@ -773,30 +753,6 @@ jobs:
           path: ${{ runner.temp }}/wake-browser-evidence.json
           if-no-files-found: error
 
-  browser-stable-readiness:
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'browser')
-    name: Stable browser readiness (expected blocked)
-    # This checks only the committed manifest. Platform evidence remains mandatory.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 26
-          check-latest: true
-      - name: Prove five-target shared exact-major readiness is blocked
-        shell: bash
-        run: |
-          node scripts/conformance/check-system-browser-conformance.mjs \
-            --stable-readiness blocked > "$RUNNER_TEMP/wake-browser-stable-readiness.json"
-      - name: Upload stable readiness evidence
-        uses: actions/upload-artifact@v7
-        with:
-          name: browser-stable-readiness-ci
-          path: ${{ runner.temp }}/wake-browser-stable-readiness.json
-          if-no-files-found: error
-
   typescript-7:
     needs: [plan, yarn-pnp]
     if: contains(fromJSON(needs.plan.outputs.jobs), 'types')
@@ -818,7 +774,7 @@ jobs:
 
   miri:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'memory')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'miri')
     name: miri (手写 unsafe 内存模型)
     runs-on: ubuntu-latest
     steps:
@@ -852,7 +808,7 @@ jobs:
 
   loom:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'memory')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'loom')
     name: loom (single-flight 并发协议)
     runs-on: ubuntu-latest
     steps:

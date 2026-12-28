@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -44,4 +44,22 @@ test('merge diffs preserve renames, special filenames and earlier changes in a P
   git('mv', 'unexpected file.md', 'README.md')
   git('commit', '-qm', 'reverse')
   assert.equal(run('push', {}, '--diff', 'HEAD^', 'HEAD').reason, 'Unclassified change')
+})
+
+test('native build and consumer receive the same serialized matrix through Actions', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'wake-output-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const output = join(cwd, 'outputs')
+  const summary = join(cwd, 'summary')
+  execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs'), '--paths',
+    'scripts/conformance/check-typescript-checker.mjs'], {
+    cwd, env: { ...process.env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary },
+  })
+  const outputs = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => {
+    const separator = line.indexOf('=')
+    return [line.slice(0, separator), JSON.parse(line.slice(separator + 1))]
+  }))
+  assert.deepEqual(outputs.native.include.map(row => row.platform), ['linux-x64-gnu'])
+  assert.ok(outputs.jobs.includes('native'))
+  assert.match(readFileSync(summary, 'utf8'), /Native: linux-x64-gnu/)
 })
