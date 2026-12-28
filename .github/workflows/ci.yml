@@ -161,6 +161,8 @@ jobs:
         with:
           name: browser-compiler
           path: npm/wake/dist/browser
+      - name: Compare Wake type diagnostics against TypeScript 7.1.2
+        run: node scripts/conformance/check-typescript-checker.mjs --report
       - run: corepack yarn npm:pack:check
         env:
           WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom,npm/wake-polyfill,npm/dependencies,npm/federation,npm/${{ matrix.package_dir }},npm/wake-core

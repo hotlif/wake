@@ -276,9 +276,12 @@ corepack yarn native:build
 corepack yarn npm:test
 corepack yarn npm:typecheck
 corepack yarn exec pnpify node scripts/conformance/check-typescript-7.mjs
+node scripts/conformance/check-typescript-checker.mjs
 corepack yarn npm:pack:check
 corepack yarn pnp:components:check
 ```
+
+[TypeScript 类型诊断矩阵](../conformance/typescript-checker/README.md) 对同一份输入比较本次原生构建和 TypeScript 7.1.2。改动检查器时先检查差异，再决定是否更新基线。
 
 CI 的 Node 作业和 npm 发布前的验证作业都执行 AOT DOM 的运行时测试和 TSX 类型检查。严格 PnP
 消费项目须从本地 ZIP 解析 AOT DOM 的根入口和两个 JSX 子入口，Wake 与应用须使用同一份类型。npm tarball 消费检查还覆盖纯静态挂载的 static 子入口。

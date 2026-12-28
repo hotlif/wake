@@ -1,0 +1,421 @@
+{
+  "basic/assignment/valid": "",
+  "basic/assignment/invalid": "main.ts:1:TS2322",
+  "basic/literal/valid": "",
+  "basic/literal/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "basic/bigint/valid": "",
+  "basic/bigint/invalid": "main.ts:1:TS2322",
+  "basic/symbol/valid": "",
+  "basic/symbol/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "basic/unknown/valid": "",
+  "basic/unknown/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "basic/never/valid": "",
+  "basic/never/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "basic/void/valid": "",
+  "basic/void/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "basic/any/valid": "",
+  "basic/any/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "basic/inference/valid": "",
+  "basic/inference/invalid": "main.ts:1:TS2322",
+  "basic/union/valid": "",
+  "basic/union/invalid": "main.ts:1:TS2322",
+  "basic/unicode/valid": "",
+  "basic/unicode/invalid": "main.ts:2:TS2322",
+  "binding/unresolved/valid": "",
+  "binding/unresolved/invalid": {
+    "ts": "main.ts:1:TS2304",
+    "wake": ""
+  },
+  "binding/shadow/valid": "",
+  "binding/shadow/invalid": "main.ts:1:TS2322",
+  "binding/declaration/valid": "",
+  "binding/declaration/invalid": {
+    "ts": "main.ts:1:TS2448,main.ts:1:TS2454",
+    "wake": ""
+  },
+  "binding/const/valid": "",
+  "binding/const/invalid": {
+    "ts": "main.ts:1:TS2588",
+    "wake": ""
+  },
+  "binding/namespace/valid": "",
+  "binding/namespace/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "binding/merge/valid": {
+    "ts": "",
+    "wake": "main.ts:1:TS2353"
+  },
+  "binding/merge/invalid": {
+    "ts": "main.ts:1:TS2741",
+    "wake": "main.ts:1:TS2353"
+  },
+  "object/required/valid": "",
+  "object/required/invalid": "main.ts:1:TS2741",
+  "object/optional/valid": "",
+  "object/optional/invalid": "main.ts:1:TS2322",
+  "object/excess/valid": "",
+  "object/excess/invalid": "main.ts:1:TS2353",
+  "object/readonly/valid": "",
+  "object/readonly/invalid": {
+    "ts": "main.ts:1:TS2540",
+    "wake": ""
+  },
+  "object/index/valid": "",
+  "object/index/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "object/intersection/valid": {
+    "ts": "",
+    "wake": "main.ts:1:TS2353"
+  },
+  "object/intersection/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": "main.ts:1:TS2353"
+  },
+  "object/extends/valid": "",
+  "object/extends/invalid": "main.ts:1:TS2741",
+  "object/spread/valid": "",
+  "object/spread/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "object/satisfies/valid": "",
+  "object/satisfies/invalid": "main.ts:1:TS2322",
+  "object/destructure/valid": "",
+  "object/destructure/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "sequence/array/valid": "",
+  "sequence/array/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "sequence/tuple/valid": "",
+  "sequence/tuple/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "sequence/bounds/valid": "",
+  "sequence/bounds/invalid": {
+    "ts": "main.ts:1:TS2493",
+    "wake": ""
+  },
+  "sequence/readonly/valid": "",
+  "sequence/readonly/invalid": {
+    "ts": "main.ts:1:TS4104",
+    "wake": ""
+  },
+  "sequence/const/valid": "",
+  "sequence/const/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "function/call/valid": "",
+  "function/call/invalid": "main.ts:1:TS2345",
+  "function/arity/valid": "",
+  "function/arity/invalid": {
+    "ts": "main.ts:1:TS2554",
+    "wake": ""
+  },
+  "function/rest/valid": "",
+  "function/rest/invalid": {
+    "ts": "main.ts:1:TS2345",
+    "wake": ""
+  },
+  "function/return/valid": "",
+  "function/return/invalid": "main.ts:1:TS2322",
+  "function/inference/valid": "",
+  "function/inference/invalid": "main.ts:1:TS2322",
+  "function/context/valid": "",
+  "function/context/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "function/variance/valid": "",
+  "function/variance/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "function/overload/valid": "",
+  "function/overload/invalid": {
+    "ts": "main.ts:1:TS2769",
+    "wake": ""
+  },
+  "function/this/valid": "",
+  "function/this/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "generic/inference/valid": "",
+  "generic/inference/invalid": "main.ts:1:TS2322",
+  "generic/explicit/valid": "",
+  "generic/explicit/invalid": "main.ts:1:TS2345",
+  "generic/constraint/valid": "",
+  "generic/constraint/invalid": "main.ts:1:TS2353",
+  "generic/default/valid": "",
+  "generic/default/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "generic/nested/valid": "",
+  "generic/nested/invalid": "main.ts:1:TS2322",
+  "generic/key/valid": "",
+  "generic/key/invalid": {
+    "ts": "main.ts:1:TS2345",
+    "wake": ""
+  },
+  "types/keyof/valid": "",
+  "types/keyof/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "types/indexed/valid": "",
+  "types/indexed/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "types/typeof/valid": "",
+  "types/typeof/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "types/mapped/valid": "",
+  "types/mapped/invalid": {
+    "ts": "main.ts:1:TS2741",
+    "wake": ""
+  },
+  "types/conditional/valid": "",
+  "types/conditional/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "types/infer/valid": "",
+  "types/infer/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "types/template/valid": "",
+  "types/template/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "types/recursive/valid": "",
+  "types/recursive/invalid": "main.ts:1:TS2322",
+  "types/utility/valid": "",
+  "types/utility/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "types/distribution/valid": "",
+  "types/distribution/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "flow/typeof/valid": "",
+  "flow/typeof/invalid": "main.ts:1:TS2322",
+  "flow/null/valid": "",
+  "flow/null/invalid": "main.ts:1:TS2322",
+  "flow/in/valid": "",
+  "flow/in/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "flow/instanceof/valid": "",
+  "flow/instanceof/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "flow/discriminant/valid": "",
+  "flow/discriminant/invalid": "main.ts:1:TS2339",
+  "flow/predicate/valid": {
+    "ts": "",
+    "wake": "main.ts:1:TS2322"
+  },
+  "flow/predicate/invalid": "main.ts:1:TS2322",
+  "flow/assertion/valid": {
+    "ts": "",
+    "wake": "main.ts:1:TS2322"
+  },
+  "flow/assertion/invalid": "main.ts:1:TS2322",
+  "flow/assignment/valid": "",
+  "flow/assignment/invalid": "main.ts:1:TS2322",
+  "flow/exhaustive/valid": "",
+  "flow/exhaustive/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "flow/optional/valid": "",
+  "flow/optional/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "flow/definite/valid": "",
+  "flow/definite/invalid": {
+    "ts": "main.ts:1:TS2454",
+    "wake": ""
+  },
+  "class/member/valid": "",
+  "class/member/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "class/private/valid": "",
+  "class/private/invalid": {
+    "ts": "main.ts:1:TS2341",
+    "wake": ""
+  },
+  "class/implements/valid": "",
+  "class/implements/invalid": {
+    "ts": "main.ts:1:TS2416",
+    "wake": ""
+  },
+  "class/abstract/valid": "",
+  "class/abstract/invalid": {
+    "ts": "main.ts:1:TS2511",
+    "wake": ""
+  },
+  "class/override/valid": "",
+  "class/override/invalid": {
+    "ts": "main.ts:1:TS2416",
+    "wake": ""
+  },
+  "class/enum/valid": "",
+  "class/enum/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "lib/async/valid": "",
+  "lib/async/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "lib/await/valid": "",
+  "lib/await/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "lib/array/valid": "",
+  "lib/array/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "lib/map/valid": "",
+  "lib/map/invalid": {
+    "ts": "main.ts:1:TS2345",
+    "wake": ""
+  },
+  "lib/dom/valid": "",
+  "lib/dom/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "modules/value/valid": "",
+  "modules/value/invalid": "main.ts:1:TS2322",
+  "modules/default/valid": "",
+  "modules/default/invalid": "main.ts:1:TS2322",
+  "modules/type/valid": "",
+  "modules/type/invalid": "main.ts:1:TS2322",
+  "modules/reexport/valid": "",
+  "modules/reexport/invalid": "main.ts:1:TS2322",
+  "modules/star/valid": "",
+  "modules/star/invalid": "main.ts:1:TS2322",
+  "modules/namespace/valid": "",
+  "modules/namespace/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "modules/declaration/valid": "",
+  "modules/declaration/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "modules/generic/valid": "",
+  "modules/generic/invalid": "main.ts:1:TS2322",
+  "modules/cycle/valid": "",
+  "modules/cycle/invalid": "main.ts:1:TS2322",
+  "modules/mts/valid": "",
+  "modules/mts/invalid": "main.ts:1:TS2322",
+  "modules/cts/valid": "",
+  "modules/cts/invalid": "main.ts:1:TS2322",
+  "modules/paths/valid": "",
+  "modules/paths/invalid": "main.ts:1:TS2322",
+  "tsx/props/valid": "",
+  "tsx/props/invalid": {
+    "ts": "main.tsx:1:TS2322",
+    "wake": ""
+  },
+  "tsx/required/valid": "",
+  "tsx/required/invalid": {
+    "ts": "main.tsx:1:TS2322",
+    "wake": ""
+  },
+  "tsx/spread/valid": "",
+  "tsx/spread/invalid": {
+    "ts": "main.tsx:1:TS2322",
+    "wake": ""
+  },
+  "tsx/expression/valid": "",
+  "tsx/expression/invalid": "main.tsx:1:TS2322",
+  "config/strictNullChecks/valid": "",
+  "config/strictNullChecks/invalid": "main.ts:1:TS2322",
+  "config/noImplicitAny/valid": "",
+  "config/noImplicitAny/invalid": "main.ts:1:TS7006",
+  "config/exactOptionalPropertyTypes/valid": "",
+  "config/exactOptionalPropertyTypes/invalid": {
+    "ts": "main.ts:1:TS2375",
+    "wake": ""
+  },
+  "config/noUncheckedIndexedAccess/valid": "",
+  "config/noUncheckedIndexedAccess/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "config/noImplicitReturns/valid": "",
+  "config/noImplicitReturns/invalid": {
+    "ts": "main.ts:1:TS7030",
+    "wake": ""
+  },
+  "config/strictPropertyInitialization/valid": "",
+  "config/strictPropertyInitialization/invalid": {
+    "ts": "main.ts:1:TS2564",
+    "wake": ""
+  },
+  "config/useUnknownInCatchVariables/valid": "",
+  "config/useUnknownInCatchVariables/invalid": {
+    "ts": "main.ts:1:TS2322",
+    "wake": ""
+  },
+  "config/noImplicitOverride/valid": "",
+  "config/noImplicitOverride/invalid": {
+    "ts": "main.ts:1:TS4114",
+    "wake": ""
+  },
+  "config/noCheck": "",
+  "config/looseNull": "",
+  "config/looseAny": "",
+  "incremental/cold": "",
+  "incremental/edit": "main.ts:1:TS2322",
+  "incremental/restore": ""
+}
