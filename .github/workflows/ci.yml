@@ -1,12 +1,13 @@
 name: CI
 
-# 工程基线：每 PR 跑 fmt + clippy(-D warnings) + test + miri；主 CI 保留性能编译和 work-count 冒烟。
+# PR 按改动选择检查。定时、手动、[full ci] 和未知变更保留完整回归。
 # 独立 performance 工作流对 PR 的 5% 差异给出提醒，并对兼容基准中达到 15% 且置信区间确认的回退复测后阻断。
 
 on:
   push:
     branches: [canary]
   pull_request:
+  workflow_dispatch:
   # release-npm calls only the macOS checks after verify has uploaded JS and WASM.
   workflow_call:
     inputs:
@@ -25,8 +26,30 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  plan:
+    if: ${{ !inputs.release_macos }}
+    uses: ./.github/workflows/ci-plan.yml
+
+  quick:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'content') || contains(fromJSON(needs.plan.outputs.jobs), 'perf-tests')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+      - run: node scripts/docs/check-docs.mjs
+        if: contains(fromJSON(needs.plan.outputs.jobs), 'content')
+      - run: node --test scripts/performance/*.test.mjs
+        if: contains(fromJSON(needs.plan.outputs.jobs), 'perf-tests')
+
   yarn-pnp:
-    if: &standalone-ci ${{ !inputs.release_macos }}
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'js')
     name: Yarn PnP provenance
     runs-on: ubuntu-latest
     steps:
@@ -48,17 +71,29 @@ jobs:
       - run: corepack yarn npm:build
         env:
           CARGO_NET_OFFLINE: "true"
-      - run: node --test npm/aot-dom/bench/production-budget.test.mjs scripts/conformance/check-aot-dom-peers.test.mjs
+      - if: (contains(fromJSON(needs.plan.outputs.jobs), 'native') || contains(fromJSON(needs.plan.outputs.jobs), 'runtime'))
+        run: node --test npm/aot-dom/bench/production-budget.test.mjs scripts/conformance/check-aot-dom-peers.test.mjs
       - name: Check AOT DOM production sizes and runtime dependencies
+        if: (contains(fromJSON(needs.plan.outputs.jobs), 'native') || contains(fromJSON(needs.plan.outputs.jobs), 'runtime'))
         run: node npm/aot-dom/bench/production.mjs ./target/debug/wake
       - name: Verify sandboxed micro-apps
-        if: hashFiles('npm/federation/package.json') != ''
+        if: (contains(fromJSON(needs.plan.outputs.jobs), 'native') || contains(fromJSON(needs.plan.outputs.jobs), 'runtime')) && hashFiles('npm/federation/package.json') != ''
         run: |
           corepack yarn workspace @crab-dev/dependencies typecheck
           corepack yarn workspace @crab-dev/dependencies test
           corepack yarn workspace @crab-dev/federation typecheck
           corepack yarn workspace @crab-dev/federation test
           WAKE_CLI="$PWD/target/debug/wake" WAKE_SYSTEM_BROWSER_PATH=/usr/bin/google-chrome corepack yarn workspace @crab-dev/federation test:browser
+      - if: contains(fromJSON(needs.plan.outputs.jobs), 'polyfill')
+        run: corepack yarn workspace @crab-dev/wake-polyfill test
+      - if: contains(fromJSON(needs.plan.outputs.jobs), 'docs')
+        run: strip -o "$RUNNER_TEMP/wake" target/debug/wake
+      - uses: actions/upload-artifact@v7
+        if: contains(fromJSON(needs.plan.outputs.jobs), 'docs')
+        with:
+          name: docs-cli
+          path: ${{ runner.temp }}/wake
+          if-no-files-found: error
       - run: git diff --exit-code -- crates/wake_app/assets/federation-runtime.mjs
       - uses: actions/upload-artifact@v7
         with:
@@ -71,10 +106,12 @@ jobs:
             npm/federation/dist
             npm/wake-core/dist
           if-no-files-found: error
-      - run: corepack yarn pnp:conformance:check
+      - if: (contains(fromJSON(needs.plan.outputs.jobs), 'native') || contains(fromJSON(needs.plan.outputs.jobs), 'runtime'))
+        run: corepack yarn pnp:conformance:check
 
   browser-compiler:
-    if: *standalone-ci
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'wasm')
     name: Browser compiler / wasm32
     runs-on: ubuntu-latest
     steps:
@@ -99,7 +136,8 @@ jobs:
           if-no-files-found: error
 
   npm-package-artifacts:
-    if: *standalone-ci
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'native')
     name: npm package artifacts / ${{ matrix.platform }}
     permissions:
       contents: read
@@ -237,8 +275,9 @@ jobs:
           WAKE_NPM_PROJECT: ${{ runner.temp }}/wake-npm-consumer
 
   architecture:
+    needs: [plan, yarn-pnp]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'architecture')
     name: architecture boundaries
-    needs: yarn-pnp
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -256,7 +295,8 @@ jobs:
           shared-key: ci-linux-host
           save-if: ${{ github.ref == 'refs/heads/canary' }}
       - run: npm install --global corepack@0.37.0 --force
-      - run: corepack yarn install --immutable --check-cache
+      - run: corepack yarn install --immutable
+      - run: node --test scripts/ci/*.test.mjs
       - run: corepack yarn scripts:test
       # The architecture checker runs `cargo tree --target all --offline`; fetch the
       # complete locked graph before preparing only the Linux rusty_v8 archive.
@@ -277,7 +317,8 @@ jobs:
       - run: corepack yarn architecture:check
 
   fmt:
-    if: *standalone-ci
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'rust')
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
@@ -288,8 +329,9 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
+    needs: [plan, yarn-pnp]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'rust')
     name: clippy -D warnings
-    needs: yarn-pnp
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -308,7 +350,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/canary' }}
       - run: npm install --global corepack@0.37.0 --force
-      - run: corepack yarn install --immutable --check-cache
+      - run: corepack yarn install --immutable
       - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - run: node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu
       - run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
@@ -316,7 +358,8 @@ jobs:
           CARGO_NET_OFFLINE: "true"
 
   test:
-    if: *standalone-ci
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'rust')
     name: test
     permissions:
       actions: read
@@ -324,18 +367,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            packages: --workspace
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            packages: --workspace --exclude wake_ecma_vm --exclude wake_js_runtime --exclude wake_test --exclude wake_test_host
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            packages: -p wake_ecma_vm -p wake_js_runtime -p wake_test -p wake_test_host
-            v8: true
+      matrix: ${{ fromJSON(needs.plan.outputs.tests) }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -376,6 +408,8 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -Ctarget-feature=+crt-static -Dlinker-messages
 
   lint-product:
+    needs: plan
+    if: ${{ !cancelled() && (inputs.release_macos || (needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'lint'))) }}
     name: native lint product / ${{ matrix.os }}
     permissions:
       actions: read
@@ -386,7 +420,7 @@ jobs:
       matrix:
         os: >-
           ${{ fromJSON(inputs.release_macos && '["macos-15"]' ||
-          (github.event_name == 'schedule' || contains(github.event.pull_request.title, '[full ci]')) &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, '[full ci]')) &&
           '["ubuntu-latest","windows-latest","macos-15"]' || '["ubuntu-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
@@ -410,7 +444,7 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
       - name: Require the successful JS build from this run
-        if: *standalone-ci
+        if: ${{ !inputs.release_macos }}
         timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -439,8 +473,9 @@ jobs:
       - run: corepack yarn workspace @crab-dev/wake-lint-sdk test
 
   test262-es2024:
+    needs: [plan, yarn-pnp]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'memory')
     name: selected Test262 ES2024 / embedded V8
-    needs: yarn-pnp
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -454,7 +489,7 @@ jobs:
           shared-key: ci-linux-host
           save-if: false
       - run: npm install --global corepack@0.37.0 --force
-      - run: corepack yarn install --immutable --check-cache
+      - run: corepack yarn install --immutable
       - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - run: node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu
       - run: node scripts/conformance/run-test262.mjs
@@ -462,7 +497,8 @@ jobs:
           CARGO_NET_OFFLINE: "true"
 
   browser-conformance:
-    if: *standalone-ci
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'browser')
     name: Browser evidence / ${{ matrix.target }} / ${{ matrix.browser_evidence }}
     permissions:
       contents: read
@@ -673,7 +709,7 @@ jobs:
 
   # Full macOS checks gate canary releases and run on the weekly schedule.
   macos-browser:
-    if: inputs.release_macos || github.event_name == 'schedule' || contains(github.event.pull_request.title, '[full ci]')
+    if: inputs.release_macos || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, '[full ci]')
     name: Browser evidence / ${{ matrix.target }} / ${{ matrix.browser_evidence }}
     permissions:
       contents: read
@@ -689,18 +725,21 @@ jobs:
             browser_evidence: reviewed-major-smoke
             browser_majors: '150,152,157,158,159'
             browser_path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+            v8_target: ''
           - target: darwin-x64
             os: macos-15-intel
             rust_target: x86_64-apple-darwin
             browser_evidence: reviewed-major-smoke
             browser_majors: '150,151,158,159'
             browser_path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
+            v8_target: ''
     env:
       WAKE_SYSTEM_BROWSER_PATH: ${{ matrix.browser_path }}
     steps: *browser-steps
 
   macos-smoke:
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]'))
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'browser') && (github.event_name == 'push' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]')))
     name: macOS smoke / system Chrome and CDP
     runs-on: macos-15-intel
     env:
@@ -735,7 +774,8 @@ jobs:
           if-no-files-found: error
 
   browser-stable-readiness:
-    if: *standalone-ci
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'browser')
     name: Stable browser readiness (expected blocked)
     # This checks only the committed manifest. Platform evidence remains mandatory.
     runs-on: ubuntu-latest
@@ -758,8 +798,9 @@ jobs:
           if-no-files-found: error
 
   typescript-7:
+    needs: [plan, yarn-pnp]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'types')
     name: TypeScript 7 compatibility / ${{ matrix.os }}
-    needs: yarn-pnp
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -772,11 +813,12 @@ jobs:
           node-version: 26
           check-latest: true
       - run: npm install --global corepack@0.37.0 --force
-      - run: corepack yarn install --immutable --check-cache
+      - run: corepack yarn install --immutable
       - run: corepack yarn exec pnpify node scripts/conformance/check-typescript-7.mjs
 
   miri:
-    if: *standalone-ci
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'memory')
     name: miri (手写 unsafe 内存模型)
     runs-on: ubuntu-latest
     steps:
@@ -809,7 +851,8 @@ jobs:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-ignore-leaks
 
   loom:
-    if: *standalone-ci
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'memory')
     name: loom (single-flight 并发协议)
     runs-on: ubuntu-latest
     steps:
@@ -825,7 +868,8 @@ jobs:
           RUSTFLAGS: --cfg loom
 
   bench-smoke:
-    if: *standalone-ci
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'bench')
     name: performance invariants + benches compile
     runs-on: ubuntu-latest
     steps:
@@ -863,8 +907,9 @@ jobs:
           CARGO_NET_OFFLINE: "true"
 
   docs:
+    needs: [plan, yarn-pnp]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'docs')
     name: documentation
-    needs: yarn-pnp
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -872,23 +917,27 @@ jobs:
         with:
           name: wake-js-libraries
           path: npm
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/download-artifact@v8
+        with:
+          name: docs-cli
+          path: ${{ runner.temp }}/docs-cli
       - uses: actions/setup-node@v7
         with:
           node-version: 26
           check-latest: true
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: wake-js-libraries-yarn-pnp
-          save-if: false
       - run: npm install --global corepack@0.37.0 --force
-      - run: corepack yarn install --immutable --check-cache
+      - run: corepack yarn install --immutable
       - run: corepack yarn docs:check
-      - run: corepack yarn docs:build
+      - name: Build Docs from this run's CLI and libraries
+        run: |
+          chmod +x "$RUNNER_TEMP/docs-cli/wake"
+          "$RUNNER_TEMP/docs-cli/wake" docs build .
+          corepack yarn node scripts/docs/check-docs-runtime.mjs docs-dist
 
   css:
+    needs: [plan, yarn-pnp]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'css')
     name: css package
-    needs: yarn-pnp
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -906,7 +955,7 @@ jobs:
           shared-key: ci-linux-host
           save-if: false
       - run: npm install --global corepack@0.37.0 --force
-      - run: corepack yarn install --immutable --check-cache
+      - run: corepack yarn install --immutable
       - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - run: node scripts/build/prepare-rusty-v8.mjs --target x86_64-unknown-linux-gnu
       - run: cargo build -p wake_test_host -p wake_cli --locked --offline
@@ -916,9 +965,17 @@ jobs:
         env:
           WAKE_CLI: ./target/debug/wake
       - run: corepack yarn npm:typecheck:src
+      - if: contains(fromJSON(needs.plan.outputs.jobs), 'dom-tests')
+        run: |
+          ./target/debug/wake test npm/aot-dom/test/*.test.mjs --environment dom --serial
+          corepack yarn workspace @crab-dev/aot-dom typecheck
+      - if: contains(fromJSON(needs.plan.outputs.jobs), 'runtime')
+        run: |
+          corepack yarn workspace @crab-dev/wake typecheck
+          cargo test --locked --offline -p wake_bundler --lib -- tests::jsx tests::css_in_js
       - run: ./target/debug/wake test npm/css/test/runtime.test.mjs --serial
       - run: node --test npm/css/test/realm.node.mjs
       - run: corepack yarn workspace @crab-dev/css typecheck
       - run: corepack yarn npm:pack:check
         env:
-          WAKE_PACK_TARGETS: npm/css
+          WAKE_PACK_TARGETS: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'runtime') && 'npm/css,npm/aot-dom' || 'npm/css' }}

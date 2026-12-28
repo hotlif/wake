@@ -60,6 +60,11 @@ export async function artifactRun(ref, event, number, name, request = get, pause
 if (import.meta.main) {
   const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH))
   const platform = process.argv[2]
+  if (platform === '--wait') {
+    await Promise.all(npmPlatforms.map(target =>
+      artifactRun(pr.head, 'pull_request', pr.number, 'npm-consumer-' + target)))
+    process.exit(0)
+  }
   assert.ok(npmPlatforms.includes(platform))
   const name = 'npm-consumer-' + platform
   const head = await artifactRun(pr.head, 'pull_request', pr.number, name)

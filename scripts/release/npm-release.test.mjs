@@ -7,6 +7,7 @@ import { PLATFORM_CONTRACTS, assertLauncherSize, hostPlatform } from '../shared/
 import { addonMetadata, stageAddon } from '../build/stage-core.mjs'
 import { archiveName, isVersionPullRequest, matchesVerifiedPush, publicationOrder, registryHasArchive, waitForArchive } from './npm-release.mjs'
 import { test } from 'node:test'
+import { plan } from '../ci/plan.mjs'
 
 const workspace = new URL('../../', import.meta.url)
 const read = path => readFileSync(new URL(path, workspace), 'utf8')
@@ -133,10 +134,10 @@ test('daily canary and ordinary PRs need only Intel CDP, with full macOS on sche
   assert.deepEqual(on.push.branches, ['canary'])
   assert.ok(on.schedule.some(entry => entry.cron))
   const smoke = jobs['macos-smoke']
-  const fullCI = "github.event_name == 'schedule' || contains(github.event.pull_request.title, '[full ci]')"
-  assert.equal(smoke.if, "github.event_name == 'push' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]'))")
+  const fullCI = "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, '[full ci]')"
+  assert.equal(smoke.if, "contains(fromJSON(needs.plan.outputs.jobs), 'browser') && (github.event_name == 'push' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]')))")
   assert.equal(smoke['runs-on'], 'macos-15-intel')
-  assert.equal(smoke.needs, undefined)
+  assert.equal(smoke.needs, 'plan')
   const commands = smoke.steps.map(step => step.run).join('\n')
   assert.match(commands, /--example system_browser_identity/)
   assert.match(commands, /--target darwin-x64 --identity/)
@@ -176,12 +177,13 @@ test('release checks both Mac browsers and lint against verified artifacts witho
       if (!job.needs) assert.equal(job.if, '${{ !inputs.release_macos }}', name)
       continue
     }
-    assert.equal(job.needs, undefined)
+    assert.equal(job.needs, name === 'lint-product' ? 'plan' : undefined)
+    if (name === 'lint-product') assert.match(job.if, /!cancelled\(\) && \(inputs.release_macos \|\|/)
     const checkout = job.steps.find(step => step.uses?.startsWith('actions/checkout@'))
     assert.equal(checkout.with?.ref, undefined) // caller SHA, pinned by prepare-release
     const wait = job.steps.find(step => step.run?.startsWith('node scripts/build/wait-for-ci-builds.mjs'))
     assert.match(wait.if, /!inputs\.release_macos/)
-    const downloads = job.steps.filter(step => step.uses?.startsWith('actions/download-artifact@'))
+    const downloads = (job.steps ?? []).filter(step => step.uses?.startsWith('actions/download-artifact@'))
     for (const step of downloads) {
       assert.ok(artifacts.includes(step.with.name))
       assert.equal(step.with['run-id'], undefined)
@@ -193,14 +195,14 @@ test('release checks both Mac browsers and lint against verified artifacts witho
 test('CI builds each native package and the portable WASM once and compiles only benchmark targets', () => {
   const { jobs } = workflow('ci')
   const owners = command => Object.entries(jobs).flatMap(([name, job]) =>
-    job.steps.filter(step => step.run === command).map(() => name))
+    (job.steps ?? []).filter(step => step.run === command).map(() => name))
   assert.deepEqual(owners('corepack yarn native:build --ci'), ['npm-package-artifacts'])
   assert.deepEqual(owners('node scripts/build/build-browser.mjs'), ['browser-compiler'])
   assert.deepEqual(owners('cargo fetch --locked --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown'), ['browser-compiler'])
   assert.deepEqual(owners('corepack yarn browser:build'), [])
   for (const name of ['npm-package-artifacts', 'browser-conformance']) {
     const { needs, permissions, steps } = jobs[name]
-    assert.equal(needs, undefined)
+    assert.equal(needs, 'plan')
     assert.deepEqual(permissions, { actions: 'read', contents: 'read' })
     const gate = steps.findIndex(step => step.run === 'node scripts/build/wait-for-ci-builds.mjs')
     const setup = steps.findIndex(step => step.run?.startsWith(name === 'browser-conformance'
@@ -218,7 +220,7 @@ test('CI builds each native package and the portable WASM once and compiles only
     assert.ok(jobs[name].steps.some(step => step.uses?.startsWith('actions/download-artifact@')
       && step.with.name === 'browser-compiler' && step.with.path === 'npm/wake/dist/browser'))
   }
-  assert.equal(jobs['browser-stable-readiness'].needs, undefined)
+  assert.equal(jobs['browser-stable-readiness'].needs, 'plan')
   const worker = jobs['browser-conformance'].steps.find(step => step.name === 'Worker WASM and local preview conformance')
   assert.equal(worker.run, 'cargo test --locked --offline -p wake_browser --test browser -- --ignored --nocapture --test-threads=1')
   const packages = jobs['npm-package-artifacts']
@@ -231,7 +233,7 @@ test('CI builds each native package and the portable WASM once and compiles only
     assert.equal(packages.steps.find(step => step.run === command).if, "matrix.platform == 'win32-x64-msvc'")
   }
   assert.deepEqual(owners("cargo bench --workspace --bench '*' --locked --offline --no-run"), ['bench-smoke'])
-  assert.equal(jobs['bench-smoke'].needs, undefined)
+  assert.equal(jobs['bench-smoke'].needs, 'plan')
   assert.ok(!jobs['bench-smoke'].steps.some(step => /corepack|prepare-rusty-v8/.test(step.run)))
 })
 
@@ -239,7 +241,7 @@ test('Rust tests and native lint prepare independently and consume only verified
   const { jobs } = workflow('ci')
   for (const name of ['test', 'lint-product']) {
     const { needs, permissions, steps } = jobs[name]
-    assert.equal(needs, undefined)
+    assert.equal(needs, 'plan')
     assert.deepEqual(permissions, { actions: 'read', contents: 'read' })
     const fetch = steps.findIndex(step => step.run?.startsWith('cargo fetch --locked'))
     const gate = steps.findIndex(step => step.run === 'node scripts/build/wait-for-ci-builds.mjs --js-only')
@@ -277,7 +279,8 @@ test('native and browser consumers require both successful producers from this r
 
 test('Windows isolates V8 tests with the static MSVC runtime and covers the workspace', () => {
   const { jobs } = workflow('ci')
-  const { include } = jobs.test.strategy.matrix
+  assert.equal(jobs.test.strategy.matrix, '${{ fromJSON(needs.plan.outputs.tests) }}')
+  const { include } = plan([]).tests
   const v8 = ['wake_ecma_vm', 'wake_js_runtime', 'wake_test', 'wake_test_host']
   const v8Packages = v8.map(pkg => '-p ' + pkg).join(' ')
   const windows = include.filter(row => row.os === 'windows-latest')
@@ -285,7 +288,7 @@ test('Windows isolates V8 tests with the static MSVC runtime and covers the work
     '--workspace ' + v8.map(pkg => '--exclude ' + pkg).join(' '),
     v8Packages,
   ])
-  assert.deepEqual(include.filter(row => row.v8 === 'true').map(row => row.packages), [v8Packages])
+  assert.deepEqual(include.filter(row => row.v8 === true).map(row => row.packages), [v8Packages])
   assert.deepEqual(include.filter(row => row.os === 'ubuntu-latest').map(row => row.packages), ['--workspace'])
   const ordinary = jobs.test.steps.find(step => step.run === 'cargo test ${{ matrix.packages }} --locked --offline')
   assert.equal(ordinary.if, '!matrix.v8')
@@ -317,7 +320,10 @@ test('the performance gate requires both PR shards and both native package compa
   assert.match(benchmark.strategy.matrix.shard, /'pull_request' && '\["core","bundler"\]' \|\| '\["all"\]'/)
   assert.ok(benchmark.steps.some(step => step.run?.includes('--shard "${{ matrix.shard }}"')))
   assert.deepEqual(npm.strategy.matrix.include.map(row => row.platform).sort(), ['linux-x64-gnu', 'win32-x64-msvc'])
-  assert.deepEqual(gate.needs, ['benchmark', 'npm'])
+  assert.deepEqual(gate.needs, ['plan', 'benchmark', 'npm'])
+  assert.equal(npm.needs, 'npm-ready')
+  assert.equal(workflow('performance').jobs['npm-ready'].needs, 'plan')
+  assert.match(gate.if, /needs.plan.outputs.jobs/)
   assert.match(gate.steps[0].run, /needs\.benchmark\.result.*= success/)
   assert.match(gate.steps[0].run, /needs\.npm\.result.*= success/)
 })
@@ -328,7 +334,7 @@ const canaryOnly = "${{ github.ref == 'refs/heads/canary' }}"
 test('PRs restore Rust dependencies without filling the repository with merge-ref caches', () => {
   for (const file of ['ci', 'performance']) {
     for (const [name, job] of Object.entries(workflow(file).jobs)) {
-      for (const step of job.steps.filter(step => step.uses?.startsWith('Swatinem/rust-cache@'))) {
+      for (const step of (job.steps ?? []).filter(step => step.uses?.startsWith('Swatinem/rust-cache@'))) {
         const save = step.with?.['save-if']
         assert.ok(save === canaryOnly || save === 'false', `${file}/${name}`)
       }
@@ -348,7 +354,10 @@ test('compatible Rust jobs restore the same key with one canary writer', () => {
   const yarn = rustCache(jobs['yarn-pnp'])
   assert.equal(yarn['save-if'], canaryOnly)
   assert.ok(yarn.key)
-  assert.deepEqual(rustCache(jobs.docs), { 'shared-key': `${yarn.key}-yarn-pnp`, 'save-if': 'false' })
+  assert.equal(rustCache(jobs.docs), undefined)
+  assert.ok(jobs['yarn-pnp'].steps.some(step => step.with?.name === 'docs-cli' && step.uses.startsWith('actions/upload-artifact@')))
+  assert.ok(jobs.docs.steps.some(step => step.with?.name === 'docs-cli' && step.uses.startsWith('actions/download-artifact@')))
+  assert.ok(jobs.docs.steps.some(step => step.run?.includes('docs-cli/wake" docs build .')))
   assert.deepEqual(rustCache(jobs.test), {
     key: "${{ matrix.v8 && 'wake-test' || 'workspace' }}",
     'save-if': canaryOnly,
@@ -651,4 +660,17 @@ test('post-publish verification tolerates a delayed registry update without reus
   })
   await waitForArchive('@crab-dev/wake-darwin-arm64', '0.6.0', 'sha512-ok', async ms => { elapsed += ms })
   assert.ok(elapsed >= 90000 && elapsed <= 180000)
+})
+
+test('incremental PRs select the same scope in CI, syntax and performance', () => {
+  for (const file of ['ci', 'syntax-conformance', 'performance']) {
+    assert.equal(workflow(file).jobs.plan.uses, './.github/workflows/ci-plan.yml')
+  }
+  const { jobs } = workflow('ci')
+  assert.equal(jobs.plan.if, '${{ !inputs.release_macos }}')
+  for (const [name, job] of Object.entries(jobs)) {
+    if (['plan', 'macos-browser', 'npm-consumer'].includes(name)) continue
+    assert.match(job.if, /needs.plan.outputs.jobs/, name)
+    assert.ok([job.needs].flat().includes('plan'), name)
+  }
 })

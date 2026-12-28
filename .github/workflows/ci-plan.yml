@@ -1,0 +1,37 @@
+name: Select checks
+on:
+  workflow_call:
+    inputs:
+      scope_push:
+        type: boolean
+        default: false
+    outputs:
+      jobs:
+        value: ${{ jobs.select.outputs.jobs }}
+      tests:
+        value: ${{ jobs.select.outputs.tests }}
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      tests: ${{ steps.plan.outputs.tests }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+      # Metadata only. Build and test jobs still use the repository toolchain.
+      - id: plan
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          RUSTUP_AUTO_INSTALL: "0"
+        run: node scripts/ci/plan.mjs ${{ inputs.scope_push && '--scope-push' || '' }}

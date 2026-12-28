@@ -504,6 +504,29 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 
 ## 2. CI 矩阵
 
+### 按改动选择检查
+
+PR 使用 GitHub 测试合并提交与第一父提交之间的完整差异。重命名同时检查原路径和新路径，多类改动取并集。
+文档说明只校验内容，站点输入增加生产构建。Rust 源码按 Cargo 工作区反向依赖选择测试包，
+Windows 独立运行 V8 目标。Yarn 包按工作区依赖和跨语言集成关系选择构建、类型、消费和浏览器检查。
+公共构建配置、未知输入、空差异、依赖分析失败和标题含 `[full ci]` 的 PR 恢复完整检查。
+定时任务和手动 CI 跑全量。canary 继续执行发布所需的完整主 CI。发布工作流调用的 macOS 专项不裁剪。
+
+在本地用 `node scripts/ci/plan.mjs --paths README.md` 查看计划，或用 `--diff BASE HEAD` 对比两棵提交树。
+用 `node --test scripts/ci/*.test.mjs` 验证分类、依赖闭包、产物前置条件和全量回退。
+使用已登录的 GitHub CLI 和 Node 26 运行 `node scripts/ci/timings.mjs RUN_ID ...`，对比相似改动。
+输出最近一次尝试的实际耗时、各任务耗时之和、首个任务启动延迟及最后结束的任务。各任务耗时之和不代表计费分钟。
+工作流摘要列出选择原因和执行范围。新增目录默认执行完整检查，确认依赖和验证入口后再加入分类。
+
+| PR 改动示例 | 检查范围 |
+| --- | --- |
+| 根 README | 文档内容校验，无需安装依赖 |
+| Docs 页面 | JS 构建、链接和生产站点 |
+| AOT DOM 行为测试 | Linux 上执行 DOM 和 CSS 测试、类型检查 |
+| AOT DOM 或 CSS 的 src | 增加打包、体积、浏览器、打包器集成和下游验证。公共声明变更还会验证原生消费包 |
+| Rust 集成测试 | 对应包的 Linux 和 Windows 测试、工作区格式与 Clippy、架构及相关专项检查 |
+| 锁文件、CI 配置、共享编译核心 | 完整常规 PR 矩阵 |
+
 `.github/workflows/ci.yml` 当前包含：
 
 | Job | 平台/工具链 | 目的 |
@@ -511,11 +534,11 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `architecture` | Ubuntu / Rust 1.100.1 + Node 26 | 验证工程脚本，再用本轮 CLI 和测试宿主验证架构、Docs UI、组件运行时和发布覆盖 |
 | `fmt` | Ubuntu / Rust 1.100.1 | rustfmt 无差异 |
 | `clippy` | Ubuntu / Rust 1.100.1 | workspace 全 target，warnings 视为错误 |
-| `test` | Ubuntu、Windows / Rust 1.100.1 + Node 26 | 全 workspace 测试。Windows 将四个 V8 相关包和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
+| `test` | Ubuntu、Windows / Rust 1.100.1 + Node 26 | 按影响范围或全 workspace 测试。Windows 将四个 V8 相关包和其余包分开并行执行，保留调试断言，省去 PDB 生成 |
 | `lint-product` | Ubuntu、Windows，完整 CI 加 macOS / Rust 1.100.1 + Node 26 | Wake 原生 lint 核心/应用/LSP、真实多语言项目、协议 smoke、迁移与独立 SDK 门禁 |
 | `test262-es2024` | Ubuntu / Rust 1.100.1 + Node 26 | checksum 固定的 Test262 ES2024 选择集 |
 | `browser-conformance` | Windows、Linux / Rust 1.100.1 + Node 26 | Windows 与 Linux x64 reviewed major 151/152/155/156/157/158 conformance（Windows 另含 159）、Linux ARM64 reviewed unavailable 证据 |
-| `macos-smoke` | 普通 PR、canary 推送 / macOS Intel | 启动镜像预装的 Chrome for Testing，校验真实浏览器身份和版本，运行 CDP 测试并上传证据 |
+| `macos-smoke` | 涉及浏览器的普通 PR、canary 推送 / macOS Intel | 启动镜像预装的 Chrome for Testing，校验真实浏览器身份和版本，运行 CDP 测试并上传证据 |
 | `macos-browser` | 完整 CI / macOS x64、arm64 | 两种架构均执行浏览器身份、CDP、Worker WASM、AOT DOM、截图、Federation 和覆盖率检查 |
 | `browser-stable-readiness` | Ubuntu / Node 26 | 验证五平台共享 exact-major readiness 仍明确 blocked，避免把 experimental 证据误标为 stable |
 | `typescript-7` | Ubuntu、Windows / Node 26 + TypeScript 7 | TS7 CLI 版本、严格类型与 TS/TSX 兼容 fixture |
@@ -526,7 +549,7 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 | `browser-compiler` | Ubuntu / Rust 1.100.1 + Node 26 | 与 Yarn PnP 并行构建并验证一份 WASM，供本次打包和各平台浏览器测试使用 |
 | `npm-package-artifacts` | Windows、Linux x64 / Node 26 | 构建共享引擎、测试宿主和启动器。Windows 复用本轮产物运行 API、类型、启动和 PnP Components 检查，两个平台均打包两种发行包并记录所测 Git 版本 |
 | `npm-consumer` | Windows、Linux x64 / Node 26 | 在仓库外验证两种发行包的默认安装、平台选择和原生启动，再验证 npm lock、全新 `npm ci` 与经典解析 |
-| `docs` | Ubuntu / Rust 1.100.1 + Node 26 | 文档链接检查和生产构建 |
+| `docs` | Ubuntu / Node 26 | 文档链接检查和生产构建 |
 | `vscode-css` | Windows、macOS x64/arm64、manylinux glibc 2.28 x64/arm64 | PR 与 canary 并行验证语言核心和 Extension Host。扩展标签和手动运行另做五平台 VSIX 打包与归档检查 |
 
 普通 PR 和 `canary` 推送的 macOS 任务仅在 Intel 上跑浏览器驱动冒烟测试，无需构建内嵌 V8、下载 JS 或 WASM 产物。
@@ -534,7 +557,7 @@ scope 回退一致，避免嵌入式 CSS 值重新继承宿主 TypeScript 的 `k
 需要在合并前验证完整矩阵时，在创建 PR 或推送新提交前将 `[full ci]` 加入标题。此时完整检查替代 Intel 冒烟，PR 仍只读缓存。
 只有通过日常 CI 的 `canary` 推送能启动自动发布准备。更新版本 PR 时不调度 macOS 完整验证，定时检查不触发发布。
 
-同一 PR 更新后，CI、Performance 和 VS Code 分别取消自己的过期运行。canary 推送、标签、定时和手动运行互不取消。
+同一 PR 更新后，CI、Syntax conformance、Performance 和 VS Code 分别取消自己的过期运行。canary 推送、标签、定时和手动运行互不取消。
 Node 包声明的 `>=22.14 <27` 保持不变。Actions 只验证当前稳定主版本 26，不再自动验证 22.14 和 24。
 `npm-package-artifacts` 用 `native:build --ci` 在同一 Cargo 调用中构建共享引擎和启动器。
 Linux 同时构建测试宿主，Windows 单独构建静态运行库的测试宿主。
@@ -552,13 +575,14 @@ Linux ARM64 仅记录浏览器不可用的证据。五平台 stable readiness �
 CI 和 Performance 只在 canary 写入 Rust 依赖缓存。PR 读取基线缓存，避免在每个 PR 的合并引用下重复保存。
 缓存未命中时仍按锁文件构建。不同平台、工具链和编译配置保留各自的缓存键。
 
-- Linux 的 architecture 写入 `ci-linux-host`，CSS 和 Test262 只读。docs 读取 Yarn PnP 单独构建 CLI 时保存的依赖。
+- Linux 的 architecture 写入 `ci-linux-host`，CSS 和 Test262 只读。docs 直接下载本轮 Yarn PnP 构建的 CLI 和 JS 库。
 - Windows 的 V8 相关包与其余 workspace 测试使用不同的运行库和依赖特性，分别保存缓存。
 - macOS 冒烟测试读取 Intel 浏览器任务的缓存。VS Code 验证和扩展测试读取 Linux bench-smoke 的 release 依赖。
 - Performance 的 PR 分片读取相同工具链的完整基准缓存，与 CI 的 bench-smoke 分开。
 
-所有需要内嵌 V8 或 fast DOM 的 CI job 先以 `yarn install --immutable --check-cache` 和
-`cargo fetch --locked` 准备 registry 依赖，再单独校验目标 Rusty V8 archive；随后的 Cargo test、clippy、bench 和 build
+Yarn PnP 和并行安装依赖的任务使用 `yarn install --immutable --check-cache`。依赖 Yarn PnP 成功的任务
+使用 `yarn install --immutable`，避免重复下载校验。内嵌 V8 的任务通过 `cargo fetch --locked`
+准备依赖，再单独校验目标 Rusty V8 archive。随后的 Cargo test、clippy、bench 和 build
 使用 `--locked --offline`，不会在正式构建阶段联网或从仓库 vendor 第三方源码。
 architecture job 的 all-target Cargo tree 与所有随后执行 NAPI CLI build 的 job 必须先 fetch 完整
 lock graph，不能使用 target-scoped fetch；Rusty V8 archive 校验仍必须保持 target-specific。NAPI
