@@ -14,7 +14,10 @@ links and its root type declarations cannot satisfy these imports. Runtime
 dependency installation is covered by the Components PnP gate.
 
 The full type consumer starts with the repository Yarn lockfile to pin the
-compiler and pnpify dependency graph. Yarn replaces its workspace entry with
+TypeScript 6 and pnpify dependency graph. This fixture exercises pnpify's
+Node filesystem hooks, which the native TypeScript 7 compiler bypasses.
+The separate TypeScript 7 check uses explicit declaration paths.
+Yarn replaces its workspace entry with
 this independent project's four packed local dependencies during install.
 
 For offline diagnosis, `node scripts/conformance/check-pnp-conformance.mjs --local-entries-only`

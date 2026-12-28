@@ -214,8 +214,9 @@ async function checkTypeConsumer(temporary, { typecheck = true } = {}) {
       .map((name) => [name, packed.get(name)]),
     ...(typecheck ? [
       ['@types/node', sourcePackageVersion('@types/node')],
-      ...['@yarnpkg/pnpify', 'typescript']
-        .map((name) => [name, rootManifest.devDependencies[name]]),
+      ['@yarnpkg/pnpify', rootManifest.devDependencies['@yarnpkg/pnpify']],
+      // pnpify patches Node's filesystem. Native tsc cannot read the PnP zip archives.
+      ['typescript', '^6.0.3'],
     ] : []),
   ])
   for (const [name, version] of Object.entries(dependencies)) {
