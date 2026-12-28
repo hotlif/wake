@@ -170,7 +170,7 @@ const bad = <Counter {...props} step="wrong" />
   if (errors.length) throw Error(formatDiagnostics(errors, api))
   // Query the value side of every declared module namespace. Type-only
   // re-exports (including JSX) are deliberately absent from this list.
-  const checker = program.checker
+  const checker = program.getProject().checker
   const namespaces = {}
   for (const item of program.getSourceFile(join(app, 'public.tsx')).statements) {
     if (!ts.isImportDeclaration(item)) continue
