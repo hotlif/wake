@@ -396,6 +396,10 @@ jobs:
       actions: read
       contents: read
     runs-on: ${{ matrix.os }}
+    # Share a single ARM64 validation slot. Keep other platforms and runs independent.
+    concurrency:
+      group: ${{ github.run_id }}-${{ matrix.os == 'macos-15' && 'arm64-validation' || format('lint-{0}', matrix.os) }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -695,6 +699,10 @@ jobs:
       contents: read
       actions: read
     runs-on: ${{ matrix.os }}
+    # Share a single ARM64 validation slot. Keep other platforms and runs independent.
+    concurrency:
+      group: ${{ github.run_id }}-${{ matrix.os == 'macos-15' && 'arm64-validation' || format('browser-{0}', matrix.os) }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
