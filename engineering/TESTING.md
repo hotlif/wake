@@ -938,6 +938,12 @@ JavaScript payload，因此不含 bundler runtime/header 或 source-map trailer�
 仓库 Actions 需允许创建 PR，`npm-release` 环境需允许默认分支 `canary` 部署并提供原有 npm 发布凭据。
 手动运行 `Release npm packages` 可以演练至发布前消费矩阵。VSIX 沿用 `vscode-css-v<version>` 标签。
 
+macOS ARM64 浏览器与原生 lint 在同一轮运行中串行，原生包构建保持并行。发布阶段同时申请的 ARM64 runner 从三个降至两个。
+自动发布遇到 macOS ARM64 runner 容量不足时，`release-macos-retry.yml` 在 2 分钟和 5 分钟后最多各重试一次。
+只在原运行仍对应当前 canary、所有失败任务均未获得 runner 且 GitHub 注释同时确认分配失败与 ARM64 容量不足时，
+重跑未成功的任务及其下游。人工取消、代码错误、发布步骤已启动、手动演练和分支前移均不自动重试。
+重试无需 npm 发布权限，沿用原发布流程的检查和环境审批。
+
 对于已合并且尚未发布的版本，工作流检出 CI 验证过的 SHA，执行以下门禁。如果构建期间
 `canary` 前移，后续通过 CI 的分支头可在没有待处理 changeset 时接续该版本，并重新构建、审计其产物。
 

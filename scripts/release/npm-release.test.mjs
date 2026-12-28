@@ -701,3 +701,52 @@ test('VS Code runs standalone release checks unless main CI covers them', () => 
     assert.match(check.if, /!contains.*steps.scope.outputs.jobs.*architecture/)
   }
 })
+
+test('ARM64 validation shares one lane per run while native builds remain independent', () => {
+  const { jobs } = workflow('ci')
+  const lane = jobs['macos-browser'].concurrency
+  assert.equal(jobs['lint-product'].concurrency.group, lane.group.replace('browser-', 'lint-'))
+  assert.match(lane.group, /matrix.os == 'macos-15'/)
+  assert.match(lane.group, /github.run_id/)
+  assert.match(lane.group, /browser-/)
+  assert.equal(lane['cancel-in-progress'], 'false')
+  assert.equal(workflow('release-npm').jobs['build-native'].concurrency, undefined)
+})
+
+test('release retry has no publishing permissions and only handles trusted canary runs', () => {
+  const retry = workflow('release-macos-retry')
+  assert.deepEqual(retry.on.workflow_run, {
+    workflows: ['Release npm packages'], branches: ['canary'], types: ['completed'],
+  })
+  assert.deepEqual(retry.permissions, { actions: 'write', checks: 'read', contents: 'read' })
+  assert.match(retry.jobs.retry.if, /head_repository.full_name == github.repository/)
+  assert.match(retry.jobs.retry.if, /run_attempt < 3/)
+  assert.ok(retry.jobs.retry.steps.some(s => s.run === 'node scripts/release/retry-macos.mjs'))
+})
+
+test('retry only confirmed capacity failures on the latest unpublished automatic release', async () => {
+  const { retryDelay } = await import('./retry-macos.mjs')
+  const run = { id: 91, path: '.github/workflows/release-npm.yml', head_repository: { full_name: 'hotlif/wake' },
+    head_branch: 'canary', head_sha: 'abc', event: 'workflow_run', status: 'completed', conclusion: 'cancelled', run_attempt: 1 }
+  const job = { id: 12, labels: ['macos-15'], name: 'prepublish-smoke (darwin-arm64)', runner_id: 0, conclusion: 'cancelled' }
+  const annotations = [
+    { annotation_level: 'failure', message: 'The job was not acquired by Runner of type hosted even after multiple attempts' },
+    { annotation_level: 'notice', message: 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.' },
+  ]
+  const delay = (overrides = {}, jobs = [job], notes = annotations) =>
+    retryDelay({ ...run, ...overrides }, 'hotlif/wake', 'abc', jobs, () => notes)
+  assert.equal(delay({}, [job, { name: 'publish', conclusion: 'skipped' }]), 120)
+  assert.equal(delay({ run_attempt: 2, conclusion: 'failure' }), 300)
+  for (const overrides of [{ run_attempt: 3 }, { head_sha: 'old' }, { event: 'workflow_dispatch' },
+    { status: 'queued' }, { conclusion: 'success' }, { head_repository: { full_name: 'fork/wake' } },
+    { head_branch: 'other' }, { path: '.github/workflows/ci.yml' }]) assert.equal(delay(overrides), 0)
+  assert.equal(delay({}, []), 0)
+  for (const extra of [{ labels: ['macos-15-intel'] }, { runner_id: 33 }, { name: 'publish', conclusion: 'success' },
+    { name: 'verify', conclusion: 'failure', labels: ['ubuntu-latest'] }]) {
+    assert.equal(delay({}, [job, { ...job, ...extra }]), 0)
+  }
+  for (const notes of [[], annotations.slice(0, 1), annotations.slice(1),
+    [...annotations, { annotation_level: 'failure', message: 'The run was canceled by @hotlif.' }]]) {
+    assert.equal(delay({}, [job], notes), 0)
+  }
+})
