@@ -4,9 +4,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { npmPlatforms } from './npm-report.mjs'
 
 export function pickRun(runs, { event, sha, branch, repo, number }) {
-  return runs.find(run => run.event === event && run.head_sha === sha && run.head_branch === branch
-    && run.head_repository?.id === repo && (!number || !run.pull_requests?.length ||
-      run.pull_requests.some(pr => pr.number === number)))
+  return runs
+    .filter(run => run.conclusion !== 'cancelled' && run.event === event && run.head_sha === sha
+      && run.head_branch === branch && run.head_repository?.id === repo
+      && (!number || !run.pull_requests?.length || run.pull_requests.some(pr => pr.number === number)))
+    .sort((a, b) => b.id - a.id)[0]
 }
 
 export function validateRevision(metadata, base, head, merge) {
