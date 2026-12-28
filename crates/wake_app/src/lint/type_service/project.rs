@@ -300,6 +300,7 @@ impl TypeProject {
         &mut self,
         project: ProjectId,
         file: &Path,
+        file_id: u64,
     ) -> Result<PropertyPermissions, WakeError> {
         // Node handles use canonical case; the program's original spelling owns sparse overlays.
         let file = self
@@ -313,13 +314,16 @@ impl TypeProject {
             .as_str()
             .ok_or_else(|| failure("property declaration source is unavailable").at(&file))?;
         // `source` validates membership and exact backend text before exposing any address facts.
-        Ok(self.source(project, &file, text)?.property_permissions())
+        let source = self.source(project, &file, text)?;
+        source.verify_file(file_id)?;
+        Ok(source.property_permissions())
     }
 
     pub(super) fn enum_member_values(
         &mut self,
         project: ProjectId,
         file: &Path,
+        file_id: u64,
     ) -> Result<EnumMemberValues, WakeError> {
         let file = self
             .selected(project)?
@@ -331,7 +335,9 @@ impl TypeProject {
         let text = text["content"]
             .as_str()
             .ok_or_else(|| failure("enum declaration source is unavailable").at(&file))?;
-        Ok(self.source(project, &file, text)?.enum_member_values())
+        let source = self.source(project, &file, text)?;
+        source.verify_file(file_id)?;
+        Ok(source.enum_member_values())
     }
 }
 

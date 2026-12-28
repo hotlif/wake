@@ -107,6 +107,43 @@ pub(super) struct PropertyDeclaration {
 pub(super) type PropertyPermissions = BTreeMap<u32, PropertyDeclaration>;
 pub(super) type EnumMemberValues = BTreeMap<u32, JsString>;
 
+/// Responses carry index.kind.#fileId.path, while requests only need index.#fileId.
+pub(super) struct Declaration<'a> {
+    pub index: u32,
+    pub kind: u32,
+    pub file_id: u64,
+    pub path: &'a Path,
+}
+
+pub(super) fn declaration_address(value: &serde_json::Value) -> Result<Declaration<'_>, WakeError> {
+    let malformed = || invalid("invalid declaration address");
+    let mut fields = value.as_str().ok_or_else(malformed)?.splitn(4, '.');
+    let mut number = || fields.next()?.parse::<u32>().ok().filter(|n| *n != 0);
+    let index = number().ok_or_else(malformed)?;
+    let kind = number().ok_or_else(malformed)?;
+    let file_id = fields
+        .next()
+        .and_then(|s| s.strip_prefix('#'))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n != 0)
+        .ok_or_else(malformed)?;
+    let path = Path::new(
+        fields
+            .next()
+            .filter(|s| !s.contains('\0'))
+            .ok_or_else(malformed)?,
+    );
+    if !path.is_absolute() {
+        return Err(malformed());
+    }
+    Ok(Declaration {
+        index,
+        kind,
+        file_id,
+        path,
+    })
+}
+
 pub(super) struct WireSource<'source> {
     source: &'source str,
     file_id: u64,
@@ -316,7 +353,7 @@ impl<'source> WireSource<'source> {
         let readonly: std::collections::BTreeSet<_> = self
             .nodes
             .iter()
-            .filter(|node| node.kind == 148)
+            .filter(|node| node.kind == 147) // ReadonlyKeyword
             .map(|node| node.parent)
             .collect();
         self.nodes
@@ -441,6 +478,13 @@ impl<'source> WireSource<'source> {
                 })
                 .filter(|index| self.nodes[*index as usize].start <= span.lo),
         )
+    }
+
+    pub(super) fn verify_file(&self, expected: u64) -> Result<(), WakeError> {
+        if self.file_id != expected {
+            return Err(invalid("declaration belongs to a different source file"));
+        }
+        Ok(())
     }
 
     fn handle(&self, index: u32) -> String {
@@ -699,6 +743,23 @@ mod tests {
         put(&mut bytes, nodes + 56 + 8, end);
         put(&mut bytes, nodes + 56 + 16, 1);
         bytes
+    }
+
+    #[test]
+    fn declaration_handles_preserve_dotted_paths_and_verify_the_exact_file() {
+        let path = std::env::temp_dir().join("nested.name.d.ts");
+        let raw = serde_json::json!(format!("2.214.#7.{}", path.display()));
+        let declaration = declaration_address(&raw).unwrap();
+        assert_eq!(declaration.path, path);
+        assert_eq!((declaration.index, declaration.kind), (2, 214));
+        let bytes = fixture("f(1)", path.to_str().unwrap(), 0, 4);
+        let source = WireSource::parse(&bytes, "f(1)", &path, true).unwrap();
+        source.verify_file(declaration.file_id).unwrap();
+        assert!(source.verify_file(8).is_err());
+        for bad in ["2.214.7.", "2.214.#0.", "2.214.", "0.214.#7."] {
+            let value = serde_json::json!(format!("{bad}{}", path.display()));
+            assert!(declaration_address(&value).is_err());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Bounded translation of native semantic relations into source-bound Wake facts.
 use super::project::{ProjectId, TypeProject};
-use super::wire::{EnumMemberValues, PropertyPermissions};
+use super::wire::{Declaration, EnumMemberValues, PropertyPermissions, declaration_address};
 use crate::WakeError;
 use serde_json::{Value, json};
 use std::{
@@ -26,11 +26,57 @@ fn handle(value: &Value) -> Result<u64, WakeError> {
         .filter(|id| *id != 0)
         .ok_or_else(|| failure("missing or invalid semantic handle"))
 }
+/// File-owned symbols use a descriptor in SymbolResponse and a node ID in TypeResponse.
+/// Snapshot-owned symbols share the collector's project and have no file.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SymbolKey {
+    id: u64,
+    file: Option<u64>,
+}
+
+fn symbol_key(reference: &Value) -> Result<SymbolKey, WakeError> {
+    let id = handle(&reference["id"])?;
+    let file = match &reference["file"] {
+        Value::Null => None,
+        file => {
+            let node_id = file
+                .as_str()
+                .or_else(|| file["nodeId"].as_str())
+                .and_then(|id| id.parse::<u64>().ok())
+                .filter(|id| *id != 0)
+                .ok_or_else(|| failure("invalid symbol file identity"))?;
+            Some(node_id)
+        }
+    };
+    Ok(SymbolKey { id, file })
+}
+
+fn type_symbol(value: &Value) -> Result<Option<SymbolKey>, WakeError> {
+    value.get("symbol").map(symbol_key).transpose()
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Identity {
+    Symbol(SymbolKey),
+    Type(u64),
+}
+
+fn identity(value: &Value) -> Result<Identity, WakeError> {
+    match type_symbol(value)? {
+        Some(key) => Ok(Identity::Symbol(key)),
+        None => Ok(Identity::Type(handle(&value["id"])?)),
+    }
+}
+
 fn flags(value: &Value) -> Result<u32, WakeError> {
     value
         .as_u64()
         .and_then(|value| u32::try_from(value).ok())
         .ok_or_else(|| failure("invalid numeric flags"))
+}
+// The 7.1 encoder omits optional zero-valued flag fields.
+fn optional_flags(value: &Value, field: &str) -> Result<u32, WakeError> {
+    value.get(field).map_or(Ok(0), flags)
 }
 fn category(value: &Value) -> Result<TypeKind, WakeError> {
     handle(&value["id"])?;
@@ -186,14 +232,14 @@ struct Collector<'a> {
     project: &'a mut TypeProject,
     owner: ProjectId,
     ids: BTreeMap<u64, TypeId>,
-    enum_identities: BTreeMap<u64, u32>,
+    enum_identities: BTreeMap<Identity, u32>,
     next_enum_identity: u32,
-    unique_symbol_identities: BTreeMap<u64, u32>,
+    unique_symbol_identities: BTreeMap<Identity, u32>,
     next_unique_symbol_identity: u32,
-    class_identities: BTreeMap<u64, u32>,
+    class_identities: BTreeMap<Identity, u32>,
     next_class_identity: u32,
-    property_permissions: BTreeMap<PathBuf, PropertyPermissions>,
-    enum_values: BTreeMap<PathBuf, EnumMemberValues>,
+    property_permissions: BTreeMap<(PathBuf, u64), PropertyPermissions>,
+    enum_values: BTreeMap<(PathBuf, u64), EnumMemberValues>,
     raw: Vec<Value>,
     nodes: Vec<TypeNode>,
     relations: usize,
@@ -241,12 +287,12 @@ impl Collector<'_> {
     }
     fn enum_string_literal(&mut self, raw: &Value) -> Result<JsString, WakeError> {
         let type_id = handle(&raw["id"])?;
-        let symbol_id = handle(&raw["symbol"])?;
+        let symbol_id = symbol_key(&raw["symbol"])?;
         let native = raw["value"]
             .as_str()
             .ok_or_else(|| failure("enum string literal omitted value"))?;
         let symbol = self.request("getSymbolOfType", json!({"objectId":type_id}))?;
-        if handle(&symbol["id"])? != symbol_id || flags(&symbol["flags"])? & 8 == 0 {
+        if symbol_key(&symbol["reference"])? != symbol_id || flags(&symbol["flags"])? & 8 == 0 {
             return Err(failure("enum member symbol differs from its type"));
         }
         let declarations = symbol["declarations"]
@@ -256,33 +302,22 @@ impl Collector<'_> {
         self.count(declarations.len())?;
         let mut recovered: Option<JsString> = None;
         for declaration in declarations {
-            let declaration = declaration
-                .as_str()
-                .ok_or_else(|| failure("invalid enum declaration"))?;
-            let mut parts = declaration.splitn(3, '.');
-            let index = parts
-                .next()
-                .and_then(|part| part.parse::<u32>().ok())
-                .filter(|index| *index != 0)
-                .ok_or_else(|| failure("invalid enum declaration index"))?;
-            let kind = parts
-                .next()
-                .and_then(|part| part.parse::<u32>().ok())
-                .ok_or_else(|| failure("invalid enum declaration kind"))?;
+            let Declaration {
+                index,
+                kind,
+                file_id,
+                path,
+            } = declaration_address(declaration)?;
+            let source = (path.to_owned(), file_id);
             if kind != 306 {
                 return Err(failure("enum symbol declaration is not an enum member"));
             }
-            let path = parts
-                .next()
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or_else(|| failure("invalid enum declaration path"))?;
-            if !self.enum_values.contains_key(&path) {
-                let values = self.project.enum_member_values(self.owner, &path)?;
+            if !self.enum_values.contains_key(&source) {
+                let values = self.project.enum_member_values(self.owner, path, file_id)?;
                 self.count(values.len())?;
-                self.enum_values.insert(path.clone(), values);
+                self.enum_values.insert(source.clone(), values);
             }
-            let value = self.enum_values[&path]
+            let value = self.enum_values[&source]
                 .get(&index)
                 .ok_or_else(|| failure("enum string initializer is not source-bound"))?;
             if native_lossy_name(value) != native {
@@ -320,11 +355,7 @@ impl Collector<'_> {
         if !matches!(category(value)?, TypeKind::String | TypeKind::Number) {
             return Ok(None);
         }
-        let key = value["symbol"]
-            .as_u64()
-            .filter(|id| *id != 0)
-            .or_else(|| value["id"].as_u64().filter(|id| *id != 0))
-            .ok_or_else(|| failure("enum literal omitted identity"))?;
+        let key = identity(value)?;
         if let Some(identity) = self.enum_identities.get(&key) {
             return Ok(Some(*identity));
         }
@@ -345,11 +376,7 @@ impl Collector<'_> {
         if kind != TypeKind::Symbol || flags & 16_384 == 0 {
             return Ok(None);
         }
-        let key = value["symbol"]
-            .as_u64()
-            .filter(|id| *id != 0)
-            .or_else(|| value["id"].as_u64().filter(|id| *id != 0))
-            .ok_or_else(|| failure("unique symbol omitted identity"))?;
+        let key = identity(value)?;
         if let Some(identity) = self.unique_symbol_identities.get(&key) {
             return Ok(Some(*identity));
         }
@@ -362,16 +389,12 @@ impl Collector<'_> {
         Ok(Some(identity))
     }
     fn class_identity(&mut self, value: &Value) -> Result<Option<u32>, WakeError> {
-        let object_flags = flags(&value["objectFlags"])?;
+        let object_flags = optional_flags(value, "objectFlags")?;
         let is_this_type = value["isThisType"].as_bool().unwrap_or(false);
         if object_flags & 1 == 0 && !is_this_type {
             return Ok(None);
         }
-        let key = value["symbol"]
-            .as_u64()
-            .filter(|id| *id != 0)
-            .or_else(|| value["id"].as_u64().filter(|id| *id != 0))
-            .ok_or_else(|| failure("class omitted identity"))?;
+        let key = identity(value)?;
         if let Some(identity) = self.class_identities.get(&key) {
             return Ok(Some(*identity));
         }
@@ -398,14 +421,14 @@ impl Collector<'_> {
 
     fn property_readonly(&mut self, property: &Value) -> Result<Option<bool>, WakeError> {
         let symbol_flags = flags(&property["flags"])?;
-        let check_flags = flags(&property["checkFlags"])?;
+        let check_flags = optional_flags(property, "checkFlags")?;
         // Pinned TypeScript 7.1.2 CheckFlags.Readonly and Mapped describe effective permissions,
         // including +/-readonly and key remapping. Their declarations may retain the old modifier
         // or be absent, so do not fall back to source modifiers for those symbols.
         if check_flags & 8 != 0 {
             return Ok(Some(true));
         }
-        if check_flags & (1 << 18) != 0 {
+        if check_flags & (1 << 21) != 0 {
             return Ok(Some(false));
         }
         // Plain synthetic properties include fresh object literals and spread copies. A spread
@@ -430,24 +453,13 @@ impl Collector<'_> {
         self.count(declarations.len())?;
         let mut permission = None;
         for declaration in declarations {
-            let declaration = declaration
-                .as_str()
-                .ok_or_else(|| failure("invalid property declaration"))?;
-            let mut parts = declaration.splitn(3, '.');
-            let index = parts
-                .next()
-                .and_then(|part| part.parse::<u32>().ok())
-                .filter(|index| *index != 0)
-                .ok_or_else(|| failure("invalid declaration index"))?;
-            let kind = parts
-                .next()
-                .and_then(|part| part.parse::<u32>().ok())
-                .ok_or_else(|| failure("invalid declaration kind"))?;
-            let path = parts
-                .next()
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or_else(|| failure("invalid declaration path"))?;
+            let Declaration {
+                index,
+                kind,
+                file_id,
+                path,
+            } = declaration_address(declaration)?;
+            let source = (path.to_owned(), file_id);
             // JavaScript can acquire permissions through JSDoc; source modifiers alone are not
             // a complete proof there. TypeScript parameter/method declarations also stay opaque.
             if !matches!(kind, 172 | 173 | 303 | 304)
@@ -458,12 +470,15 @@ impl Collector<'_> {
             {
                 return Ok(None);
             }
-            if !self.property_permissions.contains_key(&path) {
-                let permissions = self.project.property_permissions(self.owner, &path)?;
+            if !self.property_permissions.contains_key(&source) {
+                let permissions = self
+                    .project
+                    .property_permissions(self.owner, path, file_id)?;
                 self.count(permissions.len())?;
-                self.property_permissions.insert(path.clone(), permissions);
+                self.property_permissions
+                    .insert(source.clone(), permissions);
             }
-            let Some(declaration) = self.property_permissions[&path].get(&index) else {
+            let Some(declaration) = self.property_permissions[&source].get(&index) else {
                 return Err(failure("property declaration address missing from source"));
             };
             if declaration.kind != kind {
@@ -485,7 +500,7 @@ impl Collector<'_> {
             return Ok(native.into());
         }
         let symbol_flags = flags(&property["flags"])?;
-        let check_flags = flags(&property["checkFlags"])?;
+        let check_flags = optional_flags(property, "checkFlags")?;
         if symbol_flags & (1 << 25) != 0 || check_flags != 0 {
             return Err(failure(
                 "native property name may contain replaced UTF-16 code units",
@@ -498,30 +513,21 @@ impl Collector<'_> {
         self.count(declarations.len())?;
         let mut recovered: Option<JsString> = None;
         for declaration in declarations {
-            let declaration = declaration
-                .as_str()
-                .ok_or_else(|| failure("invalid property declaration"))?;
-            let mut parts = declaration.splitn(3, '.');
-            let index = parts
-                .next()
-                .and_then(|part| part.parse::<u32>().ok())
-                .filter(|index| *index != 0)
-                .ok_or_else(|| failure("invalid declaration index"))?;
-            let kind = parts
-                .next()
-                .and_then(|part| part.parse::<u32>().ok())
-                .ok_or_else(|| failure("invalid declaration kind"))?;
-            let path = parts
-                .next()
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or_else(|| failure("invalid declaration path"))?;
-            if !self.property_permissions.contains_key(&path) {
-                let properties = self.project.property_permissions(self.owner, &path)?;
+            let Declaration {
+                index,
+                kind,
+                file_id,
+                path,
+            } = declaration_address(declaration)?;
+            let source = (path.to_owned(), file_id);
+            if !self.property_permissions.contains_key(&source) {
+                let properties = self
+                    .project
+                    .property_permissions(self.owner, path, file_id)?;
                 self.count(properties.len())?;
-                self.property_permissions.insert(path.clone(), properties);
+                self.property_permissions.insert(source.clone(), properties);
             }
-            let declaration = self.property_permissions[&path]
+            let declaration = self.property_permissions[&source]
                 .get(&index)
                 .ok_or_else(|| failure("property declaration address missing from source"))?;
             let Some(name) = declaration.name.as_ref() else {
@@ -537,13 +543,13 @@ impl Collector<'_> {
         }
         recovered.ok_or_else(|| failure("cannot recover source-bound property name"))
     }
-    fn standard_symbol(&mut self, name: &str) -> Result<Option<u64>, WakeError> {
+    fn standard_symbol(&mut self, name: &str) -> Result<Option<SymbolKey>, WakeError> {
         // A global lookup has no source location, so file-local declarations cannot shadow it.
         let symbol = self.request("resolveName", json!({"name":name,"meaning":788968}))?;
         if symbol.is_null() {
             return Ok(None);
         }
-        let id = handle(&symbol["id"])?;
+        let id = symbol_key(&symbol["reference"])?;
         if symbol["name"] != name {
             return Err(failure("global symbol lookup returned another name"));
         }
@@ -553,25 +559,7 @@ impl Collector<'_> {
         self.count(declarations.len())?;
         let mut libraries = BTreeMap::<PathBuf, bool>::new();
         for declaration in declarations {
-            let declaration = declaration
-                .as_str()
-                .ok_or_else(|| failure("invalid declaration handle"))?;
-            let mut fields = declaration.splitn(3, '.');
-            for _ in 0..2 {
-                fields
-                    .next()
-                    .and_then(|field| field.parse::<u32>().ok())
-                    .filter(|field| *field != 0)
-                    .ok_or_else(|| failure("invalid declaration node address"))?;
-            }
-            let path = Path::new(
-                fields
-                    .next()
-                    .ok_or_else(|| failure("missing declaration source"))?,
-            );
-            if !path.is_absolute() || path.to_string_lossy().contains('\0') {
-                return Err(failure("invalid declaration source"));
-            }
+            let path = declaration_address(declaration)?.path;
             let library = if let Some(library) = libraries.get(path) {
                 *library
             } else {
@@ -590,10 +578,10 @@ impl Collector<'_> {
     }
     fn populate(
         &mut self,
-        standard: Option<u64>,
-        promise: Option<u64>,
-        thenable: Option<u64>,
-        regexp: Option<u64>,
+        standard: Option<SymbolKey>,
+        promise: Option<SymbolKey>,
+        thenable: Option<SymbolKey>,
+        regexp: Option<SymbolKey>,
     ) -> Result<(), WakeError> {
         while self.nodes.len() < self.raw.len() {
             let raw = self.raw[self.nodes.len()].clone();
@@ -613,13 +601,12 @@ impl Collector<'_> {
             };
             match kind {
                 TypeKind::Object => {
-                    node.standard_function =
-                        standard.is_some() && raw["symbol"].as_u64() == standard;
-                    node.standard_promise = promise.is_some() && raw["symbol"].as_u64() == promise;
-                    node.standard_thenable =
-                        thenable.is_some() && raw["symbol"].as_u64() == thenable;
-                    node.standard_regexp = regexp.is_some() && raw["symbol"].as_u64() == regexp;
-                    let object = flags(&raw["objectFlags"])?;
+                    let symbol = type_symbol(&raw)?;
+                    node.standard_function = standard.is_some() && symbol == standard;
+                    node.standard_promise = promise.is_some() && symbol == promise;
+                    node.standard_thenable = thenable.is_some() && symbol == thenable;
+                    node.standard_regexp = regexp.is_some() && symbol == regexp;
+                    let object = optional_flags(&raw, "objectFlags")?;
                     if object & 3 != 0 {
                         node.bases = self.related("getBaseTypes", json!({"type":id}))?;
                     } else if object & 4 != 0 && handle(&raw["target"])? != id {
@@ -652,7 +639,8 @@ impl Collector<'_> {
                             .ok_or_else(|| failure("missing property symbol list"))?;
                         self.count(properties.len())?;
                         for property in properties {
-                            let symbol = handle(&property["id"])?;
+                            let symbol = &property["reference"];
+                            symbol_key(symbol)?;
                             let name = self.property_name(property)?;
                             let property_flags = flags(&property["flags"])?;
                             // SymbolFlags.Optional is 1 << 24 in the pinned TypeScript 7 wire.
@@ -723,10 +711,10 @@ impl Collector<'_> {
                             }
                             for signature in signatures {
                                 let signature_id = handle(&signature["id"])?;
-                                flags(&signature["flags"])?;
+                                optional_flags(signature, "flags")?;
                                 let return_type = self.request(
                                     "getReturnTypeOfSignature",
-                                    json!({"signature":signature_id}),
+                                    json!({"objectId":signature_id}),
                                 )?;
                                 self.count(1)?;
                                 node.signature_returns.push(self.insert(return_type)?);
@@ -764,10 +752,10 @@ impl Collector<'_> {
             self.count(signatures.len())?;
             for signature in signatures {
                 let id = handle(&signature["id"])?;
-                flags(&signature["flags"])?;
+                optional_flags(signature, "flags")?;
                 if kind == 0 {
                     let returns =
-                        self.request("getReturnTypeOfSignature", json!({"signature":id}))?;
+                        self.request("getReturnTypeOfSignature", json!({"objectId":id}))?;
                     call.returns.push(category(&returns)?);
                     call.return_types.push(self.insert(returns)?);
                 }
@@ -1370,6 +1358,18 @@ impl TypeProject {
 mod tests {
     use super::{native_lossy_name, normalize_bigint, promise_identity_needed};
     use wake_common::JsString;
+
+    #[test]
+    fn compact_symbol_references_preserve_the_owning_file() {
+        use super::symbol_key;
+        use serde_json::json;
+        let full = symbol_key(&json!({"id": 12, "file": {"nodeId": "7"}})).unwrap();
+        assert!(full == symbol_key(&json!({"id": 12, "file": "7"})).unwrap());
+        assert!(full != symbol_key(&json!({"id": 12, "file": "8"})).unwrap());
+        assert!(full != symbol_key(&json!({"id": 12})).unwrap());
+        assert!(symbol_key(&json!({"id": 12, "file": {}})).is_err());
+        assert!(symbol_key(&json!({"id": 0})).is_err());
+    }
 
     #[test]
     fn native_json_replacement_is_checked_against_exact_code_units() {
