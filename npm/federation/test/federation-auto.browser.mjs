@@ -257,7 +257,7 @@ export default function Button(){const read = useContextReader(Theme);return jsx
   await write(join(host,'wake.config.toml'), '')
   execFileSync(process.env.WAKE_CLI,['build','main.ts','--outdir','dist-app'],{cwd:host})
   const html = await readFile(join(host,'dist-app/index.html'),'utf8')
-  const main = html.match(/<script[^>]*src="([^"]+\.js)"/)?.[1]
+  const main = html.match(/<script[^>]*src="([^"]+\.js(?:\?wake=[a-f0-9]{32})?)"/)?.[1]
   assert.ok(main, html)
   // A fully synchronous app can omit __esModule for internal ESM and lower
   // dynamic imports of startup dependencies to promiseResolve(require(id)).
@@ -274,7 +274,7 @@ export default function Button(){const read = useContextReader(Theme);return jsx
   assert.equal(pair.script.url, graph[pair.parallel].script.url)
   assert.equal(new Set(graph.map(chunk => chunk.script.url)).size, 3)
   execFileSync(process.env.WAKE_CLI,['build','main.ts','--outdir','dist-eager'],{cwd:host})
-  const eager = (await readFile(join(host,'dist-eager/index.html'),'utf8')).match(/<script[^>]*src="([^"]+\.js)"/)?.[1]
+  const eager = (await readFile(join(host,'dist-eager/index.html'),'utf8')).match(/<script[^>]*src="([^"]+\.js(?:\?wake=[a-f0-9]{32})?)"/)?.[1]
   assert.ok(eager)
   if (!rounds) assert.equal(shared.dayjs.fallback[0].parallel, immediate ? 1 : undefined)
   const profiles = [[0,0],[50,0],[100,0],[200,0],[300,0],[500,0],[300,1000],[300,5000]]
@@ -290,7 +290,7 @@ export default function Button(){const read = useContextReader(Theme);return jsx
     const entryPath = join(base, manifest.exposes['./Card'].graph[0].script.url)
     const done = Promise.withResolvers()
     const server = createServer(async (req,res) => {
-      const url = req.url
+      const url = req.url.split('?', 1)[0]
       requests.push(req.method + ' ' + url)
       if (mode === 'missing') {
         if (url === join(base, lazy.css[0].url)) lazyStyle.resolve()
@@ -352,7 +352,7 @@ export default function Button(){const read = useContextReader(Theme);return jsx
         res.end(data)
       }
       if (url === '/') return send('text/html','<!doctype html><body>' + importMap + '<script type="module">(' + exercise.toString() +
-        ')(' + JSON.stringify(mode) + ',' + JSON.stringify(lock) + ',' + JSON.stringify(new URL(mode === 'host' ? eager : main,'http://localhost').pathname) +
+        ')(' + JSON.stringify(mode) + ',' + JSON.stringify(lock) + ',' + JSON.stringify(mode === 'host' ? eager : main) +
         ').then(report=>fetch("/ok",{method:"POST",body:JSON.stringify(report)}),e=>fetch("/err",{method:"POST",body:String(e)+" "+e.stack+" "+e.cause?.stack}))</script>')
       if (!/^\/[a-zA-Z0-9/_.-]+$/.test(url) || url.includes('..')) { res.writeHead(400);return res.end() }
       try {
