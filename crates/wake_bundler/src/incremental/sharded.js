@@ -23,8 +23,8 @@
   function table(id, idle) {
     if (!idle) demanded.add(id);
     return memo(metadata,id,async function() {
-      var pin = W.plan.versions[id];
-      var url = W.publicPath + directory(id) + "/m.bin?" + (pin ? "shard="+pin : "release="+W.plan.release);
+      var pin = W.plan.versions[id], groups = W.plan.release, version = pin || groups[id % groups.length];
+      var url = W.publicPath + directory(id) + "/m.bin?" + (pin ? "shard=" : "release=")+version;
       for (var attempt=0; ; attempt++) {
         try {
           var r = await fetch(url,{cache:"no-store",priority:!demanded.has(id)?"low":"high",
@@ -40,7 +40,7 @@
       var view = new DataView(bytes.buffer);
       if (bytes.length < 48 || bytes.length > 16384 || view.getUint32(16) !== 0x574b4d33 ||
           view.getUint32(20,true) !== id ||
-          (pin ? hex(bytes.subarray(0,16)) !== pin : hex(bytes.subarray(32,48)) !== W.plan.release))
+          hex(pin ? bytes.subarray(0,16) : bytes.subarray(32,48)) !== version)
         throw new Error("wake: incompatible asset snapshot");
       if (crypto.subtle && hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(16))).subarray(0,16)) !== hex(bytes.subarray(0,16)))
         throw new Error("wake: corrupt asset metadata");
@@ -106,7 +106,10 @@
       if (id<0) id=W.slot(await table(-id),cid);
       if (nodes.has(id)) return;
       nodes.set(id,null);
-      if (healthy()) preload(W.plan.cold[id]);
+      if (healthy()) {
+        preload(W.plan.cold[id]);
+        if (!(id&1)) preload(W.plan.cold[id+1]);
+      }
       var item=await selection(id);
       if (closed) return;
       nodes.set(id,item);

@@ -163,6 +163,7 @@ struct Schedule {
     hints: BTreeMap<i64, usize>,
     local: BTreeMap<u32, Vec<u32>>,
     hot: Vec<(u32, usize)>,
+    direct: Vec<u32>,
     reverse: BTreeMap<u32, Vec<u8>>,
 }
 
@@ -417,14 +418,38 @@ fn plan_for(
     schedule: Schedule,
 ) -> serde_json::Value {
     let Schedule {
-        groups, hints, hot, ..
+        groups,
+        hints,
+        hot,
+        direct,
+        ..
     } = schedule;
     let mut warm = Vec::new();
     let mut cold = BTreeMap::new();
     let mut spare = 512usize;
-    for (id, _) in hot {
+    // Shared assets get first choice. Use spare hint budget for direct imports
+    // in source order, including only CSS owned by the requested route.
+    let direct = direct
+        .into_iter()
+        .filter(|id| shards.get(&(id >> 8)).is_some_and(|s| s.contains_key(id)))
+        .flat_map(|id| {
+            [id, id + 1].into_iter().filter(move |&candidate| {
+                candidate == id || shards[&(id >> 8)][&id].deps.contains(&candidate)
+            })
+        });
+    for (id, shared) in hot
+        .into_iter()
+        .map(|(id, _)| (id, true))
+        .chain(direct.map(|id| (id, false)))
+    {
+        if spare < 80 {
+            break;
+        }
+        if cold.contains_key(&id) {
+            continue;
+        }
         let shard = id >> 8;
-        if warm.len() < 2 && !warm.contains(&shard) {
+        if shared && warm.len() < 2 && !warm.contains(&shard) {
             warm.push(shard);
         }
         let r = &shards[&shard][&id];
@@ -501,8 +526,8 @@ fn emit_tables(
         budget -= len;
         true
     });
-    // Pin frequently reused shards first. For the long tail, one snapshot
-    // protects against mixing tables from different deployments.
+    // Pin shared shards first. Spend at most a quarter of the remaining
+    // version slots on bounded groups. Odd moduli spread both JS bucket parities.
     let mut ids = tables.keys().copied().collect::<Vec<_>>();
     ids.sort_by_key(|id| {
         (
@@ -512,30 +537,44 @@ fn emit_tables(
         )
     });
     let mut versions = BTreeMap::new();
-    let mut release = Context::new(&SHA256);
     let capacity = INLINE.saturating_sub(plan.to_string().len() + 100) / 46;
+    let groups = if ids.len() <= capacity {
+        0
+    } else {
+        (capacity / 8).min(8) * 2 + 1
+    };
+    let pins = capacity.saturating_sub(groups.saturating_sub(1));
+    let mut releases = (0..groups)
+        .map(|_| Context::new(&SHA256))
+        .collect::<Vec<_>>();
     for (i, id) in ids.into_iter().enumerate() {
         let bytes = tables.get_mut(&id).unwrap();
         let version = hash(&bytes[16..]);
-        if i < capacity {
+        if i < pins {
             bytes[..16].copy_from_slice(&version);
             versions.insert(id, hex(&version));
         } else {
-            release.update(&version);
+            releases[id as usize % groups].update(&version);
         }
     }
-    let digest = release.finish();
-    let snapshot = &digest.as_ref()[..16];
+    let snapshots = releases
+        .into_iter()
+        .map(Context::finish)
+        .collect::<Vec<_>>();
     for (id, mut bytes) in tables {
         if !versions.contains_key(&id) {
-            bytes[32..48].copy_from_slice(snapshot);
+            bytes[32..48].copy_from_slice(&snapshots[id as usize % groups].as_ref()[..16]);
             let version = hash(&bytes[16..]);
             bytes[..16].copy_from_slice(&version);
         }
         assets.push(asset(format!("{}/m.bin", path(id)), bytes));
     }
     plan["versions"] = serde_json::json!(versions);
-    plan["release"] = hex(snapshot).into();
+    plan["release"] = snapshots
+        .iter()
+        .map(|d| hex(&d.as_ref()[..16]))
+        .collect::<Vec<_>>()
+        .into();
     Ok(plan.to_string())
 }
 
@@ -696,6 +735,15 @@ pub(super) fn link(
     // Reserve room for mandatory startup URLs, fields and the snapshot.
     let budget = INLINE.saturating_sub(serde_json::to_vec(&start).unwrap().len() + 256);
     let mut schedule = schedule(&shards, budget);
+    // Leave space for individual shard pins. Don't trade them for optional preloads.
+    if shards.len() * 46 + 612 + serde_json::to_vec(&start).unwrap().len() + 2048 <= INLINE {
+        schedule.direct = output
+            .entry()
+            .dynamic_imports
+            .iter()
+            .map(|target| routes[&graph[target.as_str()].chunk_id])
+            .collect();
+    }
     let targets = output
         .chunks
         .iter()
@@ -883,7 +931,9 @@ mod tests {
                     assert_eq!(pin, hex(&bytes[..16]));
                     assert_eq!(bytes[32..48], [0; 16]);
                 } else {
-                    assert_eq!(plan["release"], hex(&bytes[32..48]));
+                    let groups = plan["release"].as_array().unwrap();
+                    assert!(groups.len() > 1 && groups.len() <= 17);
+                    assert_eq!(groups[id as usize % groups.len()], hex(&bytes[32..48]));
                 }
             }
             plan
@@ -905,7 +955,14 @@ mod tests {
             .unwrap()
             .version = [2; 16];
         let tail = build(&shards);
-        assert_ne!(hot["release"], tail["release"]);
+        let groups = hot["release"].as_array().unwrap();
+        let changed = groups
+            .iter()
+            .enumerate()
+            .filter(|(i, v)| **v != tail["release"][*i])
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        assert_eq!(changed, [254 % groups.len()]);
         assert_eq!(hot["versions"], tail["versions"]);
     }
 
