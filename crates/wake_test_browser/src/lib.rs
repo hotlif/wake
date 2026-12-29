@@ -804,6 +804,7 @@ fn cdp_worker<S: Read + Write>(
     mut set_timeout: impl FnMut(&mut WebSocket<S>, Duration) -> Result<(), BrowserError>,
 ) {
     let mut pending = BTreeMap::<u64, PendingCommand>::new();
+    let mut next = None;
     if let Err(error) = set_timeout(socket, CDP_EVENT_CANCEL_POLL) {
         close_cdp_worker(events, &mut pending, error);
         return;
@@ -811,7 +812,7 @@ fn cdp_worker<S: Read + Write>(
     loop {
         let mut shutdown = false;
         loop {
-            match receiver.try_recv() {
+            match next.take().map_or_else(|| receiver.try_recv(), Ok) {
                 Ok(CdpOutbound::Command {
                     id,
                     session_id,
@@ -904,7 +905,13 @@ fn cdp_worker<S: Read + Write>(
                         } else {
                             Ok(value.get("result").cloned().unwrap_or(Value::Null))
                         };
+                        let input = command.method.starts_with("Input.");
                         let _ = command.reply.send(result);
+                        // Sequential input usually queues its next command immediately.
+                        // Give it a short window before blocking on the 25ms socket read.
+                        if input {
+                            next = receiver.recv_timeout(Duration::from_micros(500)).ok();
+                        }
                     }
                 } else if value.get("method").and_then(Value::as_str).is_some() {
                     events.push(value);
