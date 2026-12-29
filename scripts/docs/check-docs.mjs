@@ -240,7 +240,7 @@ function publicRustFields(source, structName) {
 function validateConfigReference() {
   const configSource = readFileSync(join(repoRoot, 'crates', 'wake_config', 'src', 'lib.rs'), 'utf8')
   const coverage = [
-    { page: 'project.mdx', structs: ['Config', 'BrowserslistOptions', 'TransformControl', 'TypeScript', 'AotDom', 'ComponentScan', 'Html', 'Hooks'] },
+    { page: 'project.mdx', structs: ['Config', 'BrowserCache', 'BrowserslistOptions', 'TransformControl', 'TypeScript', 'AotDom', 'ComponentScan', 'Html', 'Hooks'] },
     { page: 'dev-server.mdx', structs: ['DevServer', 'Proxy'] },
     { page: 'docs.mdx', structs: ['Docs'] },
   ]
