@@ -4,14 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Internal system Chromium and CDP driver for Wake Test"
+description = "Chrome for Testing installer and CDP driver for Wake Test"
 
 [lints]
 workspace = true
 
 [dependencies]
 base64.workspace = true
+flate2.workspace = true
+rustls.workspace = true
+ureq.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tungstenite.workspace = true
+zip.workspace = true
