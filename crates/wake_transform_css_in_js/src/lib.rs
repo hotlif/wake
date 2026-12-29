@@ -29,6 +29,7 @@ pub struct CssOutput {
     pub edits: TransformEdits,
     /// None leaves the existing slot untouched. An empty string removes it.
     pub style: Option<String>,
+    pub local_classes: Vec<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -74,6 +75,7 @@ impl Transform for CssInJs<'_> {
         CssOutput {
             edits,
             style: publish.then_some(result.css),
+            local_classes: result.local_classes,
             diagnostics: result.diagnostics,
         }
     }

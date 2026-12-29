@@ -41,7 +41,7 @@ npx wake build --cache --analyze > build-report.json
 报告采用 `wake.build.analysis.v1` 格式。构建日志写入标准错误。请将报告保存在输出目录外。
 
 - `files` 按原始字节数降序排列，同样大小的文件按路径升序排列。每项包含 `path`、`kind` 和 `bytes`。
-- `totalBytes` 和 `bytesByKind` 统计构建结果清单中的文件，包括启用的源码映射，不计单独写入的 `manifest.json`。浏览器首屏下载量需另行测量。
+- `totalBytes` 和 `bytesByKind` 统计构建结果清单中的文件，包括启用的源码映射。普通应用构建不再生成 `manifest.json`。浏览器首屏下载量需另行测量。
 - `moduleCount`、`updatedModuleCount` 和 `cachedModuleCount` 分别记录模块总数、更新数和缓存命中数。
 
 ## 持续构建

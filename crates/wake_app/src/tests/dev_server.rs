@@ -314,7 +314,7 @@ style = "dist/theme.css"
     fixture.write("button/esm/index.mjs", "globalThis.button = true;");
     fixture.write("button/dist/theme.css", ".custom-button { color: red; }");
     let dist = fixture.0.join("dist");
-    build(
+    let result = build(
         BuildOptions {
             project: fixture.project(),
             outdir: Some(dist.clone()),
@@ -324,8 +324,8 @@ style = "dist/theme.css"
         &CancellationToken::default(),
     )
     .unwrap();
-    assert!(std::fs::read_dir(dist).unwrap().flatten().any(|entry| {
-        let path = entry.path();
+    assert!(result.files.iter().any(|entry| {
+        let path = dist.join(&entry.path);
         path.extension().is_some_and(|ext| ext == "css")
             && std::fs::read_to_string(path)
                 .unwrap()

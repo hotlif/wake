@@ -68,7 +68,10 @@ pub(super) fn read_public_file(public_dir: &Path, rel: &str) -> Option<(Vec<u8>,
         return None;
     }
     let candidate = public_dir.join(rel);
-    let real = candidate.canonicalize().ok()?;
+    let real = candidate.canonicalize().ok().or_else(|| {
+        let public = rel.strip_prefix("assets/public/")?;
+        public_dir.join(public).canonicalize().ok()
+    })?;
     let base = public_dir.canonicalize().ok()?;
     if !real.starts_with(&base) || !real.is_file() {
         return None;

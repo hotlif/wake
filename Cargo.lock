@@ -4535,6 +4535,7 @@ dependencies = [
  "wake_ecma_semantic",
  "wake_federation_contract",
  "wake_graph",
+ "wake_html",
  "wake_resolver",
  "wake_transform",
  "wake_transform_auto_import_style",

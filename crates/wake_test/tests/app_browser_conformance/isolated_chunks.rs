@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 type Scripts = BTreeMap<String, (String, Vec<u8>)>;
 
-pub(super) fn build_project(root: &Path) {
+pub(super) fn build_project(root: &Path) -> Vec<String> {
     write(
         root,
         "wake.config.toml",
@@ -23,15 +23,15 @@ pub(super) fn build_project(root: &Path) {
     )
     .unwrap();
     assert!(result.success, "{:?}", result.diagnostics);
+    result.files.into_iter().map(|f| f.path).collect()
 }
 
 fn compile(root: &Path) -> Scripts {
-    build_project(root);
     let mut files = Scripts::new();
-    for item in fs::read_dir(root.join("dist")).unwrap() {
-        let file = item.unwrap();
-        let name = file.file_name().into_string().unwrap();
-        if name.ends_with(".js") {
+    let dist = root.join("dist");
+    for url in build_project(root) {
+        let name = url.rsplit('/').next().unwrap().to_owned();
+        if name.ends_with(".js") && name != "wake-sw.js" {
             // Multiple shared groups may have the same stem. The complete URL
             // distinguishes them without a build-order suffix.
             let stem = name.split('.').next().unwrap();
@@ -40,8 +40,8 @@ fn compile(root: &Path) -> Scripts {
             } else {
                 stem.to_owned()
             };
-            let bytes = fs::read(file.path()).unwrap();
-            assert!(files.insert(key, (name, bytes)).is_none());
+            let bytes = fs::read(dist.join(&url)).unwrap();
+            assert!(files.insert(key, (url, bytes)).is_none());
         }
     }
     files
@@ -142,8 +142,12 @@ fn p0_five_scripts_change_only_order_copy() {
             "{url} -> {next_url}, identical bytes: {}",
             bytes == next_bytes
         );
-        assert_eq!(url == next_url, bytes == next_bytes, "{name}");
-        if url != next_url {
+        if cfg!(feature = "experimental-isolated-chunks") {
+            assert_eq!(url == next_url, bytes == next_bytes, "{name}");
+        } else {
+            assert_eq!(url, next_url);
+        }
+        if bytes != next_bytes {
             changed.push(name.as_str());
         }
     }

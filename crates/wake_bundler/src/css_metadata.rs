@@ -3,22 +3,43 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
-use wake_common::FileSystem;
+use wake_common::{FileSystem, FxHashMap};
 use wake_css_in_js::{StaticExports, StaticValue};
 
-pub(crate) fn path(entry: &Path) -> Option<PathBuf> {
-    let directory = entry.parent()?;
-    if !matches!(directory.file_name()?.to_str()?, "esm" | "dist")
-        || !matches!(entry.extension()?.to_str()?, "mjs" | "js")
-    {
+// All preserved modules from one library travel with its entry manifest.
+fn location(entry: &Path) -> Option<(PathBuf, Option<String>)> {
+    if !matches!(entry.extension()?.to_str()?, "js" | "mjs") {
         return None;
     }
-    Some(
-        directory
-            .parent()?
-            .join("css")
-            .join(entry.with_extension("meta.json").file_name()?),
-    )
+    let directory = entry.parent()?;
+    // A preserved source directory can itself be named dist or esm.
+    // Prefer the enclosing _wake module map over an adjacent flat entry.
+    let mut flat = None;
+    for root in directory.ancestors() {
+        let Some(name) = root.file_name() else { break };
+        if name == "node_modules" {
+            break;
+        }
+        if name != "esm" && name != "dist" {
+            continue;
+        }
+        let relative = entry.strip_prefix(root).ok()?;
+        let css = root.parent()?.join("css");
+        if relative.starts_with("_wake") {
+            return Some((
+                css.join("index.meta.json"),
+                Some(crate::path_to_slash(relative)),
+            ));
+        }
+        if root == directory {
+            flat = Some((css.join(relative.with_extension("meta.json")), None));
+        }
+    }
+    flat
+}
+
+pub(crate) fn path(entry: &Path) -> Option<PathBuf> {
+    Some(location(entry)?.0)
 }
 
 fn describe(value: &StaticValue) -> Option<Value> {
@@ -46,18 +67,60 @@ fn describe(value: &StaticValue) -> Option<Value> {
     Some(Value::Object(record))
 }
 
-pub(crate) fn encode(exports: &StaticExports) -> Option<String> {
-    let variables: Map<String, Value> = exports
+fn variables(exports: &StaticExports) -> Map<String, Value> {
+    exports
         .iter()
         .filter_map(|(name, value)| Some((name.clone(), describe(value)?)))
-        .collect();
-    (!variables.is_empty()).then(|| json!({"version": 1, "variables": variables}).to_string())
+        .collect()
 }
 
-pub(crate) fn read(fs: &dyn FileSystem, entry: &Path) -> Option<Value> {
-    let source = fs.read_to_string(&path(entry)?).ok()?;
-    let metadata: Value = serde_json::from_str(&source).ok()?;
-    (metadata["version"] == 1 && metadata["variables"].is_object()).then_some(metadata)
+pub(crate) fn encode(
+    entry: u32,
+    modules: &[crate::library::LibraryOutputModule],
+    exports: &FxHashMap<u32, StaticExports>,
+) -> Option<String> {
+    let root = variables(&exports[&entry]);
+    let mut records = Map::new();
+    for module in modules {
+        if module.id == entry {
+            continue;
+        }
+        let vars = variables(&exports[&module.id]);
+        if !vars.is_empty() {
+            records.insert(module.file_name.clone(), Value::Object(vars));
+        }
+    }
+    if root.is_empty() && records.is_empty() {
+        return None;
+    }
+    Some(json!({"version":1,"variables":root,"modules":records}).to_string())
+}
+
+/// Reuse parsed manifests only within a single graph evaluation. A later
+/// generation must see metadata-only edits, including deletion and creation.
+#[derive(Default)]
+pub(crate) struct Manifests(FxHashMap<PathBuf, Option<Value>>);
+impl Manifests {
+    pub(crate) fn read(&mut self, fs: &dyn FileSystem, entry: &Path) -> Option<&Value> {
+        let (path, module) = location(entry)?;
+        let manifest = self
+            .0
+            .entry(path.clone())
+            .or_insert_with(|| {
+                let source = fs.read_to_string(&path).ok()?;
+                let value: Value = serde_json::from_str(&source).ok()?;
+                (value["version"] == 1 && value["variables"].is_object()).then_some(value)
+            })
+            .as_ref()?;
+        if let Some(module) = module
+            && let Some(records) = manifest.get("modules")
+        {
+            return records.get(module);
+        }
+        // Legacy manifests only described root exports. restore_value still
+        // requires the exact export name, member path and evaluated JS key.
+        manifest.get("variables")
+    }
 }
 
 fn restore_value(value: &mut StaticValue, record: &Value) {
@@ -94,7 +157,7 @@ fn restore_value(value: &mut StaticValue, record: &Value) {
 
 pub(crate) fn restore(exports: &mut StaticExports, metadata: &Value) {
     for (name, value) in exports {
-        if let Some(record) = metadata["variables"].get(name.as_str()) {
+        if let Some(record) = metadata.get(name.as_str()) {
             restore_value(value, record);
         }
     }

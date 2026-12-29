@@ -31,6 +31,7 @@ pub(crate) struct LoadOptions {
     pub css_env: wake_transform_css_env::CssEnv,
     pub css_polyfills: wake_transform_css_polyfill::CssPolyfills,
     pub stable_assets: bool,
+    pub grouped_assets: bool,
     pub project_root: Option<std::path::PathBuf>,
     /// prod CSS 抽取：CSS 模块不再运行时注入 `<style>`，CSS 文本经 [`Loaded::css`] 带出聚合为 `.css`。
     pub extract_css: bool,
@@ -51,6 +52,7 @@ impl Default for LoadOptions {
             css_env: Default::default(),
             css_polyfills: Default::default(),
             stable_assets: false,
+            grouped_assets: false,
             project_root: None,
             extract_css: false,
             asset_inline_limit: usize::MAX,
@@ -72,6 +74,7 @@ pub(crate) struct Loaded {
     pub assets: Vec<(String, Vec<u8>)>,
     /// prod 抽取的 CSS 文本（供聚合为 `.css`）。
     pub css: Option<String>,
+    pub local_classes: Option<std::sync::Arc<Vec<String>>>,
 }
 
 /// 读取并「加载」一个模块为 JS 源码 + 源类型（可能附带带外产物）。
@@ -89,7 +92,10 @@ pub(crate) fn load_source(
         let bytes = fs.read(path)?;
         if bytes.len() > opts.asset_inline_limit {
             // 超阈值：独立产物 + 模块导出 URL（`publicPath` + hash 文件名）。
-            let name = output_asset_name(path, &bytes, opts.stable_assets);
+            let name = group_asset(
+                output_asset_name(path, &bytes, opts.stable_assets),
+                opts.grouped_assets,
+            );
             let url = join_public_path(&opts.public_path, &name);
             let mut source = String::from("export default ");
             push_js_string(&mut source, &url);
@@ -100,6 +106,7 @@ pub(crate) fn load_source(
                 source_type: SourceType::Module,
                 assets: vec![(name, bytes)],
                 css: None,
+                local_classes: None,
             })
         } else {
             Ok(Loaded {
@@ -108,6 +115,7 @@ pub(crate) fn load_source(
                 source_type: SourceType::Module,
                 assets: Vec::new(),
                 css: None,
+                local_classes: None,
             })
         }
     } else if is_css_preprocessor_path(path) {
@@ -149,6 +157,9 @@ pub(crate) fn load_source(
                     source_type: SourceType::Module,
                     assets,
                     css: Some(css),
+                    local_classes: exports.map(|classes| {
+                        std::sync::Arc::new(classes.into_iter().map(|(_, name)| name).collect())
+                    }),
                 })
             } else {
                 let mut source = String::new();
@@ -165,6 +176,7 @@ pub(crate) fn load_source(
                     source_type: SourceType::Module,
                     assets,
                     css: None,
+                    local_classes: None,
                 })
             }
         } else if is_json_path(path) {
@@ -174,6 +186,7 @@ pub(crate) fn load_source(
                 source_type: SourceType::Module,
                 assets: Vec::new(),
                 css: None,
+                local_classes: None,
             })
         } else if is_raw_path(path) {
             Ok(Loaded {
@@ -182,6 +195,7 @@ pub(crate) fn load_source(
                 source_type: SourceType::Module,
                 assets: Vec::new(),
                 css: None,
+                local_classes: None,
             })
         } else {
             let mut source = text;
@@ -210,6 +224,7 @@ pub(crate) fn load_source(
                 source_type: source_type_for(path),
                 assets: Vec::new(),
                 css: None,
+                local_classes: None,
             })
         }
     }
@@ -285,7 +300,10 @@ fn rewrite_one_css_url(
     // 读不到就原样保留：一处写错的 url 不该让整个构建失败，也不该被改成更坏的东西。
     let bytes = fs.read(&target).ok()?;
     if bytes.len() > opts.asset_inline_limit {
-        let name = output_asset_name(&target, &bytes, opts.stable_assets);
+        let name = group_asset(
+            output_asset_name(&target, &bytes, opts.stable_assets),
+            opts.grouped_assets,
+        );
         // An extracted sheet is already next to its assets. A relative prefix
         // here would be applied a second time by the CSS URL resolver.
         let url = if opts.stable_assets && opts.extract_css {
@@ -353,6 +371,24 @@ pub(crate) fn digest128(bytes: &[u8]) -> String {
         result.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     result
+}
+
+pub(crate) fn group_asset(name: String, grouped: bool) -> String {
+    if !grouped {
+        return name;
+    }
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let dir = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "avif" | "ico" | "bmp" => "images",
+        "woff" | "woff2" | "ttf" | "otf" | "eot" => "fonts",
+        "mp4" | "webm" | "mp3" | "wav" | "ogg" => "media",
+        _ => "files",
+    };
+    format!("assets/{dir}/{name}")
 }
 
 pub(crate) fn output_asset_name(path: &Path, bytes: &[u8], stable: bool) -> String {

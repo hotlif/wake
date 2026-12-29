@@ -179,7 +179,7 @@ pub(crate) fn plan_chunks(
         modules.sort_unstable();
         chunks.push(ChunkPlan {
             id: cid,
-            roots: if isolated {
+            roots: if isolated || matches!(key, BucketKey::Shared(_)) {
                 match key {
                     BucketKey::Entry => vec![entry_id],
                     BucketKey::Async(root) => vec![*root],

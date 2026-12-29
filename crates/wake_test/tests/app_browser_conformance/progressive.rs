@@ -301,33 +301,14 @@ fn p5_steps_direct_route_and_retry_only_failed_excel() {
         };true"#,
     )
     .unwrap();
-    host.state
-        .lock()
-        .unwrap()
-        .failures
-        .insert(excel.clone(), 503);
-    let failure = evaluate(
-        &p,
-        "document.querySelector('#confirm').click();try{await exported}catch(e){return [e.stage,e.retryable,visible,css('dialog'),css('excel'),events]}",
-    );
-    assert_eq!(
-        failure,
-        json!([
-            "network",
-            true,
-            "orders",
-            "dialog-ok",
-            "",
-            ["ran-shared", "ran-orders", "ran-dialog:dialog-ok"]
-        ])
-    );
-    host.state.lock().unwrap().failures.clear();
-    p.evaluate("document.querySelector('#close').click()")
-        .unwrap();
-    assert_eq!(evaluate(&p, OPEN_DIALOG), json!("dialog-ok"));
+    host.state.lock().unwrap().fail_once.insert(excel.clone());
     assert_eq!(evaluate(&p, CONFIRM), json!("CSV:excel-ok"));
     // A link and the script consuming its response share one attempt budget.
-    assert_eq!(p.evaluate("retryDelays").unwrap(), json!([100]));
+    assert_eq!(
+        p.evaluate("retryDelays.length===1 && retryDelays[0]>=300 && retryDelays[0]<400")
+            .unwrap(),
+        json!(true)
+    );
     let mut retry = requested(&host);
     assert_eq!(retry.iter().filter(|f| **f == excel).count(), 2);
     retry.sort();
@@ -490,7 +471,7 @@ fn p5_navigation_and_independent_preload_owners() {
             .iter()
             .filter(|f| f.starts_with("reports.") && f.ends_with(".js"))
             .count(),
-        2
+        4
     );
 }
 

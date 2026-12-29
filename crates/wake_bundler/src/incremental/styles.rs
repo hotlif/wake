@@ -1,3 +1,6 @@
+mod dedup;
+mod packing;
+
 use super::{OutputAsset, hash8, portable};
 use crate::chunk::{ChunkGraph, ModuleEdges};
 use crate::incremental::ModuleTable;
@@ -89,6 +92,14 @@ pub(super) fn sort_styles(
     }
 }
 
+#[derive(Default)]
+struct Sheet {
+    css: String,
+    owners: Vec<u32>,
+    unscoped: Vec<u32>,
+    chunks: Vec<u32>,
+}
+
 /// Turn extracted module styles into chunk-owned artifacts. The global dependency postorder is
 /// preserved inside every chunk; cross-chunk order follows the JavaScript chunk dependency DAG,
 /// which the runtime resolves before loading the dependent chunk's own styles.
@@ -96,6 +107,7 @@ pub(super) fn build_style_artifacts(
     modules: &ModuleTable,
     chunk_graph: Option<&ChunkGraph>,
     collected_css: &[(u32, String)],
+    local_classes: Option<&FxHashMap<u32, std::sync::Arc<Vec<String>>>>,
     minify: bool,
     stable_assets: bool,
 ) -> (Vec<OutputAsset>, BTreeMap<u32, Vec<String>>) {
@@ -104,30 +116,62 @@ pub(super) fn build_style_artifacts(
     }
     let _progress = wake_common::progress::step("css-artifacts", String::new);
 
-    let mut css_by_chunk: BTreeMap<u32, (String, Vec<u32>, Vec<u32>)> = BTreeMap::new();
-    for (module_id, text) in collected_css.iter() {
-        let chunk_id = chunk_graph
+    let mut sheets = BTreeMap::<u32, Sheet>::new();
+    let mut seen = FxHashSet::default();
+    let mut previous = FxHashMap::default();
+    for (module_id, text) in collected_css {
+        // ESM module identity already accounts for aliases and query variants.
+        // A module can also contribute distinct generated style payloads.
+        if local_classes.is_some() && !seen.insert((*module_id, text.as_str())) {
+            continue;
+        }
+        let id = chunk_graph
             .and_then(|graph| graph.module_chunk.get(module_id).copied())
             .unwrap_or(0);
-        let (output, owner_module_ids, unscoped_css_owner_module_ids) =
-            css_by_chunk.entry(chunk_id).or_default();
-        output.push_str(text);
-        if !text.ends_with('\n') {
-            output.push('\n');
+        let sheet = sheets.entry(id).or_default();
+        let duplicate = local_classes.is_some()
+            && previous.insert(id, text.as_str()) == Some(text.as_str())
+            && dedup::adjacent(text);
+        if !duplicate {
+            sheet.css.push_str(text);
+            if !text.ends_with('\n') {
+                sheet.css.push('\n');
+            }
         }
-        owner_module_ids.push(*module_id);
+        sheet.owners.push(*module_id);
         if modules
             .get(module_id)
             .is_some_and(|module| is_css_path(&module.path) && !is_css_module_path(&module.path))
         {
-            unscoped_css_owner_module_ids.push(*module_id);
+            sheet.unscoped.push(*module_id);
         }
     }
-
-    let mut assets = Vec::with_capacity(css_by_chunk.len());
+    for (&id, sheet) in &mut sheets {
+        sheet.chunks.push(id);
+        if minify {
+            sheet.css = wake_css::minify(&sheet.css);
+        }
+        if local_classes.is_some() {
+            wake_css::deduplicate_rules(&mut sheet.css);
+        }
+    }
+    if let (Some(graph), Some(local_classes)) = (chunk_graph, local_classes) {
+        packing::pack(graph, &mut sheets, local_classes);
+        dedup::reuse(&mut sheets);
+    }
+    let mut assets = Vec::with_capacity(sheets.len());
     let mut files = BTreeMap::new();
-    for (chunk_id, (css, mut owner_module_ids, mut unscoped_css_owner_module_ids)) in css_by_chunk {
-        let css = if minify { wake_css::minify(&css) } else { css };
+    let mut shared_digests = FxHashMap::<String, usize>::default();
+    for (
+        chunk_id,
+        Sheet {
+            css,
+            owners: mut owner_module_ids,
+            unscoped: mut unscoped_css_owner_module_ids,
+            chunks,
+        },
+    ) in sheets
+    {
         // Entry CSS keeps the stable `styles.<hash>.css` public contract even when the
         // JavaScript graph is split and its source entry has a project-specific stem.
         let chunk_name = if chunk_id == 0 {
@@ -138,13 +182,31 @@ pub(super) fn build_style_artifacts(
                 .map(|chunk| chunk.name.as_str())
                 .unwrap_or("styles")
         };
-        let digest = if stable_assets {
+        // Shared chunk ordinals change when a JS-only dependency is added.
+        // Equal bytes kept for separate cascade positions must still get distinct URLs.
+        let shared = local_classes.is_some()
+            && chunk_graph.is_some_and(|graph| {
+                graph.chunks[chunk_id as usize].kind == crate::ChunkKind::Shared
+            });
+        let digest = if stable_assets || shared {
             crate::loader::digest128(css.as_bytes())
         } else {
             hash8(&css)
         };
-        let file_name = format!("{chunk_name}.{digest}.css");
-        files.insert(chunk_id, vec![file_name.clone()]);
+        let file_name = if shared {
+            let occurrence = shared_digests.entry(digest.clone()).or_default();
+            *occurrence += 1;
+            if *occurrence == 1 {
+                format!("shared.{digest}.css")
+            } else {
+                format!("shared_{occurrence}.{digest}.css")
+            }
+        } else {
+            format!("{chunk_name}.{digest}.css")
+        };
+        for id in chunks {
+            files.insert(id, vec![file_name.clone()]);
+        }
         owner_module_ids.sort_unstable();
         owner_module_ids.dedup();
         unscoped_css_owner_module_ids.sort_unstable();

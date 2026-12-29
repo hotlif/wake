@@ -764,3 +764,62 @@ fn library_css_variables_in_objects_and_arrays_follow_the_resolved_entry() {
     );
     assert!(css.contains("--label: --plain"), "{css}");
 }
+
+#[test]
+fn library_css_variables_follow_deep_subpath_with_renamed_exports() {
+    let producer = Fixture::new();
+    producer.write("package.json",r#"{"name":"@demo/button","type":"module","exports":{".":"./esm/index.mjs","./tokens":{"import":"./esm/_wake/src/token.mjs"}}}"#);
+    producer.write(
+        "src/index.ts",
+        "export {surface as renamed} from './token.js';",
+    );
+    producer.write("src/token.ts","import {createVar,type CSSVar} from '@crab-dev/css';export const surface:CSSVar=createVar('#386b60');");
+    producer.build_library().unwrap();
+    let consumer = Fixture::new();
+    consumer.write("package.json", r#"{"name":"@app/example","type":"module"}"#);
+    for file in [
+        "package.json",
+        "esm/_wake/src/token.mjs",
+        "css/index.meta.json",
+    ] {
+        consumer.write(
+            &format!("node_modules/@demo/button/{file}"),
+            &fs::read_to_string(producer.path(file)).unwrap(),
+        );
+    }
+    consumer.write("src/index.ts","import {css,createVar} from '@crab-dev/css';import {surface} from '@demo/button/tokens';const local=createVar(surface);export const text:string=css`color: ${local};`;");
+    consumer.build_library().unwrap();
+    let text = fs::read_to_string(consumer.path("css/index.css")).unwrap();
+    assert!(
+        text.contains("var(--crab-css-surface_") && text.contains("#386b60))"),
+        "{text}"
+    );
+    consumer.write(
+        "node_modules/@crab-dev/css/package.json",
+        r#"{"name":"@crab-dev/css","type":"module","exports":"./index.mjs"}"#,
+    );
+    consumer.write(
+        "node_modules/@crab-dev/css/index.mjs",
+        "export function css(){} export function createVar(){}",
+    );
+    let bundle = crate::bundle(
+        crate::BundleOptions {
+            project: ProjectOptions {
+                cwd: Some(consumer.path("")),
+                config_path: None,
+            },
+            entry: Some("src/index.ts".into()),
+            format: Some(crate::ModuleFormat::Esm),
+            minify: true,
+            cache: false,
+            ..Default::default()
+        },
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(
+        bundle.code.contains("var(--crab-css-surface_") && bundle.code.contains("#386b60))"),
+        "{}",
+        bundle.code
+    );
+}

@@ -997,3 +997,265 @@ fn browser_polyfills_check_native_support_before_loading() {
         }
     }
 }
+
+fn fragmented_styles(count: usize) -> MemoryFileSystem {
+    let fs = MemoryFileSystem::from_files([("src/entry.css", "body {margin:0}")]);
+    let mut entry =
+        String::from("import './entry.css'; export const main=()=>import('./main.js');");
+    let mut main = String::from("import './local.css';");
+    fs.insert("src/local.css", ".local {display:block}");
+    for i in 0..count {
+        entry.push_str(&format!("export const load{i}=()=>import('./page{i}.js');"));
+        let import = format!("import './part{i}.module.css';");
+        main.push_str(&import);
+        fs.insert(
+            format!("src/page{i}.js"),
+            format!("{import} export default {i}"),
+        );
+        fs.insert(
+            format!("src/part{i}.module.css"),
+            format!(".part{i} {{ z-index: {i} }}"),
+        );
+    }
+    fs.insert("src/index.js", entry);
+    fs.insert("src/main.js", format!("{main} export default 42"));
+    fs
+}
+
+#[test]
+fn shared_css_budget() {
+    let mut b = IncrementalBundler::new(Arc::new(fragmented_styles(32)));
+    b.enable_css_extraction()
+        .enable_code_splitting()
+        .enable_minify();
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let css: Vec<_> = out.assets.iter().filter(|a| a.is_css).collect();
+    let shared: Vec<_> = css
+        .iter()
+        .filter(|a| a.file_name.starts_with("shared"))
+        .collect();
+    eprintln!(
+        "shared files {} bytes {}",
+        shared.len(),
+        shared.iter().map(|a| a.bytes.len()).sum::<usize>()
+    );
+    assert_eq!(out.entry().styles.len(), 1);
+    assert_eq!(css.len(), shared.len() + 2);
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].owner_module_ids.len(), 32);
+    for chunk in out
+        .chunks
+        .iter()
+        .filter(|c| c.kind == crate::ChunkKind::Shared)
+    {
+        assert_eq!(chunk.styles, [shared[0].file_name.clone()]);
+    }
+}
+
+#[test]
+fn shared_css_limits_extra_bytes_and_preserves_global_boundaries() {
+    let fs = fragmented_styles(32);
+    for i in 0..32 {
+        fs.insert(
+            format!("src/part{i}.module.css"),
+            format!(".part{i} {{ --text: '{}' }}", "x".repeat(1200)),
+        );
+    }
+    fs.insert("src/part4.module.css", ":global(body) {color: red}");
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_extraction()
+        .enable_code_splitting()
+        .enable_minify();
+    let entry = Path::new("src/index.js");
+    let packed = b.build(entry);
+    let warm = b.build(entry);
+    assert!(!packed.has_errors() && !warm.has_errors());
+    assert_eq!(packed.bundle, warm.bundle);
+    assert_eq!(packed.entry().styles, warm.entry().styles);
+    let shared = packed
+        .assets
+        .iter()
+        .filter(|a| a.file_name.starts_with("shared"))
+        .collect::<Vec<_>>();
+    assert!(shared.len() < 32);
+    let mut global = 0;
+    let mut local = 0;
+    for asset in shared {
+        let text = std::str::from_utf8(&asset.bytes).unwrap();
+        if text.contains("body") {
+            global += 1;
+            assert_eq!(asset.owner_module_ids.len(), 1);
+            assert!(!text.contains(".part"));
+        } else {
+            // Each side route needs exactly one rule in this fixture.
+            for rule in text.split_inclusive('}') {
+                assert!(text.len() - rule.len() <= 16 * 1024);
+                local += 1;
+            }
+        }
+    }
+    assert_eq!((global, local), (1, 31));
+}
+
+#[test]
+fn concurrent_routes_share_one_stylesheet_before_scripts() {
+    if !node_available() {
+        return;
+    }
+    let mut b = IncrementalBundler::new(Arc::new(fragmented_styles(5)));
+    b.enable_css_extraction().enable_code_splitting();
+    let out = b.build(Path::new("src/index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_chunks(&out, dir.path());
+    let result = std::process::Command::new("node")
+        .current_dir(dir.path())
+        .arg("-e")
+        .arg(
+            r#"
+const vm=require('vm'), fs=require('fs'), assert=require('node:assert/strict');
+const sheets=[],scripts=[];
+function run(file){vm.runInContext(fs.readFileSync(file,'utf8'),ctx)}
+const ctx=vm.createContext({document:{
+  createElement(tag){return {tag}},
+  head:{appendChild(el){
+    if(el.rel==='stylesheet') sheets.push(el);
+    if(el.tag==='script'){scripts.push(el.src);run(el.src.split('/').pop());el.onload();}
+  }}
+}});
+run(process.argv[1]);
+(async()=>{
+  const entry=ctx.__wake_entry__;
+  assert.equal(sheets.length,0);
+  const pair=Promise.all([entry.load0(),entry.load1()]);
+  await new Promise(setImmediate);
+  assert.equal(sheets.length,1);
+  assert.equal(scripts.length,0);
+  sheets[0].onload();
+  assert.deepEqual((await pair).map(m=>m.default),[0,1]);
+  assert.equal((await entry.load2()).default,2);
+  assert.equal(sheets.length,1);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#,
+        )
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn adaptive_fixture(count: usize, size: usize, dense: bool) -> Arc<MemoryFileSystem> {
+    let fs = fragmented_styles(count);
+    for i in 0..count {
+        fs.insert(
+            format!("src/part{i}.module.css"),
+            format!(".part{i} {{ --text: '{}' }}", "x".repeat(size)),
+        );
+        if dense {
+            let imports = (0..count)
+                .filter(|&j| j != i)
+                .map(|j| format!("import './part{j}.module.css';"))
+                .collect::<String>();
+            fs.insert(
+                format!("src/page{i}.js"),
+                format!("{imports} export default {i}"),
+            );
+        }
+    }
+    Arc::new(fs)
+}
+
+fn shared_sizes(out: &BuildOutput) -> Vec<usize> {
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    out.assets
+        .iter()
+        .filter(|a| a.is_css && a.file_name.starts_with("shared"))
+        .map(|a| a.bytes.len())
+        .collect()
+}
+
+#[test]
+fn adaptive_css_sweet_spot_preserves_unedited_groups() {
+    let fs = adaptive_fixture(32, 4200, false);
+    let mut b = IncrementalBundler::new(fs.clone());
+    b.enable_css_extraction()
+        .enable_code_splitting()
+        .enable_minify();
+    let entry = Path::new("src/index.js");
+    let first = b.build(entry);
+    let sizes = shared_sizes(&first);
+    eprintln!("sparse CSS {sizes:?}");
+    assert_eq!(sizes.len(), 8);
+    assert!(sizes.iter().all(|n| (16384..=32768).contains(n)));
+    fs.insert(
+        "src/part0.module.css",
+        format!(".part0 {{ --text: '{}' }}", "y".repeat(4200)),
+    );
+    b.invalidate_paths(&["src/part0.module.css".into()], false);
+    let edited = b.build(entry);
+    assert_eq!(shared_sizes(&edited), sizes);
+    assert_eq!(
+        first
+            .assets
+            .iter()
+            .filter(|a| !edited.assets.iter().any(|n| n.file_name == a.file_name))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn adaptive_css_dense_routes_share_two_balanced_files() {
+    let mut b = IncrementalBundler::new(adaptive_fixture(8, 6000, true));
+    b.enable_css_extraction()
+        .enable_code_splitting()
+        .enable_minify();
+    let out = b.build(Path::new("src/index.js"));
+    let sizes = shared_sizes(&out);
+    eprintln!("dense CSS {sizes:?}");
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|n| (16384..=32768).contains(n)));
+}
+
+#[test]
+fn p1_css_unrelated_async_root_preserves_shared_urls() {
+    let build = |extra: bool| {
+        let fs = adaptive_fixture(8, 4200, false);
+        if extra {
+            let text =
+                wake_common::FileSystem::read_to_string(fs.as_ref(), Path::new("src/index.js"))
+                    .unwrap();
+            fs.insert(
+                "src/index.js",
+                format!("{text} export const extra=()=>import('./extra.js');"),
+            );
+            fs.insert("src/extra.js", "export const extra=42;");
+            fs.insert("src/common.js", "globalThis.ready=true;");
+            for name in ["main", "page0", "page1"] {
+                let file = format!("src/{name}.js");
+                let original =
+                    wake_common::FileSystem::read_to_string(fs.as_ref(), Path::new(&file)).unwrap();
+                fs.insert(file, format!("import './common.js';{original}"));
+            }
+        }
+        let mut b = IncrementalBundler::new(fs);
+        b.enable_css_extraction()
+            .enable_code_splitting()
+            .enable_minify();
+        let out = b.build(Path::new("src/index.js"));
+        assert_eq!(shared_sizes(&out).len(), 2);
+        out.assets
+            .into_iter()
+            .filter(|a| a.is_css)
+            .map(|a| (a.file_name, a.bytes))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = build(false);
+    let after = build(true);
+    assert!(before == after, "{:?} vs {:?}", before.keys(), after.keys());
+}

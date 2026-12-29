@@ -29,7 +29,7 @@ npm run typecheck
 npm run build
 ```
 
-`build` 脚本执行 `wake build --outdir dist`。Wake 分析入口依赖，生成并优化 JavaScript，抽取 CSS，处理资源，输出 HTML 与 manifest。需要排查压缩后的错误时使用 `npx wake build --outdir dist --sourcemap`。
+`build` 脚本执行 `wake build --outdir dist`。Wake 分析入口依赖，生成并优化 JavaScript，抽取 CSS，处理资源，输出 HTML 和应用资源。默认同源构建将资源写入 `assets/`，并在应用根生成 `wake-sw.js`。需要排查压缩后的错误时使用 `npx wake build --outdir dist --sourcemap`。
 
 ## 输出目录
 

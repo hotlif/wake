@@ -22,7 +22,7 @@
     "docs:build": "node scripts/build/build-libraries.mjs && cargo run -q --locked -p wake_cli -- docs build . && node scripts/docs/check-docs-runtime.mjs docs-dist",
     "docs:check": "node scripts/docs/check-docs.mjs && node --test crates/wake_docs/runtime/search.test.mjs scripts/docs/check-docs-runtime.test.mjs",
     "docs:ui:test": "node scripts/docs/test-docs-ui.mjs",
-    "scripts:test": "node --test scripts/build/rusty-v8-archive-path.test.mjs scripts/build/profile-shared-native.test.mjs scripts/conformance/module-hot.test.mjs scripts/shared/test-runtime-sources.test.mjs",
+    "scripts:test": "node --test crates/wake_app/tests/asset-cache.test.mjs scripts/build/rusty-v8-archive-path.test.mjs scripts/build/profile-shared-native.test.mjs scripts/conformance/module-hot.test.mjs scripts/shared/test-runtime-sources.test.mjs",
     "architecture:check": "node scripts/architecture/check-skills.mjs && node scripts/architecture/check-architecture.mjs && yarn node scripts/architecture/check-runtime-boundaries.mjs",
     "architecture:test": "node npm/wake/dist/bin/wake.mjs test --root scripts/architecture check-architecture.test.mjs --serial",
     "lock:check": "node scripts/conformance/check-yarn-lock.mjs",

@@ -45,6 +45,9 @@ pub struct Config {
     pub dev_server: DevServer,
     /// HTML / 入口生成（M2）。
     pub html: Html,
+    /// Wake 浏览器持久缓存（按应用作用域）。
+    #[serde(alias = "browserCache")]
+    pub browser_cache: BrowserCache,
     /// 声明式 hook（提供声明式替代 `mods`，决策④）。
     pub hooks: Hooks,
     /// 全局常量替换（`process.env.NODE_ENV` 等）。dev/prod 由 CLI 注入默认值。
@@ -74,6 +77,53 @@ pub struct Config {
     pub transforms: TransformControl,
     pub transform: TransformOptions,
     pub env: EnvironmentOptions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrowserCache {
+    /// Decoded response bytes. Zero disables persistence, not integrity checks.
+    #[serde(alias = "maxSize", deserialize_with = "deserialize_cache_size")]
+    pub max_size: u64,
+}
+
+impl Default for BrowserCache {
+    fn default() -> Self {
+        Self {
+            max_size: 300 * 1024 * 1024,
+        }
+    }
+}
+
+fn deserialize_cache_size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Size {
+        Bytes(u64),
+        Quantity(String),
+    }
+
+    let bytes = match Size::deserialize(d)? {
+        Size::Bytes(n) => Some(n),
+        Size::Quantity(text) => {
+            let text = text.trim();
+            let (digits, unit) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());
+            let multiplier = match unit.trim() {
+                "" | "B" => Some(1),
+                "KiB" => Some(1 << 10),
+                "MiB" => Some(1 << 20),
+                "GiB" => Some(1 << 30),
+                _ => None,
+            };
+            digits
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(multiplier?))
+        }
+    };
+    bytes.filter(|&n| n < (1u64 << 53)).ok_or_else(|| {
+        serde::de::Error::custom("browserCache.maxSize requires 0..9007199254740991 bytes or an integer with B, KiB, MiB or GiB")
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -874,6 +924,8 @@ mod proxy_timeout_tests {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Html {
+    /// Enable same-origin Wake asset delivery for production builds.
+    pub service_worker: Option<bool>,
     /// HTML 外壳模板路径（相对项目根）。开发与生产只读取选定路径；缺省为根目录
     /// `index.html`，仅缺省文件不存在时使用内置外壳，显式路径读取失败时报错。
     pub template: Option<String>,
