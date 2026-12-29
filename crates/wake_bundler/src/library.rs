@@ -302,6 +302,7 @@ impl LibraryGraph {
         let mut identities = FxHashMap::default();
         identities.insert(entry_identity, 0);
         let mut next_id = 1u32;
+        let mut manifests = css_metadata::Manifests::default();
         let mut modules: FxHashMap<u32, LibraryModule> = FxHashMap::default();
         let mut requested_runtime = FxHashSet::default();
         requested_runtime.insert(0);
@@ -440,7 +441,7 @@ impl LibraryGraph {
                     css_metadata: if runtime_request {
                         None
                     } else {
-                        css_metadata::read(fs.as_ref(), &path)
+                        manifests.read(fs.as_ref(), &path).cloned()
                     },
                     path,
                     runtime: runtime_request,
@@ -537,7 +538,7 @@ impl LibraryGraph {
 
         let mut ids = output_paths.keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();
-        let (scopes, entry_exports) = self.css_scopes();
+        let (scopes, exports) = self.css_scopes();
         let mut output = Vec::with_capacity(ids.len());
         let mut css = String::new();
         for id in ids {
@@ -612,10 +613,11 @@ impl LibraryGraph {
             });
         }
 
+        wake_css::deduplicate_rules(&mut css);
         Ok(LibraryJavaScriptOutput {
             entry: format!("index.{extension}"),
             css: (!css.is_empty()).then_some(css),
-            css_metadata: css_metadata::encode(&entry_exports),
+            css_metadata: css_metadata::encode(self.entry_id, &output, &exports),
             runtime_module_count: output.len(),
             analysis_module_count: self.modules.len().saturating_sub(output.len()),
             modules: output,
@@ -626,7 +628,7 @@ impl LibraryGraph {
         &self,
     ) -> (
         FxHashMap<u32, wake_css_in_js::value::Scope>,
-        wake_css_in_js::StaticExports,
+        FxHashMap<u32, wake_css_in_js::StaticExports>,
     ) {
         let mut order = Vec::with_capacity(self.modules.len());
         let mut state = FxHashMap::default();
@@ -710,10 +712,7 @@ impl LibraryGraph {
             exports_of.insert(id, exports);
             scopes.insert(id, scope);
         }
-        (
-            scopes,
-            exports_of.remove(&self.entry_id).unwrap_or_default(),
-        )
+        (scopes, exports_of)
     }
 
     fn css_seed(&self, path: &Path) -> String {

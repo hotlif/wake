@@ -81,6 +81,48 @@ pub fn minify(src: &str) -> String {
     writer.finish()
 }
 
+/// Within one uninterrupted sequence of flat rules, an identical later rule
+/// wins every cascade tie. Never move the survivor ahead of an override.
+pub fn deduplicate_rules(css: &mut String) {
+    use wake_common::FxHashSet;
+    if css.matches('}').take(2).count() < 2 {
+        return;
+    }
+    let tree = CssSyntaxTree::parse(css, Span::new(0, css.len() as u32));
+    if !tree.errors.is_empty() {
+        return;
+    }
+    let mut seen = FxHashSet::default();
+    let mut remove = Vec::new();
+    for rule in tree.items.iter().rev() {
+        if !matches!(rule.kind, CssSyntaxItemKind::QualifiedRule)
+            || !rule.block(&tree.nodes).is_some_and(|b| b.closed)
+            || !rule
+                .children
+                .iter()
+                .all(|child| matches!(child.kind, CssSyntaxItemKind::Declaration(_)))
+        {
+            seen.clear();
+            continue;
+        }
+        let range = rule.span.lo as usize..rule.span.hi as usize;
+        if !seen.insert(&css[range.clone()]) {
+            remove.push(range);
+        }
+    }
+    if remove.is_empty() {
+        return;
+    }
+    let mut output = String::with_capacity(css.len());
+    let mut offset = 0;
+    for range in remove.into_iter().rev() {
+        output.push_str(&css[offset..range.start]);
+        offset = range.end;
+    }
+    output.push_str(&css[offset..]);
+    *css = output;
+}
+
 struct CssMinifier<'a> {
     source: &'a str,
     output: String,
