@@ -43,10 +43,8 @@
     browserOperationId: 0,
     browserInputElementId: 0,
     browserOperationPending: new Map(),
-    environment: 'dom',
+    environment: 'v8',
     forbidOnly: false,
-    domCleanup: true,
-    testIdAttribute: 'data-testid',
     scheduler: null,
   }
 
@@ -415,7 +413,7 @@
   function screenshotClip(received) {
     if (received === globalThis || received === document || received === document.documentElement || received === document.body) return null
     if (!(received instanceof Element)) throw browserInputError('toMatchScreenshot requires document, window, or an Element')
-    browserInputTarget(received)
+    browserInputTarget(received, true, false)
     const rect = received.getBoundingClientRect()
     const x = Math.max(0, rect.left)
     const y = Math.max(0, rect.top)
@@ -988,6 +986,71 @@
     })
   }
 
+  // V8 has no Fetch constructors. Keep the buffered request/response contract used
+  // by network.route and the Rust transport without installing a Window.
+  function installBufferedFetchTypes() {
+    if (globalThis.Headers) return
+    class Headers {
+      #values = new Map()
+      constructor(init = {}) {
+        for (const [name, value] of init[Symbol.iterator] ? init : Object.entries(init)) this.append(name, value)
+      }
+      get(key) { return this.#values.get(String(key).toLowerCase()) ?? null }
+      has(key) { return this.get(key) !== null }
+      set(key, value) { this.#values.set(String(key).toLowerCase(), String(value).trim()) }
+      append(key, value) { this.set(key, this.has(key) ? this.get(key) + ', ' + value : value) }
+      delete(key) { this.#values.delete(String(key).toLowerCase()) }
+      entries() { return this.#values.entries() }
+      [Symbol.iterator]() { return this.entries() }
+      keys() { return this.#values.keys() }
+      values() { return this.#values.values() }
+      forEach(fn, receiver) { this.#values.forEach((value, key) => fn.call(receiver, value, key, this)) }
+    }
+    class Body {
+      constructor(body, headers) {
+        this.headers = new Headers(headers)
+        this.bodyUsed = false
+        this.bytes = ArrayBuffer.isView(body) ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice()
+          : body instanceof ArrayBuffer ? new Uint8Array(body.slice(0)) : new TextEncoder().encode(body ?? '')
+        if (typeof body === 'string' && !this.headers.has('content-type')) this.headers.set('content-type', 'text/plain;charset=UTF-8')
+      }
+      async arrayBuffer() {
+        if (this.bodyUsed) throw new TypeError('Body already consumed')
+        this.bodyUsed = true
+        return this.bytes.buffer
+      }
+      async text() { return new TextDecoder().decode(await this.arrayBuffer()) }
+      async json() { return JSON.parse(await this.text()) }
+    }
+    class Request extends Body {
+      constructor(input, init = {}) {
+        const source = input instanceof Request ? input : {}
+        super(init.body ?? source.bytes, init.headers ?? source.headers)
+        this.url = new URL(source.url ?? String(input), 'http://wake.test/').href
+        this.method = String(init.method ?? source.method ?? 'GET').toUpperCase()
+        this.redirect = init.redirect ?? source.redirect ?? 'follow'
+      }
+      clone() { return new Request(this) }
+    }
+    class Response extends Body {
+      constructor(body, init = {}) {
+        super(body, init.headers)
+        this.status = init.status ?? 200
+        this.statusText = init.statusText ?? ''
+        this.ok = this.status >= 200 && this.status < 300
+        this.redirected = false
+        this.url = ''
+      }
+      clone() { return new Response(this.bytes, this) }
+      static json(value, init = {}) {
+        const headers = new Headers(init.headers)
+        if (!headers.has('content-type')) headers.set('content-type', 'application/json')
+        return new Response(JSON.stringify(value), { ...init, headers })
+      }
+    }
+    Object.assign(globalThis, { Headers, Request, Response })
+  }
+
   async function normalizeNetworkRequest(input, init) {
     const value = new Request(input, init)
     let body = null
@@ -1109,7 +1172,7 @@
     return status === 301 || status === 302 || status === 303 || status === 307 || status === 308
   }
 
-  function domNetworkTransport(request) {
+  function v8NetworkTransport(request) {
     const result = host('httpRequest', {
       url: request.url.href,
       method: request.method,
@@ -1118,13 +1181,13 @@
       timeoutMs: state.defaultTimeout,
     })
     if (!result || typeof result !== 'object' || !Array.isArray(result.headers) || !Array.isArray(result.body)) {
-      throw Object.assign(new Error('Wake DOM HTTP transport returned an invalid response'), { code: 'WAKE_TEST_NETWORK' })
+      throw Object.assign(new Error('Wake V8 HTTP transport returned an invalid response'), { code: 'WAKE_TEST_NETWORK' })
     }
     const headers = new Headers()
     for (const header of result.headers) headers.append(String(header.name), String(header.value))
     const body = Uint8Array.from(result.body, byte => {
       const value = Number(byte)
-      if (!Number.isInteger(value) || value < 0 || value > 255) throw new TypeError('Wake DOM HTTP response contains an invalid byte')
+      if (!Number.isInteger(value) || value < 0 || value > 255) throw new TypeError('Wake V8 HTTP response contains an invalid byte')
       return value
     })
     return new Response(request.method === 'HEAD' || body.byteLength === 0 ? null : body, {
@@ -1134,7 +1197,7 @@
     })
   }
 
-  async function performDomFetch(input, init) {
+  async function performV8Fetch(input, init) {
     let current = new Request(input, init)
     let redirected = false
     for (let redirectCount = 0; redirectCount <= 20; redirectCount++) {
@@ -1145,7 +1208,7 @@
       if (decision.action === 'fail') {
         throw Object.assign(new Error('Network request denied: ' + request.url.href), { code: 'WAKE_TEST_NETWORK' })
       }
-      const response = domNetworkTransport(request)
+      const response = v8NetworkTransport(request)
       const location = response.headers.get('location')
       if (!isRedirectStatus(response.status) || !location || current.redirect === 'manual') {
         try {
@@ -1183,6 +1246,7 @@
   }
 
   function installNetworkFetch() {
+    installBufferedFetchTypes()
     if (globalThis.fetch && globalThis.fetch.__wakeNetworkFetch) return
     const original = globalThis.fetch
     state.networkFetchOriginal ||= original
@@ -1193,7 +1257,7 @@
         }
         throw Object.assign(new Error('The browser environment has no native fetch transport'), { code: 'WAKE_TEST_NETWORK' })
       }
-      return await performDomFetch(input, init)
+      return await performV8Fetch(input, init)
     }
     controlled.__wakeNetworkFetch = true
     globalThis.fetch = controlled
@@ -1239,6 +1303,12 @@
 
   async function cleanup() {
     const errors = []
+    if (pendingReset) {
+      try {
+        await enqueueBrowserOperation('input', { events: [{ kind: 'reset' }] })
+        pendingReset = false
+      } catch (error) { errors.push(error) }
+    }
     for (const view of [...domRoots.values()]) {
       try { releaseRoot(view) } catch (error) { errors.push(error) }
     }
@@ -1302,31 +1372,6 @@
     return element && element.value
   }
 
-  function candidates(container) {
-    const values = []
-    if (container && container.nodeType === 1) values.push(container)
-    if (container && typeof container.querySelectorAll === 'function') values.push(...container.querySelectorAll('*'))
-    return values
-  }
-
-  function queryValues(container, kind, matcher, options = {}) {
-    const exact = options.exact !== false
-    return candidates(container).filter(element => {
-      if (options.hidden !== true && (element.hidden || element.getAttribute('aria-hidden') === 'true')) return false
-      switch (kind) {
-        case 'Role': return elementRole(element) === String(matcher) && (!options.name || textMatches(accessibleName(element), options.name, exact))
-        case 'LabelText': return textMatches(accessibleName(element), matcher, exact)
-        case 'Text': return textMatches(element.textContent, matcher, exact) && ![...element.children].some(child => textMatches(child.textContent, matcher, exact))
-        case 'DisplayValue': return textMatches(element.value, matcher, exact)
-        case 'PlaceholderText': return textMatches(element.getAttribute('placeholder'), matcher, exact)
-        case 'AltText': return textMatches(element.getAttribute('alt'), matcher, exact)
-        case 'Title': return textMatches(element.getAttribute('title'), matcher, exact)
-        case 'TestId': return textMatches(element.getAttribute(state.testIdAttribute), matcher, exact)
-        default: return false
-      }
-    })
-  }
-
   async function waitFor(callback, options = {}) {
     const timeout = Number(options.timeout || 1000)
     const interval = Math.max(1, Number(options.interval || 20))
@@ -1339,50 +1384,8 @@
     throw lastError || new Error(`waitFor timed out after ${timeout} ms`)
   }
 
-  async function waitForElementToBeRemoved(value, options) {
-    const read = typeof value === 'function' ? value : () => value
-    return waitFor(() => {
-      const current = read()
-      const values = Array.isArray(current) ? current : [current]
-      if (values.some(element => element && element.isConnected)) throw new Error('Element is still present')
-      return undefined
-    }, options)
-  }
-
-  function within(container) {
-    const queries = {}
-    for (const kind of ['Role', 'LabelText', 'Text', 'DisplayValue', 'PlaceholderText', 'AltText', 'Title', 'TestId']) {
-      queries[`queryAllBy${kind}`] = (matcher, options) => queryValues(container, kind, matcher, options)
-      queries[`queryBy${kind}`] = (matcher, options) => {
-        const values = queryValues(container, kind, matcher, options)
-        if (values.length > 1) throw new Error(`Found multiple elements by ${kind}`)
-        return values[0] || null
-      }
-      queries[`getAllBy${kind}`] = (matcher, options) => {
-        const values = queryValues(container, kind, matcher, options)
-        if (!values.length) throw new Error(`Unable to find an element by ${kind}`)
-        return values
-      }
-      queries[`getBy${kind}`] = (matcher, options) => {
-        const values = queries[`getAllBy${kind}`](matcher, options)
-        if (values.length > 1) throw new Error(`Found multiple elements by ${kind}`)
-        return values[0]
-      }
-      queries[`findAllBy${kind}`] = (matcher, options, waitOptions) => waitFor(() => queries[`getAllBy${kind}`](matcher, options), waitOptions)
-      queries[`findBy${kind}`] = (matcher, options, waitOptions) => waitFor(() => queries[`getBy${kind}`](matcher, options), waitOptions)
-    }
-    queries.debug = (element = container) => prettyDOM(element)
-    return queries
-  }
-
-  const screen = new Proxy({}, { get(_target, key) { return within(document.body)[key] } })
-
-  function render(ui, options) {
-    return renderView(ui, options)
-  }
-
-  async function renderView(ui, options = {}, update) {
-    const { mount, flushSync } = wakeRequire('@crab-dev/aot-dom')
+  async function mountView(ui, options) {
+    const { mount } = wakeRequire('@crab-dev/aot-dom')
     const { jsx } = wakeRequire('@crab-dev/aot-dom/jsx-runtime')
     const container = options.container || document.body.appendChild(document.createElement('div'))
     if (domRoots.has(container)) throw new Error('This container is already mounted. Use rerender() or unmount() first.')
@@ -1403,120 +1406,50 @@
       }
     }
     await replace(ui)
-    async function updateProps(next) {
-      if (domRoots.get(container) !== view) throw new Error('Cannot update an unmounted view')
-      flushSync(() => update(next))
-      await clockCheckpoint()
-    }
     return {
       container,
-      baseElement: options.baseElement || document.body,
-      ...within(options.baseElement || container),
-      ...(update ? { updateProps } : { rerender: replace }),
+      rerender: replace,
       async unmount() { releaseRoot(view); await clockCheckpoint() },
-      asFragment() { const fragment = document.createDocumentFragment(); for (const child of [...container.childNodes]) fragment.appendChild(child.cloneNode(true)); return fragment },
-      debug(element = container) { return prettyDOM(element) },
     }
   }
 
-  // Reuse the renderer's keyed reconciliation. Even an equal props object must commit:
-  // the user may have edited a controlled input since the previous render.
-  function renderKeyed(makeChild, initialProps, options) {
-    const { useCell } = wakeRequire('@crab-dev/aot-dom')
-    const { jsx } = wakeRequire('@crab-dev/aot-dom/jsx-runtime')
-    let write
-    function Host() {
-      const [rows, setRows] = useCell([makeChild(initialProps)])
-      write = setRows
-      return rows
+  async function renderBrowser(ui, options = {}) {
+    if (options.container && options.container.ownerDocument !== document) {
+      throw browserInputError('render requires a container in the current test page')
     }
-    return renderView(jsx(Host, {}), options, next => {
-      if (!write) throw new Error('The wrapper did not mount its children')
-      write([makeChild(next)])
-    })
-  }
-
-  function renderComponent(Component, initialProps, options) {
-    const { jsx } = wakeRequire('@crab-dev/aot-dom/jsx-runtime')
-    return renderKeyed(props => jsx(Component, props, 0), initialProps, options)
-  }
-
-  async function renderHook(callback, options = {}) {
-    const { jsx } = wakeRequire('@crab-dev/aot-dom/jsx-runtime')
-    const result = { current: undefined }
-    let props = options.initialProps
-    let generation = 0
-    function Hook(input) { result.current = callback(input); return null }
-    function ValueHook(input) { return Hook(input.value) }
-    function child(next) {
-      const prototype = next && typeof next === 'object' ? Object.getPrototypeOf(next) : undefined
-      if (prototype === Object.prototype || prototype === null) return jsx(Hook, next, 0)
-      // A scalar cannot expose live property reads. Preserve the old scalar callback
-      // behavior while keeping a no-argument Hook mounted across rerender() calls.
-      return jsx(ValueHook, { value: next }, next === undefined ? 0 : ++generation)
-    }
-    const rendered = await renderKeyed(child, props, options)
-    return {
-      result,
-      async rerender(nextProps = props) { await rendered.updateProps(nextProps); props = nextProps },
-      unmount: rendered.unmount,
-    }
-  }
-
-  async function dispatch(element, event) { return commitDom(() => element.dispatchEvent(event)) }
-  const fireEvent = async (element, event) => dispatch(element, event)
-  for (const [name, Constructor, type] of [
-    ['click', 'MouseEvent', 'click'], ['mouseDown', 'MouseEvent', 'mousedown'], ['mouseUp', 'MouseEvent', 'mouseup'],
-    ['input', 'InputEvent', 'input'], ['change', 'Event', 'change'], ['submit', 'SubmitEvent', 'submit'],
-    ['focus', 'FocusEvent', 'focus'], ['blur', 'FocusEvent', 'blur'], ['keyDown', 'KeyboardEvent', 'keydown'], ['keyUp', 'KeyboardEvent', 'keyup'],
-  ]) fireEvent[name] = (element, init = {}) => {
-    const values = init.target || {}
-    for (const [key, value] of Object.entries(values)) {
-      try { element[key] = value } catch { Object.defineProperty(element, key, { value, configurable: true }) }
-    }
-    const eventInit = { bubbles: true, cancelable: true, ...init }
-    delete eventInit.target
-    return dispatch(element, new globalThis[Constructor](type, eventInit))
-  }
-
-  function domUserEvent(options) {
-    const delay = () => options.delayMs == null ? Promise.resolve() : new Promise(resolve => setTimeout(resolve, Number(options.delayMs)))
-    return {
-      async click(element) { await fireEvent.mouseDown(element); if (element.focus) element.focus(); await fireEvent.mouseUp(element); await fireEvent.click(element) },
-      async dblClick(element) { await this.click(element); await this.click(element); await dispatch(element, new MouseEvent('dblclick', {bubbles: true, cancelable: true, detail: 2})) },
-      async type(element, text) { if (element.focus) element.focus(); for (const character of String(text)) { await delay(); await fireEvent.keyDown(element, { key: character }); element.value = String(element.value || '') + character; await fireEvent.input(element, { data: character, inputType: 'insertText' }); await fireEvent.keyUp(element, { key: character }) } },
-      async clear(element) { if (element.focus) element.focus(); element.value = ''; await fireEvent.input(element, {data: null, inputType: 'deleteContentBackward'}); await fireEvent.change(element) },
-      async keyboard(text) { const target = document.activeElement || document.body; return this.type(target, text) },
-      async tab() { const values = candidates(document.body).filter(value => !value.disabled && (value.tabIndex >= 0 || ['button', 'input', 'select', 'textarea', 'a'].includes(value.localName))); const index = values.indexOf(document.activeElement); values[(index + 1) % values.length]?.focus() },
-      async pointer(actions) { for (const action of Array.isArray(actions) ? actions : [actions]) if (action.target) await this.click(action.target) },
-      async hover(element) { await dispatch(element, new MouseEvent('mouseover', {bubbles: true})); await dispatch(element, new MouseEvent('mouseenter')) },
-      async unhover(element) { await dispatch(element, new MouseEvent('mouseout', {bubbles: true})); await dispatch(element, new MouseEvent('mouseleave')) },
-      async selectOptions(element, values) { const requested = (Array.isArray(values) ? values : [values]).map(value => typeof value === 'string' ? value : value.value); for (const option of [...element.options]) option.selected = requested.includes(option.value); await fireEvent.input(element); await fireEvent.change(element) },
-      async upload(element, files) { Object.defineProperty(element, 'files', { value: Array.isArray(files) ? files : [files], configurable: true }); await fireEvent.change(element) },
-      advanceTimers: options.advanceTimers,
-    }
+    const view = await mountView(ui, options)
+    return { document, window, ...view, ...browserDevices }
   }
 
   function browserInputError(message) {
     return Object.assign(new Error(String(message)), { code: 'WAKE_TEST_BROWSER' })
   }
 
-  function browserInputTarget(element) {
-    if (!(element instanceof Element)) throw browserInputError('Browser userEvent target must be an Element')
-    if (!element.isConnected) throw browserInputError('Browser userEvent target is detached from the document')
-    element.scrollIntoView?.({ block: 'center', inline: 'center' })
+  function browserInputTarget(element, scroll = true, interactive = true) {
+    if (!(element instanceof Element)) throw browserInputError('Browser input target must be an Element')
+    if (!element.isConnected) throw browserInputError('Browser input target is detached from the document')
+    if (scroll) element.scrollIntoView?.({ block: 'center', inline: 'center' })
     const style = getComputedStyle(element)
     if (element.hidden || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
-      throw browserInputError('Browser userEvent target is not visible')
+      throw browserInputError('Browser input target is not visible')
     }
     const rect = element.getBoundingClientRect()
     if (!Number.isFinite(rect.left) || !Number.isFinite(rect.top) || rect.width <= 0 || rect.height <= 0) {
-      throw browserInputError('Browser userEvent target has no layout box')
+      throw browserInputError('Browser input target has no layout box')
     }
     const x = rect.left + rect.width / 2
     const y = rect.top + rect.height / 2
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
-      throw browserInputError('Browser userEvent target is outside the viewport')
+      throw browserInputError('Browser input target is outside the viewport')
+    }
+    if (interactive) {
+      if (element.closest(':disabled, [inert]')) throw browserInputError('Browser input target is disabled')
+      if (style.pointerEvents === 'none') throw browserInputError('Browser input target has pointer-events: none')
+      const root = element.getRootNode()
+      const hit = root.elementFromPoint(x, y)
+      if (!element.contains(hit)) {
+        throw browserInputError(`Browser input target <${element.localName}> is obscured at (${x}, ${y}) by ${hit ? '<' + hit.localName + '>' : 'no hit target'}`)
+      }
     }
     return { x, y }
   }
@@ -1541,26 +1474,117 @@
   // drag/drop, or native file-chooser simulation. Chromium has no portable CDP command for
   // selecting an option, so selectOptions uses a CDP click for focus and applies the selection plus
   // input/change events in the browser realm.
-  function browserUserEvent(options) {
-    const delay = () => options.delayMs == null ? Promise.resolve() : new Promise(resolve => setTimeout(resolve, Number(options.delayMs)))
+  let browserDevices
+  let pendingReset = false
+  function createBrowserDevices() {
     const perform = (action, payload, after) => commitDom(async () => {
-      await delay()
       await enqueueBrowserOperation(action, payload)
       if (after) await after()
-      await Promise.resolve()
     })
-    const controller = {
-      async click(element) { return perform('click', { target: browserInputTarget(element) }) },
-      async dblClick(element) { return perform('doubleClick', { target: browserInputTarget(element) }) },
-      async type(element, text) { return perform('type', { target: browserInputTarget(element), text: String(text) }) },
-      async clear(element) { return perform('clear', { target: browserInputTarget(element) }) },
-      async keyboard(text) { return perform('keyboard', { text: String(text) }) },
-      async tab(tabOptions = {}) { return perform('tab', { shift: Boolean(tabOptions.shift) }) },
-      async pointer(actions) { for (const action of Array.isArray(actions) ? actions : [actions]) if (action.target) await controller.click(action.target) },
-      async hover(element) { return perform('hover', { target: browserInputTarget(element) }) },
-      async unhover(element) { return perform('unhover', { target: browserInputTarget(element) }) },
+    const changesDeviceState = new Set(['keyDown', 'down', 'move', 'click', 'drag'])
+
+    // Only action nodes are thenable. Building a chain does no I/O and never
+    // mutates the shared devices. An already awaited prefix is a batch boundary.
+    async function execute(steps, prefix) {
+      if (prefix) await prefix
+      const events = steps.reverse().map((step, index) => {
+        if (typeof step !== 'function') return step
+        try {
+          return step(index === 0)
+        } catch (error) {
+          throw browserInputError(`Input step ${index + 1}: ${error.message}`)
+        }
+      })
+      if (events.some(event => changesDeviceState.has(event.kind))) pendingReset = true
+      await perform('input', { events })
+    }
+    function then(resolve, reject) {
+      if (!this.result) {
+        const steps = []
+        let prefix = this
+        while (prefix && !prefix.result) {
+          steps.push(prefix.step)
+          prefix = prefix.previous
+        }
+        // Claim every node before dispatch so concurrent branches share the same work.
+        const result = Promise.resolve().then(() => execute(steps, prefix?.result))
+        for (let node = this; node !== prefix; node = node.previous) node.result = result
+      }
+      return this.result.then(resolve, reject)
+    }
+    function append(device, owner, step) {
+      return Object.assign(Object.create(device), { previous: owner === device ? null : owner, step, then })
+    }
+    function point(x, y) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw browserInputError('Expected finite viewport coordinates')
+      return { x, y }
+    }
+    function button(value = 'left') {
+      if (value !== 'left' && value !== 'right' && value !== 'middle') throw browserInputError('Expected left, right or middle mouse button')
+      return value
+    }
+    function count(value) {
+      if (!Number.isInteger(value) || value < 1 || value > 65535) throw browserInputError('Expected count between 1 and 65535')
+      return value
+    }
+    function click(owner, target, y, options, double, fixedButton) {
+      const coords = typeof target === 'number'
+      return append(mouse, owner, scroll => ({
+        kind: 'click', count: double ? 2 : count((coords ? options : y)?.count ?? 1),
+        button: fixedButton || button((coords ? options : y)?.button),
+        target: coords ? point(target, y) : browserInputTarget(target, scroll),
+      }))
+    }
+    // CDP Input modifier bits. A prefix exposes only modifiers and press().
+    class Shortcut {
+      constructor(owner, mask) {
+        this.owner = owner
+        this.mask = mask
+      }
+      get alt() { return new Shortcut(this.owner, this.mask | 1) }
+      get ctrl() { return new Shortcut(this.owner, this.mask | 2) }
+      get meta() { return new Shortcut(this.owner, this.mask | 4) }
+      get shift() { return new Shortcut(this.owner, this.mask | 8) }
+      press(key) { return press(this.owner, key, this.mask) }
+    }
+    function press(owner, key, modifiers) {
+      return append(keyboard, owner, { kind: 'press', key: String(key), modifiers })
+    }
+    const keyboard = Object.freeze({
+      get alt() { return new Shortcut(this, 1) },
+      get ctrl() { return new Shortcut(this, 2) },
+      get meta() { return new Shortcut(this, 4) },
+      get shift() { return new Shortcut(this, 8) },
+      input(text) { return append(keyboard, this, { kind: 'type', text: String(text) }) },
+      paste(text) { return append(keyboard, this, { kind: 'paste', text: String(text) }) },
+      repeat(key, times) { return append(keyboard, this, () => ({ kind: 'repeat', key: String(key), count: count(times) })) },
+      press(key) { return press(this, key, 0) },
+      down(key) { return append(keyboard, this, { kind: 'keyDown', key: String(key) }) },
+      up(key) { return append(keyboard, this, { kind: 'keyUp', key: String(key) }) },
+    })
+    const mouse = Object.freeze({
+      click(target, y, options) { return click(this, target, y, options, false) },
+      middleClick(target, y) { return click(this, target, y, undefined, false, 'middle') },
+      rightClick(target, y) { return click(this, target, y, undefined, false, 'right') },
+      dblClick(target, y, options) { return click(this, target, y, options, true) },
+      move(x, y) { return append(mouse, this, () => ({ kind: 'move', target: point(x, y) })) },
+      hover(element) { return append(mouse, this, scroll => ({ kind: 'move', target: browserInputTarget(element, scroll) })) },
+      unhover() { return append(mouse, this, { kind: 'move', target: { x: -1, y: -1 } }) },
+      down(which) { return append(mouse, this, () => ({ kind: 'down', button: button(which) })) },
+      up(which) { return append(mouse, this, () => ({ kind: 'up', button: button(which) })) },
+      scroll(x, y) { return append(mouse, this, () => ({ kind: 'scroll', ...point(x, y) })) },
+      drag(source, destination) {
+        return append(mouse, this, scroll => ({
+          kind: 'drag', from: browserInputTarget(source, scroll), to: browserInputTarget(destination, false),
+        }))
+      },
+    })
+    return {
+      keyboard,
+      mouse,
       async selectOptions(element, values) {
         const target = browserInputTarget(element)
+        pendingReset = true
         if (element.localName !== 'select') throw browserInputError('selectOptions target must be a select element')
         const requested = (Array.isArray(values) ? values : [values]).map(value => typeof value === 'string' ? value : value && value.value)
         const indexes = requested.map(value => [...element.options].findIndex(option => option.value === String(value)))
@@ -1575,6 +1599,7 @@
       },
       async upload(element, files) {
         const target = browserInputTarget(element)
+        pendingReset = true
         if (element.localName !== 'input' || String(element.type).toLowerCase() !== 'file') throw browserInputError('upload target must be a file input')
         const values = Array.isArray(files) ? files : [files]
         const serialized = []
@@ -1595,18 +1620,8 @@
           if (element.getAttribute('data-wake-browser-input') === token) element.removeAttribute('data-wake-browser-input')
         }
       },
-      advanceTimers: options.advanceTimers,
     }
-    return controller
   }
-
-  const userEvent = {
-    setup(options = {}) {
-      return state.environment === 'browser' ? browserUserEvent(options) : domUserEvent(options)
-    },
-  }
-
-  function prettyDOM(node = document.body) { return node && (node.outerHTML || node.innerHTML || node.textContent) || '' }
 
   Object.assign(matchers, {
     toBeInTheDocument: received => result(Boolean(received && received.isConnected), 'Expected element to be in the document'),
@@ -1641,7 +1656,18 @@
     return exports
   }
   const api = wakeModule({ test, it, describe, beforeAll, beforeEach, afterEach, afterAll, expect, mock, clock, network })
-  const domApi = wakeModule({ ...api, render, renderComponent, renderHook, screen, within, prettyDOM, fireEvent, userEvent, waitFor, waitForElementToBeRemoved, cleanup })
+
+  let browserApi
+  function browserTestModule() {
+    if (state.environment !== 'browser') {
+      throw browserInputError('@crab-dev/wake/test/browser requires a .browser.test.tsx file or --environment browser')
+    }
+    if (!browserApi) {
+      browserDevices = createBrowserDevices()
+      browserApi = wakeModule({ render: renderBrowser, cleanup, waitFor })
+    }
+    return browserApi
+  }
 
   function normalizeModuleRequest(moduleName, parent = null) {
     const edgeKey = String(moduleName)
@@ -1720,7 +1746,7 @@
   function wakeLoadFrom(moduleName, parent, useMock = true, actual = false) {
     const request = normalizeModuleRequest(moduleName, parent)
     const {specifier} = request
-    if (specifier === '@crab-dev/wake/test/dom') return domApi
+    if (specifier === '@crab-dev/wake/test/browser') return browserTestModule()
     if (specifier === '@crab-dev/wake/test') return api
     if (useMock && !actual && state.moduleMocks.has(specifier)) {
       const entry = state.moduleMocks.get(specifier)
@@ -2259,7 +2285,7 @@
     }
     class DisabledScript {
       constructor(code) { this.code = String(code) }
-      runInContext() { throw Object.assign(new Error('Happy DOM script evaluation is disabled by Wake'), { code: 'WAKE_TEST_UNSUPPORTED' }) }
+      runInContext() { throw Object.assign(new Error('Dynamic script evaluation is disabled by Wake'), { code: 'WAKE_TEST_UNSUPPORTED' }) }
       runInNewContext() { return this.runInContext() }
       runInThisContext() { return this.runInContext() }
     }
@@ -2283,7 +2309,7 @@
       randomBytes(size) { return WakeBuffer.from(Array.from({ length: Number(size) }, randomByte)) },
       createHash(algorithm) {
         const unsupported = message => Object.assign(new Error(message), {code: 'WAKE_TEST_UNSUPPORTED'})
-        if (state.environment === 'browser') throw unsupported('node:crypto.createHash is only supported in the DOM host')
+        if (state.environment === 'browser') throw unsupported('node:crypto.createHash is only supported in the V8 host')
         if (typeof algorithm !== 'string') throw new TypeError('Hash algorithm must be a string')
         algorithm = algorithm.toLowerCase().replace(/^sha-(1|256|384|512)$/, 'sha$1')
         if (!['sha1', 'sha256', 'sha384', 'sha512'].includes(algorithm)) throw unsupported(`Unsupported hash algorithm: ${algorithm}`)
@@ -2573,7 +2599,7 @@
             timeoutMs: state.defaultTimeout,
             registrationStack: record.registrationStack,
             fn: async () => {
-              if (state.domCleanup) await cleanup()
+              if (domRoots.size || pendingReset) await cleanup()
               collectFakeTimerLeaks(plan.fullName)
               await clock.restore()
             },
@@ -2603,7 +2629,6 @@
         collectFakeTimerLeaks(null)
         await clock.restore()
         collectRealTimerLeaks(null, true)
-        if (globalThis.happyDOM) await globalThis.happyDOM.close()
       },
     })
     state.scheduler = scheduler
@@ -2891,7 +2916,7 @@
           try { await invoke(item.fn, item.timeout || state.defaultTimeout) } catch (error) { failures.push(failureDetails(error)) }
         }
       }
-      try { if (state.domCleanup) await cleanup() } catch (error) { failures.push(failureDetails(error)) }
+      try { if (domRoots.size || pendingReset) await cleanup() } catch (error) { failures.push(failureDetails(error)) }
       collectFakeTimerLeaks(fullName)
       await clock.restore()
       collectRealTimerLeaks(fullName)
@@ -2994,9 +3019,7 @@
     state.defaultTimeout = Number(options.timeoutMs || 5000)
     state.defaultRetries = Number(options.retries || 0)
     state.forbidOnly = Boolean(options.forbidOnly)
-    state.domCleanup = options.domCleanup !== false
-    state.testIdAttribute = String(options.testIdAttribute || 'data-testid')
-    state.environment = options.environment === 'browser' ? 'browser' : 'dom'
+    state.environment = options.environment === 'browser' ? 'browser' : 'v8'
     state.networkMode = options.networkMode === 'allow' ? 'allow' : 'deny'
     state.networkAllowHosts = Array.isArray(options.networkAllowHosts) ? options.networkAllowHosts.map(String) : []
     state.namePattern = options.namePattern ? new RegExp(String(options.namePattern), 'u') : null
@@ -3039,7 +3062,6 @@
     globalThis.__wakeTestRunPromise = run().then(
       async result => {
         globalThis.__wakeSerializedTestResult = JSON.stringify(result)
-        if (globalThis.happyDOM) await globalThis.happyDOM.close()
       },
       error => { globalThis.__wakeSerializedTestResult = JSON.stringify(failedRun(error)) },
     )

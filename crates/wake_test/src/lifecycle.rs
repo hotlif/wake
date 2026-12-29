@@ -111,12 +111,11 @@ impl RunLifecycle {
         Ok(graph)
     }
 
-    // Loading the test kernel and DOM is framework work. A short hook deadline
+    // Loading the test kernel is framework work. A short hook deadline
     // must not interrupt it and leave teardown with a half-installed registry.
     fn bootstrap(&mut self, cancellation: &TestCancellationToken) -> Result<(), String> {
         let entry = self.root.join(".wake-test-global-bootstrap.ts");
-        let graph =
-            self.compile_phase(&entry, "import '@wake-internal/happy-dom';", cancellation)?;
+        let graph = self.compile_phase(&entry, "export {};", cancellation)?;
         let prelude = format!(
             "{WAKE_TEST_RUNTIME}\nglobalThis.__wakeConfigureTest({});",
             serde_json::json!({

@@ -30,7 +30,12 @@ pub(super) fn run(
         "docs-visual".into(),
         environment_info(TestEnvironmentKind::Browser, None),
     );
-    for theme in &plan.themes {
+    let mut versions = config.test.browser.versions.iter().map(String::as_str);
+    let first = versions.next();
+    let profiles = std::iter::once(first)
+        .chain(versions.map(Some))
+        .flat_map(|version| plan.themes.iter().map(move |theme| (version, theme)));
+    for (version, theme) in profiles {
         for viewport in &plan.viewports {
             if cancellation.is_cancelled() {
                 break;
@@ -43,7 +48,7 @@ pub(super) fn run(
             } else {
                 wake_config::TestColorScheme::Light
             };
-            let browser = launch_browser(&test_config, options)?;
+            let browser = launch_browser(&test_config, options, version)?;
             result.environment = environment_info(TestEnvironmentKind::Browser, Some(&browser));
             for demo in &plan.demos {
                 if cancellation.is_cancelled() {
@@ -53,7 +58,7 @@ pub(super) fn run(
                     "{} · {} · {}x{}",
                     demo.id, theme, viewport.width, viewport.height
                 );
-                let suite_label = format!("docs:{name}");
+                let suite_label = format!("docs:{name}@{}", browser.installation.version);
                 let suite_id = stable_id("suite", &suite_label);
                 let case_id = stable_id("test", &suite_label);
                 let case_started = Instant::now();

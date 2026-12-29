@@ -59,10 +59,10 @@
       "import": "./dist/test.mjs",
       "require": "./dist/test.cjs"
     },
-    "./test/dom": {
-      "types": "./types/test-dom.d.ts",
-      "import": "./dist/test-dom.mjs",
-      "require": "./dist/test-dom.cjs"
+    "./test/browser": {
+      "types": "./types/test-browser.d.ts",
+      "import": "./dist/test-browser.mjs",
+      "require": "./dist/test-browser.cjs"
     },
     "./internal/components-runtime": {
       "types": "./types/internal/components-runtime.d.ts",

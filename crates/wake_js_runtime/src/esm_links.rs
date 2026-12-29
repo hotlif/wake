@@ -5,7 +5,7 @@
 use super::{
     CompilerBackend, ModuleResolutionContext, ModuleResolutionMode, OptimizeLinkFacts,
     ParsedModule, RuntimeError, TextRewriteMap, TranspiledModule, is_builtin_module,
-    is_test_builtin_module, parse_source, transpile_parsed, virtual_module_relative,
+    is_test_builtin_module, parse_source, transpile_parsed,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -180,11 +180,10 @@ impl GraphCompiler {
             .resolve(path, source, ModuleResolutionMode::Import)
             .ok()
             .filter(|p| {
-                virtual_module_relative(p).is_none()
-                    && !matches!(
-                        p.extension().and_then(|s| s.to_str()),
-                        Some("json" | "node")
-                    )
+                !matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("json" | "node")
+                )
             })
             .filter(|p| {
                 if self.surfaces.contains_key(p) {

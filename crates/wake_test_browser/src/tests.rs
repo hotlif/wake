@@ -321,6 +321,7 @@ fn test_page(connection: CdpConnection) -> BrowserPage {
 
 fn test_page_with_connection(connection: Arc<CdpConnection>) -> BrowserPage {
     BrowserPage {
+        context_id: "context".into(),
         connection,
         target_id: "target".to_string(),
         session_id: "page".to_string(),

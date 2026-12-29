@@ -392,7 +392,7 @@ fn test_command_accepts_only_the_wake_dashed_contract() {
         "--project",
         "browser",
         "--environment",
-        "dom",
+        "v8",
         "--watch",
         "--related",
         "src/button.tsx",
@@ -449,7 +449,7 @@ fn test_command_accepts_only_the_wake_dashed_contract() {
     assert_eq!(root, PathBuf::from("fixture"));
     assert_eq!(name_pattern.as_deref(), Some("renders"));
     assert_eq!(projects, ["client", "browser"]);
-    assert_eq!(environment, Some(TestEnvironmentArg::Dom));
+    assert_eq!(environment, Some(TestEnvironmentArg::V8));
     assert!(watch);
     assert!(!changed);
     assert!(changed_since.is_none());
@@ -671,7 +671,7 @@ fn test_result(success: bool, termination_reason: &str) -> wake_app::TestRunResu
 
 fn test_environment() -> serde_json::Value {
     serde_json::json!({
-        "kind": "dom",
+        "kind": "v8",
         "v8": "15.0",
         "browser": null
     })

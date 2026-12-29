@@ -309,7 +309,7 @@ enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum TestEnvironmentArg {
     Auto,
-    Dom,
+    V8,
     Browser,
 }
 
@@ -317,7 +317,7 @@ impl TestEnvironmentArg {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Dom => "dom",
+            Self::V8 => "v8",
             Self::Browser => "browser",
         }
     }
@@ -1456,6 +1456,17 @@ fn test_result_exit(result: &wake_app::TestRunResult) -> Result<(), ExitCode> {
     }
 }
 
+fn test_suite_label(suite: &wake_app::TestSuiteResult) -> String {
+    match suite
+        .environment
+        .as_ref()
+        .and_then(|env| env.browser.as_ref())
+    {
+        Some(browser) => format!("{} [{}]", suite.path, browser.version),
+        None => suite.path.clone(),
+    }
+}
+
 fn print_pretty_test_result(result: &wake_app::TestRunResult, ui: Ui) {
     for suite in &result.suites {
         let status = match suite.status {
@@ -1463,7 +1474,7 @@ fn print_pretty_test_result(result: &wake_app::TestRunResult, ui: Ui) {
             wake_app::TestSuiteStatus::Failed => ui.err("FAIL"),
             wake_app::TestSuiteStatus::Skipped => ui.dim("SKIP"),
         };
-        eprintln!("{status} {}", suite.path);
+        eprintln!("{status} {}", test_suite_label(suite));
         for test in &suite.tests {
             let marker = match test.status {
                 wake_app::TestStatus::Passed => ui.ok("✓"),
@@ -1605,7 +1616,7 @@ fn junit_test_report(result: &wake_app::TestRunResult) -> String {
         let suite_error = usize::from(!suite.failures.is_empty());
         report.push_str(&format!(
             "  <testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" errors=\"{}\" skipped=\"{}\" time=\"{:.3}\">\n",
-            xml_escape(&suite.path),
+            xml_escape(&test_suite_label(suite)),
             suite.tests.len() + suite_error,
             failures,
             suite_error,
@@ -1616,7 +1627,7 @@ fn junit_test_report(result: &wake_app::TestRunResult) -> String {
             report.push_str(&format!(
                 "    <testcase name=\"{}\" classname=\"{}\" time=\"{:.3}\">",
                 xml_escape(&test.name),
-                xml_escape(&suite.path),
+                xml_escape(&test_suite_label(suite)),
                 test.duration_ms as f64 / 1_000.0
             ));
             match test.status {

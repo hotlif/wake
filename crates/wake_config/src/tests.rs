@@ -387,18 +387,28 @@ strategy = "version-first"
 }
 
 #[test]
-fn test_dom_policy_rejects_obsolete_options() {
-    assert!(
-        toml::from_str::<Config>("[test.dom]\ncleanup = false\ntest_id_attribute = 'data-id'")
-            .is_ok()
-    );
-    for field in ["strict_mode = true", "act_warnings = 'warn'"] {
-        assert!(toml::from_str::<Config>(&format!("[test.dom]\n{field}")).is_err());
+fn browser_versions_are_ordered_and_exact() {
+    for input in [
+        "browser='131.0.1.2'",
+        "browser=['131.0.1.2','131.0.1.2']",
+        "[test.browser]\nversions=['131.0.1.2']",
+    ] {
+        let config = toml::from_str::<Config>(&format!("[test]\n{input}")).unwrap();
+        assert_eq!(config.test.browser.versions, ["131.0.1.2"]);
+    }
+    for input in [
+        "browser=[]",
+        "browser='131'",
+        "browser='../chrome'",
+        "environment='dom'",
+        "[test.dom]",
+    ] {
+        assert!(toml::from_str::<Config>(&format!("[test]\n{input}")).is_err());
     }
 }
 
 #[test]
-fn test_config_defaults_are_wake_owned_and_dom_focused() {
+fn test_config_defaults_are_wake_owned() {
     let test = Config::default().test;
     assert_eq!(test.environment, TestEnvironment::Auto);
     assert_eq!(
@@ -415,8 +425,6 @@ fn test_config_defaults_are_wake_owned_and_dom_focused() {
     assert_eq!(test.workers, WorkerCount::Auto);
     assert!(!test.forbid_only);
     assert_eq!(test.leaks, TestLeakPolicy::Warn);
-    assert!(test.dom.cleanup);
-    assert_eq!(test.dom.test_id_attribute, "data-testid");
     assert!(test.browser.headless);
     assert!(test.browser.sandbox);
     assert_eq!(test.browser.viewport.width, 1_280);
@@ -441,7 +449,7 @@ fn parses_the_complete_wake_test_contract() {
     let config: Config = toml::from_str(
         r#"
                 [test]
-                environment = "dom"
+                environment = "v8"
                 include = ["src/**/*.test.tsx"]
                 browser_include = ["src/**/*.browser.test.tsx"]
                 exclude = ["**/generated/**"]
@@ -450,10 +458,6 @@ fn parses_the_complete_wake_test_contract() {
                 workers = "75%"
                 forbid_only = true
                 leaks = "error"
-
-                [test.dom]
-                cleanup = false
-                test_id_attribute = "data-wake-id"
 
                 [test.browser]
                 headless = false
@@ -495,12 +499,10 @@ fn parses_the_complete_wake_test_contract() {
     .unwrap();
 
     let test = config.test;
-    assert_eq!(test.environment, TestEnvironment::Dom);
+    assert_eq!(test.environment, TestEnvironment::V8);
     assert_eq!(test.workers, WorkerCount::Percent(75));
     assert!(test.forbid_only);
     assert_eq!(test.leaks, TestLeakPolicy::Error);
-    assert!(!test.dom.cleanup);
-    assert_eq!(test.dom.test_id_attribute, "data-wake-id");
     assert_eq!(test.browser.viewport.device_scale_factor, 2.0);
     assert_eq!(test.browser.color_scheme, TestColorScheme::Dark);
     assert_eq!(test.network.mode, TestNetworkMode::Allow);

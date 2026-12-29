@@ -39,7 +39,6 @@ export type WakeErrorCode =
   | 'WAKE_TEST_HOST'
   | 'WAKE_TEST_UNSUPPORTED'
   | 'WAKE_TEST_CONTEXT'
-  | 'WAKE_TEST_DOM'
   | 'WAKE_TEST_BROWSER'
   | 'WAKE_TEST_NETWORK'
   | 'WAKE_TEST_LEAK'
@@ -227,7 +226,7 @@ export interface FederationBuildOptions extends Omit<BuildOptions, 'entry' | 'fe
   federation?: FederationEnabledOptions
 }
 
-export type TestEnvironment = 'auto' | 'dom' | 'browser'
+export type TestEnvironment = 'auto' | 'v8' | 'browser'
 export type SnapshotUpdateMode = 'none' | 'new' | 'all'
 type TestWorkerNonZeroDigit = '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
 type TestWorkerDigit = '0' | TestWorkerNonZeroDigit
@@ -345,7 +344,7 @@ export interface BrowserEnvironmentInfo {
 }
 
 export interface TestEnvironmentInfo {
-  kind: 'dom' | 'browser'
+  kind: 'v8' | 'browser'
   v8: string
   browser: BrowserEnvironmentInfo | null
 }

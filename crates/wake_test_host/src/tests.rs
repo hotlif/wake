@@ -351,7 +351,7 @@ fn failed_watch_cache_is_project_aware_and_partial_runs_merge() {
         .start_watch("failed-cache", 1, watch_options(root.path()), sender)
         .unwrap();
     let environment = TestEnvironmentInfo {
-        kind: TestEnvironmentKind::Dom,
+        kind: TestEnvironmentKind::V8,
         v8: "test-v8".to_string(),
         browser: None,
     };
@@ -424,7 +424,7 @@ fn failed_watch_cache_evicts_deleted_and_renamed_suite_paths() {
         )
         .unwrap();
     let environment = TestEnvironmentInfo {
-        kind: TestEnvironmentKind::Dom,
+        kind: TestEnvironmentKind::V8,
         v8: "test-v8".to_string(),
         browser: None,
     };
@@ -538,7 +538,7 @@ fn filesystem_watch_emits_an_ordered_fresh_run() {
             "watch-run".to_string(),
             "watch-seed".to_string(),
             TestEnvironmentInfo {
-                kind: TestEnvironmentKind::Dom,
+                kind: TestEnvironmentKind::V8,
                 v8: "test-v8".to_string(),
                 browser: None,
             },
@@ -769,7 +769,7 @@ fn run_remains_responsive_to_busy_cancel_and_final_result() {
             "cancelled-run".to_string(),
             "seed".to_string(),
             TestEnvironmentInfo {
-                kind: TestEnvironmentKind::Dom,
+                kind: TestEnvironmentKind::V8,
                 v8: "test-v8".to_string(),
                 browser: None,
             },
