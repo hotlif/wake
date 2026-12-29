@@ -38,7 +38,7 @@ fn application_publishes_generated_bytes_without_staging_a_second_copy() {
     let entry = if cfg!(feature = "experimental-isolated-chunks") {
         "bundle.js"
     } else {
-        "assets/startup/entry.js"
+        "assets/startup/bundle.js"
     };
     INSPECTOR.set(Some(Box::new(move |stage| {
         let script = stage.join(entry);
