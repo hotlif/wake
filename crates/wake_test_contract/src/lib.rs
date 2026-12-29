@@ -226,7 +226,7 @@ pub struct BrowserEnvironmentInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TestEnvironmentKind {
-    Dom,
+    V8,
     Browser,
 }
 
@@ -373,7 +373,7 @@ mod tests {
             "run-1".to_string(),
             "seed-1".to_string(),
             TestEnvironmentInfo {
-                kind: TestEnvironmentKind::Dom,
+                kind: TestEnvironmentKind::V8,
                 v8: "150.4.0".to_string(),
                 browser: None,
             },
@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(value["seed"], "seed-1");
         assert_eq!(
             value["environment"],
-            serde_json::json!({"kind":"dom","v8":"150.4.0","browser":null})
+            serde_json::json!({"kind":"v8","v8":"150.4.0","browser":null})
         );
         assert!(value.get("schema_version").is_none());
         assert!(value.get("run_id").is_none());

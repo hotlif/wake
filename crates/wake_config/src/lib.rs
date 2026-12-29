@@ -324,7 +324,7 @@ pub struct Test {
     pub workers: WorkerCount,
     pub forbid_only: bool,
     pub leaks: TestLeakPolicy,
-    pub dom: TestDom,
+    #[serde(deserialize_with = "deserialize_browser")]
     pub browser: TestBrowser,
     pub network: TestNetwork,
     pub snapshot: TestSnapshot,
@@ -350,7 +350,6 @@ impl Default for Test {
             workers: WorkerCount::Auto,
             forbid_only: false,
             leaks: TestLeakPolicy::Warn,
-            dom: TestDom::default(),
             browser: TestBrowser::default(),
             network: TestNetwork::default(),
             snapshot: TestSnapshot::default(),
@@ -365,7 +364,7 @@ impl Default for Test {
 pub enum TestEnvironment {
     #[default]
     Auto,
-    Dom,
+    V8,
     Browser,
 }
 
@@ -424,23 +423,8 @@ pub enum TestLeakPolicy {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct TestDom {
-    pub cleanup: bool,
-    pub test_id_attribute: String,
-}
-
-impl Default for TestDom {
-    fn default() -> Self {
-        Self {
-            cleanup: true,
-            test_id_attribute: "data-testid".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub struct TestBrowser {
+    pub versions: Vec<String>,
     pub headless: bool,
     pub sandbox: bool,
     pub viewport: TestViewport,
@@ -449,9 +433,56 @@ pub struct TestBrowser {
     pub color_scheme: TestColorScheme,
 }
 
+fn deserialize_browser<'de, D: Deserializer<'de>>(de: D) -> Result<TestBrowser, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Version(String),
+        Versions(Vec<String>),
+        Options(TestBrowser),
+    }
+    let versions = match Input::deserialize(de)? {
+        Input::Options(mut options) => {
+            validate_versions::<D::Error>(&mut options.versions)?;
+            return Ok(options);
+        }
+        Input::Version(version) => vec![version],
+        Input::Versions(versions) => versions,
+    };
+    if versions.is_empty() {
+        return Err(serde::de::Error::custom(
+            "browser needs at least one version",
+        ));
+    }
+    let mut browser = TestBrowser {
+        versions,
+        ..Default::default()
+    };
+    validate_versions::<D::Error>(&mut browser.versions)?;
+    Ok(browser)
+}
+
+fn validate_versions<E: serde::de::Error>(versions: &mut Vec<String>) -> Result<(), E> {
+    let mut seen = std::collections::HashSet::new();
+    for v in versions.iter() {
+        if v.split('.').count() != 4
+            || !v
+                .split('.')
+                .all(|n| n.parse::<u32>().is_ok_and(|x| x.to_string() == n))
+        {
+            return Err(E::custom(format!(
+                "expected full Chrome for Testing version, got {v:?}"
+            )));
+        }
+    }
+    versions.retain(|v| seen.insert(v.clone()));
+    Ok(())
+}
+
 impl Default for TestBrowser {
     fn default() -> Self {
         Self {
+            versions: Vec::new(),
             headless: true,
             sandbox: true,
             viewport: TestViewport::default(),

@@ -1058,7 +1058,7 @@ struct RawTestOptions {
 #[serde(rename_all = "lowercase")]
 enum RawNodeTestEnvironment {
     Auto,
-    Dom,
+    V8,
     Browser,
 }
 
@@ -1066,7 +1066,7 @@ impl RawNodeTestEnvironment {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Dom => "dom",
+            Self::V8 => "v8",
             Self::Browser => "browser",
         }
     }

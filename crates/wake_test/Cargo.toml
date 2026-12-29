@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Wake native DOM-focused JavaScript test framework"
+description = "Wake V8 and browser test runner"
 
 [lints]
 workspace = true

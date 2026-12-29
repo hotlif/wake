@@ -651,14 +651,14 @@ fn node_test_request_maps_only_implemented_fields() {
     let baseline = parse_test_options(Some(r#"{"changedSince":"main"}"#.into())).unwrap();
     assert_eq!(baseline.changed_since.as_deref(), Some("main"));
     let options = parse_test_options(Some(
-            r#"{"root":".","patterns":["src/**/*.test.ts"],"namePattern":"button","projects":["ui"],"environment":"dom","changed":true,"related":["src/button.ts"],"coverage":true,"updateSnapshots":"all","serial":true,"workers":2,"bail":1,"shard":"1/2","seed":"seed","shuffle":true,"allowNoTests":true,"browserPath":"browser","headful":true}"#.to_owned(),
+            r#"{"root":".","patterns":["src/**/*.test.ts"],"namePattern":"button","projects":["ui"],"environment":"v8","changed":true,"related":["src/button.ts"],"coverage":true,"updateSnapshots":"all","serial":true,"workers":2,"bail":1,"shard":"1/2","seed":"seed","shuffle":true,"allowNoTests":true,"browserPath":"browser","headful":true}"#.to_owned(),
         ))
         .unwrap();
     assert_eq!(options.root.as_deref(), Some(std::path::Path::new(".")));
     assert_eq!(options.patterns, ["src/**/*.test.ts"]);
     assert_eq!(options.name_pattern.as_deref(), Some("button"));
     assert_eq!(options.projects, ["ui"]);
-    assert_eq!(options.environment.as_deref(), Some("dom"));
+    assert_eq!(options.environment.as_deref(), Some("v8"));
     assert!(options.changed);
     assert_eq!(options.related, [PathBuf::from("src/button.ts")]);
     assert!(options.coverage);
@@ -696,7 +696,7 @@ fn node_test_request_maps_only_implemented_fields() {
 
 #[test]
 fn node_test_request_enums_and_worker_ranges_are_closed() {
-    for environment in ["auto", "dom", "browser"] {
+    for environment in ["auto", "v8", "browser"] {
         let options =
             parse_test_options(Some(json!({"environment": environment}).to_string())).unwrap();
         assert_eq!(options.environment.as_deref(), Some(environment));

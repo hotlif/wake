@@ -4896,7 +4896,6 @@ dependencies = [
 name = "wake_js_runtime"
 version = "0.8.0"
 dependencies = [
- "flate2",
  "ring",
  "rustls",
  "serde",

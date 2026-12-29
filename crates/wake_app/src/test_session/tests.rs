@@ -57,7 +57,7 @@ fn empty_test_result(run_id: String) -> TestRunResult {
         run_id,
         "test-seed".to_string(),
         wake_test_contract::TestEnvironmentInfo {
-            kind: wake_test_contract::TestEnvironmentKind::Dom,
+            kind: wake_test_contract::TestEnvironmentKind::V8,
             v8: "test-v8".to_string(),
             browser: None,
         },

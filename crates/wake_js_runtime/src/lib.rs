@@ -1,7 +1,5 @@
 //! JavaScript source preprocessing and host-neutral execution for Wake products.
 //!
-//! The pinned DOM modules share immutable source bytes and successful, module-local
-//! transpilation results within one process. Supplied source always takes precedence.
 //! Graph edges, diagnostics, VM state and evaluated modules remain local to the caller.
 
 use std::borrow::Cow;
@@ -25,10 +23,6 @@ use wake_ecma_vm::{ScriptSource, Vm, VmError, VmHandle, VmOptions};
 use wake_resolver::{ResolutionEnvironment, ResolutionProfile, Resolver};
 
 mod esm_links;
-mod happy_dom_sources;
-
-const HAPPY_DOM_PREFIX: &str = "__wake_internal__/happy-dom/";
-const HAPPY_DOM_ENTRY: &str = "wake-entry.js";
 const IMPORT_REQUEST_PREFIX: &str = "@wake-internal/module-request/import:";
 const REQUIRE_REQUEST_PREFIX: &str = "@wake-internal/module-request/require:";
 
@@ -1126,34 +1120,6 @@ impl ModuleResolutionContext {
         specifier: &str,
         mode: ModuleResolutionMode,
     ) -> Result<PathBuf, RuntimeError> {
-        if specifier == "@wake-internal/happy-dom" {
-            return Ok(virtual_module_path(HAPPY_DOM_ENTRY));
-        }
-        if virtual_module_relative(importer).is_some() {
-            if let Some(package_entry) = match specifier {
-                "entities" => Some("npm/entities/dist/esm/index.js"),
-                "whatwg-mimetype" => Some("npm/whatwg-mimetype/lib/mime-type.js"),
-                "buffer-image-size" => Some("npm/buffer-image-size/lib/index.js"),
-                // WebSockets remain behind Wake's explicit network policy instead of exposing the
-                // Node transport embedded by Happy DOM.
-                "ws" => Some("wake-websocket-policy.js"),
-                _ => None,
-            } {
-                return Ok(virtual_module_path(package_entry));
-            }
-            if specifier.starts_with('.') {
-                return resolve_virtual_relative(importer, specifier).ok_or_else(|| {
-                    self.wrap_error_for_path(
-                        RuntimeError::Resolve {
-                            path: importer.to_path_buf(),
-                            specifier: specifier.to_string(),
-                            reason: None,
-                        },
-                        importer,
-                    )
-                });
-            }
-        }
         self.resolver
             .resolve_with_profile(
                 specifier,
@@ -1234,16 +1200,6 @@ fn existing_resolver_inputs(fs: &dyn FileSystem, entry: &Path) -> Vec<PathBuf> {
     inputs.into_iter().collect()
 }
 
-#[cfg(test)]
-fn compile_module_graph(
-    entry: &Path,
-    entry_source: &str,
-) -> Result<ModuleGraphCompilation, RuntimeError> {
-    compile_module_graph_interruptible(entry, entry_source, &|| false).map(|compilation| {
-        compilation.expect("the non-interruptible module-graph compiler cannot be cancelled")
-    })
-}
-
 fn compile_module_graph_interruptible(
     entry: &Path,
     entry_source: &str,
@@ -1275,16 +1231,10 @@ fn compile_module_graph_interruptible(
             ));
         }
         let synthetic = supplied_source.is_some() && !context.is_file(&path);
-        let embedded = if supplied_source.is_none() {
-            happy_dom_sources::find_path(&path)
-        } else {
-            None
-        };
         let (supplied_source, prepared) = compiler.take(&path, supplied_source);
-        let source = match (supplied_source, embedded) {
-            (Some(source), _) => Cow::Owned(source),
-            (None, Some(file)) => Cow::Borrowed(file.source()),
-            (None, None) => Cow::Owned(context.read_to_string(&path).map_err(|error| {
+        let source: Cow<'static, str> = match supplied_source {
+            Some(source) => Cow::Owned(source),
+            None => Cow::Owned(context.read_to_string(&path).map_err(|error| {
                 context.wrap_error_for_path(
                     RuntimeError::Io {
                         path: path.clone(),
@@ -1294,10 +1244,7 @@ fn compile_module_graph_interruptible(
                 )
             })?),
         };
-        let transpiled = if let Some(file) = embedded {
-            file.compile(&pending)
-                .map_err(|error| context.wrap_error_for_path(error, &path))?
-        } else if path.extension().and_then(|value| value.to_str()) == Some("json") {
+        let transpiled = if path.extension().and_then(|value| value.to_str()) == Some("json") {
             let value = serde_json::from_str::<serde_json::Value>(&source).map_err(|error| {
                 context.wrap_error_for_path(
                     RuntimeError::Parse {
@@ -1326,22 +1273,22 @@ fn compile_module_graph_interruptible(
         let mut request_specifiers = BTreeMap::new();
         let mut dependencies = Vec::new();
         let mut opaque_dependencies = has_opaque_module_loads(code);
-        let mut watch_paths = if synthetic || virtual_module_relative(&path).is_some() {
+        let mut watch_paths = if synthetic {
             BTreeSet::new()
         } else {
             BTreeSet::from([context.watch_path(&path)])
         };
         let mut requests = static_requires(code);
         let mut member_loads = static_member_module_loads(code);
-        // A transitive test helper can be the only importer of the DOM adapter. Give the
+        // A transitive test helper can be the only importer of the browser test entry. Give the
         // builtin real project-owned ESM edges instead of scanning the suite source for text.
-        const DOM_ADAPTER: &str = "@crab-dev/wake/test/dom";
+        const BROWSER: &str = "@crab-dev/wake/test/browser";
         const DOM_MODULES: [&str; 2] = ["@crab-dev/aot-dom", "@crab-dev/aot-dom/jsx-runtime"];
-        if requests.contains(DOM_ADAPTER) {
+        if requests.contains(BROWSER) {
             for entry in DOM_MODULES {
                 requests.insert(format!("{IMPORT_REQUEST_PREFIX}{entry}"));
             }
-        } else if member_loads.contains(DOM_ADAPTER) {
+        } else if member_loads.contains(BROWSER) {
             // Literal mock.import / mock.actual edges remain optional, just like their loader.
             member_loads.extend(DOM_MODULES.map(str::to_owned));
         }
@@ -1373,7 +1320,7 @@ fn compile_module_graph_interruptible(
             let dependency_specifier = specifier.to_string();
             resolutions.insert(request, resolved_id.clone());
             if mode == ModuleResolutionMode::Import {
-                // Wake-owned root loaders (`mock.import`, the DOM adapter) address modules by
+                // Wake-owned root loaders (`mock.import`, the browser test entry) address modules by
                 // their public request rather than the emitter's private edge key. Their contract
                 // is ESM/import semantics; raw CommonJS calls keep using the distinct encoded key.
                 resolutions
@@ -1738,7 +1685,10 @@ fn has_opaque_module_loads(code: &str) -> bool {
 }
 
 fn is_test_builtin_module(specifier: &str) -> bool {
-    matches!(specifier, "@crab-dev/wake/test" | "@crab-dev/wake/test/dom")
+    matches!(
+        specifier,
+        "@crab-dev/wake/test" | "@crab-dev/wake/test/browser"
+    )
 }
 
 fn is_builtin_module(specifier: &str) -> bool {
@@ -1770,62 +1720,8 @@ fn is_builtin_module(specifier: &str) -> bool {
         )
 }
 
-fn resolve_virtual_file_or_directory(base: &Path) -> Option<PathBuf> {
-    if virtual_module_source(base).is_some() {
-        return Some(base.to_path_buf());
-    }
-    for extension in ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "json"] {
-        let candidate = base.with_extension(extension);
-        if virtual_module_source(&candidate).is_some() {
-            return Some(candidate);
-        }
-    }
-    for index in ["index.js", "index.ts", "index.tsx", "index.json"] {
-        let candidate = base.join(index);
-        if virtual_module_source(&candidate).is_some() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn canonical_module_path(path: &Path) -> PathBuf {
-    if virtual_module_relative(path).is_some() {
-        return path.to_path_buf();
-    }
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn virtual_module_path(relative: &str) -> PathBuf {
-    PathBuf::from(format!("{HAPPY_DOM_PREFIX}{relative}"))
-}
-
-fn virtual_module_relative(path: &Path) -> Option<String> {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .strip_prefix(HAPPY_DOM_PREFIX)
-        .map(str::to_string)
-}
-
-fn virtual_module_source(path: &Path) -> Option<&'static str> {
-    Some(happy_dom_sources::find_path(path)?.source())
-}
-
-fn resolve_virtual_relative(importer: &Path, specifier: &str) -> Option<PathBuf> {
-    let importer = virtual_module_relative(importer)?;
-    let mut segments = importer.split('/').collect::<Vec<_>>();
-    segments.pop();
-    let specifier = specifier.replace('\\', "/");
-    for part in specifier.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                segments.pop()?;
-            }
-            part => segments.push(part),
-        }
-    }
-    resolve_virtual_file_or_directory(&virtual_module_path(&segments.join("/")))
 }
 
 fn module_id(path: &Path) -> String {

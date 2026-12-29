@@ -4,6 +4,7 @@
 //! The embedded JavaScript runtime is a private implementation resource; callers only exchange the
 //! owned models in this module.
 
+mod browser_input;
 mod browser_network;
 mod coverage;
 mod coverage_collect;
@@ -55,9 +56,8 @@ use wake_js_runtime::{
 };
 use wake_test_browser::{
     BrowserCancellationToken, BrowserDriver, BrowserError, BrowserKind, BrowserLaunchOptions,
-    BrowserPage, CdpEventWait, FetchFulfillResponse, FetchHeader, InputModifiers, KeyboardInput,
-    PointerButton, PointerEventType, PointerInput, REDUCED_MOTION, ResourceOrigin, ScreenshotClip,
-    Viewport,
+    BrowserPage, CdpEventWait, FetchFulfillResponse, FetchHeader, PointerButton, REDUCED_MOTION,
+    ResourceOrigin, ScreenshotClip, Viewport,
 };
 
 use selection::{RelatedOrigin, SuiteGraphIndex, SuiteIdentity};
@@ -585,7 +585,7 @@ fn run_tests_with_selection_cached(
     let config = wake_config::load(&root)
         .map_err(|error| TestError::new("WAKE_TEST_CONFIG", error.to_string()).at(&root))?;
     if let Some(environment) = options.environment.as_deref()
-        && !matches!(environment, "auto" | "dom" | "browser")
+        && !matches!(environment, "auto" | "v8" | "browser")
     {
         return Err(TestError::new(
             "WAKE_TEST_CONFIG",
@@ -853,21 +853,23 @@ fn run_tests_with_selection_cached(
             })
             .collect()
     };
-    let browser = (!cancellation.is_cancelled()
-        && test_paths
-            .iter()
-            .any(|suite| suite.discovered.environment == wake_config::TestEnvironment::Browser))
-    .then(|| launch_browser(&config.test, &options))
-    .transpose()?
-    .map(Arc::new);
-
-    let primary_kind = if test_paths
+    let browser_count = test_paths
         .iter()
-        .all(|suite| suite.discovered.environment == wake_config::TestEnvironment::Browser)
-    {
+        .filter(|suite| suite.discovered.environment == wake_config::TestEnvironment::Browser)
+        .count();
+    let mut versions = config.test.browser.versions.iter().map(String::as_str);
+    let first = versions.next();
+    let discovered_count = discovered_count + browser_count * versions.len();
+    let mut browser = if browser_count > 0 && !cancellation.is_cancelled() {
+        Some(Arc::new(launch_browser(&config.test, &options, first)?))
+    } else {
+        None
+    };
+
+    let primary_kind = if browser_count > 0 && browser_count == test_paths.len() {
         TestEnvironmentKind::Browser
     } else {
-        TestEnvironmentKind::Dom
+        TestEnvironmentKind::V8
     };
     let mut result = TestRunResult::empty(
         format!("wake-test-{}-{}", std::process::id(), random_seed()),
@@ -878,53 +880,66 @@ fn run_tests_with_selection_cached(
     let bail = options.bail.unwrap_or(0);
     let mut lifecycle = lifecycle::RunLifecycle::new(&root, &config.test, !test_paths.is_empty());
     let setup_ok = lifecycle.setup(&cancellation, &mut result.diagnostics);
-    let suites = if !setup_ok {
-        Vec::new()
-    } else if !options.serial && bail == 0 && test_paths.len() > 1 {
-        execute_suites_parallel(
-            &root,
-            &test_paths,
-            &options,
-            test_name_pattern.as_ref(),
-            &seed,
-            browser.as_ref(),
-            &cancellation,
-            worker_count(
-                options.workers.as_ref(),
-                &config.test.workers,
-                test_paths.len(),
-            )?,
-        )?
-    } else {
-        let mut suites = Vec::new();
-        for prepared in test_paths {
-            if cancellation.is_cancelled() {
+    // Reuse prepared graphs and run-level hooks. Keep only one Chrome process resident,
+    // with independent contexts per suite. Subsequent passes skip all V8-only suites.
+    let suites = (|| -> Result<Vec<ExecutedSuite>, TestError> {
+        let mut suites = Vec::with_capacity(discovered_count);
+        let mut failed = 0;
+        while setup_ok && !cancellation.is_cancelled() {
+            if !options.serial && bail == 0 && test_paths.len() > 1 {
+                suites.extend(execute_suites_parallel(
+                    &root,
+                    &test_paths,
+                    &options,
+                    test_name_pattern.as_ref(),
+                    &seed,
+                    browser.as_ref(),
+                    &cancellation,
+                    worker_count(
+                        options.workers.as_ref(),
+                        &config.test.workers,
+                        test_paths.len(),
+                    )?,
+                )?);
+            } else {
+                for prepared in &test_paths {
+                    if cancellation.is_cancelled() {
+                        break;
+                    }
+                    let suite = execute_suite(
+                        &root,
+                        prepared,
+                        &options,
+                        test_name_pattern.as_ref(),
+                        &seed,
+                        browser.as_deref(),
+                        &cancellation,
+                    )?;
+                    failed += usize::from(suite.suite.status == TestSuiteStatus::Failed);
+                    suites.push(suite);
+                    if bail > 0 && failed >= bail as usize {
+                        return Ok(suites);
+                    }
+                }
+            }
+            let Some(version) = versions.next() else {
+                break;
+            };
+            if browser_count == 0 || cancellation.is_cancelled() {
                 break;
             }
-            let suite = execute_suite(
-                &root,
-                &prepared,
+            test_paths
+                .retain(|p| p.discovered.environment == wake_config::TestEnvironment::Browser);
+            drop(browser.take());
+            browser = Some(Arc::new(launch_browser(
+                &config.test,
                 &options,
-                test_name_pattern.as_ref(),
-                &seed,
-                browser.as_deref(),
-                &cancellation,
-            )?;
-            let failed = suite.suite.status == TestSuiteStatus::Failed;
-            suites.push(suite);
-            if failed
-                && bail > 0
-                && suites
-                    .iter()
-                    .filter(|suite| suite.suite.status == TestSuiteStatus::Failed)
-                    .count()
-                    >= bail as usize
-            {
-                break;
-            }
+                Some(version),
+            )?));
         }
-        suites
-    };
+        Ok(suites)
+    })();
+    drop(browser);
     lifecycle.finish(&mut result.diagnostics);
     for path in lifecycle.watch_paths() {
         merge_watch_path(
@@ -935,7 +950,7 @@ fn run_tests_with_selection_cached(
         );
     }
     let mut project_coverage = BTreeMap::<Option<String>, Vec<NormalizedCoverageFile>>::new();
-    for executed in suites {
+    for executed in suites? {
         let suite = executed.suite;
         project_coverage
             .entry(suite.project.clone())
@@ -1156,12 +1171,17 @@ fn execute_suite(
 ) -> Result<ExecutedSuite, TestError> {
     let path = &prepared.discovered.path;
     let config = &prepared.discovered.config;
+    let browser = browser
+        .filter(|_| prepared.discovered.environment == wake_config::TestEnvironment::Browser);
     let coverage_enabled = options.coverage || config.coverage.enabled;
     let project = prepared.discovered.project.as_deref();
     let path_label = path
         .strip_prefix(root)
         .map_or_else(|_| normalize_path(path), normalize_path);
-    let suite_identity_label = suite_identity_label(&path_label, project);
+    let mut suite_identity_label = suite_identity_label(&path_label, project);
+    if let Some(driver) = browser {
+        suite_identity_label.push_str(&format!("@{}", driver.installation.version));
+    }
     let suite_started = Instant::now();
     let graph = match prepared.graph() {
         Ok(graph) => graph,
@@ -1194,11 +1214,9 @@ fn execute_suite(
         "timeoutMs": config.timeout_ms,
         "retries": config.retries,
         "forbidOnly": config.forbid_only,
-        "domCleanup": config.dom.cleanup,
-        "testIdAttribute": config.dom.test_id_attribute,
         "environment": match config.environment {
             wake_config::TestEnvironment::Browser => "browser",
-            wake_config::TestEnvironment::Auto | wake_config::TestEnvironment::Dom => "dom",
+            wake_config::TestEnvironment::Auto | wake_config::TestEnvironment::V8 => "v8",
         },
         "networkAllowHosts": config.network.allow_hosts,
         "networkMode": match config.network.mode {
@@ -1249,7 +1267,7 @@ fn execute_suite(
             )?
         } else {
             let (result, coverage) =
-                execute_dom_graph(&compiled, coverage_enabled, config.timeout_ms, cancellation)?;
+                execute_v8_graph(&compiled, coverage_enabled, config.timeout_ms, cancellation)?;
             (result, coverage, BrowserOperationOutput::default())
         };
     let source_mapper = GraphSourceMapper::new(root, path, &compiled);
@@ -1292,7 +1310,7 @@ fn execute_suite(
                         match config.environment {
                             wake_config::TestEnvironment::Browser => TestEnvironmentKind::Browser,
                             wake_config::TestEnvironment::Auto
-                            | wake_config::TestEnvironment::Dom => TestEnvironmentKind::Dom,
+                            | wake_config::TestEnvironment::V8 => TestEnvironmentKind::V8,
                         },
                         browser,
                     )),
@@ -1428,8 +1446,8 @@ fn execute_suite(
             environment: Some(environment_info(
                 match config.environment {
                     wake_config::TestEnvironment::Browser => TestEnvironmentKind::Browser,
-                    wake_config::TestEnvironment::Auto | wake_config::TestEnvironment::Dom => {
-                        TestEnvironmentKind::Dom
+                    wake_config::TestEnvironment::Auto | wake_config::TestEnvironment::V8 => {
+                        TestEnvironmentKind::V8
                     }
                 },
                 browser,
@@ -1478,8 +1496,8 @@ fn failed_prepared_suite(
             environment: Some(environment_info(
                 match config.environment {
                     wake_config::TestEnvironment::Browser => TestEnvironmentKind::Browser,
-                    wake_config::TestEnvironment::Auto | wake_config::TestEnvironment::Dom => {
-                        TestEnvironmentKind::Dom
+                    wake_config::TestEnvironment::Auto | wake_config::TestEnvironment::V8 => {
+                        TestEnvironmentKind::V8
                     }
                 },
                 browser,
@@ -1506,9 +1524,23 @@ fn failed_prepared_suite(
 fn launch_browser(
     config: &wake_config::Test,
     options: &TestOptions,
+    version: Option<&str>,
 ) -> Result<BrowserDriver, TestError> {
-    BrowserDriver::launch(BrowserLaunchOptions {
-        executable: options.browser_path.clone(),
+    use wake_test_browser::chrome;
+    if options.browser_path.is_some() && version.is_some() {
+        return Err(TestError::new(
+            "WAKE_TEST_CONFIG",
+            "use either --browser-path or pinned test.browser versions",
+        ));
+    }
+    let expected = version.unwrap_or(chrome::DEFAULT_VERSION);
+    let executable = match &options.browser_path {
+        Some(path) => path.clone(),
+        None => chrome::resolve(expected)
+            .map_err(|err| TestError::new("WAKE_TEST_BROWSER", err.message))?,
+    };
+    let driver = BrowserDriver::launch(BrowserLaunchOptions {
+        executable: Some(executable),
         headless: if options.headful {
             false
         } else {
@@ -1533,7 +1565,15 @@ fn launch_browser(
         let mut failure = TestError::new("WAKE_TEST_BROWSER", error.message);
         failure.path = error.path;
         failure
-    })
+    })?;
+    let actual = &driver.installation.version;
+    if options.browser_path.is_none() && actual.rsplit('/').next() != Some(expected) {
+        return Err(TestError::new(
+            "WAKE_TEST_BROWSER",
+            format!("expected Chrome for Testing {expected}, launched {actual}"),
+        ));
+    }
+    Ok(driver)
 }
 
 fn parse_scheduler_plan(json: &str) -> Result<RuntimeSchedulerPlan, String> {
@@ -1630,7 +1670,7 @@ fn parse_scheduler_ack(json: &str, expected_step_id: &str) -> Result<bool, Strin
     Ok(ack.timed_out)
 }
 
-fn scheduler_action_in_dom(
+fn scheduler_action_in_v8(
     runtime: &mut JsRuntime,
     action: &str,
     result_expression: &str,
@@ -1646,11 +1686,11 @@ fn scheduler_action_in_dom(
     )
 }
 
-fn next_dom_scheduler_cursor(
+fn next_v8_scheduler_cursor(
     runtime: &mut JsRuntime,
     timeout_ms: u64,
 ) -> Result<RuntimeSchedulerCursor, String> {
-    let json = scheduler_action_in_dom(
+    let json = scheduler_action_in_v8(
         runtime,
         "globalThis.__wakeSchedulerNext();",
         "globalThis.__wakeSerializedSchedulerCursor",
@@ -1660,14 +1700,14 @@ fn next_dom_scheduler_cursor(
     parse_scheduler_cursor(&json)
 }
 
-fn execute_dom_scheduler(
+fn execute_v8_scheduler(
     runtime: &mut JsRuntime,
     plan_json: &str,
     default_timeout_ms: u64,
     cancellation: &TestCancellationToken,
 ) -> Result<String, String> {
     let _plan = parse_scheduler_plan(plan_json)?;
-    let mut cursor = next_dom_scheduler_cursor(runtime, default_timeout_ms)?;
+    let mut cursor = next_v8_scheduler_cursor(runtime, default_timeout_ms)?;
     loop {
         if cursor.status == "complete" {
             return serde_json::to_string(
@@ -1691,7 +1731,7 @@ fn execute_dom_scheduler(
         let action = format!(
             "globalThis.__wakeSchedulerStepPromise = globalThis.__wakeSchedulerRunStep({step_id});"
         );
-        let executed = scheduler_action_in_dom(
+        let executed = scheduler_action_in_v8(
             runtime,
             &action,
             "globalThis.__wakeSerializedSchedulerStep",
@@ -1705,7 +1745,7 @@ fn execute_dom_scheduler(
                 if error.is_termination() && !cancellation.is_cancelled() =>
             {
                 let action = format!("globalThis.__wakeSchedulerRecordTimeout({step_id});");
-                let json = scheduler_action_in_dom(
+                let json = scheduler_action_in_v8(
                     runtime,
                     &action,
                     "globalThis.__wakeSerializedSchedulerStep",
@@ -1721,11 +1761,11 @@ fn execute_dom_scheduler(
             }
             Err(error) => return Err(error.to_string()),
         }
-        cursor = next_dom_scheduler_cursor(runtime, default_timeout_ms)?;
+        cursor = next_v8_scheduler_cursor(runtime, default_timeout_ms)?;
     }
 }
 
-fn execute_dom_graph(
+fn execute_v8_graph(
     compiled: &CompiledCommonJsGraphScript,
     coverage_enabled: bool,
     timeout_ms: u64,
@@ -1748,7 +1788,7 @@ fn execute_dom_graph(
             "globalThis.__wakeSerializedSchedulerPlan",
         )
         .map_err(|error| error.to_string())
-        .and_then(|plan| execute_dom_scheduler(&mut runtime, &plan, timeout_ms, cancellation));
+        .and_then(|plan| execute_v8_scheduler(&mut runtime, &plan, timeout_ms, cancellation));
     let coverage = if coverage_enabled && !cancellation.is_cancelled() {
         Some(runtime.take_precise_coverage().map_err(|error| {
             TestError::new(
@@ -1782,62 +1822,12 @@ struct BrowserInputFile {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", deny_unknown_fields)]
 enum BrowserOperationCommand {
-    #[serde(rename = "click")]
-    Click {
+    #[serde(rename = "input")]
+    Input {
         #[serde(rename = "schemaVersion")]
         schema_version: String,
         id: String,
-        target: BrowserInputTarget,
-    },
-    #[serde(rename = "doubleClick")]
-    DoubleClick {
-        #[serde(rename = "schemaVersion")]
-        schema_version: String,
-        id: String,
-        target: BrowserInputTarget,
-    },
-    #[serde(rename = "type")]
-    Type {
-        #[serde(rename = "schemaVersion")]
-        schema_version: String,
-        id: String,
-        target: BrowserInputTarget,
-        text: String,
-    },
-    #[serde(rename = "clear")]
-    Clear {
-        #[serde(rename = "schemaVersion")]
-        schema_version: String,
-        id: String,
-        target: BrowserInputTarget,
-    },
-    #[serde(rename = "keyboard")]
-    Keyboard {
-        #[serde(rename = "schemaVersion")]
-        schema_version: String,
-        id: String,
-        text: String,
-    },
-    #[serde(rename = "tab")]
-    Tab {
-        #[serde(rename = "schemaVersion")]
-        schema_version: String,
-        id: String,
-        shift: bool,
-    },
-    #[serde(rename = "hover")]
-    Hover {
-        #[serde(rename = "schemaVersion")]
-        schema_version: String,
-        id: String,
-        target: BrowserInputTarget,
-    },
-    #[serde(rename = "unhover")]
-    Unhover {
-        #[serde(rename = "schemaVersion")]
-        schema_version: String,
-        id: String,
-        target: BrowserInputTarget,
+        events: Vec<browser_input::Event>,
     },
     #[serde(rename = "selectOptions")]
     SelectOptions {
@@ -1870,14 +1860,7 @@ enum BrowserOperationCommand {
 impl BrowserOperationCommand {
     fn schema_version(&self) -> &str {
         match self {
-            Self::Click { schema_version, .. }
-            | Self::DoubleClick { schema_version, .. }
-            | Self::Type { schema_version, .. }
-            | Self::Clear { schema_version, .. }
-            | Self::Keyboard { schema_version, .. }
-            | Self::Tab { schema_version, .. }
-            | Self::Hover { schema_version, .. }
-            | Self::Unhover { schema_version, .. }
+            Self::Input { schema_version, .. }
             | Self::SelectOptions { schema_version, .. }
             | Self::Upload { schema_version, .. }
             | Self::Screenshot { schema_version, .. } => schema_version,
@@ -1886,14 +1869,7 @@ impl BrowserOperationCommand {
 
     fn id(&self) -> &str {
         match self {
-            Self::Click { id, .. }
-            | Self::DoubleClick { id, .. }
-            | Self::Type { id, .. }
-            | Self::Clear { id, .. }
-            | Self::Keyboard { id, .. }
-            | Self::Tab { id, .. }
-            | Self::Hover { id, .. }
-            | Self::Unhover { id, .. }
+            Self::Input { id, .. }
             | Self::SelectOptions { id, .. }
             | Self::Upload { id, .. }
             | Self::Screenshot { id, .. } => id,
@@ -1958,118 +1934,6 @@ fn browser_operation_completion_expression(
     ))
 }
 
-fn validate_browser_input_target(target: BrowserInputTarget) -> Result<(f64, f64), String> {
-    if !target.x.is_finite() || !target.y.is_finite() {
-        return Err("browser input target coordinates must be finite".to_string());
-    }
-    Ok((target.x, target.y))
-}
-
-fn named_keyboard_input(key: &str, modifiers: InputModifiers) -> Option<KeyboardInput> {
-    let (code, virtual_key) = match key {
-        "Tab" => ("Tab", 9),
-        "Enter" => ("Enter", 13),
-        "Backspace" => ("Backspace", 8),
-        "Escape" => ("Escape", 27),
-        "Delete" => ("Delete", 46),
-        "Home" => ("Home", 36),
-        "End" => ("End", 35),
-        "ArrowLeft" => ("ArrowLeft", 37),
-        "ArrowUp" => ("ArrowUp", 38),
-        "ArrowRight" => ("ArrowRight", 39),
-        "ArrowDown" => ("ArrowDown", 40),
-        _ => return None,
-    };
-    let mut input = KeyboardInput::new(key, code);
-    input.windows_virtual_key_code = virtual_key;
-    input.native_virtual_key_code = virtual_key;
-    input.modifiers = modifiers;
-    Some(input)
-}
-
-fn character_keyboard_input(character: char) -> Option<KeyboardInput> {
-    let mut input = if character.is_ascii_alphabetic() {
-        let uppercase = character.to_ascii_uppercase();
-        let mut input = KeyboardInput::new(character.to_string(), format!("Key{uppercase}"));
-        input.windows_virtual_key_code = uppercase as u32;
-        input.native_virtual_key_code = uppercase as u32;
-        if character.is_ascii_uppercase() {
-            input.modifiers = InputModifiers::SHIFT;
-        }
-        input
-    } else if character.is_ascii_digit() {
-        let mut input = KeyboardInput::new(character.to_string(), format!("Digit{character}"));
-        input.windows_virtual_key_code = character as u32;
-        input.native_virtual_key_code = character as u32;
-        input
-    } else if character == ' ' {
-        let mut input = KeyboardInput::new(" ", "Space");
-        input.windows_virtual_key_code = 32;
-        input.native_virtual_key_code = 32;
-        input
-    } else {
-        return None;
-    };
-    input.text = Some(character.to_string());
-    input.unmodified_text = Some(character.to_string());
-    Some(input)
-}
-
-fn dispatch_keyboard_sequence(page: &BrowserPage, text: &str) -> Result<(), String> {
-    let mut remaining = text;
-    while !remaining.is_empty() {
-        if let Some(token_end) = remaining
-            .strip_prefix('{')
-            .and_then(|value| value.find('}').map(|index| index + 1))
-        {
-            let token = &remaining[1..token_end];
-            if let Some(input) = named_keyboard_input(token, InputModifiers::NONE) {
-                page.press_key(&input).map_err(|error| error.to_string())?;
-                remaining = &remaining[token_end + 1..];
-                continue;
-            }
-        }
-        let character = remaining
-            .chars()
-            .next()
-            .expect("non-empty keyboard sequence has a character");
-        if let Some(input) = character_keyboard_input(character) {
-            page.press_key(&input).map_err(|error| error.to_string())?;
-        } else {
-            page.insert_text(&character.to_string())
-                .map_err(|error| error.to_string())?;
-        }
-        remaining = &remaining[character.len_utf8()..];
-    }
-    Ok(())
-}
-
-fn pointer_click(page: &BrowserPage, target: BrowserInputTarget) -> Result<(), String> {
-    let (x, y) = validate_browser_input_target(target)?;
-    page.pointer_move(x, y)
-        .and_then(|()| page.pointer_click(x, y, PointerButton::Left, InputModifiers::NONE))
-        .map_err(|error| error.to_string())
-}
-
-fn pointer_double_click(page: &BrowserPage, target: BrowserInputTarget) -> Result<(), String> {
-    let (x, y) = validate_browser_input_target(target)?;
-    page.pointer_move(x, y).map_err(|error| error.to_string())?;
-    for click_count in [1, 2] {
-        let mut down = PointerInput::at(x, y);
-        down.button = PointerButton::Left;
-        down.buttons = 1;
-        down.click_count = click_count;
-        page.dispatch_pointer_event(PointerEventType::Down, &down)
-            .map_err(|error| error.to_string())?;
-        let mut up = PointerInput::at(x, y);
-        up.button = PointerButton::Left;
-        up.click_count = click_count;
-        page.dispatch_pointer_event(PointerEventType::Up, &up)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
 fn write_browser_input_files(
     root: &Path,
     upload_sequence: u64,
@@ -2099,7 +1963,7 @@ fn handle_browser_input_command(
     page: &BrowserPage,
     command: &BrowserOperationCommand,
     upload_root: &Path,
-    upload_sequence: &mut u64,
+    devices: &mut browser_input::Devices,
 ) -> Result<(), String> {
     if command.schema_version() != BROWSER_OPERATION_SCHEMA {
         return Err(format!(
@@ -2108,50 +1972,23 @@ fn handle_browser_input_command(
         ));
     }
     match command {
-        BrowserOperationCommand::Click { target, .. } => pointer_click(page, *target),
-        BrowserOperationCommand::DoubleClick { target, .. } => pointer_double_click(page, *target),
-        BrowserOperationCommand::Type { target, text, .. } => {
-            pointer_click(page, *target)?;
-            dispatch_keyboard_sequence(page, text)
-        }
-        BrowserOperationCommand::Clear { target, .. } => {
-            pointer_click(page, *target)?;
-            let mut select_all = KeyboardInput::new("a", "KeyA");
-            select_all.windows_virtual_key_code = 65;
-            select_all.native_virtual_key_code = 65;
-            select_all.modifiers = InputModifiers::CONTROL;
-            select_all.commands.push("selectAll".to_string());
-            page.press_key(&select_all)
-                .map_err(|error| error.to_string())?;
-            let backspace = named_keyboard_input("Backspace", InputModifiers::NONE)
-                .expect("Backspace is a supported named key");
-            page.press_key(&backspace)
-                .map_err(|error| error.to_string())
-        }
-        BrowserOperationCommand::Keyboard { text, .. } => dispatch_keyboard_sequence(page, text),
-        BrowserOperationCommand::Tab { shift, .. } => {
-            let modifiers = if *shift {
-                InputModifiers::SHIFT
-            } else {
-                InputModifiers::NONE
-            };
-            let tab = named_keyboard_input("Tab", modifiers).expect("Tab is a supported named key");
-            page.press_key(&tab).map_err(|error| error.to_string())
-        }
-        BrowserOperationCommand::Hover { target, .. } => {
-            let (x, y) = validate_browser_input_target(*target)?;
-            page.pointer_move(x, y).map_err(|error| error.to_string())
-        }
-        BrowserOperationCommand::Unhover { target, .. } => {
-            validate_browser_input_target(*target)?;
-            page.pointer_move(-1.0, -1.0)
-                .map_err(|error| error.to_string())
-        }
+        BrowserOperationCommand::Input { events, .. } => devices.batch(page, events),
         BrowserOperationCommand::SelectOptions { target, .. } => {
-            pointer_click(page, *target)?;
-            let escape = named_keyboard_input("Escape", InputModifiers::NONE)
-                .expect("Escape is a supported named key");
-            page.press_key(&escape).map_err(|error| error.to_string())
+            devices.dispatch(
+                page,
+                &browser_input::Event::Click {
+                    target: *target,
+                    button: PointerButton::Left,
+                    count: std::num::NonZeroU16::MIN,
+                },
+            )?;
+            devices.dispatch(
+                page,
+                &browser_input::Event::Press {
+                    key: "Escape".into(),
+                    modifiers: 0,
+                },
+            )
         }
         BrowserOperationCommand::Upload {
             target,
@@ -2159,12 +1996,13 @@ fn handle_browser_input_command(
             files,
             ..
         } => {
-            let (x, y) = validate_browser_input_target(*target)?;
-            page.pointer_move(x, y).map_err(|error| error.to_string())?;
-            *upload_sequence = upload_sequence
+            devices.dispatch(page, &browser_input::Event::Move { target: *target })?;
+            devices.upload_sequence = devices
+                .upload_sequence
                 .checked_add(1)
                 .ok_or_else(|| "browser upload identifier space was exhausted".to_string())?;
-            let paths = write_browser_input_files(upload_root, *upload_sequence, files.as_slice())?;
+            let paths =
+                write_browser_input_files(upload_root, devices.upload_sequence, files.as_slice())?;
             page.set_file_input_files(selector, &paths)
                 .map_err(|error| error.to_string())
         }
@@ -2666,7 +2504,7 @@ fn handle_browser_operation(
     page: &BrowserPage,
     command: &BrowserOperationCommand,
     upload_root: &Path,
-    upload_sequence: &mut u64,
+    devices: &mut browser_input::Devices,
     screenshot_policy: &mut BrowserScreenshotPolicy,
     output: &mut BrowserOperationOutput,
 ) -> Result<Option<serde_json::Value>, BrowserOperationFailure> {
@@ -2687,7 +2525,7 @@ fn handle_browser_operation(
             .capture(page, key, test_full_name, clip.as_ref(), output)
             .map(Some);
     }
-    handle_browser_input_command(page, command, upload_root, upload_sequence)
+    handle_browser_input_command(page, command, upload_root, devices)
         .map(|()| None)
         .map_err(BrowserOperationFailure::browser)
 }
@@ -2700,7 +2538,7 @@ fn service_browser_operations(
     mut screenshot_policy: BrowserScreenshotPolicy,
     finalize_screenshots: Arc<AtomicBool>,
 ) -> Result<BrowserOperationOutput, String> {
-    let mut upload_sequence = 0;
+    let mut devices = browser_input::Devices::default();
     let mut output = BrowserOperationOutput::default();
     loop {
         match page
@@ -2734,7 +2572,7 @@ fn service_browser_operations(
                     &page,
                     &command,
                     upload_directory.path(),
-                    &mut upload_sequence,
+                    &mut devices,
                     &mut screenshot_policy,
                     &mut output,
                 );
@@ -3247,9 +3085,6 @@ fn execute_browser_graph(
 
 fn suite_wrapper_source(root: &Path, suite_path: &Path, config: &wake_config::Test) -> String {
     let mut output = String::new();
-    if config.environment != wake_config::TestEnvironment::Browser {
-        output.push_str("import '@wake-internal/happy-dom';\n");
-    }
     for setup in &config.setup {
         let setup = setup.replace("<rootDir>", &root.to_string_lossy());
         let setup = PathBuf::from(setup);
@@ -3377,7 +3212,7 @@ fn discover_tests(
         paths.dedup();
         for path in paths {
             let environment = match environment_override {
-                Some("dom") => wake_config::TestEnvironment::Dom,
+                Some("v8") => wake_config::TestEnvironment::V8,
                 Some("browser") => wake_config::TestEnvironment::Browser,
                 Some("auto") | None => match project_config.environment {
                     wake_config::TestEnvironment::Auto => {
@@ -3537,7 +3372,7 @@ impl TestFileMatcher {
         {
             wake_config::TestEnvironment::Browser
         } else {
-            wake_config::TestEnvironment::Dom
+            wake_config::TestEnvironment::V8
         }
     }
 

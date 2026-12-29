@@ -1,16 +1,8 @@
 import { createHash } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { PLATFORM_CONTRACTS } from './native-platforms.mjs'
 import { readTestRuntimeSources } from './test-runtime-sources.mjs'
-
-const require = createRequire(import.meta.url)
-const workspaceRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)))
-const pnpapi = require(resolve(workspaceRoot, '.pnp.cjs'))
-pnpapi.setup()
-const { parseSyml } = require('@yarnpkg/parsers')
 
 export const MEBIBYTE = 1024 * 1024
 export const PLATFORM_PACKED_WARNING = 56 * MEBIBYTE
@@ -36,8 +28,6 @@ export function platformContract(packageName) {
 }
 
 export function readEngineProvenance(root, contract) {
-  const packageManifest = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
-  const yarnLock = parseSyml(readFileSync(resolve(root, 'yarn.lock'), 'utf8'))
   const testRuntimeSources = readTestRuntimeSources(root)
   const runtimeCrate = (name) => {
     const provenance = testRuntimeSources.rustCrates.find((entry) => entry.name === name)
@@ -59,56 +49,6 @@ export function readEngineProvenance(root, contract) {
     denoV8.vcsCommit !== denoCore.vcsCommit
   ) {
     throw new Error('Deno/V8 release and crate VCS provenance require an audited update')
-  }
-  const happyDom = testRuntimeSources.sources?.find(({ name }) => name === 'happy-dom')
-  if (
-    !happyDom ||
-    happyDom.version !== '21.0.4' ||
-    !/^sha512-[A-Za-z0-9+/]+=*$/.test(happyDom.integrity) ||
-    !/^[0-9a-f]{40}$/.test(happyDom.gitHead) ||
-    happyDom.license !== 'MIT'
-  ) {
-    throw new Error('Happy DOM provenance must pin version, integrity, gitHead, and MIT license')
-  }
-  const installedDomPackages = (testRuntimeSources.sources ?? [])
-    .filter(({ embedded }) => embedded === true)
-    .map((source) => {
-      const requested = packageManifest.dependencies?.[source.name] ??
-        packageManifest.devDependencies?.[source.name]
-      const locked = Object.values(yarnLock).find((entry) => (
-        entry?.resolution === `${source.name}@npm:${source.version}`
-      ))
-      if (
-        locked?.version !== source.version ||
-        !/^10c0\/[0-9a-f]{128}$/.test(locked?.checksum ?? '')
-      ) {
-        throw new Error(`${source.name} must come from the checksummed Yarn npm resolution`)
-      }
-      if (source.name === 'happy-dom' && requested !== source.version) {
-        throw new Error(`happy-dom must be exactly pinned to ${source.version} in package.json`)
-      }
-      return Object.freeze({
-        name: source.name,
-        version: source.version,
-        license: source.license,
-        licenseFile: source.licenseFile,
-        tarball: source.tarball,
-        integrity: source.integrity,
-        gitHead: source.gitHead ?? null,
-      })
-    })
-  if (!installedDomPackages.some(({ name }) => name === 'happy-dom')) {
-    throw new Error('Embedded DOM package closure must contain happy-dom')
-  }
-  const expectedDomPackages = [
-    'buffer-image-size',
-    'entities',
-    'happy-dom',
-    'whatwg-mimetype',
-  ]
-  const actualDomPackages = installedDomPackages.map(({ name }) => name).sort()
-  if (JSON.stringify(actualDomPackages) !== JSON.stringify(expectedDomPackages)) {
-    throw new Error(`Embedded DOM package closure must be exactly ${expectedDomPackages.join(', ')}`)
   }
   if (rustyV8.version !== '158.1.0') {
     throw new Error(
@@ -133,10 +73,6 @@ export function readEngineProvenance(root, contract) {
     v8: Object.freeze({
       version: testRuntimeSources.engine?.v8Version,
       license: 'BSD-3-Clause',
-    }),
-    dom: Object.freeze({
-      happyDom: installedDomPackages.find(({ name }) => name === 'happy-dom'),
-      embeddedPackages: Object.freeze(installedDomPackages),
     }),
   })
 }
@@ -201,14 +137,6 @@ export function computeNativeBuildId({
     engine.crates.rustyV8.prebuiltArchive.sha256,
     String(engine.crates.rustyV8.prebuiltArchive.size),
     engine.v8.version,
-    ...engine.dom.embeddedPackages
-      .slice()
-      .sort((left, right) => left.name.localeCompare(right.name))
-      .flatMap((dependency) => [
-        dependency.name,
-        dependency.version,
-        dependency.integrity,
-      ]),
   ].join('\n')
   return `sha256:${sha256(identity)}`
 }
@@ -327,19 +255,6 @@ export function createNativeSbom(nativeManifest, created) {
     license: engine.v8.license,
     downloadLocation: 'https://chromium.googlesource.com/v8/v8',
   })
-  const domPackages = engine.dom.embeddedPackages.map((dependency) => spdxPackage({
-    name: dependency.name,
-    version: dependency.version,
-    license: dependency.license,
-    downloadLocation: dependency.tarball,
-    checksum: Buffer.from(
-      dependency.integrity.slice('sha512-'.length),
-      'base64',
-    ).toString('hex'),
-    checksumAlgorithm: 'SHA512',
-  }))
-  const happyDom = domPackages.find(({ name }) => name === 'happy-dom')
-  if (!happyDom) throw new Error('Native SBOM requires Happy DOM')
   const packages = [
     wakePackage,
     denoCore,
@@ -347,7 +262,6 @@ export function createNativeSbom(nativeManifest, created) {
     rustyV8,
     rustyV8Archive,
     v8,
-    ...domPackages,
   ]
   const files = nativeManifest.artifacts.map(spdxFile)
   return {
@@ -403,13 +317,6 @@ export function createNativeSbom(nativeManifest, created) {
         relationshipType: 'GENERATED_FROM',
         relatedSpdxElement: v8.SPDXID,
       },
-      ...domPackages
-        .filter(({ SPDXID }) => SPDXID !== happyDom.SPDXID)
-        .map((dependency) => ({
-          spdxElementId: happyDom.SPDXID,
-          relationshipType: 'DEPENDS_ON',
-          relatedSpdxElement: dependency.SPDXID,
-        })),
     ],
   }
 }
@@ -463,27 +370,6 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.`
 
 export function createThirdPartyLicenses(root, engine) {
-  const domLicenses = engine.dom.embeddedPackages.map((dependency) => {
-    if (!dependency.licenseFile) {
-      throw new Error(`${dependency.name} provenance must declare its npm license file`)
-    }
-    const licensePath = pnpapi.resolveToUnqualified(
-      `${dependency.name}/${dependency.licenseFile}`,
-      fileURLToPath(import.meta.url),
-    )
-    let license
-    try {
-      license = readFileSync(licensePath, 'utf8').replaceAll('\r\n', '\n').trim()
-    } catch (error) {
-      throw new Error(
-        `Unable to read Yarn PnP license ${licensePath}; run yarn install --immutable --check-cache before staging (${error.message})`,
-      )
-    }
-    return `${dependency.name} ${dependency.version} — ${dependency.license}
-${'-'.repeat(dependency.name.length + dependency.version.length + dependency.license.length + 5)}
-
-${license}`
-  }).join('\n\n')
   return `Wake native test engine third-party licenses
 ================================================
 
@@ -493,7 +379,6 @@ This platform package embeds the following audited engine components:
 - deno_v8 ${engine.crates.denoV8.version} (MIT)
 - Rusty V8 ${engine.crates.rustyV8.version} (MIT)
 - V8 ${engine.v8.version} (BSD-3-Clause)
-${engine.dom.embeddedPackages.map((dependency) => `- ${dependency.name} ${dependency.version} (${dependency.license})`).join('\n')}
 
 The target-specific Rusty V8 archive is ${engine.crates.rustyV8.prebuiltArchive.name}
 (SHA-256 ${engine.crates.rustyV8.prebuiltArchive.sha256}). It is verified before
@@ -503,11 +388,6 @@ Deno and Rusty V8 — MIT
 -----------------------
 
 ${DENO_LICENSE}
-
-Embedded npm DOM packages
--------------------------
-
-${domLicenses}
 
 V8 — BSD-3-Clause
 -----------------

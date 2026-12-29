@@ -5,7 +5,7 @@
     "index.ts": "node-default",
     "experimental.ts": "node-default",
     "test.ts": "node",
-    "test-dom.ts": "node",
+    "test-browser.ts": "node",
     "loader.ts": "cjs",
     "errors.ts": "cjs",
     "test-context-internal.ts": "cjs"

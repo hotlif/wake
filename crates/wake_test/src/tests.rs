@@ -225,7 +225,7 @@ fn discovery_supports_all_module_extensions_and_explicit_pattern_overrides() {
     assert_eq!(discovered.len(), 2);
     assert!(discovered.iter().any(|test| {
         test.path.ends_with("default.test.mjs")
-            && test.environment == wake_config::TestEnvironment::Dom
+            && test.environment == wake_config::TestEnvironment::V8
     }));
     assert!(discovered.iter().any(|test| {
         test.path.ends_with("view.browser.spec.cts")
@@ -643,12 +643,12 @@ fn overlapping_projects_keep_distinct_cache_result_and_snapshot_identities() {
 [[test.projects]]
 name = "alpha"
 root = "."
-environment = "dom"
+environment = "v8"
 
 [[test.projects]]
 name = "beta"
 root = "."
-environment = "dom"
+environment = "v8"
 "#,
     )
     .unwrap();
@@ -1358,18 +1358,14 @@ fn host_hashes_use_standard_algorithms_and_reject_unsupported_semantics() {
 }
 
 #[test]
-fn cached_dom_modules_do_not_share_suite_or_session_state() {
+fn cached_v8_modules_do_not_share_suite_or_session_state() {
     let source = r#"
         import {expect, test} from '@crab-dev/wake/test'
-        test('fresh DOM', () => {
-            expect(window.__wakeSeen).toBe(undefined)
-            expect(document.getElementById('previous')).toBe(null)
-            expect(HTMLElement.prototype.__wakeSeen).toBe(undefined)
-            window.__wakeSeen = true
-            HTMLElement.prototype.__wakeSeen = true
-            const node = document.createElement('main')
-            node.id = 'previous'
-            document.body.appendChild(node)
+        test('clean V8', () => {
+            expect(typeof window).toBe('undefined')
+            expect(typeof document).toBe('undefined')
+            expect(globalThis.__wakeSeen).toBe(undefined)
+            globalThis.__wakeSeen = true
         })
     "#;
     let fixture = fixture(source);
@@ -1386,22 +1382,25 @@ fn cached_dom_modules_do_not_share_suite_or_session_state() {
 }
 
 #[test]
-fn fast_dom_uses_the_npm_locked_same_realm_window() {
-    let fixture = fixture(
-        r#"
-                import {expect, test} from '@crab-dev/wake/test'
-                test('DOM', () => {
-                    const root = document.createElement('main')
-                    root.innerHTML = '<button aria-label="Wake">Run</button>'
-                    document.body.appendChild(root)
-                    expect(globalThis === window && window === self).toBe(true)
-                    expect(document.defaultView === globalThis).toBe(true)
-                    expect(root.querySelector('[aria-label="Wake"]').textContent).toBe('Run')
-                })
-            "#,
+fn browser_api_rejects_v8_suites() {
+    let fixture =
+        tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+    fs::write(fixture.path().join("package.json"), "{}").unwrap();
+    fs::write(
+        fixture.path().join("plain.test.ts"),
+        "import {render} from '@crab-dev/wake/test/browser'; render(null)",
+    )
+    .unwrap();
+    let mut request = options(fixture.path());
+    request.environment = Some("v8".to_string());
+    let result = run_tests(request).unwrap();
+    assert!(!result.success);
+    assert!(
+        result.suites[0].failures[0]
+            .message
+            .contains("--environment browser"),
+        "{result:#?}"
     );
-    let result = run_tests(options(fixture.path())).unwrap();
-    assert!(result.success, "{result:#?}");
 }
 
 #[test]
@@ -1421,13 +1420,13 @@ fn external_snapshots_use_the_wake_v1_header() {
 }
 
 #[test]
-fn screenshot_matcher_rejects_the_fast_dom_with_a_stable_browser_code() {
+fn screenshot_matcher_rejects_v8_with_a_stable_browser_code() {
     let fixture = fixture(
         r#"
                 import {expect, test} from '@crab-dev/wake/test'
                 test('browser evidence only', async () => {
                     let failure
-                    try { await expect(document).toMatchScreenshot('dom') } catch (error) { failure = error }
+                    try { await expect(globalThis).toMatchScreenshot('v8') } catch (error) { failure = error }
                     expect(failure.code).toBe('WAKE_TEST_BROWSER')
                     expect(failure.message).toContain('requires the browser environment')
                 })
@@ -1439,6 +1438,7 @@ fn screenshot_matcher_rejects_the_fast_dom_with_a_stable_browser_code() {
 }
 
 #[test]
+#[ignore = "requires Chromium"]
 fn snapshots_canonicalize_dom_and_replace_property_matchers() {
     let fixture = fixture(
         r#"
@@ -1455,7 +1455,9 @@ fn snapshots_canonicalize_dom_and_replace_property_matchers() {
             "#,
     );
 
-    let result = run_tests(options(fixture.path())).unwrap();
+    let mut request = options(fixture.path());
+    request.environment = Some("browser".to_string());
+    let result = run_tests(request).unwrap();
     assert!(result.success, "{result:#?}");
     let snapshot = fs::read_to_string(snapshot_path(
         &fixture.path().join("math.test.ts"),
@@ -1524,7 +1526,7 @@ fn test_entry_exports_only_wake_owned_apis() {
     fs::write(fixture.path().join("package.json"), "{}").unwrap();
     fs::write(
             fixture.path().join("math.test.ts"),
-            "import * as wake from '@crab-dev/wake/test'; import * as domEntry from '@crab-dev/wake/test/dom'; import {clock, expect, mock, network, test} from '@crab-dev/wake/test'; test('surface', () => { expect(Object.keys(wake).sort()).toEqual(['afterAll','afterEach','beforeAll','beforeEach','clock','describe','expect','it','mock','network','test']); expect(Object.keys(domEntry).sort()).toEqual(['afterAll','afterEach','beforeAll','beforeEach','cleanup','clock','describe','expect','fireEvent','it','mock','network','prettyDOM','render','renderComponent','renderHook','screen','test','userEvent','waitFor','waitForElementToBeRemoved','within']); expect(Object.keys(wake.test).sort()).toEqual(['each','failing','only','skip','todo']); expect(Object.keys(mock).sort()).toEqual(['actual','clearAll','fn','import','isolate','module','replaceProperty','resetAll','restoreAll','spyOn']); expect(Object.keys(clock).sort()).toEqual(['advanceBy','advanceTo','fake','flushMicrotasks','restore','runAll','runNext']); expect(Object.keys(network).sort()).toEqual(['allow','requests','reset','route']) })",
+            "import * as wake from '@crab-dev/wake/test'; import {clock, expect, mock, network, test} from '@crab-dev/wake/test'; test('surface', () => { expect(Object.keys(wake).sort()).toEqual(['afterAll','afterEach','beforeAll','beforeEach','clock','describe','expect','it','mock','network','test']); expect(Object.keys(wake.test).sort()).toEqual(['each','failing','only','skip','todo']); expect(Object.keys(mock).sort()).toEqual(['actual','clearAll','fn','import','isolate','module','replaceProperty','resetAll','restoreAll','spyOn']); expect(Object.keys(clock).sort()).toEqual(['advanceBy','advanceTo','fake','flushMicrotasks','restore','runAll','runNext']); expect(Object.keys(network).sort()).toEqual(['allow','requests','reset','route']) })",
         )
         .unwrap();
     let result = run_tests(options(fixture.path())).unwrap();
@@ -1576,7 +1578,7 @@ fn modern_clock_controls_animation_idle_and_async_timeouts() {
 }
 
 #[test]
-fn per_case_deadline_terminates_sync_code_and_continues_the_dom_realm() {
+fn per_case_deadline_terminates_sync_code_and_continues_the_v8_realm() {
     let fixture = fixture(
         r#"
                 import {afterEach, beforeEach, expect, test} from '@crab-dev/wake/test'
@@ -1708,7 +1710,8 @@ fn hook_deadlines_are_phase_scoped_and_before_all_blocks_only_its_suite() {
 }
 
 #[test]
-fn timed_out_dom_cleanup_detaches_owned_roots_before_the_next_case() {
+#[ignore = "requires Chromium"]
+fn timed_out_browser_cleanup_discards_the_contaminated_context() {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -1723,7 +1726,7 @@ fn timed_out_dom_cleanup_detaches_owned_roots_before_the_next_case() {
             r#"
                 import {useEffect, useState} from '@crab-dev/aot-dom'
                 import {expect, test} from '@crab-dev/wake/test'
-                import {render, screen, userEvent} from '@crab-dev/wake/test/dom'
+                import {render} from '@crab-dev/wake/test/browser'
 
                 function BlockingCleanup() {
                     useEffect(() => () => { while (true) {} }, [])
@@ -1737,14 +1740,14 @@ fn timed_out_dom_cleanup_detaches_owned_roots_before_the_next_case() {
 
                 test('cleanup timeout belongs to this case', async () => {
                     await render(<BlockingCleanup />)
-                    expect(screen.getByText('blocking root')).toBeInTheDocument()
+                    expect(document.body.firstElementChild).toBeInTheDocument()
                 })
 
-                test('next case gets a usable detached DOM', async () => {
+                test('a contaminated page must not be reused', async () => {
                     expect(document.body.textContent).not.toContain('blocking root')
-                    await render(<HealthyCounter />)
-                    await userEvent.setup().click(screen.getByRole('button', {name: 'healthy 0'}))
-                    expect(screen.getByRole('button', {name: 'healthy 1'})).toBeInTheDocument()
+                    const { mouse } = await render(<HealthyCounter />)
+                    await mouse.click(document.querySelector('button'))
+                    expect(document.querySelector('button')).toHaveTextContent('healthy 1')
                 })
             "#,
         )
@@ -1754,7 +1757,9 @@ fn timed_out_dom_cleanup_detaches_owned_roots_before_the_next_case() {
         "[test]\ntimeout_ms = 5000\n",
     )
     .unwrap();
-    let result = run_tests(options(fixture.path())).unwrap();
+    let mut request = options(fixture.path());
+    request.environment = Some("browser".to_string());
+    let result = run_tests(request).unwrap();
 
     assert!(!result.success, "{result:#?}");
     assert_eq!(result.suites[0].tests.len(), 2, "{result:#?}");
@@ -1765,7 +1770,7 @@ fn timed_out_dom_cleanup_detaches_owned_roots_before_the_next_case() {
     );
     assert_eq!(
         result.suites[0].tests[1].status,
-        TestStatus::Passed,
+        TestStatus::Skipped,
         "{result:#?}"
     );
     assert!(result.suites[0].tests[0].failures.iter().any(|failure| {
@@ -1922,7 +1927,7 @@ fn network_routes_receive_owned_requests_and_return_web_responses() {
 }
 
 #[test]
-fn dom_network_allow_uses_the_bounded_rust_transport_and_rechecks_redirects() {
+fn v8_network_allow_uses_the_bounded_rust_transport_and_rechecks_redirects() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -2542,7 +2547,7 @@ fn coverage_thresholds_fail_the_run_without_rejecting_execution() {
 }
 
 #[test]
-fn forbid_only_and_dom_test_id_configuration_are_enforced() {
+fn forbid_only_is_enforced_and_removed_dom_settings_fail() {
     let focused =
         fixture("import {test} from '@crab-dev/wake/test'; test.only('focused', () => {})");
     fs::write(
@@ -2558,73 +2563,17 @@ fn forbid_only_and_dom_test_id_configuration_are_enforced() {
             .contains("Focused tests are forbidden")
     );
 
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap();
-    let dom = tempfile::Builder::new()
-        .prefix("wake-dom-config-")
-        .tempdir_in(repository.join("target"))
-        .unwrap();
-    fs::write(dom.path().join("package.json"), "{}").unwrap();
     fs::write(
-        dom.path().join("wake.config.toml"),
-        "[test.dom]\ntest_id_attribute = \"data-wake-id\"\n",
-    )
-    .unwrap();
-    fs::write(
-        dom.path().join("dom.test.tsx"),
-        r#"
-                import {expect, render, screen, test} from '@crab-dev/wake/test/dom'
-                test('custom id', async () => {
-                    await render(<div data-wake-id="answer">42</div>)
-                    expect(screen.getByTestId('answer')).toHaveTextContent('42')
-                })
-            "#,
-    )
-    .unwrap();
-    let result = run_tests(options(dom.path())).unwrap();
-    assert!(result.success, "{result:#?}");
-}
-
-#[test]
-fn manual_dom_cleanup_remains_available_when_automatic_cleanup_is_disabled() {
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap();
-    let fixture = tempfile::Builder::new()
-        .prefix("wake-dom-entry-")
-        .tempdir_in(repository.join("target"))
-        .unwrap();
-    fs::write(fixture.path().join("package.json"), "{}").unwrap();
-    fs::write(
-        fixture.path().join("wake.config.toml"),
+        focused.path().join("wake.config.toml"),
         "[test.dom]\ncleanup = false\n",
     )
     .unwrap();
-    fs::write(
-        fixture.path().join("view.test.tsx"),
-        r#"
-            import {cleanup, expect, render, screen, test} from '@crab-dev/wake/test/dom'
-            test('leave a mount', async () => {
-                await render(<button>Save</button>)
-            })
-            test('manual cleanup', async () => {
-                expect(screen.getByRole('button', {name:'Save'})).toBeInTheDocument()
-                await cleanup()
-                expect(screen.queryByRole('button')).toBe(null)
-            })
-        "#,
-    )
-    .unwrap();
-    let result = run_tests(options(fixture.path())).unwrap();
-    assert!(result.success, "{result:#?}");
+    assert!(run_tests(options(focused.path())).is_err());
 }
 
 #[test]
 #[ignore = "requires an installed system Chromium browser"]
-fn chromium_and_dom_map_the_same_failure_to_the_same_original_ts_source() {
+fn chromium_and_v8_map_the_same_failure_to_the_same_original_ts_source() {
     let fixture = fixture(concat!(
         "import {expect, test} from '@crab-dev/wake/test'\n",
         "test('same source', async () => {\n",
@@ -2633,7 +2582,7 @@ fn chromium_and_dom_map_the_same_failure_to_the_same_original_ts_source() {
         "})\n",
     ));
     let mut dom_options = options(fixture.path());
-    dom_options.environment = Some("dom".to_string());
+    dom_options.environment = Some("v8".to_string());
     let dom = run_tests(dom_options).unwrap();
 
     let mut browser_options = options(fixture.path());
@@ -2682,7 +2631,7 @@ fn chromium_executes_the_same_wake_graph_and_returns_browser_metadata() {
     let source = r#"
                 import {useState} from '@crab-dev/aot-dom'
                 import {expect, network, test} from '@crab-dev/wake/test'
-                import {render, screen, userEvent} from '@crab-dev/wake/test/dom'
+                import {render} from '@crab-dev/wake/test/browser'
                 import {answer} from './value'
                 globalThis.__wakeInputSuite = 'first'
 
@@ -2794,22 +2743,21 @@ fn chromium_executes_the_same_wake_graph_and_returns_browser_metadata() {
                 test('typed CDP user input drives DOM bindings and browser defaults', async () => {
                     globalThis.__wakeTrustedEvents = []
                     globalThis.__wakeSelectEvents = []
-                    await render(<InteractiveForm />)
-                    const user = userEvent.setup()
-                    const button = screen.getByRole('button', {name: 'Clicks 0; doubles 0; hovered false'})
+                    const { mouse, keyboard, selectOptions, upload: uploadFile } = await render(<InteractiveForm />)
+                    const button = document.querySelector('button')
                     expect(button).toBeVisible()
-                    const primary = screen.getByLabelText('Primary')
-                    const secondary = screen.getByLabelText('Secondary')
-                    const checkbox = screen.getByLabelText('Enabled')
-                    const select = screen.getByLabelText('Choice')
-                    const upload = screen.getByLabelText('Upload')
+                    const primary = document.querySelector('[aria-label="Primary"]')
+                    const secondary = document.querySelector('[aria-label="Secondary"]')
+                    const checkbox = document.querySelector('[aria-label="Enabled"]')
+                    const select = document.querySelector('[aria-label="Choice"]')
+                    const upload = document.querySelector('[aria-label="Upload"]')
 
-                    await user.click(button)
+                    await mouse.click(button)
                     expect(button).toHaveTextContent('Clicks 1')
-                    await user.dblClick(button)
+                    await mouse.dblClick(button)
                     expect(button).toHaveTextContent('Clicks 3')
                     expect(button).toHaveTextContent('doubles 1')
-                    await user.hover(button)
+                    await mouse.hover(button)
                     expect(button).toHaveTextContent('hovered true')
 
                     network.route('https://wake.test/input-overlap', () => new Response('overlap', {
@@ -2817,27 +2765,29 @@ fn chromium_executes_the_same_wake_graph_and_returns_browser_metadata() {
                     }))
                     const [overlap] = await Promise.all([
                         fetch('https://wake.test/input-overlap'),
-                        user.click(button),
+                        mouse.click(button),
                     ])
                     expect(await overlap.text()).toBe('overlap')
                     expect(button).toHaveTextContent('Clicks 4')
 
-                    await user.type(primary, 'ab🦀')
+                    await mouse.click(primary)
+                    await keyboard.input('ab🦀')
                     expect(primary).toHaveValue('ab🦀')
-                    await user.clear(primary)
+                    await keyboard.ctrl.press('A').press('Backspace')
                     expect(primary).toHaveValue('')
-                    await user.type(primary, 'x')
-                    await user.keyboard('{Backspace}q')
+                    await keyboard.input('x')
+                    await keyboard.press('Backspace')
+                    await keyboard.input('q')
                     expect(primary).toHaveValue('q')
-                    await user.tab()
+                    await keyboard.press('Tab')
                     expect(secondary).toHaveFocus()
 
-                    await user.click(checkbox)
+                    await mouse.click(checkbox)
                     expect(checkbox).toBeChecked()
-                    await user.selectOptions(select, 'beta')
+                    await selectOptions(select, 'beta')
                     expect(select).toHaveValue('beta')
                     expect(globalThis.__wakeSelectEvents).toEqual(['input', 'change'])
-                    await user.upload(upload, new File(['Wake'], 'wake.txt', {type: 'text/plain'}))
+                    await uploadFile(upload, new File(['Wake'], 'wake.txt', {type: 'text/plain'}))
                     expect(upload.files[0].name).toBe('wake.txt')
                     expect(await upload.files[0].text()).toBe('Wake')
                     expect(document.querySelector('output')).toHaveTextContent('q|true|beta|wake.txt')
@@ -2849,13 +2799,13 @@ fn chromium_executes_the_same_wake_graph_and_returns_browser_metadata() {
                     hidden.hidden = true
                     document.body.appendChild(hidden)
                     let hiddenFailure
-                    try { await user.click(hidden) } catch (error) { hiddenFailure = error }
+                    try { await mouse.click(hidden) } catch (error) { hiddenFailure = error }
                     expect(hiddenFailure.code).toBe('WAKE_TEST_BROWSER')
                     expect(hiddenFailure.message).toContain('not visible')
 
                     const detached = document.createElement('button')
                     let detachedFailure
-                    try { await user.click(detached) } catch (error) { detachedFailure = error }
+                    try { await mouse.click(detached) } catch (error) { detachedFailure = error }
                     expect(detachedFailure.code).toBe('WAKE_TEST_BROWSER')
                     expect(detachedFailure.message).toContain('detached')
 
@@ -2863,7 +2813,7 @@ fn chromium_executes_the_same_wake_graph_and_returns_browser_metadata() {
                     noLayout.style.cssText = 'position:fixed;width:0;height:0;padding:0;border:0'
                     document.body.appendChild(noLayout)
                     let layoutFailure
-                    try { await user.click(noLayout) } catch (error) { layoutFailure = error }
+                    try { await mouse.click(noLayout) } catch (error) { layoutFailure = error }
                     expect(layoutFailure.code).toBe('WAKE_TEST_BROWSER')
                     expect(layoutFailure.message).toContain('layout box')
                 }, {timeout: 20_000})
@@ -2981,11 +2931,11 @@ fn chromium_screenshot_matcher_adds_matches_diffs_and_updates_profiled_baselines
         format!(
             r#"
                     import {{expect, test}} from '@crab-dev/wake/test'
-                    import {{render, screen}} from '@crab-dev/wake/test/dom'
+                    import {{render}} from '@crab-dev/wake/test/browser'
                     test('visual card', async () => {{
                         await render(<div data-testid="card"
                             style={{{{position: 'fixed', left: '20px', top: '20px', width: '40px', height: '90px', background: '{color}'}}}} />)
-                        const card = screen.getByTestId('card')
+                        const card = document.querySelector('[data-testid="card"]')
                         requestAnimationFrame(() => requestAnimationFrame(() => {{ card.style.width = '160px' }}))
                         await expect(card).toMatchScreenshot('card')
                     }})

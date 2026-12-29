@@ -213,7 +213,8 @@ impl PointerEventType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PointerButton {
     None,
     Left,
@@ -235,7 +236,7 @@ impl PointerButton {
         }
     }
 
-    const fn buttons(self) -> u8 {
+    pub const fn buttons(self) -> u8 {
         match self {
             Self::None => 0,
             Self::Left => 1,
@@ -1268,6 +1269,7 @@ impl BrowserContext {
             }),
         )?;
         let page = BrowserPage {
+            context_id: self.id.clone(),
             connection: Arc::clone(&self.connection),
             target_id,
             session_id,
@@ -1308,6 +1310,7 @@ impl Drop for BrowserContext {
 /// Operational methods are thread-safe, so callers may wrap a page in [`Arc`] to service Fetch
 /// events while another thread awaits a command. Dropping the final owner closes the target.
 pub struct BrowserPage {
+    context_id: String,
     connection: Arc<CdpConnection>,
     target_id: String,
     session_id: String,
@@ -1686,6 +1689,25 @@ impl BrowserPage {
         release.unmodified_text = None;
         release.commands.clear();
         self.key_up(&release)
+    }
+
+    /// Grant only sanitized writes for this origin in its disposable test context.
+    /// Some headless versions deny even user-activated writes by default.
+    pub fn write_clipboard_text(&self, text: &str) -> Result<(), BrowserError> {
+        let origin = self.evaluate("location.origin")?;
+        let permission = |setting: &str| {
+            let params = json!({
+                "browserContextId": self.context_id,
+                "origin": origin,
+                "permission": { "name": "clipboard-write", "allowWithoutSanitization": false },
+                "setting": setting,
+            });
+            self.connection
+                .command(None, "Browser.setPermission", params)
+        };
+        permission("granted")?;
+        let result = self.evaluate(&format!("navigator.clipboard.writeText({})", json!(text)));
+        result.and(permission("prompt")).map(|_| ())
     }
 
     /// Insert IME/emoji text which does not originate from a physical key press.
