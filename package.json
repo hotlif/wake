@@ -2,7 +2,7 @@
   "name": "wake-workspace",
   "private": true,
   "license": "MIT",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "packageManager": "yarn@4.19.0",
   "workspaces": [
@@ -34,8 +34,8 @@
     "changeset:version": "changeset version && node scripts/release/sync-release-version.mjs"
   },
   "dependencies": {
-    "@crab-dev/aot-dom": "0.7.0",
-    "@crab-dev/css": "0.7.0"
+    "@crab-dev/aot-dom": "0.8.0",
+    "@crab-dev/css": "0.8.0"
   },
   "devDependencies": {
     "@changesets/cli": "3.2.0",

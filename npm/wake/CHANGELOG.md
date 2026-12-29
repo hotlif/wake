@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0
+
+### Minor Changes
+
+- 0978e91: Set the per-scope browser cache budget with `browserCache.maxSize` in wake.config.toml. The default is 300 MiB. Wake restores recent access order after worker restarts, evicts cold assets first and keeps integrity checks enabled when the budget is zero.
+  
+  Wake also groups long-tail metadata versions, preloads direct route assets within the entry budget, and reads recent shard tables from local storage during idle time.
+
+### Patch Changes
+
+- 0978e91: Production builds now automatically group small shared stylesheets within a per-route download budget. The bundler also reuses identical stylesheets when cascade order permits, and the browser reuses compatible links. No configuration is needed.
+  
+  Wake now removes duplicate flat rules at their earlier positions, prunes unused local CSS templates and animations, and keeps shared CSS URLs stable across JS chunk renumbering. Library metadata preserves CSS variable fallbacks through ESM subpath exports.
+- 0978e91: Retry transient failures of generated entry scripts, stylesheets and lazy chunks up to twice. Concurrent imports share attempts and stylesheet retries preserve cascade order. Sites with a strict CSP should authorize the generated inline startup guard with a nonce or script hash.
+- @crab-dev/aot-dom@0.8.0
+  - @crab-dev/css@0.8.0
+
 ## 0.7.0
 
 ### Minor Changes
