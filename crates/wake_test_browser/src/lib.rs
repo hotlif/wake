@@ -1,4 +1,4 @@
-//! Internal system-Chromium driver for Wake Test.
+//! Chrome for Testing and CDP driver for Wake Test.
 //!
 //! This crate owns browser discovery, launch, CDP transport, BrowserContext isolation, real input,
 //! network interception, screenshots and precise V8 coverage. It intentionally knows nothing about
@@ -8,6 +8,8 @@
 //! must preserve the connection and flush the already buffered WebSocket frame without resending
 //! the command. Reads, caller deadlines and dispatcher shutdown remain serviceable while writes
 //! are blocked; terminal transport errors still fail the connection and all pending commands.
+
+pub mod chrome;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;

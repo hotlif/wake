@@ -104,6 +104,7 @@ ring = "=0.17.14"
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 # Embedded DOM fetch uses Rustls with WebPKI roots and an agent-local ring provider.
 # wake_js_runtime bounds every call; test policy remains owned by wake_test.
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
 ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring"] }
 open = "=5.4.5"
