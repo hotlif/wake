@@ -250,7 +250,7 @@ test('test command exposes only the Wake dashed option contract', () => {
   assert.equal(help.status, 0, help.stderr)
   assert.match(help.stdout, /--name-pattern/)
   assert.match(help.stdout, /--changed-since/)
-  for (const value of ['--environment', 'auto', 'dom', 'browser']) {
+  for (const value of ['--environment', 'auto', 'v8', 'browser']) {
     assert.match(help.stdout, new RegExp(value))
   }
   for (const value of ['--reporter', 'pretty', 'json', 'junit']) {

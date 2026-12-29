@@ -1,27 +1,37 @@
 import { bind, flushSync, useCell } from "@crab-dev/aot-dom";
 import { expect, test } from "@crab-dev/wake/test";
-import { render, screen, userEvent } from "@crab-dev/wake/test/dom";
+import { render } from "@crab-dev/wake/test/browser";
 import type { HeaderProps, NavigationProps } from "@crab-dev/wake/docs";
 import { Navigation, chapterFor, chapters } from "./Navigation";
 import ui from "./ui";
 import { HomeLead } from "./home";
 
+function named(selector: string, name: string) {
+  const match = Array.from(document.querySelectorAll(selector)).find(node =>
+    (node.getAttribute("aria-label") ?? node.textContent?.trim()) === name);
+  if (!match) throw new Error("Missing " + selector + " " + name);
+  return match;
+}
+
+function byText(text: string) {
+  return Array.from(document.body.querySelectorAll("*")).reverse().find(el => el.textContent?.trim() === text)!;
+}
+
 test("首页切换工作流时，示例和命令链接同步更新", async () => {
-  await render(<HomeLead><div>src/Counter.tsx</div><div>src/Counter.test.tsx</div><div>wake.config.toml</div></HomeLead>);
-  const user = userEvent.setup();
+  const { mouse } = await render(<HomeLead><div>src/Counter.tsx</div><div>src/Counter.test.tsx</div><div>wake.config.toml</div></HomeLead>);
   for (const [label, file, command, href] of [
     ["开发", "src/Counter.tsx", "npx wake dev .", "/app/dev-server"],
-    ["测试", "src/Counter.test.tsx", "npx wake test src/Counter.test.tsx --environment dom", "/testing/dom"],
+    ["测试", "src/Counter.test.tsx", "npx wake test src/Counter.test.tsx --environment browser", "/testing/dom"],
     ["构建", "wake.config.toml", "npx wake build --outdir dist", "/app/production-build"],
     ["开发", "src/Counter.tsx", "npx wake dev .", "/app/dev-server"],
   ]) {
-    const button = screen.getByRole("button", { name: label });
-    await user.click(button);
+    const button = named("button", label);
+    await mouse.click(button);
     expect(button.getAttribute("aria-pressed")).toBe("true");
     expect(document.querySelectorAll('.wake-switch [aria-pressed="true"]').length).toBe(1);
     expect(document.querySelectorAll(".wake-workflow-example[hidden]").length).toBe(2);
-    expect(screen.getByText(file).closest("[hidden]")).toBeNull();
-    expect(screen.getByRole("link", { name: command }).getAttribute("href")).toBe(href);
+    expect(byText(file).closest("[hidden]")).toBeNull();
+    expect(named("a", command).getAttribute("href")).toBe(href);
   }
 });
 
@@ -46,13 +56,13 @@ test("首页正文加载前就标记首页，切换路由时同步更新", async
         setOpen() {}, setQuery() {}, setActiveIndex() {}, select() {} }} />;
   }
   await render(<Shell />);
-  const home = screen.getByRole("link", { name: "Wake" });
+  const home = named("a", "Wake");
   expect(home.getAttribute("aria-current")).toBe("page");
   flushSync(() => navigate("/start/install"));
   expect(home.hasAttribute("aria-current")).toBe(false);
   for (const { label, slug } of chapters) {
     flushSync(() => navigate(slug));
-    const active = screen.getByRole("link", { name: label });
+    const active = named("a", label);
     expect(active.getAttribute("href")).toBe("/manual" + slug);
     expect(active.getAttribute("aria-current")).toBe("true");
     expect(document.querySelectorAll('nav a[aria-current]').length).toBe(1);
@@ -90,17 +100,17 @@ test("从测试目录打开当前章节，保留原始地址和路由回调", as
     route: { path: "/testing/dom", page: null, href: slug => "/manual" + slug, navigate() {}, focusContent() {} },
     onNavigate(slug) { destination = slug; }, toggleSection() {},
   };
-  await render(<Navigation {...props} />);
-  expect(screen.queryByText("开发服务器")).toBeNull();
+  const { mouse } = await render(<Navigation {...props} />);
+  expect(Array.from(document.querySelectorAll("a")).find(el => el.textContent === "开发服务器") ?? null).toBeNull();
   for (const { label, slug } of chapters) {
-    const tab = screen.getByRole("link", { name: label });
+    const tab = named("a", label);
     expect(tab.getAttribute("href")).toBe("/manual" + slug);
     expect(tab.hasAttribute("aria-current")).toBe(label === "测试");
   }
-  expect(screen.getByText("测试组件").getAttribute("aria-current")).toBe("page");
-  const target = screen.getByText("选择环境");
+  expect(byText("测试组件").getAttribute("aria-current")).toBe("page");
+  const target = byText("选择环境");
   expect(target.getAttribute("href")).toBe("/manual/testing/environments");
-  await userEvent.setup().click(target);
+  await mouse.click(target);
   expect(destination).toBe("/testing/environments");
 });
 
@@ -116,12 +126,11 @@ test("展开参考分区后，键盘焦点保留在原分区按钮上", async ()
         sections: [{ id: "reference/cli", title: "命令行", active: false, expanded: expanded(), pages: [page("/reference/cli/dev")] }],
       }]} />, () => [expanded()])}</aside>;
   }
-  await render(<Directory />);
-  const button = () => screen.getByRole("button", { name: "命令行" });
-  const user = userEvent.setup();
+  const { mouse } = await render(<Directory />);
+  const button = () => named("button", "命令行");
   for (const expected of ["true", "false"]) {
     button().focus();
-    await user.click(button());
+    await mouse.click(button());
     expect(button().getAttribute("aria-expanded")).toBe(expected);
     expect(document.activeElement === button()).toBe(true);
   }

@@ -146,16 +146,15 @@ export function CompileDemo({ children }: { children: readonly [DOMChild, DOMChi
     if (!button) return;
     automatic = false;
     if (button.closest(".wake-sample-bar")) {
-      setCalls(0);
       setChange(null);
       setStep(2);
       setPlayback("done");
       return;
     }
-    // The real click handler has queued the DOM commit, but the old text is still readable.
+    // Chrome may flush the button update before the parent click handler runs.
     const label = button.firstChild;
     const text = button.lastChild;
-    const before = Number(text?.textContent);
+    const before = change()?.after ?? 0;
     queueMicrotask(() => {
       const panel = scene.current;
       const current = panel?.querySelector(".wake-sample-body button");
@@ -199,7 +198,10 @@ export function CompileDemo({ children }: { children: readonly [DOMChild, DOMChi
           <div className="compile-note">编译产物节选，已简化模块引用。</div>
         </div>
       </div>
-      <div className="compile-preview" onClick={followClick}>
+      <div className="compile-preview" onClickCapture={(event: MouseEvent) => {
+        // Reset before the target listener remounts the counter.
+        if ((event.target as Element).closest(".wake-sample-bar button")) setCalls(0);
+      }} onClick={followClick}>
         <CounterPreview Example={TracedCounter} />
         <div className="compile-overlay">
           <Signal /><Signal />

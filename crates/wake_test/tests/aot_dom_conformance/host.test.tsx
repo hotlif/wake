@@ -3,7 +3,7 @@ import {
   useRef, useState, type Child,
 } from '@crab-dev/aot-dom'
 import { expect, test } from '@crab-dev/wake/test'
-import { fireEvent, render } from '@crab-dev/wake/test/dom'
+import { fireEvent, render } from './helpers'
 
 test('adding a keyed sibling in place of a placeholder preserves an editor', async () => {
   function App() {

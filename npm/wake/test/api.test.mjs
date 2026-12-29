@@ -1176,7 +1176,14 @@ test('reuses one real native test context across runs and watch control', async 
   )
 })
 
-test('publishes strict Wake test and DOM entrypoints outside the test realm', async () => {
+test('publishes the browser test entry for ESM and CommonJS', async () => {
+  for (const browser of [await import('@crab-dev/wake/test/browser'), require('@crab-dev/wake/test/browser')]) {
+    assert.deepEqual(Object.keys(browser).sort(), ['cleanup', 'render', 'waitFor'])
+    assert.throws(() => browser.render(null), { code: 'WAKE_TEST_CONTEXT' })
+  }
+})
+
+test('publishes strict Wake test entrypoints outside the test realm', async () => {
   const testExports = [
     'afterAll',
     'afterEach',
@@ -1190,28 +1197,12 @@ test('publishes strict Wake test and DOM entrypoints outside the test realm', as
     'network',
     'test',
   ]
-  const domExports = [...testExports, ...[
-    'cleanup',
-    'fireEvent',
-    'prettyDOM',
-    'render',
-    'renderComponent',
-    'renderHook',
-    'screen',
-    'userEvent',
-    'waitFor',
-    'waitForElementToBeRemoved',
-    'within',
-  ]].sort()
+  await assert.rejects(import('@crab-dev/wake/test/dom'), {code: 'ERR_PACKAGE_PATH_NOT_EXPORTED'})
   const esmTest = await import('../dist/test.mjs')
   const commonjsTest = require('../dist/test.cjs')
-  const esmDom = await import('../dist/test-dom.mjs')
-  const commonjsDom = require('../dist/test-dom.cjs')
 
   assert.deepEqual(Object.keys(esmTest).sort(), testExports)
   assert.deepEqual(Object.keys(commonjsTest).sort(), testExports)
-  assert.deepEqual(Object.keys(esmDom).sort(), domExports)
-  assert.deepEqual(Object.keys(commonjsDom).sort(), domExports)
   assert.deepEqual(Object.keys(esmTest.mock).sort(), [
     'actual',
     'clearAll',
@@ -1241,8 +1232,6 @@ test('publishes strict Wake test and DOM entrypoints outside the test realm', as
   ])
   assert.equal(esmTest.it, esmTest.test)
   assert.equal(commonjsTest.it, commonjsTest.test)
-  assert.equal(esmDom.test, esmTest.test)
-  assert.equal(commonjsDom.test, commonjsTest.test)
   assert.equal('concurrent' in esmTest.test, false)
   assert.equal('concurrent' in commonjsTest.test, false)
 
@@ -1256,11 +1245,6 @@ test('publishes strict Wake test and DOM entrypoints outside the test realm', as
     () => esmTest.mock.fn(),
     () => commonjsTest.clock.fake(),
     () => esmTest.network.route('/api', () => ({ status: 200 })),
-    () => esmDom.render(null),
-    () => esmDom.renderComponent(() => null, {}),
-    () => commonjsDom.renderComponent(() => null, {}),
-    () => commonjsDom.screen.getByRole('button'),
-    () => esmDom.prettyDOM(),
   ]) {
     assert.throws(
       invoke,
@@ -1284,7 +1268,7 @@ test('publishes strict Wake test and DOM entrypoints outside the test realm', as
     seed: 'seed-contract-test',
     durationMs: 1,
     terminationReason: 'completed',
-    environment: { kind: 'dom', v8: 'test', browser: null },
+    environment: { kind: 'v8', v8: 'test', browser: null },
     suites: [],
     counts: {
       suites: { total: 0, passed: 0, failed: 0, skipped: 0 },

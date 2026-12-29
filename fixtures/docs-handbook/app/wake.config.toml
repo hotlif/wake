@@ -14,5 +14,5 @@ ws = false
 "^/api" = ""
 
 [test]
-environment = "dom"
+environment = "browser"
 include = ["src/**/*.test.ts", "src/**/*.test.tsx"]

@@ -1,6 +1,6 @@
 import { build, type BuildOptions, type WakeErrorCode } from '@crab-dev/wake'
 import { expect, test, type TestApi } from '@crab-dev/wake/test'
-import { render } from '@crab-dev/wake/test/dom'
+import { render } from '@crab-dev/wake/test/browser'
 import { mount, type Child } from '@crab-dev/aot-dom'
 import { jsx } from '@crab-dev/aot-dom/jsx-runtime'
 import { css, type ClassName } from '@crab-dev/css'
