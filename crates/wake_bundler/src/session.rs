@@ -253,6 +253,8 @@ impl BuildSession {
         request: BuildRequest,
         cache_path: Option<PathBuf>,
     ) -> BuildOutput {
+        self.bundler
+            .set_browser_delivery(self.options.browser_delivery);
         if let Some(path) = cache_path {
             self.bundler.enable_worker_cache(path);
         }

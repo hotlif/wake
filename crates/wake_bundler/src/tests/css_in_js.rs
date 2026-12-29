@@ -808,6 +808,87 @@ const vm = require("vm");
 const assert = require("node:assert/strict");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function run(ctx, file) { vm.runInContext(fs.readFileSync(path.join(__dirname, file), "utf8"), ctx, { filename: file }); }
+async function existing(overrides, reuse, later=false) {
+  const requests = [];
+  const link = {rel:"stylesheet", href:"/app/"+process.argv[3], sheet:{}, ...overrides};
+  const document = {
+    createElement(tag) {return {tag};},
+    querySelectorAll() {return later ? [link,{tag:"style"}] : [link];},
+    head:{appendChild(node){requests.push(node);}}
+  };
+  const ctx=vm.createContext({console,document});
+  run(ctx,process.argv[2]);
+  const pending=ctx.__wake_entry__.load();
+  await tick();
+  if(!reuse){
+    assert.equal(requests[0].rel,"stylesheet");
+    requests[0].onload();
+    await tick();
+  }
+  const script=requests[reuse?0:1];
+  assert.equal(script.tag,"script");
+  run(ctx,process.argv[4]);
+  script.onload();
+  await pending;
+}
+async function automatic(fault) {
+  const nodes=[], delays=[], deadlines=new Map();
+  let status=503;
+  const head={
+    appendChild(n){nodes.push(n);n.parentNode=this;},
+    replaceChild(n,old){nodes.splice(nodes.indexOf(old),1,n);n.parentNode=this;old.parentNode=null;}
+  };
+  const document={head,createElement(tag){return {tag,remove(){nodes.splice(nodes.indexOf(this),1);}};}};
+  const ctx=vm.createContext({document,console,
+    performance:{now:()=>1,getEntriesByName:()=>[{responseStatus:status,startTime:1}]},
+    setTimeout(fn,ms){
+      if(ms===30000) deadlines.set(fn,fn);
+      else {delays.push(ms);queueMicrotask(fn);}
+      return fn;
+    },
+    clearTimeout(fn){deadlines.delete(fn);}
+  });
+  run(ctx,process.argv[2]);
+  const load=ctx.__wake_entry__.load;
+  const pending=Promise.all([load(),load()]);
+  const outcome=pending.then(()=>"ok",e=>e.message);
+  await tick();
+  const sheet=nodes[0];
+  nodes.push({tag:"later-style"});
+  if(fault==="404"){
+    status=404;
+    sheet.onerror();
+    assert.match(await outcome,/failed to load style/);
+    assert.equal(delays.length,0);
+  } else {
+    if(fault==="timeout") [...deadlines.values()][0]();
+    else sheet.onerror();
+    await tick();
+    assert.notEqual(nodes[0],sheet);
+    assert.equal(nodes[0].rel,"stylesheet");
+    assert.equal(nodes[1].tag,"later-style");
+    nodes[0].onload();
+    await tick();
+    const script=nodes[2];
+    script.onerror();
+    await tick();
+    assert.notEqual(nodes[2],script);
+    assert.equal(nodes[2].src,script.src);
+    nodes[2].onerror();
+    await tick();
+    if(fault==="persistent"){
+      nodes[2].onerror();
+      assert.match(await outcome,/failed to load chunk/);
+    }else{
+      run(ctx,process.argv[4]);
+      nodes[2].onload();
+      assert.equal(await outcome,"ok");
+    }
+    assert.equal(delays.length,3);
+    delays.forEach((ms,i)=>assert.ok(ms>=(i===2?1000:300)&&ms<(i===2?1100:400)));
+  }
+  assert.equal(deadlines.size,0);
+}
 async function check(supported, retry = false) {
   const requests = [];
   const document = {
@@ -855,7 +936,14 @@ async function check(supported, retry = false) {
   await load();
   assert.equal(requests.length, supported ? 3 : 2);
 }
-check(true).then(() => check(false)).then(() => check(true, true))
+automatic("transient").then(()=>automatic("persistent")).then(()=>automatic("404")).then(()=>automatic("timeout")).then(()=>check(true)).then(() => check(false)).then(() => check(true, true))
+  .then(()=>existing({},true))
+  .then(()=>existing({media:"print"},false))
+  .then(()=>existing({disabled:true},false))
+  .then(()=>existing({sheet:{disabled:true}},false))
+  .then(()=>existing({rel:"preload"},false))
+  .then(()=>existing({sheet:null},false))
+  .then(()=>existing({},false,true))
   .then(() => process.stdout.write("OK"));
 "#,
     )
@@ -1659,6 +1747,50 @@ fn css_sibling_mutation_rejects_a_shared_theme() {
 }
 
 #[test]
+fn shared_css_uses_generated_classes_and_refreshes_after_global_edits() {
+    let fs = Arc::new(crab_css_fixture(
+        "export const a=()=>import('./a.js'), b=()=>import('./b.js'), c=()=>import('./c.js');",
+    ));
+    fs.insert(
+        "src/a.js",
+        "export {x} from './x.js';export {y} from './y.js';",
+    );
+    fs.insert("src/b.js", "export {x} from './x.js';");
+    fs.insert("src/c.js", "export {y} from './y.js';");
+    fs.insert(
+        "src/x.js",
+        "import {css} from '@crab-dev/css';export const x=css`color:red;&:hover{color:pink;}`;",
+    );
+    let local = "import {css} from '@crab-dev/css';export const y=css`color:blue;`;";
+    fs.insert("src/y.js", local);
+    let mut b = IncrementalBundler::new(fs.clone());
+    b.enable_css_extraction()
+        .enable_css_in_js()
+        .enable_code_splitting()
+        .enable_minify();
+    let entry = Path::new("src/index.tsx");
+    let first = b.build(entry);
+    assert!(!first.has_errors(), "{:?}", first.diagnostics);
+    let shared = |out: &BuildOutput| {
+        out.assets
+            .iter()
+            .filter(|a| a.is_css)
+            .map(|a| a.file_name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shared(&first).len(), 1);
+    fs.insert("src/y.js",format!("{local} import {{globalStyle}} from '@crab-dev/css';globalStyle`.external_abcdef {{ color: green; }}`;"));
+    b.invalidate_paths(&["src/y.js".into()], true);
+    let changed = b.build(entry);
+    assert!(!changed.has_errors(), "{:?}", changed.diagnostics);
+    assert_eq!(shared(&changed).len(), 2);
+    fs.insert("src/y.js", local);
+    b.invalidate_paths(&["src/y.js".into()], true);
+    let restored = b.build(entry);
+    assert_eq!(shared(&restored), shared(&first));
+}
+
+#[test]
 fn css_in_js_reloads_published_variable_metadata() {
     let fs = Arc::new(MemoryFileSystem::from_files([
         ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
@@ -1776,4 +1908,162 @@ fn css_in_js_reloads_nested_metadata_without_trusting_mutated_tokens() {
     );
     session.invalidate_paths(&["src/edit.js".into()], true);
     assert!(session.build_current(request).has_errors());
+}
+
+#[test]
+fn p1_css_prunes_only_unobserved_templates() {
+    let fs = crab_css_fixture("import {used} from './styles.js'; export const result=used;");
+    fs.insert("src/styles.js","import {css, globalStyle, keyframes} from '@crab-dev/css'; const pulse=keyframes`from {opacity:0;} to {opacity:1;}`; export const used=css`animation: ${pulse} 1s; color: green;`; export const unused=css`color: rebeccapurple;`; globalStyle`body {margin:0;}`;");
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js()
+        .enable_css_extraction()
+        .enable_tree_shaking()
+        .enable_minify();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let text = String::from_utf8_lossy(&out.assets[0].bytes);
+    assert!(
+        text.contains("green")
+            && text.contains("body")
+            && text.contains("@keyframes")
+            && !text.contains("rebeccapurple"),
+        "{text}"
+    );
+}
+
+#[test]
+fn p1_css_subpath_legacy_fallback_and_metadata_edits() {
+    let fs = Arc::new(crab_css_fixture(
+        "import {css} from '@crab-dev/css'; import {accent} from './barrel.js'; export const text=css`color: ${accent};`;",
+    ));
+    fs.insert(
+        "src/barrel.js",
+        "export {surface as accent} from '@demo/button/tokens';",
+    );
+    fs.insert("node_modules/@demo/button/package.json",r#"{"name":"@demo/button","type":"module","exports":{"./tokens":{"import":"./esm/_wake/src/token.mjs"}}}"#);
+    fs.insert(
+        "node_modules/@demo/button/esm/_wake/src/token.mjs",
+        "export const surface='--surface';",
+    );
+    let path = "node_modules/@demo/button/css/index.meta.json";
+    let dir = tempfile::tempdir().unwrap();
+    let options = crate::BuildOptions {
+        css_in_js: true,
+        extract_css: true,
+        tree_shaking: true,
+        minify: true,
+        persistent_cache: Some(dir.path().join("cache.bin")),
+        ..Default::default()
+    };
+    let mut session = crate::BuildSession::new(fs.clone(), options.clone());
+    let mut first_url = None;
+    for (i, color) in ["red", "blue", "red", "green"].into_iter().enumerate() {
+        let fallback = format!("var(--brand, var(--base, {color}))");
+        fs.insert(path,serde_json::json!({"version":1,"variables":{"surface":{"key":"--surface","fallback":fallback}}}).to_string());
+        if i == 3 {
+            drop(session);
+            session = crate::BuildSession::new(fs.clone(), options.clone());
+        } else {
+            session.invalidate_paths(&[path.into()], false);
+        }
+        let out = session.build_current(crate::BuildRequest::new("src/index.tsx"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let url = &out.assets[0].file_name;
+        assert_eq!(
+            first_url.get_or_insert_with(|| url.clone()) == url,
+            color == "red"
+        );
+        let css = String::from_utf8_lossy(&out.assets[0].bytes);
+        assert!(
+            css.contains(&format!("var(--surface,var(--brand,var(--base,{color})))")),
+            "{css}"
+        );
+    }
+}
+
+#[test]
+fn p1_css_traces_template_dependencies_and_drops_orphan_animations() {
+    let fs = crab_css_fixture("import {active} from './styles.js'; export const result=active;");
+    fs.insert(
+        "src/styles.js",
+        r#"import {css,keyframes} from '@crab-dev/css';
+ const faded=keyframes`from {opacity:0} to {opacity:1}`;
+ const activeMotion=keyframes`from {left:0} to {left:10px}`;
+ export const base=css`animation:${activeMotion} 1s; color:green;`;
+ export const active=css`& .${base}{ color:blue; }`;
+ export const unused=css`animation:${faded} 1s; color:purple;`;"#,
+    );
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js()
+        .enable_css_extraction()
+        .enable_tree_shaking()
+        .enable_minify();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let text = String::from_utf8_lossy(&out.assets[0].bytes);
+    assert!(
+        text.contains("green")
+            && text.contains("blue")
+            && text.contains("activeMotion")
+            && !text.contains("purple")
+            && !text.contains("faded"),
+        "{text}"
+    );
+}
+
+#[test]
+fn p1_css_namespace_lookup_preserves_all_public_styles() {
+    let fs = crab_css_fixture(
+        "import * as styles from './styles.js'; export const result=styles[globalThis.theme];",
+    );
+    fs.insert(
+        "src/styles.js",
+        r#"
+        import {css, keyframes, globalStyle} from '@crab-dev/css';
+        const pulse=keyframes`from {opacity:0;} to {opacity:1;}`;
+        globalStyle`body {animation: ${pulse} 1s;}`;
+        export const light=css`color:white;`;
+        export const dark=css`color:black;`;
+    "#,
+    );
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js()
+        .enable_css_extraction()
+        .enable_tree_shaking()
+        .enable_minify();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let css = String::from_utf8_lossy(&out.assets[0].bytes);
+    for fragment in ["white", "black", "body", "@keyframes"] {
+        assert!(css.contains(fragment), "{css}");
+    }
+}
+
+#[test]
+fn p1_css_subpath_uses_module_record_even_in_nested_dist_directory() {
+    let fs = crab_css_fixture(
+        "import {css} from '@crab-dev/css'; import {accent} from '@demo/button/tokens'; export const result=css`color:${accent};`;",
+    );
+    fs.insert("node_modules/@demo/button/package.json", r#"{"name":"@demo/button","type":"module","exports":{"./tokens":"./esm/_wake/src/dist/colors.mjs"}}"#);
+    fs.insert(
+        "node_modules/@demo/button/esm/_wake/src/dist/colors.mjs",
+        "export const accent='--same';",
+    );
+    fs.insert(
+        "node_modules/@demo/button/css/index.meta.json",
+        r#"{
+        "version":1,
+        "variables":{"accent":{"key":"--same","fallback":"red"}},
+        "modules":{"_wake/src/dist/colors.mjs":{"accent":{"key":"--same","fallback":"blue"}}}
+    }"#,
+    );
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js()
+        .enable_css_extraction()
+        .enable_tree_shaking()
+        .enable_minify();
+    let out = b.build(Path::new("src/index.tsx"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let css = String::from_utf8_lossy(&out.assets[0].bytes);
+    assert!(css.contains("var(--same,blue)"), "{css}");
 }

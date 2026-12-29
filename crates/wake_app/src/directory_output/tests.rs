@@ -189,6 +189,7 @@ fn reserved_name_blocks_public_collision_and_excess_chunks_use_disk() {
     );
     fs::write(public.path().join("chunk-0.js"), b"public").unwrap();
     assert!(
-        crate::stage_public_assets(public.path(), stage.path(), generated.inventory()).is_err()
+        crate::stage_public_assets(public.path(), stage.path(), generated.inventory(), false)
+            .is_err()
     );
 }

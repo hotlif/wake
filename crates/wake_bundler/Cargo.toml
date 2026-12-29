@@ -30,6 +30,7 @@ wake_transform_css_polyfill.workspace = true
 wake_css_in_js.workspace = true
 wake_transform_css_in_js.workspace = true
 wake_graph.workspace = true
+wake_html.workspace = true
 wake_cache.workspace = true
 wake_federation_contract.workspace = true
 xxhash-rust.workspace = true

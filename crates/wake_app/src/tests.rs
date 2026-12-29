@@ -417,7 +417,10 @@ fn build_publishes_an_owned_tree_and_removes_stale_files() {
 
     assert!(!output.join("stale.txt").exists());
     assert!(output.join("index.html").is_file());
-    assert!(output.join("manifest.json").is_file());
+    assert_eq!(
+        output.join("manifest.json").is_file(),
+        cfg!(feature = "experimental-isolated-chunks")
+    );
 }
 
 #[test]
@@ -1485,12 +1488,13 @@ fn application_public_assets_publish_and_rollback_with_generation() {
         std::fs::read_to_string(fixture.0.join("dist/robots.txt")).unwrap(),
         "User-agent: *\n"
     );
-    assert!(
-        result
-            .files
-            .iter()
-            .any(|file| file.path == "monaco-workers/0.js" && file.kind == OutputFileKind::Asset)
-    );
+    assert!(result.files.iter().any(|file| file.path
+        == if cfg!(feature = "experimental-isolated-chunks") {
+            "monaco-workers/0.js"
+        } else {
+            "assets/public/monaco-workers/0.js"
+        }
+        && file.kind == OutputFileKind::Asset));
     std::fs::remove_file(fixture.0.join("public/robots.txt")).unwrap();
     build(options.clone(), &CancellationToken::default()).unwrap();
     assert!(!fixture.0.join("dist/robots.txt").exists());
