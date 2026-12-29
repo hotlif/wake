@@ -19,3 +19,7 @@ open = false
 
 [aot_dom]
 enabled = true
+
+# Serve the production Wake site through the same versioned cache as applications.
+[html]
+service_worker = true
