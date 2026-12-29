@@ -583,6 +583,7 @@ pub(super) fn link(
     virtual_entry: bool,
     worker: bool,
     cache_bytes: u64,
+    linked: &mut [wake_bundler::LinkedModule],
 ) -> Result<String, WakeError> {
     let graph: BTreeMap<_, _> = output
         .chunks
@@ -832,6 +833,12 @@ pub(super) fn link(
             .push_str(include_str!("asset_delivery/register.js"));
     }
     output.bundle.clone_from(&entry.code);
+    // Docs resolves route preloads by module after final chunk naming.
+    for module in linked {
+        if let Some(file) = renamed.get(&module.file) {
+            module.file.clone_from(file);
+        }
+    }
     for chunk in &mut output.chunks {
         chunk.file_name = renamed[&chunk.file_name].clone();
         for file in chunk

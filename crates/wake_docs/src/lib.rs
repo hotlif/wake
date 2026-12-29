@@ -3635,7 +3635,11 @@ pub fn write_route_shells_with_preloads(
         };
         let mut tags = String::new();
         for url in urls {
-            let kind = if url.ends_with(".css") {
+            let kind = if url
+                .split_once('?')
+                .map_or(url.as_str(), |(path, _)| path)
+                .ends_with(".css")
+            {
                 "style"
             } else {
                 "script"

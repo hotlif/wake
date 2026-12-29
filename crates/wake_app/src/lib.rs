@@ -2584,6 +2584,7 @@ fn finish_output(
             options.entry.is_none(),
             prepared.config.html.service_worker.unwrap_or(true),
             prepared.config.browser_cache.max_size,
+            &mut [],
         )?
     } else {
         String::new()
@@ -3037,6 +3038,9 @@ fn write_build_output(
     release: Option<&cache_publication::Release>,
 ) -> Result<(), WakeError> {
     write_build_output_with(output, outdir, release, |_, _| false)?;
+    if output.entry().file_name.starts_with("assets/startup/") {
+        return Ok(());
+    }
     write_delivery_inventory(output, outdir, release)
 }
 
@@ -5528,6 +5532,33 @@ fn docs_route_assets<'a>(
     if pages.is_empty() {
         return Default::default();
     }
+    // Use the final bytes, including injected route hints, and hash shared files once.
+    let mut urls = HashMap::new();
+    if output.entry().file_name.starts_with("assets/startup/") {
+        for (name, bytes) in output
+            .chunks
+            .iter()
+            .filter(|c| !c.is_entry)
+            .map(|c| (c.file_name.as_str(), c.code.as_bytes()))
+            .chain(
+                output
+                    .assets
+                    .iter()
+                    .filter(|a| a.is_css)
+                    .map(|a| (a.file_name.as_str(), a.bytes.as_slice())),
+            )
+        {
+            urls.insert(
+                name,
+                format!("{base}{name}?wake={}", asset_delivery::version(bytes)),
+            );
+        }
+    }
+    let url = |name: &str| {
+        urls.get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("{base}{name}"))
+    };
     let chunks = output
         .chunks
         .iter()
@@ -5545,10 +5576,10 @@ fn docs_route_assets<'a>(
                 if let Some(chunk) = chunks.get(name)
                     && seen.insert(name)
                 {
-                    assets.push(format!("{base}{name}"));
+                    assets.push(url(name));
                     for style in &chunk.styles {
                         if seen.insert(style.as_str()) {
-                            assets.push(format!("{base}{style}"));
+                            assets.push(url(style));
                         }
                     }
                     stack.extend(chunk.imports.iter().map(String::as_str));
@@ -5580,6 +5611,11 @@ fn materialize_docs_leaf(
     };
     let mut bundler_options = create_bundler_options(&prepared, &build_options, true)?;
     bundler_options.entry_chunk_name = Some("entry".to_owned());
+    // Only an explicit site opt-in may register a worker on a Docs host.
+    let sharded = docs_mode == DocsMode::Site
+        && prepared.config.html.service_worker == Some(true)
+        && use_asset_delivery(&prepared, &build_options)?;
+    bundler_options.browser_delivery.sharded = sharded;
     let request = BuildRequest::new(&prepared.entry);
     let federation_inputs = federation::render_production_inputs(&prepared, &build_options)?;
     prepared.install_product_inputs(federation_inputs.files())?;
@@ -5591,7 +5627,7 @@ fn materialize_docs_leaf(
         generation.file_system_view(),
     )?;
     cancellation.check()?;
-    let (output, linked) = if docs_mode == DocsMode::Site && !routes.is_empty() {
+    let (mut output, mut linked) = if docs_mode == DocsMode::Site && !routes.is_empty() {
         generation.build_once_with_linked_modules(bundler_options, request)
     } else {
         (generation.build_once(bundler_options, request), Vec::new())
@@ -5615,6 +5651,17 @@ fn materialize_docs_leaf(
         &mut generation,
         cancellation,
     )?;
+    let embedded = if sharded {
+        asset_delivery::link(
+            &mut output,
+            false,
+            true,
+            prepared.config.browser_cache.max_size,
+            &mut linked,
+        )?
+    } else {
+        String::new()
+    };
     let route_assets = docs_route_assets(
         &output,
         &routes,
@@ -5632,6 +5679,9 @@ fn materialize_docs_leaf(
         generation.file_system_view().as_ref(),
         false,
     )?;
+    if !embedded.is_empty() {
+        wake_html::inject_head(&mut application.html, &embedded);
+    }
     write_application_output(&prepared, &application, outdir)?;
     application
         .result
@@ -5782,7 +5832,9 @@ fn build_aggregated_docs(
                 });
             }
 
-            write_aggregate_docs_manifest(stage_root, &site_base, &workspace_infos)?;
+            if stage_root.join("manifest.json").is_file() {
+                write_aggregate_docs_manifest(stage_root, &site_base, &workspace_infos)?;
+            }
             result.build.files = docs_output_inventory(stage_root)?;
             result.workspaces = workspace_infos;
             Ok(result)
