@@ -255,7 +255,7 @@ async function checkTypeConsumer(temporary, { typecheck = true } = {}) {
   const typeEntryProbe = [
     'const fs=require("node:fs"),path=require("node:path"),api=require("pnpapi");',
     'const issuer=process.argv[1]+path.sep,entries=[];',
-    'for(const [name,subpath] of [["@crab-dev/wake","."],["@crab-dev/wake","./test"],["@crab-dev/wake","./test/dom"],["@crab-dev/css","."],["@crab-dev/aot-dom","."],["@crab-dev/aot-dom","./jsx-runtime"],["@crab-dev/aot-dom","./jsx-dev-runtime"]]){',
+    'for(const [name,subpath] of [["@crab-dev/wake","."],["@crab-dev/wake","./test"],["@crab-dev/wake","./test/browser"],["@crab-dev/css","."],["@crab-dev/aot-dom","."],["@crab-dev/aot-dom","./jsx-runtime"],["@crab-dev/aot-dom","./jsx-dev-runtime"]]){',
     'const manifestPath=api.resolveToUnqualified(`${name}/package.json`,issuer);',
     'const manifest=JSON.parse(fs.readFileSync(manifestPath,"utf8"));',
     'const entry=path.resolve(path.dirname(manifestPath),manifest.exports[subpath].types);',
@@ -293,7 +293,6 @@ async function checkTypeConsumer(temporary, { typecheck = true } = {}) {
 async function checkResolverMatrix(temporary) {
   // The source installation itself covers Yarn alias dependencies and unplugged package roots.
   compare(root, root, '@typescript/native', 'alias dependency')
-  compare(root, root, 'happy-dom', 'source unplugged package', 'unplugged')
 
   const sources = join(temporary, 'sources')
   const archives = join(temporary, 'archives')

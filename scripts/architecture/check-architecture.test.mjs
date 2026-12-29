@@ -1220,7 +1220,7 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
   }
 
   assert.deepEqual(rustVariants(testContract, 'TestSuiteStatus'), ['failed', 'passed', 'skipped'])
-  assert.deepEqual(rustVariants(testContract, 'TestEnvironmentKind'), ['browser', 'dom'])
+  assert.deepEqual(rustVariants(testContract, 'TestEnvironmentKind'), ['browser', 'v8'])
   assert.deepEqual(rustVariants(testContract, 'TestLeakKind'), [
     'listener',
     'network',
@@ -1230,7 +1230,7 @@ test('Node boundary unions, runtime exports, and event contracts remain exact', 
     'timer',
   ])
   assert.match(nodeTypes, /export type TestSuiteStatus = 'passed' \| 'failed' \| 'skipped'/)
-  assert.match(nodeTypes, /kind: 'dom' \| 'browser'/)
+  assert.match(nodeTypes, /kind: 'v8' \| 'browser'/)
   assert.match(nodeTypes, /kind: 'timer' \| 'listener' \| 'task' \| 'socket' \| 'network' \| 'other'/)
 })
 
@@ -1523,9 +1523,9 @@ const publicTestContractFiles = [
   'npm/wake/dist/test.cjs',
   'npm/wake/types/test.d.ts',
   'npm/wake/dist/test.mjs',
-  'npm/wake/dist/test-dom.cjs',
-  'npm/wake/types/test-dom.d.ts',
-  'npm/wake/dist/test-dom.mjs',
+  'npm/wake/dist/test-browser.cjs',
+  'npm/wake/types/test-browser.d.ts',
+  'npm/wake/dist/test-browser.mjs',
 ]
 
 const removedTestContracts = [
@@ -3391,8 +3391,8 @@ test('AOT DOM owns the DOM entrypoints and belongs to the fixed release group', 
     assert.equal(pkg.dependencies[name], root.version)
   }
   assert.ok(read('.changeset/config.json').fixed[0].includes(name))
-  assert.equal(wake.exports['./test/dom'].import, './dist/test-dom.mjs')
-  assert.equal(wake.exports['./test/dom'].types, './types/test-dom.d.ts')
+  assert.equal(wake.exports['./test/browser'].import, './dist/test-browser.mjs')
+  assert.equal(wake.exports['./test/browser'].types, './types/test-browser.d.ts')
   assert.equal(wake.exports['./federation/dom'].import, './dist/federation-dom.mjs')
   assert.equal(wake.exports['./federation/dom'].types, './types/federation-dom.d.ts')
 })

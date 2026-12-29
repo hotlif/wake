@@ -425,7 +425,7 @@ requireJobMarkers('verify', verifyJob.source, [
   'cargo clippy --workspace --all-targets --locked --offline -- -D warnings',
   'cargo build -p wake_test_host -p wake_cli --locked --offline',
   './target/debug/wake test npm/css/test/runtime.test.mjs --serial',
-  './target/debug/wake test npm/aot-dom/test/*.test.mjs --environment dom --serial',
+  './target/debug/wake test npm/aot-dom/test/*.test.mjs --environment browser --serial',
   'node --test npm/css/test/realm.node.mjs',
   'WAKE_PACK_TARGETS: npm/css,npm/wake,npm/aot-dom',
 ])
@@ -434,7 +434,7 @@ requireJobMarkers('audit-tarballs', auditTarballsJob.source, [
   'dist/index.cjs dist/index.mjs types/index.d.ts',
   'dist/federation.mjs types/federation.d.ts',
   'dist/federation-dom.mjs types/federation-dom.d.ts',
-  'dist/test-dom.cjs dist/test-dom.mjs types/test-dom.d.ts',
+  'dist/test-browser.cjs dist/test-browser.mjs types/test-browser.d.ts',
   'dist/internal/components-runtime.mjs types/internal/components-runtime.d.ts',
 ])
 if (/workspace @crab-dev\/css test|corepack yarn npm:test\b/.test(verifyJob.source)) {
