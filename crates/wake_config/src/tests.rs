@@ -986,3 +986,28 @@ fn auto_import_style_is_independent_of_aot_dom() {
         .is_err()
     );
 }
+
+#[test]
+fn browser_cache_budget_is_exact_and_safe_for_javascript() {
+    let parse = |s: &str| toml::from_str::<Config>(s).map(|c| c.browser_cache.max_size);
+    assert_eq!(parse("").unwrap(), 314_572_800);
+    assert_eq!(parse("[browser_cache]").unwrap(), 314_572_800);
+    assert_eq!(parse("browserCache.maxSize = '2GiB'").unwrap(), 2 << 30);
+    assert_eq!(parse("[browser_cache]\nmax_size = '64KiB'").unwrap(), 65536);
+    assert_eq!(parse("browserCache.maxSize = 0").unwrap(), 0);
+    for size in [
+        "-1",
+        "1.5",
+        "'-1MiB'",
+        "'5MB'",
+        "'MiB'",
+        "'999999999999GiB'",
+        "9007199254740992",
+    ] {
+        assert!(
+            parse(&format!("browserCache.maxSize = {size}")).is_err(),
+            "{size}"
+        );
+    }
+    assert!(parse("browserCache.maxSze = 42").is_err());
+}
