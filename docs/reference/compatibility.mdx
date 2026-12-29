@@ -57,20 +57,12 @@ ignore/unmanaged 的 issuer 才执行经典解析；孤立 `.pnp.data.json` 或 
 ## 原生测试
 
 Wake Test 是 experimental、Wake-native、面向 AOT DOM 的测试框架。测试模块支持 ESM、CommonJS、
-JSON、TS、TSX 与 JSX，执行目标为嵌入式 V8。产品路径不启动外部 Node、Deno CLI 或第三方测试
+JSON、TS、TSX 与 JSX，执行目标为嵌入式 V8 或 Chrome for Testing。产品路径不启动外部 Node、Deno CLI 或第三方测试
 runner，也不兼容它们的 CLI、配置、插件、snapshot 或结果 schema。
 
-`dom` 为每个 suite 创建隔离的 V8 realm、module registry、Window 和 Document。其私有 DOM
-adapter 支持[组件测试](/testing/dom)中列出的交互。布局、
-CSS 渲染、原生输入、导航、截图和浏览器事件时序只以 `browser` 环境中的系统 Chrome、
-Edge 或 Chromium 为权威；结果会记录浏览器身份、版本与 headless 状态。
+`v8` 为每个测试文件创建隔离的执行环境。`browser` 用 Chrome for Testing 运行[组件测试](/testing/dom)，按测试文件隔离 BrowserContext。默认版本由 Wake 固定，可以[指定多个版本](/testing/environments)，也可使用 `--browser-path` 指定本地可执行文件。
 
-Wake 不要求本地项目安装某个固定浏览器主版本；可识别且能建立 CDP 会话的系统
-Chrome、Edge 或 Chromium 均可运行。Wake 自身的 CI/发布 conformance 会另外固定一个
-Chromium-family major，并在托管 runner 升级后通过显式清单变更与五平台门禁完成升级；该发布
-证据约束不会成为项目配置或运行时下载行为。
-
-范围外 DOM、宿主或浏览器行为以 `WAKE_TEST_UNSUPPORTED`、`WAKE_TEST_DOM` 或
+范围外 DOM、宿主或浏览器行为以 `WAKE_TEST_UNSUPPORTED` 或
 `WAKE_TEST_BROWSER` 失败。第三方 runner、reporter、environment、transform、resolver 与 watch
 plugin ABI 不受支持。转为 stable 前仍须通过 V8、DOM、Chromium、coverage、
 snapshot/watch、崩溃隔离和五平台 clean-install 门禁。

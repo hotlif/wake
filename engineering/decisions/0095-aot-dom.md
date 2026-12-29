@@ -13,7 +13,7 @@
 Parser 继续负责 JSX 文法、静态结构和 helper 名称。wake_aot_dom 基于 AST 和已解析的符号事实生成确定性的读取、派生和绑定计划，提供可复用的成本比较，不接触文件、产品配置、缓存或模块解析。
 wake_ecma_minify 在原有 typed lowering 中将计划落实为节点，沿用同一套优化、代码生成和 Source Map。模块图、加载根及跨分块位置仍归 Bundler。禁止为 AOT 重解析完整模块或复制整棵树。
 运行包按功能提供原生 DOM 挂载、动态绑定和作用域清理。生产模式下，仅含单一具名挂载导入与一次无属性、无行为的静态 HTML 树挂载的模块可由 Parser 选择 mountStatic 和 jsxStatic。两个 helper 共用无状态的 @crab-dev/aot-dom/static 子入口，保留本地绑定名，同步更新静态依赖记录。这个入口不持有组件或 Context 身份。存在其他语句或求值行为时回退。移除原 React 配置、兼容处理、测试适配、版本矩阵、专用 lint 预设、平台依赖和 Federation 组件适配。普通 ECMAScript 包解析保持通用。
-Docs 使用函数型 UI 和原生控件，共享 AOT DOM 及其 JSX 入口。Wake Test 使用 test/dom，保留 V8 隔离、快速 DOM 和浏览器测试。Federation 的宿主渲染边界使用同一套 AOT DOM 入口。将第九个包纳入固定版本组。
+Docs 使用函数型 UI 和原生控件，共享 AOT DOM 及其 JSX 入口。Wake Test 使用 test/browser，在隔离的 V8 环境运行逻辑测试，在浏览器运行组件测试。Federation 的宿主渲染边界使用同一套 AOT DOM 入口。将第九个包纳入固定版本组。
 
 ## Invariants
 
@@ -45,7 +45,7 @@ None.
 ## Amends
 
 - [ADR 0002](0002-docs-runtime-and-content-contracts.md): Docs 默认界面与工作台采用原生控件和 AOT DOM。
-- [ADR 0020](0020-react-browser-test-runtime.md): 测试适配器改为 test/dom，删除 React 版本、act、StrictMode、hydration 及相应报告字段，保留进程和浏览器隔离。
+- [ADR 0020](0020-react-browser-test-runtime.md): 测试适配器改为 test/browser，删除 React 版本、act、StrictMode、hydration 及相应报告字段，保留进程和浏览器隔离。
 - [ADR 0025](0025-wake-native-federation-contract.md): 决策 8 的宿主组件一致性组改用 AOT DOM 三个入口，隔离模式仍持有独立的根。
 - [ADR 0043](0043-react-module-compiler-boundary.md): 扩展编译前端为 AOT DOM，JSX 默认目标和开发入口改为对应 DOM 包，通用单模块 façade 继续复用相同后端。
 - [ADR 0046](0046-docs-development-demand-bundles.md): 按访问开发的外壳持有 DOM 包与 JSX 两个子入口，站点上下文隔离和失败重试不变。

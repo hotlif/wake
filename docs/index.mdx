@@ -28,9 +28,9 @@ export function Counter() {
 
 ```tsx title="src/Counter.test.tsx"
 // 在测试中渲染同目录的 Counter
-await render(<Counter />);
-const button = screen.getByRole("button");
-await userEvent.setup().click(button);
+const { document, mouse } = await render(<Counter />);
+const button = document.querySelector("button")!;
+await mouse.click(button);
 expect(button.textContent)
   .toContain("点击次数：1");
 ```
@@ -138,19 +138,16 @@ Wake Test 目前处于实验阶段。普通交互可以在 DOM 环境中验证�
 
 ```tsx title="Counter.test.tsx"
 import { expect, test } from "@crab-dev/wake/test";
-import { render, screen, userEvent } from "@crab-dev/wake/test/dom";
+import { render } from "@crab-dev/wake/test/browser";
 import { Counter } from "./Counter";
 
 test("点击一次，更新原按钮上的计数", async () => {
-  await render(<Counter />);
-  const button = screen.getByRole("button", {
-    name: "点击次数：0",
-  });
-  await userEvent.setup().click(button);
-  const updated = screen.getByRole("button", {
-    name: "点击次数：1",
-  });
+  const { document, mouse } = await render(<Counter />);
+  const button = document.querySelector("button")!;
+  await mouse.click(button);
+  const updated = document.querySelector("button")!;
   expect(updated).toBe(button);
+  expect(updated.textContent).toBe("点击次数：1");
 });
 ```
 
@@ -189,7 +186,7 @@ npx wake dev .
 
 # 在另一个终端中执行
 npx tsc --noEmit
-npx wake test src/Counter.test.tsx --environment dom
+npx wake test src/Counter.test.tsx --environment browser
 npx wake build --outdir dist
 ```
 

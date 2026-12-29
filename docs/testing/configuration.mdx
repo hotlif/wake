@@ -22,8 +22,7 @@ exclude = ["**/node_modules/**", "**/dist/**"]
 timeout_ms = 5000
 forbid_only = true
 
-[test.dom]
-cleanup = true
+browser = "159.0.8154.112"
 ```
 
 `auto` 根据 `browser_include` 选择环境。浏览器文件也必须先被 `include` 选中；不要把两者理解为互不相关的文件集合。
@@ -45,7 +44,7 @@ watch 是长期进程，修改后重跑所选测试。退出时正常关闭进�
 [[test.projects]]
 name = "client"
 root = "packages/client"
-environment = "dom"
+environment = "v8"
 ```
 
 执行 `npx wake test --project client`。每个项目的字段仅限公开配置支持的名称；不接受其他 runner 的环境或 transformer 插件路径。完整默认值见[测试配置参考](/reference/configuration/test)。

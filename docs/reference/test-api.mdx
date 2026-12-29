@@ -48,7 +48,7 @@ import { describe, test, expect, beforeEach, afterEach, mock, clock, network } f
 
 ## 时钟与网络
 
-DOM 宿主的 `node:crypto.createHash` 支持 SHA-1、SHA-256、SHA-384、SHA-512，接受 UTF-8/hex
+V8 宿主的 `node:crypto.createHash` 支持 SHA-1、SHA-256、SHA-384、SHA-512，接受 UTF-8/hex
 字符串和字节视图，支持连续 update，以及 Buffer、hex、base64 digest。其他算法、编码和 browser
 宿主调用明确报 `WAKE_TEST_UNSUPPORTED`；digest 后不能再更新或重复取值。它不代表完整 Node crypto 兼容。
 
@@ -62,27 +62,34 @@ DOM 宿主的 `node:crypto.createHash` 支持 SHA-1、SHA-256、SHA-384、SHA-51
 
 `toMatchSnapshot(propertyMatchers?, hint?)` 保存外部 Wake 文本快照，支持可序列化的稳定结果和属性 matcher。对象键与 DOM 属性确定排序，文本和注释保留语义。不支持 inline snapshots，也不改写测试源码。
 
-`await expect(document).toMatchScreenshot('page')` 截取 browser 视口；Element 截取可见区域。DOM 环境使用此 matcher 会返回浏览器错误。基线按操作系统、架构、Chromium 身份、视口、设备比例、语言、时区、主题、减少动态效果和 headless 状态隔离。
+`await expect(document).toMatchScreenshot('page')` 截取 browser 视口；Element 截取可见区域。V8 环境使用此 matcher 会返回浏览器错误。基线按操作系统、架构、Chromium 身份、视口、设备比例、语言、时区、主题、减少动态效果和 headless 状态隔离。
 
 `--update-snapshots` 用于有意更新，普通 CI 不应自动接受变化。截图首期精确比较，不提供容差、字体归一化、跨 profile 比较或全页拼接。失败保留原基线并生成实际 PNG 与 HTML diff。参见[快照教程](/testing/snapshots)。
 
 ## AOT DOM 测试工具
 
 ```tsx
-import { render, renderComponent, renderHook, screen, within, userEvent, fireEvent, waitFor, cleanup } from "@crab-dev/wake/test/dom";
+import { render, waitFor, cleanup } from "@crab-dev/wake/test/browser";
+
+const { document, window, keyboard, mouse, container, rerender, unmount } = await render(<Login />);
+await mouse.click(document.querySelector("input")!);
+await keyboard.input("admin").ctrl.press("A").input("root").press("Enter");
 ```
 
-| API | 返回或用途 |
-| --- | --- |
-| render(ui, options?) | Promise，结果含 container、rerender、unmount、asFragment、debug |
-| renderComponent(Component, initialProps, options?) | Promise，结果含 updateProps、unmount、容器和查询方法。更新时保留组件实例 |
-| renderHook(callback, options?) | Promise，结果含 result.current、rerender 和 unmount。普通对象参数更新时保留 Hook 实例 |
-| screen / within(element) | 按 role、文本、标签等查询 |
-| userEvent.setup() | click、type、keyboard 等可等待交互 |
-| fireEvent | 直接分发指定事件 |
-| waitFor / waitForElementToBeRemoved | 等待断言成立或元素移除 |
-| cleanup / prettyDOM | 卸载测试树、格式化 DOM |
+`render` 支持 `container` 和 `wrapper`。返回原生页面对象和挂载节点。`rerender(next)` 重新挂载内容，`unmount()` 提前卸载，`cleanup()` 清理所有挂载。每个用例结束会自动清理。
 
-`render` 和 `renderComponent` 支持 `container`、`baseElement` 和 `wrapper`。`render().rerender(next)` 会先卸载旧实例，再挂载下一份内容。`renderComponent().updateProps(nextProps)` 完整替换参数并保留局部状态。每个测试结束时默认清理挂载。见 [AOT DOM 组件测试](/testing/dom)。
+页面中的所有挂载共享一套键盘和鼠标。用例结束时自动释放仍按下的按键和鼠标按钮，鼠标位置重置为 (0, 0)。链执行失败会停止后续操作并释放本次新增的按键和按钮。已经输入的文本和页面变化会保留。
 
-DOM 和 browser 的选择见[环境教程](/testing/environments)，运行参数见[test 命令](/reference/cli/test)。
+键盘和鼠标分别支持链式调用。在链尾 `await` 一次，Wake 就会将整条链提交给 Rust，按顺序发送 CDP 事件。复用同一条链的前缀时，已提交的步骤不会重放。共享前缀的分支会等待首次提交的整批操作完成。鼠标目标的位置在提交时计算，只有第一步会自动滚动到目标。如果操作会改变布局或显示新元素，请先等待该操作完成，再查询目标并开始下一条链。
+
+- `keyboard.input(text)` 向焦点元素输入原文。`keyboard.press("Enter")` 按下并释放一个键。`ctrl`、`shift`、`alt`、`meta` 只修饰紧接着的 `press`，例如 `await keyboard.ctrl.shift.press("S")`。跨操作按住某个键可用 `keyboard.down("Shift")` 和 `keyboard.up("Shift")`。
+- `keyboard.shift.press("1")` 按照美式键盘布局输入 `!`。`await keyboard.repeat("Backspace", 3)` 会按下并释放退格键三次。
+- `await keyboard.paste("你好")` 会写入浏览器剪贴板并执行 Chromium 原生粘贴命令，页面可以通过 `paste` 事件阻止默认行为。此操作需要剪贴板写入权限，可能覆盖系统剪贴板。并行测试应避免争用剪贴板。
+- `await mouse.click(button, { count: 3 })` 连击三次，`await mouse.middleClick(button)` 点击中键。连击与按键重复次数均为 1 到 65535 的整数。传入元素时，Wake 会在提交前检查元素中心是否被遮挡、元素是否禁用或禁止指针事件。坐标操作直接命中对应位置。
+- `mouse.click(element)` 和 `mouse.dblClick(element)` 点击元素中心。右键可写成 `mouse.rightClick(element)` 或 `mouse.click(element, { button: "right" })`。也可传入视口坐标，如 `mouse.rightClick(120, 80)`。
+- `mouse.hover(element)`、`mouse.unhover()`、`mouse.move(x, y)` 控制指针。`mouse.scroll(dx, dy)` 在指针位置发送滚轮事件。坐标和滚动量均使用 CSS 像素。
+- `mouse.drag(source, target)` 在两个可见元素之间拖动。需要控制路径时，可写成 `await mouse.move(100, 200).down().move(300, 400).up()`。按下和释放默认使用左键，也可传入 `"right"` 或 `"middle"`。
+- 从 `render()` 返回值中解构 `selectOptions` 和 `upload` 可选择表单选项和上传文件。
+
+
+`waitFor(callback, { timeout, interval })` 会重试抛错或返回被拒绝 Promise 的回调。详见[组件测试](/testing/dom)和[浏览器版本配置](/testing/environments)。

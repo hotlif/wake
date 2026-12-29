@@ -346,7 +346,7 @@ Test262 在同样的 PowerShell 子进程内设置目标运行库参数，再设
 原生 DOM 挂载、实例隔离、交互、包装组件、Hook 和清理。追加 `-- --ignored --nocapture`
 在系统 Chromium 中执行同一套断言。
 
-V8/handle、fast DOM、Chromium/CDP、协议并发与 AOT DOM 差分 fixture 分别进入普通单元测试、
+V8/handle、Chromium/CDP、协议并发与 AOT DOM 差分 fixture 分别进入普通单元测试、
 固定版本 conformance、真实浏览器 smoke 和 Loom 模型。系统浏览器测试必须记录可执行文件与
 CDP 完整版本。`engineering/manifests/system-browser-conformance.json` schema v3 区分当前 experimental
 发布证据和 stable readiness：Windows 与 Linux x64 对 reviewed major 151、152、155、156、157 或 158 运行 blocking conformance，Windows x64 另支持已审查的 159；
@@ -839,17 +839,17 @@ CI 与发布在 Node 26 上验证。涉及 Node API 兼容性的变更还应单�
 
 - `wake_ecma_vm` 的 V8 realm、Promise job、异常位置、终止和 handle 生命周期；除该 crate 外
   任意 workspace crate 直接依赖 `deno_core` 都必须被架构门禁拒绝；
-- fast DOM 在应用模块求值前完成 same-realm 安装，满足
+- 浏览器测试在真实页面执行，满足
   `globalThis === window === self` 和 `document.defaultView === globalThis`，每个 suite 后
   清除挂载、DOM、timer、storage 与网络状态；
-- `@crab-dev/wake/test/dom` 通过项目解析出的 AOT DOM 实例挂载，覆盖原生交互、
+- `@crab-dev/wake/test/browser` 通过项目解析出的 AOT DOM 实例挂载，覆盖原生交互、
   重挂载、手工与自动清理，以及清理超时后的隔离；
 - Chromium BrowserContext/page 隔离、真实 keyboard/pointer/default action、focus/selection、
   CSS/layout、导航、accessibility、截图、network interception 与 V8 coverage；
 - 浏览器网络拦截先于模块图求值启用；桥接函数安装前到达的请求必须保持暂停并在现有请求
   超时预算内等待就绪。用可观察 getter 强制先发生一次缺失读取，再安装桥接函数，验证请求
   恰好交付一次；桥接函数始终缺失时须有界失败，不能放行请求或无限等待；
-- fast DOM 与 Chromium 对 Wake conformance manifest 的差分结果；layout、原生输入与截图 只接受真实 Chromium 证据；
+- V8 逻辑测试与 Chrome for Testing 组件测试的结果；layout、原生输入与截图 只接受真实 Chromium 证据；
 - 显式测试 API、hooks、focus/skip/todo/each、assertion count、function mock/spy、网络 mock、
   现代 async clock、外部 value/DOM/accessibility/visual snapshot；不得把 Jest automock、mock
   hoisting、legacy timer、inline snapshot 或 Babel coverage 当作 Wake 能力；
@@ -978,7 +978,7 @@ tarball。已存在的包须与本地产物的 SHA-512 相同才会跳过。内�
 Release PR 统一升版。主包成功后由 CI 记录版本标签。
 
 Wake Test 仍是 experimental。除上述通用发布门禁外，转为 stable 前还必须同时满足：从 registry
-lock 记录固定并审计 Deno/V8 与私有 DOM adapter 的来源、checksum、许可证和 SBOM；在五个平台执行 fast DOM
+lock 记录固定并审计 Deno/V8 的来源、checksum、许可证和 SBOM；在五个平台执行 V8 测试
 与同一 exact-major Chromium AOT DOM conformance matrix；`stable-readiness` 必须从当前明确的
 `ready: false` 变为五目标 `ready: true`，macOS experimental smoke 和 Linux ARM64 unavailable 都不能
 算作替代证据；验证 browser/host crash 与取消；证明 source-mapped coverage、snapshot

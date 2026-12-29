@@ -63,10 +63,10 @@ Wake 是 Rust 原生的 Web 构建工具，同时提供 CLI、Node.js API、应�
 
 - `deno_core`、`deno_v8`：由 crates.io 与 `Cargo.lock` 固定的第三方嵌入式 V8 内核；只有 `wake_ecma_vm` 可以直接依赖 `deno_core`，`deno_v8` 保持其传递依赖。
 - `wake_ecma_vm`：产品无关的 V8 isolate/realm、Promise job queue、中断与稳定诊断 façade；不公开 V8 handle 或 Deno API。
-- `wake_js_runtime`：Wake 模块预处理、ESM/CommonJS/JSON 图、宿主操作和 fast DOM realm 生命周期；DOM 内核是固定版本的私有适配，不是 jsdom/Happy DOM/浏览器兼容承诺。
-- `wake_test_browser`：系统 Chrome、Edge 或 Chromium 的发现与版本记录、CDP、BrowserContext、真实输入、网络拦截、截图、V8 coverage 和本机资源 origin；不拥有测试语义。
+- `wake_js_runtime`：Wake 模块预处理、ESM/CommonJS/JSON 图、宿主操作和 V8 realm 生命周期。
+- `wake_test_browser`：Chrome for Testing 版本缓存、本地浏览器路径与版本记录、CDP、BrowserContext、真实输入、网络拦截、截图、V8 coverage 和本机资源 origin；不拥有测试语义。
 - `wake_test_contract`：唯一可序列化测试 options、result、diagnostic 与 test-host protocol v3 的 owner；不拥有发现、调度、VM、DOM、浏览器或进程生命周期。
-- `wake_test`：Wake 原生的发现、调度、显式测试 API、`@crab-dev/wake/test/dom` 适配、mock、异步 clock、snapshot、coverage 规范化、watch 与结果构造；消费 `wake_test_contract`，仅保留 Jest 风格的熟悉书写形式，不兼容 Jest。
+- `wake_test`：Wake 原生的发现、调度、显式测试 API、`@crab-dev/wake/test/browser` 适配、mock、异步 clock、snapshot、coverage 规范化、watch 与结果构造；消费 `wake_test_contract`，仅保留 Jest 风格的熟悉书写形式，不兼容 Jest。
 - `wake_test_host`：唯一持久测试 session、IPC transport、取消、进程/浏览器崩溃隔离和关闭 owner；消费 `wake_test_contract` 并调用 `wake_test`，不拥有断言或组件挂载语义。
 - `wake_dataflow_engine`、`wake_turbo_macros`：红绿失效、single-flight、任务宏和工作窃取执行器。
 - `wake_cache`：稳定派生 DTO 的有界、校验、事务式持久化；不保存源码快照、路径元数据、进程内
@@ -137,7 +137,7 @@ libloading → wake_launcher (bin/wake)
 4. `wake_dataflow_engine` 不认识 Web 构建领域对象。
 5. CLI 和 Node 的配置、错误、构建、Docs 与服务生命周期经 `wake_app` 共享。显式 compiler/experimental API 可直达 compiler crates，禁止直接依赖 bundler。壳层之间仅允许 `wake_node` 为私有 C 入口依赖 `wake_cli`。`wake_launcher` 仅使用标准库和 `libloading`。其他 crate 不得依赖这三个壳层。
 6. `wake_ecma_vm` 是 Wake 对 `deno_core` 的唯一直接依赖者；它不读取文件、不解析包，也不认识 DOM 或测试框架。AST、Atom、V8 handle 和 DOM 节点不进入持久缓存或 IPC。
-7. `wake_js_runtime` 拥有 fast DOM 的创建与销毁，但项目解析、timer、network 和脚本求值仍分别经 Wake resolver、clock、host 与 module loader；私有 DOM 内核不得形成第二条执行路径。
+7. `wake_js_runtime` 为逻辑测试提供独立 V8 环境。`wake_test_browser` 负责按版本安装、缓存和启动 Chrome for Testing，为组件测试提供原生页面。
 8. `wake_test_contract` 是测试 DTO 与 protocol v3 的唯一 owner，不依赖其他 Wake crate，也不包含执行、文件系统或进程行为。`wake_test` 消费 contract 并拥有全部测试语义；host 同时消费 contract 与 runner。
 9. `wake_test_contract`、`wake_app`、`wake_cli`、`wake_launcher` 与 `wake_node` 的 normal/build 传递依赖闭包不得出现 runner、JavaScript runtime、VM、browser driver 或 V8。这些依赖只终止在独立 test host 中。
 10. `wake_test_browser` 只适配 Chromium/CDP；允许 `wake_test` 依赖并编排它，禁止 browser driver 反向依赖测试框架。
@@ -335,17 +335,17 @@ wake test / runTests() / TestContext
   → wake_test_contract 编码随机令牌 + protocol v3 握手、options 与事件/result frames
   → 持久 wake_test_host session 解码 contract 并调用 wake_test runner
   → wake_test 发现 suite、构建反向依赖、调度、snapshot、coverage 与结果事件
-  → fast DOM：wake_js_runtime 为 suite 创建 module registry 与 DOM realm
+  → v8：wake_js_runtime 为 suite 创建 module registry 与 V8 realm
       → wake_ecma_vm → crates.io-resolved deno_core/V8 执行并清空 Promise jobs
-  → browser：wake_test_browser 启动/连接系统 Chromium
+  → browser：wake_test_browser 启动 Chrome for Testing 或显式指定的浏览器
       → token 化本机资源 origin → 独立 BrowserContext/page → CDP 事件与 artifacts
   → wake_test_contract 的可序列化 TestRunResult 返回 CLI 或 Node
 ```
 
-测试代码从 `@crab-dev/wake/test` 显式导入测试 API，从 `@crab-dev/wake/test/dom` 导入组件测试 API。
+测试代码从 `@crab-dev/wake/test` 显式导入测试 API，从 `@crab-dev/wake/test/browser` 导入组件测试 API。
 组件在项目的 AOT DOM 实例中挂载、提交并清理。普通 Node/Wake 运行上下文加载测试入口会以
 `WAKE_TEST_CONTEXT` 失败。公开测试语义只由 Wake 拥有；产品路径不调用 Node、Jest、Deno CLI
-或 `deno test`。fast DOM 的范围以 Wake DOM 一致性用例为准。布局、原生输入、导航和截图
+或 `deno test`。布局、原生输入、导航和截图
 以 Chromium 结果为权威。长期决策与稳定门禁见
 [ADR 0020](decisions/0020-react-browser-test-runtime.md) 和 [ADR 0095](decisions/0095-aot-dom.md)。
 
