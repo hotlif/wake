@@ -1,6 +1,6 @@
 import { useCell, useEffect, useState } from '@crab-dev/aot-dom'
 import { expect, test } from '@crab-dev/wake/test'
-import { fireEvent, render } from '@crab-dev/wake/test/dom'
+import { fireEvent, render } from './helpers'
 import { useState as fromBarrel } from './hooks'
 import { api, start } from './barrel'
 

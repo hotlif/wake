@@ -112,7 +112,7 @@ fn chromium_tsx_coverage_maps_original_sources_emits_reports_and_enforces_thresh
         root.join("subject.browser.test.tsx"),
         r#"
             import {expect, test} from '@crab-dev/wake/test'
-            import {render} from '@crab-dev/wake/test/dom'
+            import {render} from '@crab-dev/wake/test/browser'
             import {choose} from './subject'
 
             test('covers one TSX branch in Chromium', async () => {

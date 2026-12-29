@@ -1,4 +1,4 @@
-//! Shared browser and fast DOM assertions exercise the project's actual JSX compiler and renderer.
+//! Browser assertions exercise the project's actual JSX compiler and renderer.
 use std::fs;
 use std::path::Path;
 
@@ -6,17 +6,8 @@ use wake_app::{CancellationToken, LibraryBuildOptions, ProjectOptions, build_lib
 use wake_test::{TestOptions, run_tests};
 
 #[test]
-fn aot_dom_fast_conformance() {
-    conformance("dom");
-}
-
-#[test]
 #[ignore = "requires an installed system Chromium browser"]
 fn aot_dom_browser_conformance() {
-    conformance("browser");
-}
-
-fn conformance(environment: &str) {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -95,7 +86,7 @@ fn conformance(environment: &str) {
     // The entry imports the adapter transitively. Literal source scans miss this edge.
     fs::write(
         fixture.path().join("helpers.ts"),
-        "export {cleanup, render, renderHook, screen, userEvent} from '@crab-dev/wake/test/dom'",
+        include_str!("aot_dom_conformance/helpers.ts"),
     )
     .unwrap();
     // This suite has no JSX or renderer imports to accidentally supply the adapter's edges.
@@ -104,7 +95,7 @@ fn conformance(environment: &str) {
         r#"
             import {expect, mock, test} from '@crab-dev/wake/test'
             test('a deferred adapter can mount without JSX in the suite', async () => {
-                const {render} = await mock.import('@crab-dev/wake/test/dom')
+                const {render} = await mock.import('@crab-dev/wake/test/browser')
                 const view = await render('loaded')
                 expect(view.container.textContent).toBe('loaded')
             })
@@ -141,7 +132,7 @@ fn conformance(environment: &str) {
         r#"
             import {expect, test} from '@crab-dev/wake/test'
             import {createContext, useContext, useState, useEffect} from '@crab-dev/aot-dom'
-            import {cleanup, render, renderHook, screen, userEvent} from './helpers'
+            import {cleanup, render, renderHook, screen} from './helpers'
             import {useTotals as useMeter} from './useTotals'
             import {useOuter} from './useOuter'
 
@@ -155,7 +146,7 @@ fn conformance(environment: &str) {
                 const first = await render(<Counter initial={0} />)
                 await render(<Counter initial={10} />)
                 const button = screen.getByRole('button', {name: 'Count 0'})
-                await userEvent.setup().click(button)
+                await first.mouse.click(button)
                 expect(screen.getByRole('button', {name: 'Count 1'})).toBe(button)
                 expect(screen.getByRole('button', {name: 'Count 10'})).toBeInTheDocument()
                 await first.rerender(<Counter initial={42} />)
@@ -178,15 +169,14 @@ fn conformance(environment: &str) {
                 </section>
             }
             test('an imported Hook keeps live fields and independent state per call', async () => {
-                await render(<Meters />)
-                const user = userEvent.setup()
+                const { mouse } = await render(<Meters />)
                 const first = screen.getByRole('button', {name: 'First 2 / 4'})
                 const second = screen.getByRole('button', {name: 'Second 10'})
-                await user.click(first)
-                await user.click(first)
+                await mouse.click(first)
+                await mouse.click(first)
                 expect(first.textContent).toBe('First 4 / 8')
                 expect(screen.getByRole('button', {name: 'Second 10'})).toBe(second)
-                await user.click(second)
+                await mouse.click(second)
                 expect(screen.getByRole('button', {name: 'Second 12'})).toBe(second)
                 expect(screen.getByRole('button', {name: 'First 4 / 8'})).toBe(first)
             })
@@ -222,7 +212,7 @@ fn conformance(environment: &str) {
     .unwrap();
     let result = run_tests(TestOptions {
         root: Some(fixture.path().to_path_buf()),
-        environment: Some(environment.to_string()),
+        environment: Some("browser".into()),
         browser_path: std::env::var_os("WAKE_SYSTEM_BROWSER_PATH")
             .filter(|path| !path.is_empty())
             .map(Into::into),
@@ -232,7 +222,36 @@ fn conformance(environment: &str) {
     .unwrap();
     assert!(result.success, "{result:#?}");
     assert_eq!(result.counts.tests.passed, 47, "{result:#?}");
-    if environment == "browser" {
-        assert!(!result.environment.browser.unwrap().version.is_empty());
-    }
+    assert!(!result.environment.browser.unwrap().version.is_empty());
+}
+
+#[test]
+#[ignore = "requires Chromium"]
+fn browser_render_exposes_native_document_and_trusted_input() {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let fixture = tempfile::tempdir_in(target).unwrap();
+    let root = fixture.path();
+    fs::write(root.join("package.json"), "{}").unwrap();
+    fs::write(
+        root.join("helpers.ts"),
+        "export { render } from '@crab-dev/wake/test/browser'",
+    )
+    .unwrap();
+    fs::write(
+        root.join("login.browser.test.tsx"),
+        include_str!("aot_dom_conformance/login.browser.test.tsx"),
+    )
+    .unwrap();
+    let result = run_tests(TestOptions {
+        root: Some(root.to_owned()),
+        browser_path: std::env::var_os("WAKE_SYSTEM_BROWSER_PATH").map(Into::into),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(result.success, "{result:#?}");
+    assert_eq!(
+        result.environment.kind,
+        wake_test::TestEnvironmentKind::Browser
+    );
+    assert_eq!(result.counts.tests.passed, 15);
 }

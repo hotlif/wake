@@ -91,9 +91,7 @@ test('defaultValue initializes selection once, leaves user changes alone and see
   assert.deepEqual(Array.from(multiple.options, option => option.hasAttribute('selected')), [false, true, true])
   form.reset()
   assert.equal(single.value, 'b')
-  // The fast DOM lacks defaultSelected and resets a multiple select as
-  // a single select even for literal HTML. Validate the full reset in Chrome.
-  if ('defaultSelected' in multiple.options[0]) assert.deepEqual(selected(multiple), ['b', 'c'])
+  assert.deepEqual(selected(multiple), ['b', 'c'])
   close()
 })
 

@@ -5,7 +5,7 @@ import { FeatureIcon, type FeatureIconName } from "./components";
 
 const workflows = [
   { label: "开发", command: "npx wake dev .", href: "/app/dev-server" },
-  { label: "测试", command: "npx wake test src/Counter.test.tsx --environment dom", href: "/testing/dom" },
+  { label: "测试", command: "npx wake test src/Counter.test.tsx --environment browser", href: "/testing/dom" },
   { label: "构建", command: "npx wake build --outdir dist", href: "/app/production-build" },
 ];
 

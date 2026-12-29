@@ -3,8 +3,8 @@ import {
   useRef, useState, useSyncExternalStore, type Child,
 } from '@crab-dev/aot-dom'
 import {
-  cleanup, expect, fireEvent, render, renderComponent, renderHook, screen, test, userEvent,
-} from '@crab-dev/wake/test/dom'
+  cleanup, expect, fireEvent, render, renderComponent, renderHook, screen, test,
+} from './helpers'
 import * as models from './useQuantity'
 import { useLine as lineItem, useSnapshot, usePair, useNamedPair } from './rows/esm/index.mjs'
 import { useQuote, useQuantity, useScaled } from './useQuantity'
@@ -215,15 +215,14 @@ test('updating props retains focus and local state, replaces callbacks and remov
   const button = view.getByRole('button')
   expect(button).toHaveTextContent('Save 0')
   expect(button).toHaveAttribute('title', 'first')
-  const user = userEvent.setup()
-  await user.click(button)
+  await view.mouse.click(button)
   button.focus()
   await view.updateProps({ loading: false, onClick: () => calls.push('next') })
   expect(button).toHaveTextContent('Save 1')
   expect(view.getByRole('button', { name: 'Save 1' })).toBe(button)
   expect(button).toHaveFocus()
   expect(button).not.toHaveAttribute('title')
-  await user.click(button)
+  await view.mouse.click(button)
   expect(calls).toEqual(['first', 'next'])
   await view.updateProps({ loading: true })
   expect(view.getByRole('button', { name: 'Busy 2' })).toBe(button)
@@ -233,7 +232,7 @@ test('updating props retains focus and local state, replaces callbacks and remov
   expect(button).toBeDisabled()
   await view.updateProps({})
   expect(button).not.toBeDisabled()
-  await user.click(button)
+  await view.mouse.click(button)
   expect(calls).toEqual(['first', 'next'])
   expect(button).toHaveTextContent('Save 3')
 })
@@ -337,12 +336,11 @@ function Quantity() {
 }
 
 test('an imported Hook tuple retains live values and callable setters', async () => {
-  await render(<Quantity />)
+  const view = await render(<Quantity />)
   const button = screen.getByRole('button')
   expect(button).toHaveTextContent('Quantity 1')
-  const user = userEvent.setup()
-  await user.click(button)
-  await user.click(button)
+  await view.mouse.click(button)
+  await view.mouse.click(button)
   expect(button).toHaveTextContent('Quantity 3')
   expect(screen.getByRole('button', { name: 'Quantity 3' })).toBe(button)
 })

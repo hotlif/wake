@@ -1,6 +1,6 @@
 import { bind, createContext, flushSync, useCell, useContext } from '@crab-dev/aot-dom';
 import { test, expect, afterEach } from '@crab-dev/wake/test';
-import { render, screen } from '@crab-dev/wake/test/dom';
+import { render } from '@crab-dev/wake/test/browser';
 import type { CommonProps, HeaderProps } from '@crab-dev/wake/docs';
 import { deferredComponent, Slot, UIProvider, UIErrorBoundary } from '../ui';
 import { ui } from './config';
@@ -12,6 +12,10 @@ const common: CommonProps = {
 };
 afterEach(() => { for (const key of Object.keys(ui)) delete ui[key as keyof typeof ui]; });
 
+function byText(text: string) {
+  return Array.from(document.body.querySelectorAll("*")).reverse().find(el => el.textContent?.trim() === text)!;
+}
+
 test('a closed lazy slot ignores late completion and reuses the component with fresh props', async () => {
   const Loaded = ({ title }: { title: string }) => <h2>{title}</h2>;
   let resolve!: (value: { default: typeof Loaded }) => void;
@@ -20,14 +24,14 @@ test('a closed lazy slot ignores late completion and reuses the component with f
   const Panel = deferredComponent(() => { calls++; return pending; }, () => <p role="status">Loading</p>);
   expect(calls).toBe(0);
   const view = await render(<Panel title="Previous" />);
-  expect(screen.getByRole('status').textContent).toBe('Loading');
+  expect(document.querySelector('[role="status"], output')!.textContent).toBe('Loading');
   await view.rerender(<div />);
   resolve({ default: Loaded });
   await pending;
   flushSync(() => {});
-  expect(screen.queryByRole('heading')).toBeNull();
+  expect(document.querySelector('h1,h2,h3,h4,h5,h6')).toBeNull();
   await view.rerender(<Panel title="Current" />);
-  expect(screen.getByRole('heading').textContent).toBe('Current');
+  expect(document.querySelector('h1,h2,h3,h4,h5,h6')!.textContent).toBe('Current');
   expect(calls).toBe(1);
 });
 
@@ -37,14 +41,14 @@ test('omitted, overridden and deliberately hidden slots use one controller value
   const Custom = (props: HeaderProps) => { seen.push(props.route); return <h1>Custom {props.site.title}</h1>; };
   const tree = () => <UIProvider value={common} components={ui}><Slot name="Header" fallback={Default} /></UIProvider>;
   const view = await render(tree());
-  expect(screen.getByRole('heading').textContent).toBe('Default Test docs');
+  expect(document.querySelector('h1,h2,h3,h4,h5,h6')!.textContent).toBe('Default Test docs');
   ui.Header = Custom;
   await view.rerender(tree());
-  expect(screen.getByRole('heading').textContent).toBe('Custom Test docs');
+  expect(document.querySelector('h1,h2,h3,h4,h5,h6')!.textContent).toBe('Custom Test docs');
   expect(seen[0]).toBe(common.route);
   ui.Header = () => null;
   await view.rerender(tree());
-  expect(screen.queryByRole('heading')).toBeNull();
+  expect(document.querySelector('h1,h2,h3,h4,h5,h6')).toBeNull();
 });
 
 test('a custom Root provider reaches a nested custom Page through a default parent', async () => {
@@ -56,17 +60,17 @@ test('a custom Root provider reaches a nested custom Page through a default pare
       <Slot name="Page" fallback={() => null}><b>Content</b></Slot>
     </Slot>
   </Slot></UIProvider>);
-  expect(screen.getByText('shared').textContent).toBe('shared');
-  expect(screen.getByText('Content').closest('[data-wake-custom="Page"]')).not.toBeNull();
-  expect(screen.getByText('Content').closest('[data-wake-custom="Page"]')?.hasAttribute('data-wake-reset')).toBe(true);
-  expect(screen.getByText('Content').closest('[data-wake-custom="Root"]')?.hasAttribute('data-wake-reset')).toBe(false);
+  expect(byText('shared').textContent).toBe('shared');
+  expect(byText('Content').closest('[data-wake-custom="Page"]')).not.toBeNull();
+  expect(byText('Content').closest('[data-wake-custom="Page"]')?.hasAttribute('data-wake-reset')).toBe(true);
+  expect(byText('Content').closest('[data-wake-custom="Root"]')?.hasAttribute('data-wake-reset')).toBe(false);
 });
 
 test('custom rendering errors are visible and do not invoke the default renderer', async () => {
   let fallbackCalls = 0;
   ui.Header = () => { throw new Error('custom-header-failed'); };
   await render(<UIErrorBoundary><UIProvider value={common} components={ui}><Slot name="Header" fallback={() => { fallbackCalls++; return <p>Default</p>; }} /></UIProvider></UIErrorBoundary>);
-  expect(screen.getByRole('alert').textContent).toContain('custom-header-failed');
+  expect(document.querySelector('[role="alert"]')!.textContent).toContain('custom-header-failed');
   expect(fallbackCalls).toBe(0);
 });
 
@@ -87,13 +91,13 @@ test('live slot props update the current DOM without remounting the input', asyn
     </UIProvider>;
   }
   await render(<Controller />);
-  expect(screen.getByRole('status').textContent).toBe('ButtonProps: name, size');
-  const input = screen.getByRole('textbox') as HTMLInputElement;
+  expect(document.querySelector('[role="status"], output')!.textContent).toBe('ButtonProps: name, size');
+  const input = document.querySelector('input')! as HTMLInputElement;
   input.focus();
   input.value = 'name';
   flushSync(() => input.dispatchEvent(new Event('input', { bubbles: true })));
-  expect(screen.getByText('NAME').textContent).toBe('NAME');
-  expect(screen.getByRole('status').textContent).toBe('ButtonProps: name');
-  expect(screen.getByRole('textbox')).toBe(input);
+  expect(byText('NAME').textContent).toBe('NAME');
+  expect(document.querySelector('[role="status"], output')!.textContent).toBe('ButtonProps: name');
+  expect(document.querySelector('input')!).toBe(input);
   expect(document.activeElement).toBe(input);
 });

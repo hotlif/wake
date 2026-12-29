@@ -26,6 +26,6 @@ check([fixtures + 'semantics.test.tsx', fixtures + 'host.test.tsx', resolve('../
     '@crab-dev/aot-dom': [resolve('../types/index.d.ts')],
     '@crab-dev/aot-dom/*': [resolve('../types/*.d.ts')],
     '@crab-dev/wake/test': [resolve('../../wake/types/test.d.ts')],
-    '@crab-dev/wake/test/dom': [resolve('../../wake/types/test-dom.d.ts')],
+    '@crab-dev/wake/test/browser': [resolve('../../wake/types/test-browser.d.ts')],
   },
 })

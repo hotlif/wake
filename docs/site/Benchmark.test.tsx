@@ -1,5 +1,5 @@
 import { expect, test } from "@crab-dev/wake/test";
-import { render, screen } from "@crab-dev/wake/test/dom";
+import { render } from "@crab-dev/wake/test/browser";
 import { Benchmark, DomBenchmark } from "./Benchmark";
 import { BenchmarkMemory, BenchmarkSizes, BenchmarkTimes, FrameworkBenchmark } from "./BuildRecords";
 import { DomBenchmarkTimes, DomScriptBenchmark } from "./DomRecords";
@@ -8,7 +8,7 @@ import { frameworks, results } from "./northstar";
 
 test("构建基准汇总表列出十款构建器和两个 Next.js 入口，各组独立标出最低值", async () => {
   const { container } = await render(<Benchmark />);
-  const table = screen.getByRole("table", { name: "构建性能对比" });
+  const table = document.querySelector(`table[aria-label="${"构建性能对比"}"]`)!;
   expect(container.querySelector("svg")).toBeNull();
   expect(container.querySelector("button")).toBeNull();
   const headers = table.querySelectorAll("thead th");
@@ -53,8 +53,8 @@ test("构建基准汇总表列出十款构建器和两个 Next.js 入口，各�
 
 test("详情页单独比较脚本中位数，交互汇总按点击到提交的总耗时排名", async () => {
   await render(<><DomBenchmark /><DomScriptBenchmark /></>);
-  const total = screen.getByRole("table", { name: "框架交互性能对比" });
-  const script = screen.getByRole("table", { name: "框架脚本耗时对比" });
+  const total = document.querySelector(`table[aria-label="${"框架交互性能对比"}"]`)!;
+  const script = document.querySelector(`table[aria-label="${"框架脚本耗时对比"}"]`)!;
   const rows = script.querySelectorAll("tbody tr");
   expect(rows.length).toBe(domResults.length);
   expect(script.querySelector("thead")!.textContent).toBe(total.querySelector("thead")!.textContent);
@@ -72,7 +72,7 @@ test("详情页单独比较脚本中位数，交互汇总按点击到提交的�
 
 test("交互汇总中七个实现的耗时与十四次测量一致", async () => {
   await render(<><DomBenchmark /><DomBenchmarkTimes /></>);
-  const table = screen.getByRole("table", { name: "框架交互性能对比" });
+  const table = document.querySelector(`table[aria-label="${"框架交互性能对比"}"]`)!;
   const headings = table.querySelectorAll('thead th[scope="col"]');
   const labels = ["创建", "全部替换", "局部更新", "交换两行", "清空"];
   expect(headings.length).toBe(labels.length + 1);
@@ -83,7 +83,7 @@ test("交互汇总中七个实现的耗时与十四次测量一致", async () =>
   labels.forEach((label, j) => {
     expect(headings[j + 1].textContent).toContain(label);
     expect(headings[j + 1].textContent).toContain("ms");
-    const detail = screen.getByRole("table", { name: label + "（ms）" }).querySelectorAll("tbody tr");
+    const detail = document.querySelector(`table[aria-label="${label + "（ms）"}"]`)!.querySelectorAll("tbody tr");
     expect(detail.length).toBe(domResults.length);
     const medians = names.map((name, i) => {
       const header = rows[i].querySelector('th[scope="row"]')!;
@@ -114,7 +114,7 @@ test("详情页列出两种 Next.js 构建的逐轮耗时、峰值内存和体�
   await render(<FrameworkBenchmark />);
   for (const phase of ["cold", "edit"] as const) {
     const label = phase === "cold" ? "首次构建" : "修改后重建";
-    const table = screen.getByRole("table", { name: "Next.js " + label + "峰值内存（MiB）" });
+    const table = document.querySelector(`table[aria-label="${"Next.js " + label + "峰值内存（MiB）"}"]`)!;
     const rows = table.querySelectorAll("tbody tr");
     expect(rows.length).toBe(2);
     frameworks.forEach((tool, i) => {
@@ -126,7 +126,7 @@ test("详情页列出两种 Next.js 构建的逐轮耗时、峰值内存和体�
     });
   }
   for (const label of ["首次构建（ms）", "修改后重建（ms）", "首次构建产物大小，单位 KiB"]) {
-    const table = screen.getByRole("table", { name: "Next.js " + label });
+    const table = document.querySelector(`table[aria-label="${"Next.js " + label}"]`)!;
     const rows = table.querySelectorAll("tbody tr");
     expect(rows.length).toBe(2);
     expect(rows[0].textContent).toContain("webpack");
@@ -149,7 +149,7 @@ test("基准页按构建阶段展示三轮峰值内存及中位数，单位为 M
   await render(<BenchmarkMemory />);
   for (const phase of ["cold", "edit"] as const) {
     const name = phase === "cold" ? "首次构建" : "修改后重建";
-    const table = screen.getByRole("table", { name: name + "峰值内存（MiB）" });
+    const table = document.querySelector(`table[aria-label="${name + "峰值内存（MiB）"}"]`)!;
     const rows = table.querySelectorAll("tbody tr");
     expect(rows.length).toBe(results.length);
     results.forEach((tool, i) => {
@@ -169,7 +169,7 @@ test("基准页逐行列出每款工具的版本、中位数、六轮原始耗�
   await render(<><BenchmarkTimes /><BenchmarkSizes /></>);
   for (const phase of ["cold", "edit"] as const) {
     const name = phase === "cold" ? "首次构建" : "修改后重建";
-    const table = screen.getByRole("table", { name: name + "（ms）" });
+    const table = document.querySelector(`table[aria-label="${name + "（ms）"}"]`)!;
     const rows = table.querySelectorAll("tbody tr");
     expect(rows.length).toBe(results.length);
     results.forEach((tool, i) => {
@@ -183,7 +183,7 @@ test("基准页逐行列出每款工具的版本、中位数、六轮原始耗�
       values.forEach((value, j) => expect(cells[j].textContent).toBe(value.toFixed(1)));
     });
   }
-  const sizes = screen.getByRole("table", { name: "首次构建产物大小，单位 KiB" });
+  const sizes = document.querySelector(`table[aria-label="${"首次构建产物大小，单位 KiB"}"]`)!;
   const rows = sizes.querySelectorAll("tbody tr");
   expect(rows.length).toBe(results.length);
   results.forEach((tool, i) => {

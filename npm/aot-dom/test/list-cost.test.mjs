@@ -200,13 +200,11 @@ function fixture(count = 128) {
 
 test('a cold template group builds its 32-row seed in logarithmically many clone calls', () => {
   const clone = Node.prototype.cloneNode
-  let calls = 0, depth = 0, list
+  let calls = 0, list
   try {
     Node.prototype.cloneNode = function (deep) {
-      // The fast DOM implements deep cloning by recursively calling cloneNode.
-      if (!depth && deep && (this.nodeType === 11 || this.localName === 'button')) calls++
-      depth++
-      try { return clone.call(this, deep) } finally { depth-- }
+      if (deep && (this.nodeType === 11 || this.localName === 'button')) calls++
+      return clone.call(this, deep)
     }
     list = fixture(64)
   } finally { Node.prototype.cloneNode = clone }

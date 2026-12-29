@@ -86,19 +86,7 @@ import {
   test,
 } from '@crab-dev/wake/test'
 import * as wakeTestContract from '@crab-dev/wake/test'
-import {
-  cleanup,
-  fireEvent,
-  prettyDOM,
-  render,
-  renderComponent,
-  renderHook,
-  screen,
-  userEvent,
-  waitFor,
-  waitForElementToBeRemoved,
-  within,
-} from '@crab-dev/wake/test/dom'
+import { render as renderBrowser, cleanup, waitFor } from '@crab-dev/wake/test/browser'
 import type { Child } from '@crab-dev/aot-dom'
 import {
   Button,
@@ -583,29 +571,30 @@ async function api() {
 
   const ui: Child = 'Save'
   const Wrapper = ({ children }: { children?: Child }) => children
-  const rendered = await render(ui, { wrapper: Wrapper })
-  const instance = await renderComponent(({ label }: { label: string; disabled?: boolean }) => label, {
-    label: 'Save',
-  }, { wrapper: Wrapper })
-  await instance.updateProps({ label: 'Submit', disabled: true })
-  instance.getByText('Submit')
-  // @ts-expect-error Updates supply the complete set of required props.
-  await instance.updateProps({ disabled: false })
-  // @ts-expect-error A component instance cannot accept arbitrary replacement markup.
-  await instance.rerender('different')
-  await instance.unmount()
-  await expect(rendered.container).toMatchScreenshot('rendered component')
-  await rendered.rerender(ui)
-  within(rendered.container).getByText('Save')
-  screen.getByRole('button', { name: 'Save' })
-  await userEvent.setup().click(rendered.container)
-  await fireEvent.click(rendered.container)
-  const hook = await renderHook(() => 42)
-  hook.result.current.toFixed()
-  await waitFor(() => screen.getByText('Saved'))
-  await waitForElementToBeRemoved(() => screen.queryByText('Saving'))
-  prettyDOM(rendered.container).toUpperCase()
-  await rendered.unmount()
+  const page = await renderBrowser(ui, { wrapper: Wrapper })
+  const input = page.document.querySelector('input')
+  if (input) {
+    await page.mouse.click(input)
+    await page.keyboard.input('admin').ctrl.press('A').input('root').press('Enter')
+    await page.keyboard.ctrl.shift.press('S').alt.press('ArrowLeft').meta.press('V')
+    await page.keyboard.paste('wake').repeat('Backspace', 2)
+    await page.mouse.click(input, { count: 3 }).middleClick(input).middleClick(10, 20)
+    // @ts-expect-error Repeat requires a physical key.
+    await page.keyboard.repeat('invalid', 2)
+    await page.mouse.hover(input).rightClick(input).scroll(0, 500)
+    await page.mouse.move(10, 20).down('right').move(30, 40).up('right')
+    // @ts-expect-error A shortcut prefix must be followed by a key press.
+    await page.keyboard.ctrl.input('wake')
+    // @ts-expect-error Use a modifier prefix instead of a combined key string.
+    await page.keyboard.press('Control+A')
+    await page.mouse.click(10, 20, { button: 'right' })
+    // @ts-expect-error Only concrete mouse buttons are supported.
+    await page.mouse.down('unknown')
+  }
+  page.window.getComputedStyle(page.container)
+  await page.rerender(ui)
+  await page.unmount()
+  await waitFor(() => page.document.querySelector('button'))
   await cleanup()
 
   const module: ParsedModule = parse('const value = 1')
@@ -746,7 +735,7 @@ void wakeContract.initTestConfig
 // @ts-expect-error Seeds cross the wire as deterministic strings.
 const numericSeedOptions: TestOptions = { seed: 42 }
 void numericSeedOptions
-// @ts-expect-error The Wake Test runner only accepts auto, dom, or browser.
+// @ts-expect-error The Wake Test runner only accepts auto, v8, or browser.
 const nodeEnvironmentOptions: TestOptions = { environment: 'node' }
 void nodeEnvironmentOptions
 // @ts-expect-error Wake's test API intentionally has no compatibility namespace.
