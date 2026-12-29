@@ -1289,7 +1289,22 @@ fn sharded_asset_delivery() {
             .collect::<Vec<_>>();
         match pass {
             0 => {
-                assert!(tables.iter().all(|p| dynamic[..2].contains(&p)), "{gets:?}");
+                // Direct route preloads may reach the server before either table.
+                // Both tables must start before any resource that needs their selectors.
+                let first = dynamic
+                    .iter()
+                    .copied()
+                    .filter(|p| !p.ends_with("/a.js") && !p.ends_with("/a.css"))
+                    .take(2)
+                    .collect::<Vec<_>>();
+                assert!(tables.iter().all(|p| first.contains(&p)), "{gets:?}");
+                for name in ["/a.js", "/a.css"] {
+                    assert_eq!(
+                        dynamic.iter().filter(|p| p.ends_with(name)).count(),
+                        1,
+                        "{gets:?}"
+                    );
+                }
                 assert_eq!(dynamic.iter().filter(|p| ***p == tables[0]).count(), 2);
             }
             1 => assert_eq!(dynamic.len(), 6, "{gets:?}"),
@@ -1403,7 +1418,7 @@ fn sharded_idle_budget_and_parallel_downloads() {
         const network=window.fetch;
         window.fetch=async (url,opts)=>{
             tables.push(opts.priority);
-            if (window.blockLocal && url.includes('/01/')) await new Promise(resolve=>{window.localReady=resolve});
+            if (window.blockLocal && url.includes('chunks/01/')) await new Promise(resolve=>{window.localReady=resolve});
             if (url.includes('/02/')) await new Promise(resolve=>{window.unblock=resolve});
             return network(url,opts);
         };

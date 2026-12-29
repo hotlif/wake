@@ -737,10 +737,12 @@ pub(super) fn link(
     let mut schedule = schedule(&shards, budget);
     // Leave space for individual shard pins. Don't trade them for optional preloads.
     if shards.len() * 46 + 612 + serde_json::to_vec(&start).unwrap().len() + 2048 <= INLINE {
+        // Virtual entries load the actual application as a startup chunk.
         schedule.direct = output
-            .entry()
-            .dynamic_imports
+            .chunks
             .iter()
+            .filter(|chunk| startup.contains(chunk.file_name.as_str()))
+            .flat_map(|chunk| &chunk.dynamic_imports)
             .map(|target| routes[&graph[target.as_str()].chunk_id])
             .collect();
     }
