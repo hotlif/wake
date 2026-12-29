@@ -3,3 +3,8 @@ crates/wake_app/assets/federation-runtime.mjs text eol=lf
 
 # Generated public entries have a byte-for-byte contract on Windows too.
 npm/wake-polyfill/modules/*.js text eol=lf
+
+# Rust embeds these scripts verbatim in versioned assets on native and WASM.
+crates/wake_app/src/asset_delivery/*.js text eol=lf
+crates/wake_bundler/src/incremental/*.js text eol=lf
+crates/wake_html/src/*.js text eol=lf
