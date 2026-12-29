@@ -1,3 +1,4 @@
+import { browserOutput } from './browser-output.mjs'
 // Run production.mjs first. Pass one or more of its JSON reports in comparison order.
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -18,7 +19,7 @@ const fixtures = reports.map(path => {
   const { scratch } = JSON.parse(readFileSync(path, 'utf8'))
   return names.map(name => {
     const dist = join(scratch, 'html', name, 'dist')
-    const { entry, chunks } = JSON.parse(readFileSync(join(dist, 'manifest.json'), 'utf8'))
+    const { entry, chunks } = browserOutput(dist)
     if (chunks.length !== 1) throw Error('Expected single chunk for ' + name)
     return readFileSync(join(dist, entry), 'utf8')
   })

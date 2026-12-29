@@ -91,9 +91,11 @@ try {
   }`)
   const ordinary = run(args)
   assert.equal(ordinary.stdout, '')
-  const manifest = read('dist/manifest.json')
+  const html = read('dist/index.html')
+  assert.throws(() => read('dist/manifest.json'), { code: 'ENOENT' })
   const result = JSON.parse(run([...args, '--analyze']).stdout)
-  assert.deepEqual(read('dist/manifest.json'), manifest)
+  assert.deepEqual(read('dist/index.html'), html)
+  assert.throws(() => read('dist/manifest.json'), { code: 'ENOENT' })
   assert.equal(result.schema, 'wake.build.analysis.v1')
   assert.ok(result.files.length >= 2)
   const totals = {}

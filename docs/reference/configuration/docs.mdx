@@ -9,6 +9,30 @@ status = "stable"
 
 文档相关字段放在 [docs] 中；多项目聚合使用 [[docs.workspace]]。相对路径以项目根为基准。
 
+## 在官网验证浏览器缓存
+
+Wake 官网的生产构建已在仓库的 `wake.config.toml` 中开启分片加载和 Service Worker。自己的独立文档站可以使用同一设置。开发服务器不注册 Worker。
+
+```toml
+[html]
+service_worker = true
+```
+
+1. 使用 HTTPS 打开官网，在开发者工具的 Application → Service Workers 中确认 `wake-sw.js` 已激活。首次安装后普通刷新一次，让页面受它控制。
+2. 在 Network 中筛选 `m.bin`，打开一个文档页，再普通刷新同一页。列表里的请求可能由 Service Worker 直接返回。检查传输来源，并在 Application → Cache Storage 中查看以 `wake-v84:` 开头的缓存。
+3. 每次刷新后在控制台运行下面的代码，对比 `hits` 和 `misses`。不要勾选 Bypass for network。
+
+```js
+const channel = new MessageChannel()
+channel.port1.onmessage = ({ data }) => {
+  console.table(data)
+  channel.port1.close()
+}
+navigator.serviceWorker.controller?.postMessage('wake:table-stats', [channel.port2])
+```
+
+计数只覆盖当前 Worker 生命周期内的分片表请求。页面内存中已复用的表不会触发 Worker。Worker 重启后计数归零，磁盘缓存仍可复用。容量和作用域见[项目配置](/reference/configuration/project)。
+
 ## 字段
 
 ```toml

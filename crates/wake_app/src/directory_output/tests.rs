@@ -35,8 +35,13 @@ fn application_publishes_generated_bytes_without_staging_a_second_copy() {
     let root = project.path();
     fs::write(root.join("entry.js"), "console.log('published-once')").unwrap();
     let (send, receive) = mpsc::channel();
+    let entry = if cfg!(feature = "experimental-isolated-chunks") {
+        "bundle.js"
+    } else {
+        "assets/startup/bundle.js"
+    };
     INSPECTOR.set(Some(Box::new(move |stage| {
-        let script = stage.join("bundle.js");
+        let script = stage.join(entry);
         send.send((
             fs::metadata(&script).unwrap().len(),
             fs::OpenOptions::new().write(true).open(&script).is_err(),
@@ -44,7 +49,7 @@ fn application_publishes_generated_bytes_without_staging_a_second_copy() {
         .unwrap();
     })));
     build(options(root), &CancellationToken::default()).unwrap();
-    let script = fs::read_to_string(root.join("dist/bundle.js")).unwrap();
+    let script = fs::read_to_string(root.join("dist").join(entry)).unwrap();
     assert!(script.contains("published-once"));
     assert_eq!(
         receive.try_recv().unwrap(),
@@ -189,6 +194,7 @@ fn reserved_name_blocks_public_collision_and_excess_chunks_use_disk() {
     );
     fs::write(public.path().join("chunk-0.js"), b"public").unwrap();
     assert!(
-        crate::stage_public_assets(public.path(), stage.path(), generated.inventory()).is_err()
+        crate::stage_public_assets(public.path(), stage.path(), generated.inventory(), false)
+            .is_err()
     );
 }

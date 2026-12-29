@@ -1718,6 +1718,12 @@ test('standalone Federation validates options and preserves the previous generat
   assert.match(await readFile(chunk, 'utf8'), /defined-label/)
 })
 
+function singleChunkPath(result) {
+  const chunks = result.files.filter(file => file.kind === 'chunk')
+  assert.equal(chunks.length, 1)
+  return join(result.outputDir, chunks[0].path)
+}
+
 test('persistent builds preserve an unrelated JS dependency with and without Crab CSS', async (t) => {
   for (const styled of [false, true]) {
     const cwd = await mkdtemp(join(tmpdir(), 'wake-css-cache-'))
@@ -1740,7 +1746,7 @@ test('persistent builds preserve an unrelated JS dependency with and without Cra
     )
     const options = { cwd, entry: 'main.js', outdir: join(cwd, 'dist'), cache: true }
     const cold = await build(options)
-    const bundle = join(options.outdir, 'bundle.js')
+    const bundle = singleChunkPath(cold)
     const original = await readFile(bundle, 'utf8')
     assert.match(original, /plain-dependency/)
     const css = cold.files.find(({ kind }) => kind === 'css')
@@ -1798,7 +1804,7 @@ test('build context resolves edits under the project and republishes identical b
     await writeFile(file, 'export const n=1;')
     context = await createBuildContext({ cwd, entry: 'entry.js' })
     const first = await context.rebuild()
-    const bundleFile = join(first.outputDir, 'bundle.js')
+    const bundleFile = singleChunkPath(first)
     const readValue = async () => {
       const scope = {}
       runInNewContext(await readFile(bundleFile, 'utf8'), scope)
@@ -1839,11 +1845,11 @@ test('programmatic defines survive build context and dev configuration reloads',
     await writeFile(join(cwd, 'entry.js'), 'globalThis.values = [__VALUE__, __OTHER__];')
     await writeFile(join(cwd, 'wake.config.toml'), config('FIRST'))
     const built = await build(options)
-    assert.deepEqual(values(await readFile(join(built.outputDir, 'bundle.js'), 'utf8')), ['API', 'FIRST'])
+    assert.deepEqual(values(await readFile(singleChunkPath(built), 'utf8')), ['API', 'FIRST'])
     assert.deepEqual(values((await bundle(options)).code), ['API', 'FIRST'])
     context = await createBuildContext(options)
     const first = await context.rebuild()
-    assert.deepEqual(values(await readFile(join(first.outputDir, 'bundle.js'), 'utf8')), ['API', 'FIRST'])
+    assert.deepEqual(values(await readFile(singleChunkPath(first), 'utf8')), ['API', 'FIRST'])
     const reservation = createServer()
     const port = await listen(reservation)
     await new Promise((resolve) => reservation.close(resolve))
@@ -1854,7 +1860,7 @@ test('programmatic defines survive build context and dev configuration reloads',
     await rebuilt
     assert.deepEqual(values(await (await fetch(new URL('bundle.js', server.url))).text()), ['API', 'SECOND'])
     const second = await context.rebuild()
-    assert.deepEqual(values(await readFile(join(second.outputDir, 'bundle.js'), 'utf8')), ['API', 'SECOND'])
+    assert.deepEqual(values(await readFile(singleChunkPath(second), 'utf8')), ['API', 'SECOND'])
     await assert.rejects(bundle({ ...options, define: { 'import.meta.hot': 'true' } }), { code: 'WAKE_CONFIG' })
   } finally {
     await server?.close()

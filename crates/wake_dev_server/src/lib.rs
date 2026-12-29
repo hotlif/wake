@@ -5369,6 +5369,13 @@ mod static_serving_tests {
 
         let (bytes, ct) = read_public_file(&pubdir, "note.txt").expect("应能读到 public 文件");
         assert_eq!(bytes, b"HELLO");
+        assert_eq!(
+            read_public_file(&pubdir, "assets/public/note.txt")
+                .unwrap()
+                .0,
+            b"HELLO"
+        );
+        assert!(read_public_file(&pubdir, "assets/public/../secret.txt").is_none());
         assert!(ct.contains("text/plain"));
 
         let (_, ct2) = read_public_file(&pubdir, "sub/a.css").expect("子目录也应可读");

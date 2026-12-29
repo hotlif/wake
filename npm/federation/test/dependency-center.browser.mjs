@@ -216,7 +216,7 @@ async function exerciseBuild(t, mode, sample) {
     const out = join(project, 'dist-federation')
     if (host && !ordinary) assert.match(await readFile(join(out, 'host.mjs'), 'utf8'), /dayjs/)
     const server = createServer(async (req, res) => {
-      const url = req.url
+      const url = req.url.split('?', 1)[0]
       res.setHeader('access-control-allow-origin', '*')
       if (url === '/cold') { res.writeHead(transfers.length ? 400 : 200); return res.end() }
       if (url === '/ok') {

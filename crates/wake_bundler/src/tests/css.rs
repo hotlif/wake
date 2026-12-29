@@ -969,3 +969,184 @@ fn auto_import_style_changes_invalidate_retained_graph() {
         }
     }
 }
+
+fn extract_fixture_css(files: &[(&str, &str)]) -> BuildOutput {
+    let fs = MemoryFileSystem::from_files(files.iter().copied());
+    let mut bundler = IncrementalBundler::new(Arc::new(fs));
+    bundler
+        .enable_css_extraction()
+        .enable_code_splitting()
+        .enable_minify();
+    let out = bundler.build(Path::new("index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    out
+}
+
+#[test]
+fn css_dedup_keeps_module_owners_and_cascade() {
+    for (middle, expected) in [
+        (".x{color:red}", ".x{color:red}"),
+        (".x{color:blue}", ".x{color:blue}.x{color:red}"),
+    ] {
+        let out = extract_fixture_css(&[
+            (
+                "index.js",
+                "import './a.css'; import './sub/../a.css'; import './b.css'; import './c.css';",
+            ),
+            ("a.css", ".x{color:red}"),
+            ("b.css", middle),
+            ("c.css", ".x{color:red}"),
+        ]);
+        let asset = &out.assets[0];
+        let text = std::str::from_utf8(&asset.bytes).unwrap();
+        assert_eq!(text, expected);
+        assert_eq!(asset.owner_module_ids.len(), 3);
+        assert_eq!(asset.owner_module_ids, asset.unscoped_css_owner_module_ids);
+    }
+}
+
+#[test]
+fn css_dedup_reuses_lazy_bytes_unless_cascade_can_change() {
+    for (other, count) in [
+        (".other{opacity:1}", 2),
+        (".x{color:blue}", 3),
+        ("@layer { .x{color:blue} }", 3),
+    ] {
+        let out = extract_fixture_css(&[
+            (
+                "index.js",
+                "export const pages=[()=>import('./a.js'),()=>import('./b.js'),()=>import('./c.js')];",
+            ),
+            ("a.js", "import './a.css'; export default 1"),
+            ("b.js", "import './b.css'; export default 2"),
+            ("c.js", "import './c.css'; export default 3"),
+            ("a.css", ".x{color:red}"),
+            ("b.css", other),
+            ("c.css", ".x{color:red}"),
+        ]);
+        assert!(out.entry().styles.is_empty());
+        assert_eq!(out.assets.len(), count, "{other}");
+        let style = |name: &str| &out.chunks.iter().find(|c| c.name == name).unwrap().styles[0];
+        assert_eq!(style("a") == style("c"), count == 2);
+        if count == 2 {
+            let asset = out
+                .assets
+                .iter()
+                .find(|a| a.file_name == *style("a"))
+                .unwrap();
+            assert_eq!(asset.owner_module_ids.len(), 2);
+            assert_eq!(asset.owner_module_ids, asset.unscoped_css_owner_module_ids);
+        }
+    }
+}
+
+#[test]
+fn css_dedup_preserves_anonymous_layers() {
+    let out = extract_fixture_css(&[
+        ("index.js", "import './a.css';import './b.css';"),
+        ("a.css", "@layer{.x{color:red}}"),
+        ("b.css", "@layer{.x{color:red}}"),
+    ]);
+    assert_eq!(
+        std::str::from_utf8(&out.assets[0].bytes)
+            .unwrap()
+            .matches("@layer")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn css_dedup_entry_and_lazy_refresh_with_content_changes() {
+    let fs = Arc::new(MemoryFileSystem::from_files([
+        (
+            "index.js",
+            "import './entry.css'; export const load=()=>import('./lazy.js');",
+        ),
+        ("lazy.js", "import './lazy.css';export default 1;"),
+        ("entry.css", ".x{margin:4px}"),
+        ("lazy.css", ".x{margin:4px}"),
+    ]));
+    let mut b = IncrementalBundler::new(fs.clone());
+    b.enable_css_extraction()
+        .enable_code_splitting()
+        .enable_minify();
+    for (value, count) in [(4, 1), (8, 2), (4, 1)] {
+        fs.insert("lazy.css", format!(".x{{margin:{value}px}}"));
+        b.invalidate_paths(&["lazy.css".into()], false);
+        let out = b.build(Path::new("index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(out.assets.len(), count);
+        let entry = out
+            .assets
+            .iter()
+            .find(|a| a.file_name == out.entry().styles[0])
+            .unwrap();
+        assert_eq!(entry.owner_module_ids.len(), 3 - count);
+        let lazy = out.chunks.iter().find(|c| c.name == "lazy").unwrap();
+        assert_eq!(lazy.styles.len(), count - 1);
+    }
+}
+
+#[test]
+fn css_dedup_distinct_module_scopes_stay_separate() {
+    let out = extract_fixture_css(&[
+        (
+            "index.js",
+            "import './a.module.css';import './b.module.css';",
+        ),
+        ("a.module.css", ".x{color:red}"),
+        ("b.module.css", ".x{color:red}"),
+    ]);
+    let css = std::str::from_utf8(&out.assets[0].bytes).unwrap();
+    assert_eq!(css.matches(".x_").count(), 2);
+}
+
+#[test]
+fn css_dedup_reuses_one_artifact_for_many_lazy_routes() {
+    let fs = MemoryFileSystem::from_files([("index.js", "")]);
+    let mut entry = String::new();
+    for i in 0..32 {
+        entry.push_str(&format!("export const load{i}=()=>import('./page{i}.js');"));
+        fs.insert(
+            format!("page{i}.js"),
+            format!("import './copy{i}.css';export default {i}"),
+        );
+        fs.insert(
+            format!("copy{i}.css"),
+            ".panel{padding:8px;background:#fff}",
+        );
+    }
+    fs.insert("index.js", entry);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_extraction()
+        .enable_code_splitting()
+        .enable_minify();
+    let out = b.build(Path::new("index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.assets.len(), 1);
+    assert_eq!(out.assets[0].owner_module_ids.len(), 32);
+    assert!(out.entry().styles.is_empty());
+    assert_eq!(out.chunks.len(), 33);
+    for chunk in out.chunks.iter().filter(|c| !c.is_entry) {
+        assert_eq!(
+            chunk.styles.as_slice(),
+            std::slice::from_ref(&out.assets[0].file_name)
+        );
+    }
+}
+
+#[test]
+fn p1_css_rule_dedup_keeps_last_cascade_position_and_at_rules() {
+    let out = extract_fixture_css(&[
+        ("index.js", "import './a.css';"),
+        (
+            "a.css",
+            ".x{color:red}.x{color:blue}.x{color:red}@layer{.x{color:red}}@layer{.x{color:red}}",
+        ),
+    ]);
+    let text = String::from_utf8_lossy(&out.assets[0].bytes);
+    assert_eq!(text.matches("red").count(), 3, "{text}");
+    assert!(text.starts_with(".x{color:blue}.x{color:red}"), "{text}");
+    assert_eq!(text.matches("@layer").count(), 2);
+}

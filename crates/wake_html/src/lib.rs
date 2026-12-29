@@ -47,11 +47,29 @@ pub struct HtmlInputs<'a> {
     pub public_path: &'a str,
 }
 
+/// Shared browser transport for parser-inserted assets and dynamic chunks.
+/// No application-controlled text is interpolated into the inline script.
+pub const RESOURCE_LOADER: &str = include_str!("resource.js");
+
+fn startup_guard(tags: &mut String, inputs: &HtmlInputs) {
+    let count = inputs.styles.len() + inputs.scripts.len();
+    if count == 0 {
+        return;
+    }
+    tags.push_str(&format!(
+        "<script data-wake-retry=\"{count}\">(function(){{\n"
+    ));
+    tags.push_str(RESOURCE_LOADER);
+    tags.push_str(include_str!("startup.js"));
+    tags.push_str("})();</script>\n");
+}
+
 /// 生成 HTML：`template` 为 `None` 时用内置默认外壳。注入点为 `</head>` 之前（无则追加）。
 pub fn generate(template: Option<&str>, inputs: &HtmlInputs) -> String {
     let mut base = template.map(str::to_string).unwrap_or_else(default_shell);
 
     let mut inject = String::new();
+    startup_guard(&mut inject, inputs);
     for css in inputs.styles {
         inject.push_str("<link rel=\"stylesheet\" href=\"");
         inject.push_str(&join_url(inputs.public_path, css));
@@ -107,6 +125,7 @@ pub fn generate_browser(
             attrs(file)
         ));
     }
+    startup_guard(&mut tags, inputs);
     for file in inputs.styles {
         tags.push_str(&format!("<link rel=\"stylesheet\" href={}>\n", attrs(file)));
     }
@@ -195,6 +214,21 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert!(load_template(root.path(), None).is_err());
+    }
+
+    #[test]
+    fn startup_retry_only_watches_injected_resources() {
+        let template = r#"<head><script defer src="user.js"></script></head>"#;
+        assert_eq!(generate(Some(template), &inputs(&[], &[], "/")), template);
+        let html = generate(
+            Some(template),
+            &inputs(&["entry.js".into()], &["base.css".into()], "/"),
+        );
+        let (before, after) = html.split_once(r#"data-wake-retry="2""#).unwrap();
+        assert!(before.contains("user.js"));
+        assert!(after.contains(r#"src="/entry.js""#));
+        assert!(after.contains(r#"href="/base.css""#));
+        assert_eq!(html.matches("data-wake-retry").count(), 1);
     }
 
     #[test]

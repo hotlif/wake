@@ -5,6 +5,22 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { crc32 } from 'node:zlib'
 import * as app from './northstar-app.mjs'
+import { singleBundle } from './northstar-consumer.mjs'
+
+test('Northstar compares legacy and versioned builds without accepting stale outputs', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'wake-layout-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  mkdirSync(join(cwd, 'dist/assets/startup'), { recursive: true })
+  const legacy = join(cwd, 'dist/bundle.js')
+  const current = join(cwd, 'dist/assets/startup/bundle.js')
+  assert.throws(() => singleBundle(cwd), /Expected one/)
+  writeFileSync(legacy, '')
+  assert.equal(singleBundle(cwd), legacy)
+  writeFileSync(current, '')
+  assert.throws(() => singleBundle(cwd), /Expected one/)
+  rmSync(legacy)
+  assert.equal(singleBundle(cwd), current)
+})
 
 test('minimal and 349-archive PnP inputs are local, deterministic and isolated from application imports', t => {
   const manifests = []

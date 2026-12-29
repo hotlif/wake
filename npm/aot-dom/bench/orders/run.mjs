@@ -1,3 +1,4 @@
+import { browserOutput } from '../browser-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -43,17 +44,17 @@ function build() {
 }
 for (const name of variants) {
   const dist = name === 'reference' ? resolve(reference) : current ? resolve(current) : build()
-  const { chunks, entry } = read(join(dist, 'manifest.json'))
+  const { chunks, entry, request } = browserOutput(dist)
   assert.equal(chunks.length, 1)
   const js = readFileSync(join(dist, entry))
   const html = readFileSync(join(dist, 'index.html'))
   builds[name] = { raw: js.length, gzip: gzipSync(js, { level: 9 }).length, sha256: hash(js), html: hash(html) }
   assets.set('/' + name + '/', [html, 'text/html'])
-  if (assets.has('/' + entry)) assert.ok(js.equals(assets.get('/' + entry)[0]))
-  assets.set('/' + entry, [js, 'text/javascript'])
+  if (assets.has(request)) assert.ok(js.equals(assets.get(request)[0]))
+  assets.set(request, [js, 'text/javascript'])
 }
 const server = createServer((req, res) => {
-  const asset = assets.get(req.url.split('?')[0])
+  const asset = assets.get(req.url) ?? assets.get(req.url.split('?')[0])
   if (!asset) return res.writeHead(404).end()
   res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(asset[0])
 }).listen(0, '127.0.0.1')

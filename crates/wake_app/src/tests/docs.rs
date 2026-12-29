@@ -225,6 +225,75 @@ fn docs_routes_preload_only_their_static_assets_under_the_site_base() {
 }
 
 #[test]
+fn docs_site_uses_versioned_route_preloads_and_scoped_cache() {
+    let fixture = Fixture::new("docs-cache");
+    fixture.write(
+        "wake.config.toml",
+        "[html]\nservice_worker=true\n[browserCache]\nmaxSize='8MiB'",
+    );
+    fixture.write(
+        "package.json",
+        r#"{"dependencies":{"@crab-dev/aot-dom":"0.1.58"}}"#,
+    );
+    install_docs_dom(&fixture);
+    fixture.write(
+        "docs/navigation.toml",
+        "[[group]]\nid='start'\ntitle='Start'\npages=['index']\n",
+    );
+    fixture.write(
+        "docs/index.mdx",
+        "import { Shared } from './shared.tsx'\n\n# Home\n\n<Shared />\n",
+    );
+    fixture.write(
+        "docs/shared.tsx",
+        "import './common.css';export function Shared(){return <span>shared</span>}",
+    );
+    fixture.write("docs/common.css", ".shared {color: red}");
+    build_docs(
+        DocsBuildOptions {
+            project: fixture.project(),
+            base_path: Some("/guide/".into()),
+            outdir: Some("docs-dist".into()),
+            ..Default::default()
+        },
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let out = fixture.0.join("docs-dist");
+    let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+    assert!(html.contains("/guide/assets/startup/entry.js?wake="));
+    assert!(!out.join("manifest.json").exists());
+    assert!(
+        std::fs::read_to_string(out.join("wake-sw.js"))
+            .unwrap()
+            .contains("MAX_CACHE_BYTES = 8388608;")
+    );
+    let mut kinds = std::collections::BTreeSet::new();
+    for line in html.lines().filter(|line| line.contains("rel=\"preload\"")) {
+        let url = line
+            .split_once("href=\"/guide/")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let (file, version) = url.split_once("?wake=").unwrap();
+        let kind = if file.ends_with(".css") {
+            "style"
+        } else {
+            "script"
+        };
+        assert!(line.contains(&format!("as=\"{kind}\"")));
+        assert_eq!(
+            version,
+            crate::asset_delivery::version(&std::fs::read(out.join(file)).unwrap())
+        );
+        kinds.insert(kind);
+    }
+    assert_eq!(kinds.len(), 2);
+}
+
+#[test]
 fn docs_leaf_publishes_routes_and_public_assets_in_one_owned_inventory() {
     let fixture = Fixture::new("docs-owned-output");
     fixture.write("docs/index.mdx", "+++\ntitle = \"Home\"\n+++\n\n# Home\n");

@@ -27,6 +27,7 @@
 | --- | --- | --- |
 | 功能归哪个 crate，依赖如何流动 | [ARCHITECTURE.md](ARCHITECTURE.md) | 当前分层、所有权和构建数据流 |
 | 编译、打包、增量与缓存如何实现 | [DESIGN.md](DESIGN.md) | 实现机制与局部设计；分层归属回链架构文档 |
+| 浏览器如何并行加载和缓存分片 | [ASSET-DELIVERY.md](ASSET-DELIVERY.md) | V8.4 入口计划、WKM3 格式、发布与验证 |
 | 一项变更需要运行哪些检查 | [TESTING.md](TESTING.md) | 按影响范围选择本地、CI、Miri/Loom 与发布门禁 |
 | 如何测量性能、比较优化结果 | [PERFORMANCE.md](PERFORMANCE.md) | 测量方法、工作量门禁及注明环境的历史样本 |
 | Lint 做到哪一步、规则如何验收 | [LINT.md](LINT.md) | P0–P7 状态、规则契约与验证要求 |

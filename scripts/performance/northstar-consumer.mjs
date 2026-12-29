@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, fork } from 'node:child_process'
 import { on, once } from 'node:events'
-import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { consumerEnvironment } from '../release/npm-consumer-lint-smoke.mjs'
@@ -10,7 +10,14 @@ import { project as northstarProject } from './northstar-app.mjs'
 
 const entry = 'input/entry.js'
 const source = 'input/src/core/config.js'
-const output = 'dist/bundle.js'
+// Resolve once per installation outside the timed samples. The baseline
+// predates versioned startup assets; a mixed output tree is a build failure.
+export function singleBundle(cwd) {
+  const paths = ['dist/bundle.js', 'dist/assets/startup/bundle.js']
+    .map(path => join(cwd, path)).filter(path => existsSync(path))
+  assert.equal(paths.length, 1, 'Expected one Northstar application bundle')
+  return paths[0]
+}
 const rounds = 2
 const count = 7
 
@@ -22,6 +29,7 @@ async function serveContext(modulePath) {
   try {
     const initial = await ctx.rebuild([])
     assert.equal(initial.moduleCount, 2001)
+    const output = singleBundle(process.cwd())
     const messages = on(process, 'message', { close: ['disconnect'] })
     process.send('ready')
     for await (const [message] of messages) {
@@ -87,7 +95,8 @@ function build(app, cache) {
   const start = performance.now()
   execFileSync(process.execPath, args, app.options)
   const ms = performance.now() - start
-  const bytes = readFileSync(join(app.cwd, output))
+  app.output ??= singleBundle(app.cwd)
+  const bytes = readFileSync(app.output)
   return { ms, bytes }
 }
 
@@ -117,7 +126,7 @@ function record(app, index, sample) {
 
 function checkExecution(app) {
   const run = file => execFileSync(process.execPath, [file], app.options).toString().trim()
-  assert.equal(run(output), run(entry))
+  assert.equal(run(app.output), run(entry))
 }
 
 export async function measureConsumers(root, input, installations) {
@@ -143,7 +152,7 @@ export async function measureConsumers(root, input, installations) {
   }
   for (const app of apps) {
     checkExecution(app)
-    const cached = readFileSync(join(app.cwd, output))
+    const cached = readFileSync(app.output)
     assert.ok(cached.equals(build(app, false).bytes), 'Cache edit differs from a clean build')
     writeFileSync(app.config, app.original)
   }

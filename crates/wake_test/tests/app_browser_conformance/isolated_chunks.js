@@ -67,6 +67,7 @@ async function run(config, scenario) {
       intercept = (node, file) => {
         if (!file.startsWith("orders.")) return false;
         if (fault === "late") {
+          intercept = () => false;
           stale = node;
           queueMicrotask(expire);
           return true;
@@ -95,19 +96,20 @@ async function run(config, scenario) {
         if (ms === 30000) expire = fn;
         return timer(fn, ms);
       };
-      const reason = await pair(app.orders);
+      const recovered = fault === "late" && Promise.all([app.orders(), app.orders()]);
+      const reason = recovered ? null : await pair(app.orders);
+      if (recovered) await recovered;
       if (fault === "protocol" || fault === "capability") {
         assert(reason.stage === "protocol" && reason.expectedProtocol === 2 &&
           reason.actualProtocol === (fault === "protocol" ? 3 : 2) && !reason.retryable,
           "protocol evidence missing: " + JSON.stringify(reason));
         if (fault === "capability") assert(reason.message.includes("future"), "unknown capability");
       }
-      assert(String(reason).includes("orders."), fault + ": missing resource in " + reason);
-      if (fault === "late") assert(reason.stage === "timeout" && reason.retryable && reason.status == null, "unexpected deadline");
+      if (!recovered) assert(String(reason).includes("orders."), fault + ": missing resource in " + reason);
       window.setTimeout = timer;
       intercept = () => false;
       if (["missing", "duplicate", "late"].includes(fault)) {
-        const [a, b] = await Promise.all([app.orders(), app.orders()]);
+        const [a, b] = await (recovered || Promise.all([app.orders(), app.orders()]));
         assert(a === b && a.show() === "Order B1", fault + ": poisoned retry");
         if (stale) {
           await new Promise((resolve, reject) => {
@@ -137,27 +139,31 @@ async function run(config, scenario) {
         return timer(fn, ms);
       };
       intercept = (node, file) => {
-        if (fault === "style" && file.endsWith(".css")) node.href = "/unavailable.css";
-        if (fault !== "style" && file.startsWith("orders.") && file.endsWith(".js")) node.src = "/unavailable.js";
+        if (fault === "style" && file.endsWith(".css")) {
+          node.href = "/unavailable.css";
+          intercept = () => false;
+        }
+        if (fault !== "style" && file.startsWith("orders.") && file.endsWith(".js")) {
+          node.src = "/unavailable.js";
+          if (fault !== "persistent") intercept = () => false;
+        }
         return false;
       };
-      const outage = await pair(app.orders);
-      assert(outage.retryable && outage.status === 503 && outage.stage === "network", "wrong network failure " + JSON.stringify(outage));
-      assert(ordersSheets() === existing, "exclusive style not released");
       if (fault === "persistent") {
-        for (let i = 0; i < 4; i++) await pair(app.orders);
-        assert(count(/^orders\..*\.js$/) === 3 && backoff.join() === "100,200", "unbounded retries");
+        const outage = await pair(app.orders);
+        assert(outage.status === 503 && outage.stage === "network", "wrong network failure " + JSON.stringify(outage));
+        assert(ordersSheets() === existing, "exclusive style not released");
+        assert(count(/^orders\..*\.js$/) === 3 && backoff.length === 2, "unbounded retries");
+        assert(backoff[1] >= 1000 && backoff[1] < 1100, "second delay " + backoff);
       } else {
-        intercept = () => false;
         const [one, two] = await Promise.all([app.orders(), app.orders()]);
         assert(one === two && one.show() === "Order A1", "retry lost instance");
-        // A failed registration releases its exclusive link. Retrying restores
-        // the link at the original position, even when its bytes are cached.
-        assert(count(/\.css$/) === 2, "CSS insertion count " + requests);
+        assert(count(/\.css$/) === (fault === "style" ? 2 : 1), "CSS insertion count " + requests);
         assert(ordersSheets() === existing + 1, "duplicate stylesheet");
         assert(count(/^orders\..*\.js$/) === (fault === "script" ? 2 : 1), "JS count " + requests);
-        assert(backoff.join() === "100", "retry delay " + backoff);
+        assert(backoff.length === 1, "retry count " + backoff);
       }
+      assert(backoff[0] >= 300 && backoff[0] < 400, "first delay " + backoff);
       assert(count(/^shared\./) === 1, "successful dependency refetched");
       assert(!document.querySelector('link[href$="unavailable.css"]'), "failed style retained");
       window.setTimeout = timer;

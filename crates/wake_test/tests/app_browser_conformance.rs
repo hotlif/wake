@@ -789,7 +789,7 @@ fn assert_scan_loads_on_call(
     );
     let initial_files = initial
         .iter()
-        .map(|url| url.rsplit('/').next().unwrap())
+        .map(|url| url.rsplit('/').next().unwrap().split('?').next().unwrap())
         .collect::<Vec<_>>();
     if production {
         assert!(
@@ -826,7 +826,7 @@ fn assert_scan_loads_on_call(
     assert_eq!(
         after_login
             .iter()
-            .filter(|url| url.ends_with(".css"))
+            .filter(|url| url.split('?').next().unwrap().ends_with(".css"))
             .count(),
         usize::from(production)
     );
@@ -890,7 +890,7 @@ fn assert_scan_loads_on_call(
     assert_eq!(
         after_editor
             .iter()
-            .filter(|url| url.ends_with(".css"))
+            .filter(|url| url.split('?').next().unwrap().ends_with(".css"))
             .count(),
         if production { 2 } else { 0 }
     );
@@ -905,6 +905,7 @@ fn assert_scan_loads_on_call(
 
 // A small static host serves the actual production output; it never compiles or injects dev code.
 struct ScanStaticServer {
+    gets: Arc<std::sync::Mutex<Vec<String>>>,
     origin: String,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
@@ -912,11 +913,17 @@ struct ScanStaticServer {
 
 impl ScanStaticServer {
     fn start(root: PathBuf) -> Self {
+        Self::with_failures(root, Default::default())
+    }
+
+    fn with_failures(root: PathBuf, mut fail_once: std::collections::BTreeSet<String>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let gets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = Arc::clone(&gets);
         let join = thread::spawn(move || {
             while !worker_stop.load(Ordering::Acquire) {
                 let (mut stream, _) = match listener.accept() {
@@ -955,6 +962,10 @@ impl ScanStaticServer {
                     .nth(1)
                     .unwrap_or("/");
                 let relative = path.trim_start_matches('/');
+                let relative = relative.split('?').next().unwrap();
+                if head.starts_with("GET ") {
+                    requests.lock().unwrap().push(relative.to_owned());
+                }
                 let safe = !relative.contains(['\\', ':'])
                     && !relative.split('/').any(|part| part == ".." || part == ".");
                 let file = root.join(if relative.is_empty() {
@@ -964,6 +975,9 @@ impl ScanStaticServer {
                 });
                 let found = safe.then(|| fs::read(&file).ok()).flatten();
                 let (status, bytes) = match found {
+                    Some(_) if fail_once.remove(relative) => {
+                        ("503 Service Unavailable", Vec::new())
+                    }
                     Some(bytes) => ("200 OK", bytes),
                     None if matches!(relative, "unavailable.css" | "unavailable.js") => {
                         ("503 Service Unavailable", b"offline".to_vec())
@@ -985,6 +999,7 @@ impl ScanStaticServer {
             }
         });
         Self {
+            gets,
             origin,
             stop,
             join: Some(join),
@@ -1114,4 +1129,555 @@ fn chromium_component_scan_development_loads_on_call_and_refreshes_metadata() {
             );
         });
     }
+}
+
+#[test]
+#[ignore = "requires an installed system Chromium browser"]
+fn automatic_resource_retry() {
+    let driver = browser();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "src/index.js",
+        "import './app.css'; window.starts=(window.starts||0)+1; window.openLazy=()=>import('./lazy.js');",
+    );
+    write(root, "src/app.css", "body{--boot:ready}");
+    write(
+        root,
+        "src/lazy.js",
+        "import './lazy.css'; window.runs=(window.runs||0)+1; export const ok=1;",
+    );
+    write(root, "src/lazy.css", "body{--lazy:ready}");
+    let dist = root.join("dist");
+    let resources = isolated_chunks::build_project(root)
+        .into_iter()
+        .filter(|p| p.ends_with(".css") || p.ends_with(".js") && p != "wake-sw.js")
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(resources.len() >= 4);
+    let host = ScanStaticServer::with_failures(dist, resources.clone());
+    let ctx = driver.create_context().unwrap();
+    let page = ctx.new_page("about:blank").unwrap();
+    let url = format!("{}/", host.origin);
+    page.navigate(&url).unwrap();
+    page.wait_until_loaded(&url, WAIT).unwrap();
+    let result=page.evaluate_with_timeout(r#"(async()=>{
+        const css=k=>getComputedStyle(document.body).getPropertyValue(k).trim();
+        for(let i=0;i<120 && (!window.openLazy || !css('--boot'));i++) await new Promise(r=>setTimeout(r,25));
+        if(!window.openLazy)return "entry failed";
+        await Promise.all([openLazy(),openLazy()]);
+        return [starts,runs,css('--boot'),css('--lazy'),document.styleSheets.length];
+    })()"#,Some(10000)).unwrap();
+    // Resource Timing also includes metadata probes. Count actual GETs.
+    let requests = host.gets.lock().unwrap();
+    assert_eq!(result, json!([1, 1, "ready", "ready", 2]), "{requests:?}");
+    for file in resources {
+        assert_eq!(
+            requests.iter().filter(|p| *p == &file).count(),
+            2,
+            "{file}: {requests:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an installed system Chromium browser"]
+fn sharded_asset_delivery() {
+    let driver = browser();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "wake.config.toml", "[html]\nentry='main.js'");
+    write(
+        root,
+        "main.js",
+        "window.routes=[()=>import('./a.js'),()=>import('./b.js')];",
+    );
+    write(
+        root,
+        "shared.js",
+        "import './shared.css';window.runs=(window.runs||0)+1",
+    );
+    write(root, "shared.css", "body{--route:shared}");
+    write(
+        root,
+        "a.js",
+        "import './shared.js';import './a.css';export const ok=1;",
+    );
+    write(root, "a.css", "body{--route:a}");
+    write(root, "b.js", "import './shared.js';window.unwanted=true;");
+    let options = BuildOptions {
+        project: ProjectOptions {
+            cwd: Some(root.to_owned()),
+            config_path: None,
+        },
+        ..Default::default()
+    };
+    let build_app = || {
+        let result = build(options.clone(), &CancellationToken::default()).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics);
+        result
+    };
+    let result = build_app();
+    assert!(!root.join("dist/manifest.json").exists());
+    let tables = result
+        .files
+        .iter()
+        .filter(|f| f.path.ends_with("/m.bin"))
+        .map(|f| f.path.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(tables.len(), 2);
+    for path in [
+        "dist/outside.js",
+        "dist/assets/public/example.js",
+        "dist/assets/startup/plain.js",
+    ] {
+        write(root, path, "window.unmanaged=(window.unmanaged||0)+1;");
+    }
+    let host = ScanStaticServer::with_failures(root.join("dist"), [tables[0].clone()].into());
+    let ctx = driver.create_context().unwrap();
+    for pass in 0..4 {
+        if pass == 3 {
+            write(root, "a.css", "body{--route:updated}");
+            build_app();
+        }
+        host.gets.lock().unwrap().clear();
+        let url = format!("{}/", host.origin);
+        let page = ctx.new_page("about:blank").unwrap();
+        page.navigate(&url).unwrap();
+        page.wait_until_loaded(&url, WAIT).unwrap();
+        let controlled = page
+            .evaluate_with_timeout(
+                r#"(async()=>{
+          await navigator.serviceWorker.ready;
+          while(!window.routes)await new Promise(r=>setTimeout(r,10));
+          return !!navigator.serviceWorker.controller;
+        })()"#,
+                Some(10000),
+            )
+            .unwrap();
+        assert_eq!(controlled, json!(pass > 0));
+        assert!(
+            !host
+                .gets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with("m.bin"))
+        );
+        let state=page.evaluate_with_timeout(r#"(async()=>{
+            const [a]=await Promise.all([routes[0](),routes[0]()]);
+            return [a.ok,runs,!!window.unwanted,getComputedStyle(document.body).getPropertyValue("--route").trim()];
+        })()"#,Some(10000)).unwrap();
+        if pass == 2 {
+            let checks=page.evaluate_with_timeout(r#"(async()=>{
+                const query="?wake="+"0".repeat(32);
+                for (const src of ["/outside.js"+query,"/assets/public/example.js"+query,"/assets/startup/plain.js"]) {
+                    await new Promise((ok,bad)=>{const s=document.createElement("script");s.src=src;s.onload=ok;s.onerror=bad;document.head.appendChild(s)});
+                }
+                const keys=await (await caches.open("wake-v84:"+location.origin+"/")).keys();
+                return [window.unmanaged,keys.length,keys.every(r=>r.url.startsWith(location.origin+"/assets/") && !r.url.includes("plain.js") && !r.url.includes("example.js"))];
+            })()"#,Some(10000)).unwrap();
+            assert_eq!(checks, json!([3, 8, true]));
+        }
+        let gets = host.gets.lock().unwrap();
+        let css = if pass == 3 { "updated" } else { "a" };
+        assert_eq!(state, json!([1, 1, false, css]), "{gets:?}");
+        assert!(!gets.iter().any(|p| p.ends_with("/b.js")));
+        let dynamic = gets
+            .iter()
+            .filter(|p| p.starts_with("assets/chunks/"))
+            .collect::<Vec<_>>();
+        match pass {
+            0 => {
+                // Direct route preloads may reach the server before either table.
+                // Both tables must start before any resource that needs their selectors.
+                let first = dynamic
+                    .iter()
+                    .copied()
+                    .filter(|p| !p.ends_with("/a.js") && !p.ends_with("/a.css"))
+                    .take(2)
+                    .collect::<Vec<_>>();
+                assert!(tables.iter().all(|p| first.contains(&p)), "{gets:?}");
+                for name in ["/a.js", "/a.css"] {
+                    assert_eq!(
+                        dynamic.iter().filter(|p| p.ends_with(name)).count(),
+                        1,
+                        "{gets:?}"
+                    );
+                }
+                assert_eq!(dynamic.iter().filter(|p| ***p == tables[0]).count(), 2);
+            }
+            1 => assert_eq!(dynamic.len(), 6, "{gets:?}"),
+            2 => assert!(dynamic.is_empty(), "{gets:?}"),
+            _ => {
+                assert_eq!(
+                    dynamic.iter().filter(|p| p.ends_with("m.bin")).count(),
+                    1,
+                    "{gets:?}"
+                );
+                assert_eq!(
+                    dynamic.iter().filter(|p| p.ends_with("a.css")).count(),
+                    1,
+                    "{gets:?}"
+                );
+                assert_eq!(dynamic.len(), 2, "{gets:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an installed system Chromium browser"]
+fn sharded_scope_respects_existing_worker() {
+    let driver = browser();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "wake.config.toml",
+        "public_path='/shop/'\n[html]\nentry='main.js'",
+    );
+    write(root, "main.js", "window.ready=true;");
+    build(
+        BuildOptions {
+            project: ProjectOptions {
+                cwd: Some(root.into()),
+                config_path: None,
+            },
+            outdir: Some("site/shop".into()),
+            ..Default::default()
+        },
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    write(
+        root,
+        "site/shop/existing.js",
+        "self.addEventListener('fetch',()=>{});",
+    );
+    write(
+        root,
+        "site/setup.html",
+        "<!doctype html><title>setup</title>",
+    );
+    let host = ScanStaticServer::start(root.join("site"));
+    for existing in [false, true] {
+        let ctx = driver.create_context().unwrap();
+        let page = ctx.new_page("about:blank").unwrap();
+        if existing {
+            let setup = format!("{}/setup.html", host.origin);
+            page.navigate(&setup).unwrap();
+            page.wait_until_loaded(&setup, WAIT).unwrap();
+            page.evaluate("navigator.serviceWorker.register('/shop/existing.js').then(()=>true)")
+                .unwrap();
+        }
+        let url = format!("{}/shop/index.html", host.origin);
+        page.navigate(&url).unwrap();
+        page.wait_until_loaded(&url, WAIT).unwrap();
+        let state = page
+            .evaluate_with_timeout(
+                r#"(async()=>{
+          const reg=await navigator.serviceWorker.ready;
+          await new Promise(r=>setTimeout(r,100));
+          return [window.ready,new URL(reg.scope).pathname,new URL(reg.active.scriptURL).pathname,
+            !!reg.waiting,!!reg.installing,!!await navigator.serviceWorker.getRegistration('/')];
+        })()"#,
+                Some(10000),
+            )
+            .unwrap();
+        let expected = if existing {
+            "/shop/existing.js"
+        } else {
+            "/shop/wake-sw.js"
+        };
+        assert_eq!(
+            state,
+            json!([true, "/shop/", expected, false, false, false])
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an installed system Chromium browser"]
+fn sharded_idle_budget_and_parallel_downloads() {
+    let driver = browser();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "wake.config.toml",
+        "[html]\nentry='main.js'\nservice_worker=false",
+    );
+    write(
+        root,
+        "main.js",
+        r#"
+        window.routes=[()=>import('./a.js'),()=>import('./b.js'),()=>import('./c.js')];
+        window.requestIdleCallback=callback=>{ window.idle=callback };
+        window.tables=[];
+        const network=window.fetch;
+        window.fetch=async (url,opts)=>{
+            tables.push(opts.priority);
+            if (window.blockLocal && url.includes('chunks/01/')) await new Promise(resolve=>{window.localReady=resolve});
+            if (url.includes('/02/')) await new Promise(resolve=>{window.unblock=resolve});
+            return network(url,opts);
+        };
+    "#,
+    );
+    for name in ["a", "b", "c"] {
+        write(
+            root,
+            &format!("{name}.js"),
+            &format!("import './shared.js';export const value='{name}';"),
+        );
+    }
+    write(root, "a.css", "body{--early:loaded}");
+    write(
+        root,
+        "a.js",
+        "import './shared.js';import './a.css';export const value='a';",
+    );
+    write(root, "shared.js", "window.shared=true;");
+    let result = build(
+        BuildOptions {
+            project: ProjectOptions {
+                cwd: Some(root.into()),
+                config_path: None,
+            },
+            ..Default::default()
+        },
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(result.success, "{:?}", result.diagnostics);
+    let host = ScanStaticServer::start(root.join("dist"));
+    for setting in [
+        "{saveData:true}",
+        "{effectiveType:'3g'}",
+        "{effectiveType:'4g'}",
+    ] {
+        let ctx = driver.create_context().unwrap();
+        let page = ctx.new_page("about:blank").unwrap();
+        let url = format!("{}/", host.origin);
+        page.navigate(&url).unwrap();
+        page.wait_until_loaded(&url, WAIT).unwrap();
+        let state=page.evaluate_with_timeout(r#"(async()=>{
+            Object.defineProperty(navigator,'connection',{value:SETTING});
+            while (!window.idle) await new Promise(r=>setTimeout(r,10));
+            idle();
+            const before=tables.slice();
+            window.blockLocal = navigator.connection.effectiveType === '4g';
+            const result=routes[0]();
+            if (window.blockLocal) {
+                while (!window.localReady || !['a.js','a.css'].every(name=>
+                    performance.getEntriesByType('resource').some(e=>e.name.includes('/'+name+'?wake='))))
+                    await new Promise(r=>setTimeout(r,10));
+                if (getComputedStyle(document.body).getPropertyValue('--early')) throw Error('CSS applied before validation');
+                localReady();
+            }
+            while (!window.unblock || !performance.getEntriesByType('resource').some(e=>e.name.includes('/a.js?wake=')))
+                await new Promise(r=>setTimeout(r,10));
+            const speculative=!!document.querySelector('link[rel="preload"][href*="/shared.js?"]');
+            unblock();
+            return [before,tables.length,speculative,(await result).value,window.shared];
+        })()"#.replace("SETTING",setting).as_str(),Some(10000)).unwrap();
+        let healthy = setting.contains("4g");
+        let idle = if healthy { json!(["low"]) } else { json!([]) };
+        assert_eq!(state, json!([idle, 2, healthy, "a", true]));
+    }
+}
+
+#[test]
+#[ignore = "requires an installed system Chromium browser"]
+fn sharded_heterogeneous_imports_issue_both_tables_before_either_response() {
+    let driver = browser();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "wake.config.toml",
+        "[html]\nentry='main.js'\nservice_worker=false",
+    );
+    // 160 different shared chunks. The old per-root JSON budget covered
+    // only 78 of these 320 imports. Each dependency has two consumers,
+    // so idle prefetch cannot mask a discovery waterfall.
+    let mut source = String::from("window.pages=[");
+    for i in 0..320 {
+        source += &format!("()=>import('./p{i}.js'),");
+        write(
+            root,
+            &format!("p{i}.js"),
+            &format!("import './s{}.js';export const value={i}", i / 2),
+        );
+        if i % 2 == 0 {
+            write(
+                root,
+                &format!("s{}.js", i / 2),
+                &format!("window.s={}", i / 2),
+            );
+        }
+    }
+    write(root, "main.js", &(source + "];"));
+    let result = build(
+        BuildOptions {
+            project: ProjectOptions {
+                cwd: Some(root.into()),
+                config_path: None,
+            },
+            ..Default::default()
+        },
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(result.success, "{:?}", result.diagnostics);
+    let dist = root.join("dist");
+    let entry = fs::read_to_string(dist.join("assets/startup/entry.js")).unwrap();
+    let plan = entry
+        .lines()
+        .find_map(|l| l.strip_prefix("__wake__.plan = "))
+        .unwrap();
+    assert!(plan.len() <= 4096);
+    assert!(!dist.join("assets/plans").exists());
+    let main = fs::read_to_string(dist.join("assets/startup/main.js")).unwrap();
+    let hint = main
+        .lines()
+        .find(|line| line.starts_with("__wake__.routes("))
+        .unwrap();
+    assert!(
+        hint.len() <= 700,
+        "caller hints regressed to {} bytes",
+        hint.len()
+    );
+    let host = ScanStaticServer::start(dist);
+    for index in [0, 319] {
+        let ctx = driver.create_context().unwrap();
+        let page = ctx.new_page("about:blank").unwrap();
+        let url = format!("{}/", host.origin);
+        page.navigate(&url).unwrap();
+        page.wait_until_loaded(&url, WAIT).unwrap();
+        let state = page
+            .evaluate_with_timeout(
+                r#"(async()=>{
+            while (!window.pages) await new Promise(r=>setTimeout(r,10));
+            const network=window.fetch, seen=[];
+            let release;
+            const gate=new Promise(r=>release=r);
+            window.fetch=async (url,opts)=>{
+                seen.push(url.split('/chunks/')[1].slice(0,2));
+                await gate;
+                return network(url,opts);
+            };
+            const both=Promise.all([pages[INDEX](),pages[INDEX]()]);
+            const initial=seen.slice().sort();
+            release();
+            const [a,b]=await both;
+            return [initial,seen.length,a.value,b.value,window.s];
+        })()"#
+                    .replace("INDEX", &index.to_string())
+                    .as_str(),
+                Some(10000),
+            )
+            .unwrap();
+        assert_eq!(state, json!([["01", "02"], 2, index, index, index / 2]));
+    }
+}
+
+#[test]
+#[ignore = "requires an installed system Chromium browser"]
+fn sharded_overflow_starts_shared_scripts_while_page_table_is_blocked() {
+    let driver = browser();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "wake.config.toml",
+        "[html]\nentry='main.js'\nservice_worker=false",
+    );
+    let mut source = String::from("window.requestIdleCallback=()=>0;window.pages=[");
+    // Every page has 16 overlapping imports. Each shared module has a
+    // distinct consumer set, so the bundler cannot collapse them together.
+    for i in 0..320 {
+        source += &format!("()=>import('./p{i}.js'),");
+        let mut imports = String::new();
+        for k in 0..16 {
+            imports += &format!("import './s{}.js';", (i + 17 * k) % 320);
+        }
+        write(
+            root,
+            &format!("p{i}.js"),
+            &format!("{imports}export const value={i}"),
+        );
+        write(
+            root,
+            &format!("s{i}.js"),
+            &format!("(window.used??=[]).push({i});"),
+        );
+    }
+    write(root, "main.js", &(source + "];"));
+    let result = build(
+        BuildOptions {
+            project: ProjectOptions {
+                cwd: Some(root.into()),
+                config_path: None,
+            },
+            ..Default::default()
+        },
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(result.success, "{:?}", result.diagnostics);
+    let dist = root.join("dist");
+    let main = fs::read_to_string(dist.join("assets/startup/main.js")).unwrap();
+    let registration = main
+        .lines()
+        .find(|line| line.starts_with("__wake__.routes("))
+        .unwrap();
+    assert!(registration.len() < 2048);
+    assert!(
+        fs::read_to_string(dist.join("assets/startup/entry.js"))
+            .unwrap()
+            .contains("__wake__.slot=")
+    );
+    assert!(
+        !fs::read_to_string(dist.join("index.html"))
+            .unwrap()
+            .contains("wake-routes")
+    );
+    let host = ScanStaticServer::start(dist);
+    let ctx = driver.create_context().unwrap();
+    let page = ctx.new_page("about:blank").unwrap();
+    let url = format!("{}/", host.origin);
+    page.navigate(&url).unwrap();
+    page.wait_until_loaded(&url, WAIT).unwrap();
+    let state=page.evaluate_with_timeout(r#"(async()=>{
+        while(!window.pages) await new Promise(r=>setTimeout(r,10));
+        Object.defineProperty(navigator,'connection',{value:{saveData:true}});
+        const network=window.fetch,seen=[];
+        let release;
+        const blocked=new Promise(r=>release=r);
+        window.fetch=async (url,opts)=>{
+          seen.push(url.split('/m.bin')[0]);
+          if(url.includes('/01/'))await blocked;
+          return network(url,opts);
+        };
+        const result=Promise.all([pages[0](),pages[0]()]);
+        const initial=seen.slice(),shared=initial.filter(x=>x.includes('/02/'));
+        while(!shared.every(path=>performance.getEntriesByType("resource").some(e=>
+          e.name.includes(path+"/")&&e.name.includes(".js?wake="))))await new Promise(r=>setTimeout(r,10));
+        release();
+        const [a,b]=await result;
+        return [initial.length>2,initial.length===seen.length,new Set(seen).size===seen.length,
+                a.value,b.value,used.sort((a,b)=>a-b)];
+    })()"#,Some(15000)).unwrap();
+    assert_eq!(
+        state,
+        json!([
+            true,
+            true,
+            true,
+            0,
+            0,
+            (0..16).map(|k| 17 * k).collect::<Vec<_>>()
+        ])
+    );
 }

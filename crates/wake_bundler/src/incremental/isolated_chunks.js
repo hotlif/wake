@@ -94,16 +94,30 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     var preload = kind === "script" && resources["hint:" + file];
     var joining = preload && preload.since != null;
     var attempt = state.attempts = joining ? preload.attempts : state.attempts + 1;
-    var start = joining || attempt === 1 ? Promise.resolve() : new Promise(function (resolve) {
-      setTimeout(resolve, 100 * (attempt - 1));
-    });
-    state.promise = start.then(function () {
-      return transfer(file, cid, kind, hash);
-    }).catch(function (error) {
-      if (error.retryable && attempt < 3) state.promise = null;
-      else error.retryable = false;
-      throw error;
-    });
+    function run() {
+      var delay = attempt === 1 || joining ? 0 : (attempt === 2 ? 300 : 1000) + Math.floor(Math.random() * 100);
+      joining = false;
+      var start = delay ? new Promise(function (resolve) { setTimeout(resolve, delay); }) : Promise.resolve();
+      return start.then(function () {
+        return transfer(file, cid, kind, hash);
+      }).catch(function (error) {
+        // A failed hint may have handed its entire budget to the consuming script.
+        if (error.retryable && error.stage !== "registration" && !error.attempts) {
+          if (attempt < 3) {
+            state.attempts = ++attempt;
+            return run();
+          }
+          error.attempts = attempt;
+        }
+        if (error.retryable) {
+          if (error.attempts) delete resources[key];
+          else if (attempt < 3) state.promise = null;
+          else error.retryable = false;
+        }
+        throw error;
+      });
+    }
+    state.promise = run();
     return state.promise;
   }
 
@@ -193,9 +207,10 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
           return;
         }
         // Chromium retains a negative preload until its matching element
-        // consumes it. Join the same script attempt (same CSP/CORS/SRI) so a
-        // 5xx rejects ready too, instead of replaying it on the next import.
-        if (hint && status >= 500) {
+        // consumes it. Join the same script attempt (same CSP/CORS/SRI) so it
+        // owns the remaining retries without repeating the failed hint.
+        var transient = status === 408 || status === 429 || status >= 500;
+        if (hint && (transient || (!hash && !status))) {
           close(true);
           resolve(script(cid));
           return;
@@ -204,7 +219,7 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
         if (status && status >= 200 && status < 300) {
           return fail(failure(file, "content", "invalid content or integrity", false, status));
         }
-        fail(failure(file, status ? "network" : "unknown", "load failed", !hash || status >= 500, status));
+        fail(failure(file, status ? "network" : "unknown", "load failed", transient || (!hash && !status), status));
       };
       node.onload = function () {
         if (!active) return;

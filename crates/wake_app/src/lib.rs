@@ -1037,6 +1037,7 @@ fn execute_build(
     let mut bundler_options = application_bundler_options(&prepared, &options, true)?;
     bundler_options.browser_delivery = wake_bundler::BrowserDelivery {
         virtual_entry: bundler_options.browser_delivery.virtual_entry,
+        sharded: bundler_options.browser_delivery.sharded,
         analyze: report.is_some(),
         ..delivery
     };
@@ -2217,6 +2218,30 @@ fn wake_error_diagnostic(error: WakeError) -> Diagnostic {
     diagnostic
 }
 
+fn use_asset_delivery(prepared: &PreparedBuild, options: &BuildOptions) -> Result<bool, WakeError> {
+    let config = &prepared.config;
+    let path = config.public_path();
+    let supported = !config.federation.enabled
+        && !options.source_map
+        && options.write
+        && path.starts_with('/')
+        && !path.contains("//")
+        && path.ends_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+        && !path.split('/').any(|part| matches!(part, "." | ".."));
+    if config.html.service_worker == Some(true) && !supported {
+        return Err(WakeError::new(
+            "WAKE_DELIVERY",
+            "service_worker requires a disk browser build without federation or source maps and a same-origin /path/",
+        ));
+    }
+    Ok(supported
+        && (!cfg!(feature = "experimental-isolated-chunks")
+            || config.html.service_worker == Some(true)))
+}
+
 // Only the application and its retained watch session opt in. Docs and federation
 // also consume create_bundler_options, but own different script-loading contracts.
 fn application_bundler_options(
@@ -2225,7 +2250,9 @@ fn application_bundler_options(
     project_defaults: bool,
 ) -> Result<BundlerBuildOptions, WakeError> {
     let mut plan = create_bundler_options(prepared, options, project_defaults)?;
-    plan.experimental_isolated_chunks = cfg!(feature = "experimental-isolated-chunks")
+    plan.browser_delivery.sharded = project_defaults && use_asset_delivery(prepared, options)?;
+    plan.experimental_isolated_chunks = !plan.browser_delivery.sharded
+        && cfg!(feature = "experimental-isolated-chunks")
         && project_defaults
         && !prepared.config.federation.enabled;
     plan.browser_delivery.virtual_entry =
@@ -2396,6 +2423,7 @@ fn create_session(
     })
 }
 
+mod asset_delivery;
 #[cfg(all(
     test,
     feature = "experimental-isolated-chunks",
@@ -2510,11 +2538,9 @@ fn write_application_output_with<'a>(
     generated: Option<&mut GeneratedFiles<'a>>,
 ) -> Result<(), WakeError> {
     // Docs, federation and cache-managed releases may consume the staged bytes.
-    if let Some(generated) =
-        generated.filter(|_| application.release.is_none() && !prepared.config.federation.enabled)
-    {
+    if let Some(generated) = generated.filter(|_| application.release.is_none()) {
         write_build_output_with(&application.output, stage, None, |path, bytes| {
-            generated.reserve_chunk(path, bytes)
+            !prepared.config.federation.enabled && generated.reserve_chunk(path, bytes)
         })?;
     } else {
         write_build_output(&application.output, stage, application.release.as_ref())?;
@@ -2550,6 +2576,19 @@ fn finish_output(
     )?;
     cancellation.check()?;
     let diagnostic_file_system = generation.file_system_view();
+    let mut output = output;
+    let grouped = use_asset_delivery(prepared, options)?;
+    let embedded = if grouped && !output.has_errors() {
+        asset_delivery::link(
+            Arc::make_mut(&mut output),
+            options.entry.is_none(),
+            prepared.config.html.service_worker.unwrap_or(true),
+            prepared.config.browser_cache.max_size,
+            &mut [],
+        )?
+    } else {
+        String::new()
+    };
     let mut application = prepare_application_output(
         prepared,
         options,
@@ -2557,8 +2596,21 @@ fn finish_output(
         0.0,
         federation,
         diagnostic_file_system.as_ref(),
-        cfg!(feature = "experimental-isolated-chunks") && !prepared.config.federation.enabled,
+        cfg!(feature = "experimental-isolated-chunks")
+            && !prepared.config.federation.enabled
+            && !grouped,
     )?;
+    if !embedded.is_empty() {
+        wake_html::inject_head(&mut application.html, &embedded);
+        if let Some(html) = application
+            .result
+            .files
+            .iter_mut()
+            .find(|f| f.path == "index.html")
+        {
+            html.bytes = application.html.len();
+        }
+    }
     if options.write {
         let template = wake_html::template_path(
             &prepared.root,
@@ -2589,10 +2641,12 @@ fn finish_output(
                             paths.insert(format!("{}.map", chunk.file_name).into());
                         }
                     }
-                    paths.insert("manifest.json".into());
+                    if application.release.is_some() {
+                        paths.insert("manifest.json".into());
+                    }
                     paths.insert(OUTPUT_OWNERSHIP_FILE.into());
                 }
-                stage_public_assets(&public, stage, inventory)
+                stage_public_assets(&public, stage, inventory, grouped)
             },
         )?;
         application.result.files.extend(public_files);
@@ -2607,6 +2661,7 @@ fn stage_public_assets(
     public: &Path,
     stage: &Path,
     inventory: Option<&mut BTreeSet<PathBuf>>,
+    grouped: bool,
 ) -> Result<Vec<OutputFile>, WakeError> {
     fn visit(
         base: &Path,
@@ -2614,6 +2669,7 @@ fn stage_public_assets(
         stage: &Path,
         files: &mut Vec<OutputFile>,
         mut inventory: Option<&mut BTreeSet<PathBuf>>,
+        grouped: bool,
     ) -> Result<(), WakeError> {
         let metadata = std::fs::symlink_metadata(source)
             .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(source))?;
@@ -2630,7 +2686,14 @@ fn stage_public_assets(
             {
                 let entry = entry
                     .map_err(|error| WakeError::new("WAKE_IO", error.to_string()).at(source))?;
-                visit(base, &entry.path(), stage, files, inventory.as_deref_mut())?;
+                visit(
+                    base,
+                    &entry.path(),
+                    stage,
+                    files,
+                    inventory.as_deref_mut(),
+                    grouped,
+                )?;
             }
         } else if metadata.is_file() {
             let relative = source.strip_prefix(base).expect("public descendant");
@@ -2645,6 +2708,33 @@ fn stage_public_assets(
                         .at(source),
                 );
             }
+            let grouped_path;
+            let relative = if grouped {
+                if ["assets/startup", "assets/chunks"]
+                    .iter()
+                    .any(|p| relative.starts_with(p))
+                {
+                    return Err(WakeError::new(
+                        "WAKE_IO",
+                        "public asset uses a Wake delivery namespace",
+                    )
+                    .at(source));
+                }
+                if relative.starts_with("assets")
+                    || relative.starts_with(".well-known")
+                    || matches!(
+                        relative.to_str(),
+                        Some("robots.txt" | "sitemap.xml" | "favicon.ico" | "manifest.webmanifest")
+                    )
+                {
+                    relative
+                } else {
+                    grouped_path = Path::new("assets/public").join(relative);
+                    &grouped_path
+                }
+            } else {
+                relative
+            };
             let target = output_file_path(stage, relative)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)
@@ -2684,7 +2774,7 @@ fn stage_public_assets(
         Ok(_) => {}
     }
     let mut files = Vec::new();
-    visit(public, public, stage, &mut files, inventory)?;
+    visit(public, public, stage, &mut files, inventory, grouped)?;
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
 }
@@ -2947,7 +3037,11 @@ fn write_build_output(
     outdir: &Path,
     release: Option<&cache_publication::Release>,
 ) -> Result<(), WakeError> {
-    write_build_output_with(output, outdir, release, |_, _| false)
+    write_build_output_with(output, outdir, release, |_, _| false)?;
+    if output.entry().file_name.starts_with("assets/startup/") {
+        return Ok(());
+    }
+    write_delivery_inventory(output, outdir, release)
 }
 
 fn write_build_output_with<'a>(
@@ -3020,6 +3114,16 @@ fn write_build_output_with<'a>(
             install_output_file(path, file?)?;
         }
     }
+    Ok(())
+}
+
+// Only Docs and isolated releases consume this inventory. Regular applications
+// publish their resource list via BuildResult.files and never serialize it.
+fn write_delivery_inventory(
+    output: &BuildOutput,
+    outdir: &Path,
+    release: Option<&cache_publication::Release>,
+) -> Result<(), WakeError> {
     let mut manifest = serde_json::json!({
         "entry": output.entry().file_name,
         "chunks": output.chunks.iter().map(|chunk| &chunk.file_name).collect::<Vec<_>>(),
@@ -3054,6 +3158,13 @@ fn emit_html(
     config: &wake_config::Config,
     federation_bootstrap: Option<&str>,
 ) -> Result<String, WakeError> {
+    let versioned = |file: &String| {
+        if file.starts_with("assets/startup/") {
+            asset_delivery::startup_url(output, file)
+        } else {
+            file.clone()
+        }
+    };
     let scripts = if federation_bootstrap.is_some() {
         Vec::new()
     } else {
@@ -3061,10 +3172,15 @@ fn emit_html(
             .chunks
             .iter()
             .filter(|chunk| chunk.is_entry)
-            .map(|chunk| chunk.file_name.clone())
+            .map(|chunk| versioned(&chunk.file_name))
             .collect::<Vec<_>>()
     };
-    let styles = output.entry().styles.clone();
+    let styles = output
+        .entry()
+        .styles
+        .iter()
+        .map(versioned)
+        .collect::<Vec<_>>();
     let template = wake_html::load_template(root, config.html.template.as_deref().map(Path::new))
         .map_err(|error| WakeError::new("WAKE_IO", error.to_string()))?;
     if let Some(startup) = &output.browser_startup {
@@ -3089,6 +3205,24 @@ fn emit_html(
             public_path: config.public_path(),
         },
     );
+    if output.entry().file_name.starts_with("assets/startup/") {
+        for chunk in output
+            .chunks
+            .iter()
+            .filter(|c| !c.is_entry && c.file_name.starts_with("assets/startup/"))
+        {
+            let version = asset_delivery::version(chunk.code.as_bytes());
+            wake_html::inject_head(
+                &mut html,
+                &format!(
+                    "<link rel=\"preload\" as=\"script\" href=\"{}{}?wake={}\">\n",
+                    config.public_path(),
+                    chunk.file_name,
+                    version
+                ),
+            );
+        }
+    }
     if let Some(bootstrap) = federation_bootstrap {
         let src = if config.public_path().is_empty() {
             bootstrap.to_owned()
@@ -5398,6 +5532,33 @@ fn docs_route_assets<'a>(
     if pages.is_empty() {
         return Default::default();
     }
+    // Use the final bytes, including injected route hints, and hash shared files once.
+    let mut urls = HashMap::new();
+    if output.entry().file_name.starts_with("assets/startup/") {
+        for (name, bytes) in output
+            .chunks
+            .iter()
+            .filter(|c| !c.is_entry)
+            .map(|c| (c.file_name.as_str(), c.code.as_bytes()))
+            .chain(
+                output
+                    .assets
+                    .iter()
+                    .filter(|a| a.is_css)
+                    .map(|a| (a.file_name.as_str(), a.bytes.as_slice())),
+            )
+        {
+            urls.insert(
+                name,
+                format!("{base}{name}?wake={}", asset_delivery::version(bytes)),
+            );
+        }
+    }
+    let url = |name: &str| {
+        urls.get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("{base}{name}"))
+    };
     let chunks = output
         .chunks
         .iter()
@@ -5415,10 +5576,10 @@ fn docs_route_assets<'a>(
                 if let Some(chunk) = chunks.get(name)
                     && seen.insert(name)
                 {
-                    assets.push(format!("{base}{name}"));
+                    assets.push(url(name));
                     for style in &chunk.styles {
                         if seen.insert(style.as_str()) {
-                            assets.push(format!("{base}{style}"));
+                            assets.push(url(style));
                         }
                     }
                     stack.extend(chunk.imports.iter().map(String::as_str));
@@ -5450,6 +5611,11 @@ fn materialize_docs_leaf(
     };
     let mut bundler_options = create_bundler_options(&prepared, &build_options, true)?;
     bundler_options.entry_chunk_name = Some("entry".to_owned());
+    // Only an explicit site opt-in may register a worker on a Docs host.
+    let sharded = docs_mode == DocsMode::Site
+        && prepared.config.html.service_worker == Some(true)
+        && use_asset_delivery(&prepared, &build_options)?;
+    bundler_options.browser_delivery.sharded = sharded;
     let request = BuildRequest::new(&prepared.entry);
     let federation_inputs = federation::render_production_inputs(&prepared, &build_options)?;
     prepared.install_product_inputs(federation_inputs.files())?;
@@ -5461,7 +5627,7 @@ fn materialize_docs_leaf(
         generation.file_system_view(),
     )?;
     cancellation.check()?;
-    let (output, linked) = if docs_mode == DocsMode::Site && !routes.is_empty() {
+    let (mut output, mut linked) = if docs_mode == DocsMode::Site && !routes.is_empty() {
         generation.build_once_with_linked_modules(bundler_options, request)
     } else {
         (generation.build_once(bundler_options, request), Vec::new())
@@ -5485,6 +5651,17 @@ fn materialize_docs_leaf(
         &mut generation,
         cancellation,
     )?;
+    let embedded = if sharded {
+        asset_delivery::link(
+            &mut output,
+            false,
+            true,
+            prepared.config.browser_cache.max_size,
+            &mut linked,
+        )?
+    } else {
+        String::new()
+    };
     let route_assets = docs_route_assets(
         &output,
         &routes,
@@ -5502,6 +5679,9 @@ fn materialize_docs_leaf(
         generation.file_system_view().as_ref(),
         false,
     )?;
+    if !embedded.is_empty() {
+        wake_html::inject_head(&mut application.html, &embedded);
+    }
     write_application_output(&prepared, &application, outdir)?;
     application
         .result
@@ -5652,7 +5832,9 @@ fn build_aggregated_docs(
                 });
             }
 
-            write_aggregate_docs_manifest(stage_root, &site_base, &workspace_infos)?;
+            if stage_root.join("manifest.json").is_file() {
+                write_aggregate_docs_manifest(stage_root, &site_base, &workspace_infos)?;
+            }
             result.build.files = docs_output_inventory(stage_root)?;
             result.workspaces = workspace_infos;
             Ok(result)

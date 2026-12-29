@@ -36,13 +36,25 @@ function checkSize(label, value, limit) {
 
 export function checkProduction(casesMeasured, limits = budgets) {
   const missing = new Set(Object.keys(limits).flatMap(name => ['explicit ' + name, 'html ' + name]))
-  for (const { mode, name, markers, js, initial } of casesMeasured) {
+  for (const measured of casesMeasured) {
+    const { mode, name, markers } = measured
+    const { js, initial } = measured.application ?? measured
     const label = mode + ' ' + name
     if (!Object.hasOwn(limits, name) || !['explicit', 'html'].includes(mode) || !limits[name][mode]) {
       throw new Error('Unexpected production case ' + label)
     }
     if (!missing.delete(label)) throw new Error('Duplicate production case ' + label)
     const [raw, gzip, total, compressed] = limits[name][mode]
+    // Registration may add at most 1 KiB raw / 512 B gzip. Combined
+    // registration, retry guard and version URLs get 5 KiB / 2 KiB.
+    if (measured.application) {
+      for (const [group, base, extra, zipped] of [['js', js, 1024, 512], ['initial', initial, 5120, 2048]]) {
+        const full = measured[group]
+        checkSize(label + ' delivered ' + group + '.files', full.files, base.files)
+        checkSize(label + ' delivered ' + group + '.raw', full.raw, base.raw + extra)
+        checkSize(label + ' delivered ' + group + '.gzip', full.gzip, base.gzip + zipped)
+      }
+    }
     checkSize(label + ' js.files', js.files, 1)
     checkSize(label + ' js.raw', js.raw, raw)
     checkSize(label + ' js.gzip', js.gzip, gzip)

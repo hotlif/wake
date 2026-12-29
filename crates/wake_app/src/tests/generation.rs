@@ -289,3 +289,53 @@ entry = "packages/Button.tsx"
         interest.matches_exact_file(&fixture.0.join("nested/wake.config.toml"))
     }));
 }
+
+#[cfg(not(feature = "experimental-isolated-chunks"))]
+#[test]
+fn production_automatically_packs_shared_css_across_cached_builds() {
+    let fixture = Fixture::new("css-splitting");
+    fixture.write(
+        "src/index.js",
+        "globalThis.pages=[()=>import('./a.js'),()=>import('./b.js'),()=>import('./c.js')];",
+    );
+    fixture.write(
+        "src/a.js",
+        "import './one.module.css';import './two.module.css';export default 1",
+    );
+    fixture.write("src/b.js", "import './one.module.css';export default 2");
+    fixture.write("src/c.js", "import './two.module.css';export default 3");
+    fixture.write("src/one.module.css", ".one {color:red}");
+    fixture.write("src/two.module.css", ".two {color:blue}");
+    let out = fixture.0.join("dist");
+    let mut previous = None;
+    for _ in 0..2 {
+        let result = build(
+            BuildOptions {
+                project: fixture.project(),
+                cache: true,
+                outdir: Some("dist".into()),
+                ..Default::default()
+            },
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let css = result
+            .files
+            .into_iter()
+            .filter(|f| f.kind == OutputFileKind::Css)
+            .map(|f| f.path)
+            .collect::<Vec<_>>();
+        assert_eq!(css.len(), 1, "{css:?}");
+        let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+
+        for name in &css {
+            assert!(out.join(name).is_file());
+            assert!(!html.contains(name), "{html}");
+            let text = std::fs::read_to_string(out.join(name)).unwrap();
+            assert!(text.contains(".one_") && text.contains(".two_"), "{text}");
+            if let Some(old) = previous.replace(name.clone()) {
+                assert_eq!(&old, name);
+            }
+        }
+    }
+}

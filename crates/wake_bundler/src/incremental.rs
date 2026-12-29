@@ -34,6 +34,8 @@ pub(crate) use factory_pages::SessionChunks;
 mod aot_imports;
 mod assets;
 mod cache_conversion;
+mod compact_registry;
+pub use compact_registry::{reverse_lookup, route_decoder};
 mod components;
 mod federation_factories;
 mod federation_runtime;
@@ -4033,6 +4035,7 @@ impl IncrementalBundler {
                 pending.extend(module.dep_ids.iter().map(|dep| dep.module_id));
             }
         });
+        let mut manifests = crate::css_metadata::Manifests::default();
         let mut exports_of: FxHashMap<u32, wake_css_in_js::StaticExports> = FxHashMap::default();
         let mut scopes = FxHashMap::default();
 
@@ -4067,8 +4070,8 @@ impl IncrementalBundler {
                     },
                 )
             });
-            if let Some(metadata) = crate::css_metadata::read(self.fs.as_ref(), &rec.path) {
-                crate::css_metadata::restore(&mut ex, &metadata);
+            if let Some(metadata) = manifests.read(self.fs.as_ref(), &rec.path) {
+                crate::css_metadata::restore(&mut ex, metadata);
             }
             wake_transform_css_in_js::check_exports(&mut ex, blocked.contains(&id));
             if !ex.is_empty() {
@@ -4460,6 +4463,7 @@ impl IncrementalBundler {
             css_env: wake_transform_css_env::CssEnv::new(&self.target),
             css_polyfills: wake_transform_css_polyfill::CssPolyfills::new(&self.target),
             stable_assets: self.isolated_chunks,
+            grouped_assets: self.browser_delivery.sharded,
             project_root: self.project_root.clone().filter(|_| self.isolated_chunks),
             extract_css: self.extract_css,
             asset_inline_limit: self.asset_inline_limit,
@@ -4498,6 +4502,7 @@ impl IncrementalBundler {
                 .map(|w| &w.message)
                 .eq(previous.css_warnings.iter().map(|w| &w.message))
             && loaded.css == previous.css
+            && loaded.local_classes == previous.local_classes
             && loaded.assets == previous.assets
         {
             self.load_cache
@@ -5081,6 +5086,7 @@ impl IncrementalBundler {
         )];
         let mut collected_assets: Vec<(u32, String, Vec<u8>)> = Vec::new();
         let mut collected_css: Vec<(u32, String)> = Vec::new();
+        let mut local_classes = FxHashMap::default();
 
         let mut scan = None;
         let mut identities = None;
@@ -5168,6 +5174,9 @@ impl IncrementalBundler {
                         .map(|(name, bytes)| (id, name, bytes)),
                 );
                 if let Some(css) = &loaded.css {
+                    if let Some(names) = &loaded.local_classes {
+                        local_classes.insert(id, Arc::clone(names));
+                    }
                     collected_css.push((id, css.clone()));
                 }
             };
@@ -5497,6 +5506,9 @@ impl IncrementalBundler {
                                     .map(|(name, bytes)| (id, name, bytes)),
                             );
                             if let Some(text) = css {
+                                if let Some(names) = &loaded.local_classes {
+                                    local_classes.insert(id, Arc::clone(names));
+                                }
                                 collected_css.push((id, text));
                             }
                             // Link plans include the complete export surface, so retained builds need a
@@ -7406,6 +7418,19 @@ impl IncrementalBundler {
             && !self.component_factories
             && async_ids.is_empty()
             && resource_urls.is_empty();
+        let route_ids = chunk_graph
+            .as_ref()
+            .filter(|_| self.browser_delivery.sharded)
+            .map(|g| {
+                crate::asset_routes(g.chunks.iter().map(|c| {
+                    (
+                        c.id,
+                        c.name.as_str(),
+                        c.kind,
+                        g.chunk_deps.get(&c.id).map_or(0, Vec::len),
+                    )
+                }))
+            });
         let static_module = |rec: &ModuleRec| static_session && static_factory(rec);
         for plan in pending.iter_mut().filter(|plan| is_live(&plan.id)) {
             if let Some(DirectArtifact::Emitted { .. }) = &plan.direct {
@@ -7450,6 +7475,11 @@ impl IncrementalBundler {
                 async_deps.dedup();
                 emit_data.async_deps = async_deps;
                 emit_data.dyn_chunks = dyn_chunks_of(edges, chunk_graph.as_deref());
+                if let Some(routes) = &route_ids {
+                    for request in &mut emit_data.dyn_chunks {
+                        request.module_id = routes[&request.module_id];
+                    }
+                }
             }
             if self.component_factories {
                 federation_factories::defer_dynamic_shares(&mut emit_data);
@@ -7671,6 +7701,9 @@ impl IncrementalBundler {
                 );
             }
             if let Some(css) = &out.css {
+                if let Some(names) = &out.local_classes {
+                    local_classes.insert(plans[i].id, Arc::clone(names));
+                }
                 collected_css.push((plans[i].id, (**css).clone()));
             }
             if static_session
@@ -7886,6 +7919,16 @@ impl IncrementalBundler {
                 &modules,
                 chunk_graph,
                 &collected_css,
+                // Hot updates, isolated chunks and federation require independent style ownership.
+                (!self.module_hot
+                    && !self.isolated_chunks
+                    && !self.component_factories
+                    && self.federation_entry_export.is_none()
+                    && self.federation_remotes.is_empty()
+                    && self.federation_shared.is_empty()
+                    && self.federation_shared_fallback_roots.is_empty()
+                    && self.federation_expose_roots.is_empty())
+                .then_some(&local_classes),
                 self.minify,
                 self.isolated_chunks,
             )
@@ -8199,6 +8242,7 @@ impl IncrementalBundler {
                         None
                     };
                 let (mut chunks, entry_chunk, mut delivery) = emit_chunks(
+                    self.browser_delivery.sharded,
                     &self.exec,
                     &bodies,
                     &factories,
@@ -8561,6 +8605,10 @@ impl IncrementalBundler {
         next_workers: &mut WorkerArtifacts,
     ) -> Result<String, String> {
         let options = crate::BuildOptions {
+            browser_delivery: crate::BrowserDelivery {
+                sharded: self.browser_delivery.sharded,
+                ..Default::default()
+            },
             project_root: self.project_root.clone(),
             resolve: self.resolve_options.clone(),
             define: self.define.to_vec(),
@@ -8632,7 +8680,10 @@ impl IncrementalBundler {
             return Err(format!("Worker build failed: {}", path.display()));
         }
         let bytes = output.bundle.into_bytes();
-        let name = crate::loader::asset_file_name(&path.with_extension("js"), &bytes);
+        let mut name = crate::loader::asset_file_name(&path.with_extension("js"), &bytes);
+        if self.browser_delivery.sharded {
+            name = format!("assets/workers/{name}");
+        }
         let start = assets.len();
         assets.push((owner, name.clone(), bytes));
         assets.extend(
@@ -8794,8 +8845,10 @@ impl IncrementalBundler {
                             .fs
                             .read(&path)
                             .map_err(|error| format!("{}: {error}", path.display()))?;
-                        let name =
-                            crate::loader::output_asset_name(&path, &bytes, self.isolated_chunks);
+                        let name = crate::loader::group_asset(
+                            crate::loader::output_asset_name(&path, &bytes, self.isolated_chunks),
+                            self.browser_delivery.sharded,
+                        );
                         assets.push((id, name.clone(), bytes));
                         Ok(name)
                     }
@@ -8808,7 +8861,11 @@ impl IncrementalBundler {
                             "{}{suffix}",
                             crate::loader::join_public_path(
                                 &self.public_path,
-                                &crate::resource_refs::encode_file_name(&name)
+                                &name
+                                    .split('/')
+                                    .map(crate::resource_refs::encode_file_name)
+                                    .collect::<Vec<_>>()
+                                    .join("/")
                             )
                         ),
                     )),
@@ -9810,7 +9867,12 @@ enum ModuleStyleUpdate {
     /// The module still owns its stable style slot, but its successful CSS result is now empty.
     Remove,
     /// The module owns a non-empty style payload that must be inserted or updated.
-    Upsert(Arc<String>, String, Option<SharedCssAssets>),
+    Upsert(
+        Arc<String>,
+        String,
+        Option<SharedCssAssets>,
+        Arc<Vec<String>>,
+    ),
 }
 
 struct OptimizeArtifact {
@@ -9848,6 +9910,7 @@ pub(crate) struct EmittedBody {
     pub(crate) generated_module_requests: Arc<Vec<GeneratedModuleRequest>>,
     pub(crate) runtime_names: GeneratedModuleRuntimeNames,
     pub(crate) css: Option<Arc<String>>,
+    local_classes: Option<Arc<Vec<String>>>,
     css_assets: Option<SharedCssAssets>,
     diagnostics: Vec<Diagnostic>,
     cacheable: bool,
@@ -9948,6 +10011,7 @@ impl Hash for EmittedBody {
         self.generated_module_requests.hash(state);
         self.runtime_names.hash(state);
         self.css.hash(state);
+        self.local_classes.hash(state);
         self.css_assets.hash(state);
         for diagnostic in &self.diagnostics {
             format!("{diagnostic:?}").hash(state);
@@ -10003,6 +10067,7 @@ mod emitted_body_hash_tests {
             generated_module_requests: Arc::new(Vec::new()),
             runtime_names: GeneratedModuleRuntimeNames::canonical(),
             css: None,
+            local_classes: None,
             css_assets: None,
             diagnostics: Vec::new(),
             cacheable: true,
@@ -10399,8 +10464,8 @@ fn optimize_module(
         })
         .collect::<Vec<_>>();
 
-    let (style, mut diagnostics) = cij
-        .map(|result| (result.style, result.diagnostics))
+    let (style, mut diagnostics, local_classes) = cij
+        .map(|result| (result.style, result.diagnostics, result.local_classes))
         .unwrap_or_default();
     let style_update = match style {
         Some(css) if css.is_empty() => ModuleStyleUpdate::Remove,
@@ -10424,6 +10489,7 @@ fn optimize_module(
                 Arc::new(result.css),
                 result.runtime,
                 (!result.assets.is_empty()).then(|| Arc::new(result.assets)),
+                Arc::new(local_classes),
             )
         }
         None => ModuleStyleUpdate::Absent,
@@ -10512,6 +10578,7 @@ fn emit_linked_body(
             generated_module_requests: Arc::new(Vec::new()),
             runtime_names: GeneratedModuleRuntimeNames::canonical(),
             css: None,
+            local_classes: None,
             css_assets: None,
             diagnostics: Vec::new(),
             cacheable: false,
@@ -10556,6 +10623,7 @@ fn emit_linked_body(
                 generated_module_requests: Arc::new(Vec::new()),
                 runtime_names: GeneratedModuleRuntimeNames::canonical(),
                 css: None,
+                local_classes: None,
                 css_assets: None,
                 diagnostics: vec![Diagnostic::error(format!(
                     "compiler finalization failed: {}",
@@ -10604,12 +10672,13 @@ fn emit_linked_body(
             ),
         }
     }
-    let css_assets = if let ModuleStyleUpdate::Upsert(_, runtime, assets) = &artifact.style_update {
-        code.push_str(runtime);
-        assets.clone()
-    } else {
-        None
-    };
+    let (css_assets, local_classes) =
+        if let ModuleStyleUpdate::Upsert(_, runtime, assets, names) = &artifact.style_update {
+            code.push_str(runtime);
+            (assets.clone(), Some(Arc::clone(names)))
+        } else {
+            (None, None)
+        };
     let css = (!artifact.inject_style)
         .then(|| match &artifact.style_update {
             ModuleStyleUpdate::Upsert(css, ..) => Some(css.clone()),
@@ -10622,6 +10691,7 @@ fn emit_linked_body(
         generated_module_requests: Arc::new(generated_module_requests),
         runtime_names,
         css_assets,
+        local_classes,
         css,
         diagnostics: Vec::new(),
         cacheable: true,
@@ -12803,6 +12873,7 @@ impl SplitRuntime<'_> {
 
 /// 多产物 emit：先渲染并 hash 非 entry chunk（体内无文件名 → hash 无环），再渲染内嵌 f/d 映射的 entry。
 fn emit_chunks(
+    sharded: bool,
     exec: &Executor,
     bodies: &[(u32, Arc<String>)],
     factories: &[Arc<FactoryPage>],
@@ -13055,6 +13126,7 @@ fn emit_chunks(
         federation_factories::registration(0, entry_id, &entries)
     } else {
         render_entry_chunk(
+            sharded,
             module_hot,
             &runtime,
             entry_id,
@@ -13150,6 +13222,7 @@ fn emit_chunks(
 
 /// entry chunk：启动运行时，安装映射和入口工厂，再运行入口并导出。
 fn render_entry_chunk(
+    sharded: bool,
     module_hot: Option<&[u32]>,
     runtime: &SplitRuntime<'_>,
     entry_id: u32,
@@ -13169,30 +13242,43 @@ fn render_entry_chunk(
     // 分割 runtime 跨 chunk 处理未知模块形态，必须使用 codegen 保留的 ESM marker；不能用
     // `default` 自有键猜测，因为合法 CJS 也可能导出 `{ default: value }`。
     let interop_star = interop_star_helper("interopStar", false);
-    let mut out =
-        match runtime {
-            SplitRuntime::Global(token) => {
-                // Only scoped containers install the asset context on this runtime.
-                let scoped =
-                    federation_entry_export_build_scoped && federation_entry_export.is_some();
-                let preload = !scoped
-                    && (dependencies.values().any(|deps| !deps.is_empty())
-                        || styles
-                            .iter()
-                            .any(|(&id, files)| id != 0 && !files.is_empty()));
-                let components = module_hot.map(|hot| {
-                    let ids = hot
-                        .iter()
-                        .map(|id| format!("{id}:1"))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    format!("  var hotComponents = {{{ids}}};\n")
-                });
-                let mut out = RUNTIME_ENTRY_PRELUDE
+    let mut out = match runtime {
+        SplitRuntime::Global(token) => {
+            // Only scoped containers install the asset context on this runtime.
+            let scoped = federation_entry_export_build_scoped && federation_entry_export.is_some();
+            let lazy_styles = !scoped
+                && styles
+                    .iter()
+                    .any(|(&id, files)| id != 0 && !files.is_empty());
+            let preload =
+                !scoped && (lazy_styles || dependencies.values().any(|deps| !deps.is_empty()));
+            let components = module_hot.map(|hot| {
+                let ids = hot
+                    .iter()
+                    .map(|id| format!("{id}:1"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("  var hotComponents = {{{ids}}};\n")
+            });
+            let mut out = RUNTIME_ENTRY_PRELUDE
+                .replace(
+                    "__WAKE_ENSURE__",
+                    if sharded {
+                        include_str!("incremental/sharded.js")
+                    } else {
+                        DEFAULT_ENSURE
+                    },
+                )
+                .replace("__WAKE_RESOURCE_LOADER__", wake_html::RESOURCE_LOADER)
                 .replace("__WAKE_COMPONENTS__", components.as_deref().unwrap_or(""))
-                .replace("__WAKE_DISCOVER__", if module_hot.is_some() {
-                    "if (module.hot && hotComponents[id]) module.hot.discover(module.exports); "
-                } else { "" })
+                .replace(
+                    "__WAKE_DISCOVER__",
+                    if module_hot.is_some() {
+                        "if (module.hot && hotComponents[id]) module.hot.discover(module.exports); "
+                    } else {
+                        ""
+                    },
+                )
                 .replace(
                     "__WAKE_DEV_MODULE__",
                     if module_hot.is_some() {
@@ -13221,19 +13307,42 @@ fn render_entry_chunk(
                     "__WAKE_FEDERATED_STYLE__",
                     if scoped { FEDERATED_STYLE } else { "" },
                 )
-                .replace("__WAKE_NS__", token)
+                .replace(
+                    "__WAKE_EXISTING_STYLE__",
+                    if lazy_styles { EXISTING_STYLE } else { "" },
+                )
+                .replace(
+                    "__WAKE_STYLE_HINT__",
+                    if lazy_styles {
+                        "if (as === \"style\" && existingStyle(hint.href)) return;"
+                    } else {
+                        ""
+                    },
+                )
+                .replace(
+                    "__WAKE_STYLE_REUSE__",
+                    if lazy_styles {
+                        "existingStyle(link.href) || "
+                    } else {
+                        ""
+                    },
+                )
                 .replace("__WAKE_INTEROP_STAR__", &interop_star);
-                if federation_entry_export_build_scoped
-                    && let Some((container, _)) = federation_entry_export
-                {
-                    out = scope_federation_entry_runtime(out, token, container);
-                    out.insert_str(0, VERIFIED_MODULE_HEADER);
-                    out.push_str("__wake__.federation = __wake_federation_asset_context__;\n");
-                }
-                out
+            if sharded && module_hot.is_none() && !scoped {
+                compact_registry::compact(&mut out, lazy_styles);
             }
-            SplitRuntime::Isolated(_) => delivery.unwrap().prelude.clone(),
-        };
+            out = out.replace("__WAKE_NS__", token);
+            if federation_entry_export_build_scoped
+                && let Some((container, _)) = federation_entry_export
+            {
+                out = scope_federation_entry_runtime(out, token, container);
+                out.insert_str(0, VERIFIED_MODULE_HEADER);
+                out.push_str("__wake__.federation = __wake_federation_asset_context__;\n");
+            }
+            out
+        }
+        SplitRuntime::Isolated(_) => delivery.unwrap().prelude.clone(),
+    };
     append_typed_runtime_services(
         &mut out,
         "__wake_require__",
@@ -13273,13 +13382,17 @@ fn render_entry_chunk(
             push_js_string(&mut out, public_path);
             out.push_str(";\n");
         }
-        let f_map = json_file_map(files);
-        let d_map = json_deps_map(dependencies);
-        let s_map = json_styles_map(styles);
-        out.push_str(&format!("__wake__.f = {f_map};\n"));
-        out.push_str(&format!("Object.assign(__wake__.d, {d_map});\n"));
-        out.push_str(&format!("Object.assign(__wake__.s, {s_map});\n"));
-        out.push_str(&format!("Object.assign(__wake__.x, {x_map});\n"));
+        if sharded {
+            out.push_str("__wake__.plan = /*WAKE_PLAN*/null;\n");
+        } else {
+            let f_map = json_file_map(files);
+            let d_map = json_deps_map(dependencies);
+            let s_map = json_styles_map(styles);
+            out.push_str(&format!("__wake__.f = {f_map};\n"));
+            out.push_str(&format!("Object.assign(__wake__.d, {d_map});\n"));
+            out.push_str(&format!("Object.assign(__wake__.s, {s_map});\n"));
+            out.push_str(&format!("Object.assign(__wake__.x, {x_map});\n"));
+        }
         out.push_str("__wake__.markLoaded(0);\n");
     }
     out.push_str("__wake__.register({\n");
@@ -13464,8 +13577,38 @@ fn token_from_parts<'a>(entry: &Path, parts: impl Iterator<Item = &'a str>) -> S
     format!("__wake_{:08x}__", hash.digest() as u32)
 }
 
+// Only the last stylesheet has the same cascade position as appending a link.
+// A preload or an inactive sheet cannot satisfy the script execution barrier.
+const EXISTING_STYLE: &str = r#"  function existingStyle(url) {
+    var nodes = document.querySelectorAll && document.querySelectorAll('style,link[rel~="stylesheet"]');
+    var node = nodes && nodes[nodes.length - 1];
+    if (!node || node.rel !== "stylesheet" || node.href !== url || node.disabled || node.title ||
+        (node.media && node.media !== "all")) return;
+    if (node.sheet && node.sheet.disabled) return;
+    if (node.__wakeStyleReady) return node.__wakeStyleReady;
+    if (node.sheet) return Promise.resolve();
+  }
+"#;
+
 // Hint only requests that would otherwise wait. Real elements still own
 // stylesheet order, script execution, failures and retries.
+const DEFAULT_ENSURE: &str = r#"  function ensure(cid) {
+    if (chunkPromises[cid]) return chunkPromises[cid];
+    var deps = W.d[cid] || [];
+    var expose = W.x[cid];
+__WAKE_PRELOAD_ASSETS__    var p = Promise.all(deps.map(ensure)).then(function () {
+      return Promise.all((W.s[cid] || []).map(function (file) { return loadStyle(file, expose); }));
+    }).then(function () {
+      var file = W.f[cid];
+      if (file == null) throw new Error("wake: unknown chunk " + cid);
+      return loadFile(file, expose);
+    });
+    chunkPromises[cid] = p;
+    p.catch(function () { if (chunkPromises[cid] === p) delete chunkPromises[cid]; });
+    return p;
+  }
+"#;
+
 const PRELOAD_ASSETS: &str = r#"    if (!W.nreq && typeof document !== "undefined" && W.f[cid] != null &&
         (deps.length || (W.s[cid] && W.s[cid].length))) {
       var preload = function (file, as) {
@@ -13473,6 +13616,7 @@ const PRELOAD_ASSETS: &str = r#"    if (!W.nreq && typeof document !== "undefine
           var hint = document.createElement("link");
           if (!hint.relList || !hint.relList.supports || !hint.relList.supports("preload")) return;
           hint.rel = "preload"; hint.as = as; hint.href = W.publicPath + file;
+          __WAKE_STYLE_HINT__
           var links = document.querySelectorAll && document.querySelectorAll('link[rel="preload"][as="' + as + '"]');
           if (links && Array.prototype.some.call(links, function (link) { return link.href === hint.href; })) return;
           hint.onload = hint.onerror = function () { hint.remove(); };
@@ -13531,7 +13675,7 @@ const FEDERATED_CONTEXT: &str = r#"      if (localDevelopment) {
         if (!(contexts instanceof Map)) {
           var contextError = new Error("wake federation development asset context registry is unavailable");
           contextError.code = "FED_RUNTIME_ABI";
-          rej(contextError); return;
+          return Promise.reject(contextError);
         }
         contexts.set(url, Object.freeze({ name: W.federation.name, buildId: W.federation.buildId,
           generation: W.federation.generation, fileName: file, kind: "javascript", developmentLocal: true }));
@@ -13583,51 +13727,30 @@ __WAKE_DEV_MODULE__    cache[id] = module;
   __WAKE_INTEROP_STAR__
   function register(mods) { for (var k in mods) if (!modules[k]) modules[k] = mods[k]; }
   function markLoaded(cid) { if (!chunkPromises[cid]) chunkPromises[cid] = Promise.resolve(); }
-  function loadFile(file, expose) {
+__WAKE_RESOURCE_LOADER__  function loadFile(file, expose) {
     if (W.nreq) {
       return new Promise(function (res, rej) {
         try { W.nreq(W.npath.resolve(W.ndir, file)); res(); } catch (e) { rej(e); }
       });
     }
-__WAKE_FEDERATED_SCRIPT__    return new Promise(function (res, rej) {
-      var s = document.createElement("script");
-      var url = W.publicPath + file;
-__WAKE_FEDERATED_CONTEXT__      s.src = url; s.async = true;
-      s.onload = function () { res(); };
-      s.onerror = function () { rej(new Error("wake: failed to load chunk " + file)); };
-      (document.head || document.getElementsByTagName("head")[0] || document.documentElement).appendChild(s);
-    });
+__WAKE_FEDERATED_SCRIPT__    var s = document.createElement("script");
+    var url = W.publicPath + file;
+__WAKE_FEDERATED_CONTEXT__    s.src = url; s.async = true;
+    return loadResource(s, "chunk " + file);
   }
-  function loadStyle(file, expose) {
+__WAKE_EXISTING_STYLE__  function loadStyle(file, expose) {
     if (stylePromises[file]) return stylePromises[file];
     if (W.nreq || typeof document === "undefined") return Promise.resolve();
-__WAKE_FEDERATED_STYLE__    var p = new Promise(function (res, rej) {
-      var link = document.createElement("link");
-      link.rel = "stylesheet"; link.href = W.publicPath + file;
-      link.onload = function () { res(); };
-      link.onerror = function () { rej(new Error("wake: failed to load style " + file)); };
-      (document.head || document.getElementsByTagName("head")[0] || document.documentElement).appendChild(link);
-    });
+__WAKE_FEDERATED_STYLE__    var link = document.createElement("link");
+    link.rel = "stylesheet"; link.href = W.publicPath + file;
+    var p = __WAKE_STYLE_REUSE__loadResource(link, "style " + file);
     stylePromises[file] = p;
-    p.catch(function () { if (stylePromises[file] === p) delete stylePromises[file]; });
-    return p;
-  }
-  function ensure(cid) {
-    if (chunkPromises[cid]) return chunkPromises[cid];
-    var deps = W.d[cid] || [];
-    var expose = W.x[cid];
-__WAKE_PRELOAD_ASSETS__    var p = Promise.all(deps.map(ensure)).then(function () {
-      return Promise.all((W.s[cid] || []).map(function (file) { return loadStyle(file, expose); }));
-    }).then(function () {
-      var file = W.f[cid];
-      if (file == null) throw new Error("wake: unknown chunk " + cid);
-      return loadFile(file, expose);
+    p.catch(function () {
+      if (stylePromises[file] === p) delete stylePromises[file];
     });
-    chunkPromises[cid] = p;
-    p.catch(function () { if (chunkPromises[cid] === p) delete chunkPromises[cid]; });
     return p;
   }
-  // async 模块的 require 返回 Promise，需先解包再取命名空间（同步模块保持原时序）。
+__WAKE_ENSURE__  // async 模块的 require 返回 Promise，需先解包再取命名空间（同步模块保持原时序）。
   function nsOf(m) { return m && typeof m.then === "function" ? m.then(interopStar) : interopStar(m); }
   function dynImport(cid, id) {
     if (cid == null) return Promise.resolve(nsOf(require(id)));

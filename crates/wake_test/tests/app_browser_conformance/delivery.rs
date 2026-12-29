@@ -15,6 +15,7 @@ struct State {
     with_cookie: BTreeSet<String>,
     metadata: Vec<String>,
     deny: BTreeSet<String>,
+    fail_once: BTreeSet<String>,
     failures: BTreeMap<String, u16>,
     hold: Option<String>,
     held: BTreeSet<String>,
@@ -105,7 +106,10 @@ impl Host {
                                 "Access-Control-Allow-Origin: {allow}\r\nAccess-Control-Allow-Credentials: true\r\n"
                             );
                         }
-                        if let Some(&fault) = st.failures.get(name) {
+                        if st.fail_once.remove(name) {
+                            status = 503;
+                            data.clear();
+                        } else if let Some(&fault) = st.failures.get(name) {
                             match fault {
                                 1 => mime = "text/plain",
                                 2 => {
@@ -965,7 +969,7 @@ fn p2_invalid_html_digest_and_replaced_runtime_cannot_boot() {
         assert_eq!(
             page.evaluate("[!!window.demo,!!window.poisoned,!!window.bootFailure]")
                 .unwrap(),
-            json!([false, false, !damage_entry])
+            json!([false, false, true])
         );
         assert_eq!(
             host.requests()
@@ -975,4 +979,33 @@ fn p2_invalid_html_digest_and_replaced_runtime_cannot_boot() {
             1
         );
     }
+}
+
+#[test]
+#[ignore = "requires an installed system Chromium browser"]
+fn entry_retry_preserves_csp_and_integrity() {
+    let driver = browser();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = publish(root, "/", secure(), "A", 0);
+    let entry = manifest["entry"].as_str().unwrap();
+    let host = Host::start(&root.join("dist"));
+    let nonce = "cnNwLWZpcnN0";
+    {
+        let mut state = host.state.lock().unwrap();
+        state.nonce = nonce.to_owned();
+        state.fail_once.insert(entry.to_owned());
+    }
+    let (_ctx, page) = page_at(&driver, &format!("{}/", host.origin));
+    assert_eq!(
+        host.requests()
+            .iter()
+            .filter(|p| p.ends_with(entry))
+            .count(),
+        2
+    );
+    let scripts = page
+        .evaluate("Array.from(document.scripts, n => [n.nonce, n.crossOrigin, !!n.integrity])")
+        .unwrap();
+    assert_eq!(scripts, json!([[nonce, "use-credentials", true]]));
 }

@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use wake_common::{Diagnostic, FileSystem};
 use wake_ecma_codegen::ModuleRequestKind;
 
+mod asset_routes;
+pub use asset_routes::asset_routes;
 mod chunk;
 mod concat;
 mod css_metadata;
@@ -23,6 +25,7 @@ mod incremental;
 pub use hot::HotSnapshot;
 pub use incremental::DeferredChunk;
 pub use incremental::dependency_center::dependency_versions;
+pub use incremental::{reverse_lookup, route_decoder};
 pub mod library;
 mod loader;
 mod resource_refs;
@@ -79,6 +82,8 @@ pub struct Bundler {
 /// Experimental browser delivery policy frozen for one build session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BrowserDelivery {
+    /// Emit the application linker slot for bounded asset plans.
+    pub sharded: bool,
     pub integrity: bool,
     pub credentials: bool,
     pub layered: bool,

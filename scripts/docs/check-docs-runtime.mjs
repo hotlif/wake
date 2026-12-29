@@ -29,7 +29,15 @@ export function hasReactRuntime(code) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const dir = process.argv[2]
-  const scripts = readdirSync(dir, { recursive: true }).filter(file => /\.[cm]?js$/.test(file))
+  const files = readdirSync(dir, { recursive: true })
+  const scripts = files.filter(file => /\.[cm]?js$/.test(file))
+  const home = readFileSync(join(dir, 'index.html'), 'utf8')
+  if (!files.includes('wake-sw.js') || files.includes('manifest.json') ||
+      !files.some(file => file.endsWith('m.bin')) ||
+      !home.includes('/assets/startup/entry.js?wake=') ||
+      !home.includes('/assets/chunks/')) {
+    throw new Error('The Wake site must publish versioned startup and route assets with Service Worker support')
+  }
   if (!scripts.length) throw new Error('No Wake Docs JavaScript found')
   for (const file of scripts) {
     if (hasReactRuntime(readFileSync(join(dir, file), 'utf8'))) {
