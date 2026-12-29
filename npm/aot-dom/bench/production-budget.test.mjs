@@ -108,3 +108,17 @@ test('the repeated card entry uses only the flat template renderer', () => {
     assert.throws(() => checkProduction(cases, limits), /Expected a closed DOM template/)
   }
 })
+
+test('delivery overhead and application size have independent ceilings', () => {
+  const cases = fixture()
+  const item = cases[0]
+  item.application = structuredClone({ js: item.js, initial: item.initial })
+  item.js.raw += 1024
+  item.initial.gzip += 2048
+  checkProduction(cases, budget)
+  item.initial.gzip++
+  assert.throws(() => checkProduction(cases, budget), /delivered initial.gzip/)
+  item.initial.gzip--
+  item.application.js.raw++
+  assert.throws(() => checkProduction(cases, budget), /explicit native js.raw/)
+})

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -190,7 +190,7 @@ const bad = <Counter {...props} step="wrong" />
 
 async function browser(app, expected, exercise) {
   const dist = join(app, 'dist')
-  const { chunks } = JSON.parse(read(join(dist, 'manifest.json')))
+  const chunks = readdirSync(dist, {recursive:true}).map(file => file.replaceAll('\\','/')).filter(file => file.endsWith('.js'))
   let html = read(join(dist, 'index.html'))
   // A probe in the application module would invalidate the closed-mount proof.
   if (exercise) html = html.replace('</body>', `<script>
@@ -200,7 +200,8 @@ async function browser(app, expected, exercise) {
   </script></body>`)
   const files = new Map([['/', html]])
   for (const file of chunks) files.set('/' + file, read(join(dist, file)))
-  const server = createServer(({ url }, response) => {
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, 'http://localhost/').pathname
     if (!files.has(url)) return response.writeHead(404).end()
     response.setHeader('Content-Type', url === '/' ? 'text/html' : 'text/javascript')
     response.end(files.get(url))

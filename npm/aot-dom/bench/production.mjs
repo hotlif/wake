@@ -1,3 +1,4 @@
+import { browserOutput } from './browser-output.mjs'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -106,6 +107,19 @@ function footprint(files) {
   return { files: files.length, raw, gzip, brotli }
 }
 
+// Keep AOT compiler ceilings independent of the shared browser transport.
+// The outer report still measures every byte the browser needs at startup.
+const registration = readFileSync(join(repo, 'crates/wake_app/src/asset_delivery/register.js'))
+function applicationBytes(html, scripts, styles) {
+  const core = scripts.map(bytes => bytes.subarray(-registration.length).equals(registration)
+    ? bytes.subarray(0, bytes.length - registration.length) : bytes)
+  const shell = Buffer.from(html.toString()
+    .replace(/<script data-wake-retry="\d+">[\s\S]*?<\/script>\n/, '')
+    .replace(/((?:href|src)="\/)assets\/startup\//g, '$1')
+    .replace(/\?wake=[a-f0-9]{32}(?=")/g, ''))
+  return { js: footprint(core), initial: footprint([shell, ...core, ...styles]) }
+}
+
 function build(mode, name, source) {
   if (/\bimport\s*\(/.test(source)) throw new Error('Only eager fixture sources are supported')
   const cwd = join(scratch, mode, name)
@@ -127,16 +141,17 @@ function build(mode, name, source) {
   if (result.status !== 0) throw new Error(`Wake build failed, see ${log}`)
   const read = path => readFileSync(join(cwd, 'dist', path))
   const html = read('index.html')
-  const { entry, chunks, assets } = JSON.parse(read('manifest.json'))
+  const { entry, chunks, assets } = browserOutput(join(cwd, 'dist'))
   // These programs contain no lazy imports. Wake may put a generated bootstrap
   // in front of the application, so account for *all* emitted JS/CSS once.
   const linked = new Set([...html.toString().matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)=["']\/?([^"']+)["']/gi)]
-    .map(match => match[1]))
+    .map(match => match[1].split('?')[0]))
   const css = [...new Set(assets.filter(file => file.endsWith('.css')))]
   if (!chunks.includes(entry) || !linked.has(entry)) {
     throw new Error('Unexpected entry dependencies in ' + cwd)
   }
   const scripts = [...new Set(chunks)].map(read)
+  const styles = css.map(read)
   const markers = {
     ...(name === 'templateCards' ? { domTemplate: 'domTemplate', jsxObjects: 'jsxText', enumerate: 'Object.keys(' } : {}),
     diagnostics: 'Repeated AOT DOM task', microtask: 'queueMicrotask', progressive: 'Invalid frameBudgetMs', keyed: 'Duplicate key:', hooks: 'AOT DOM hook called outside',
@@ -146,7 +161,8 @@ function build(mode, name, source) {
     memo: 'Circular AOT DOM derivation', measurements: 'failedMeasurements', selection: '.selectedIndex',
   }
   return {
-    mode, name, js: footprint(scripts), initial: footprint([html, ...scripts, ...css.map(read)]),
+    mode, name, js: footprint(scripts), initial: footprint([html, ...scripts, ...styles]),
+    application: applicationBytes(html, scripts, styles),
     markers: Object.keys(markers).filter(key => scripts.some(file => file.includes(markers[key]))),
   }
 }
