@@ -150,7 +150,7 @@ for (const { directory, value: packageManifest } of manifests) {
       './browser/service-worker-handler',
       './browser/wasm',
       './test',
-      './test/dom',
+      './test/browser',
       './internal/components-runtime',
       './package.json',
     ]) {

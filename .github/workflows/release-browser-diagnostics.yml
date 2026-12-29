@@ -54,11 +54,11 @@ jobs:
           cat > visual.browser.test.mjs <<'JS'
           import {jsx} from '@crab-dev/aot-dom/jsx-runtime';
           import {test,expect} from '@crab-dev/wake/test';
-          import {render,screen} from '@crab-dev/wake/test/dom';
+          import {render} from '@crab-dev/wake/test/browser';
           test('local browser runtime',async()=>{
             await render(jsx('button',{'aria-label':'Ready',style:{width:'120px',height:'48px'},children:'Ready'}));
-            expect(screen.getByRole('button',{name:'Ready'}).textContent).toBe('Ready');
-            await expect(screen.getByRole('button',{name:'Ready'})).toMatchScreenshot('local-ready');
+            expect(document.querySelector('button').textContent).toBe('Ready');
+            await expect(document.querySelector('button')).toMatchScreenshot('local-ready');
           });
           JS
           node node_modules/@crab-dev/wake/dist/bin/wake.mjs test visual.browser.test.mjs --serial --browser-path "$WAKE_RELEASE_BROWSER_PATH" --reporter json --output browser-result.json

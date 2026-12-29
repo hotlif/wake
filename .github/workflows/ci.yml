@@ -571,7 +571,7 @@ jobs:
         env: &v8-test-env
           CARGO_NET_OFFLINE: "true"
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -Ctarget-feature=+crt-static -Dlinker-messages
-      - name: AOT DOM fast and browser adapter conformance
+      - name: AOT DOM browser component conformance
         run: cargo test --locked --offline -p wake_test ${{ matrix.v8_target }} --test aot_dom_conformance -- --ignored --nocapture --test-threads=1
         env: *v8-test-env
       - name: Wake Federation host and remote Chromium E2E
@@ -842,7 +842,7 @@ jobs:
       - run: corepack yarn npm:typecheck:src
       - if: contains(fromJSON(needs.plan.outputs.jobs), 'dom-tests')
         run: |
-          ./target/debug/wake test npm/aot-dom/test/*.test.mjs --environment dom --serial
+          ./target/debug/wake test npm/aot-dom/test/*.test.mjs --environment browser --serial
           corepack yarn workspace @crab-dev/aot-dom typecheck
       - if: contains(fromJSON(needs.plan.outputs.jobs), 'runtime')
         run: |

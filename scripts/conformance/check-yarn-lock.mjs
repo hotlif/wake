@@ -85,17 +85,4 @@ for (const [path, current] of allManifests) {
   }
 }
 
-for (const [name, version] of Object.entries({
-  'happy-dom': '21.0.4',
-  'entities': '7.0.1',
-  'whatwg-mimetype': '3.0.0',
-  'buffer-image-size': '0.6.4',
-  'ws': '8.23.2',
-})) {
-  const requested = manifest.dependencies?.[name] ?? manifest.devDependencies?.[name]
-  if (requested !== version) throw new Error(`package.json must exactly pin ${name}@${version}`)
-  const locked = Object.values(lock).find((entry) => entry?.resolution === `${name}@npm:${version}`)
-  if (!locked) throw new Error(`yarn.lock must contain ${name}@npm:${version}`)
-}
-
 console.log(`Yarn 4.19 PnP lock validated (${workspaces.size} workspaces).`)
