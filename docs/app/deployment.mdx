@@ -31,7 +31,7 @@ npm run build
 | --- | --- |
 | HTML | 短缓存或重新验证 |
 | `wake-sw.js` | 与 HTML 同级，允许浏览器重新验证 |
-| `assets/` 下携带 `wake` 或 `release` 的 URL | 按完整查询参数区分版本，保留旧版本响应 |
+| `assets/` 下携带 `wake`、`shard` 或 `release` 的 URL | 按完整查询参数区分版本，保留旧版本响应 |
 | 内容哈希资源 | 长缓存，可使用 immutable |
 | 固定名称公开文件 | 根据更新要求设置缓存 |
 | `/api` 请求 | 交给生产网关，不依赖开发代理 |
