@@ -147,7 +147,10 @@
     return memo(requests,cid,function() {return acquire(cid);});
   }
   function warm() {
-    if (healthy() && !document.hidden) W.plan.warm.forEach(function(id) {
+    if (!healthy() || document.hidden) return;
+    var sw = navigator.serviceWorker;
+    if (sw && sw.controller) sw.controller.postMessage("wake:warm-tables");
+    W.plan.warm.forEach(function(id) {
       table(id,true).catch(function(){});
     });
   }

@@ -1403,6 +1403,7 @@ fn sharded_idle_budget_and_parallel_downloads() {
         const network=window.fetch;
         window.fetch=async (url,opts)=>{
             tables.push(opts.priority);
+            if (window.blockLocal && url.includes('/01/')) await new Promise(resolve=>{window.localReady=resolve});
             if (url.includes('/02/')) await new Promise(resolve=>{window.unblock=resolve});
             return network(url,opts);
         };
@@ -1415,6 +1416,12 @@ fn sharded_idle_budget_and_parallel_downloads() {
             &format!("import './shared.js';export const value='{name}';"),
         );
     }
+    write(root, "a.css", "body{--early:loaded}");
+    write(
+        root,
+        "a.js",
+        "import './shared.js';import './a.css';export const value='a';",
+    );
     write(root, "shared.js", "window.shared=true;");
     let result = build(
         BuildOptions {
@@ -1444,7 +1451,15 @@ fn sharded_idle_budget_and_parallel_downloads() {
             while (!window.idle) await new Promise(r=>setTimeout(r,10));
             idle();
             const before=tables.slice();
+            window.blockLocal = navigator.connection.effectiveType === '4g';
             const result=routes[0]();
+            if (window.blockLocal) {
+                while (!window.localReady || !['a.js','a.css'].every(name=>
+                    performance.getEntriesByType('resource').some(e=>e.name.includes('/'+name+'?wake='))))
+                    await new Promise(r=>setTimeout(r,10));
+                if (getComputedStyle(document.body).getPropertyValue('--early')) throw Error('CSS applied before validation');
+                localReady();
+            }
             while (!window.unblock || !performance.getEntriesByType('resource').some(e=>e.name.includes('/a.js?wake=')))
                 await new Promise(r=>setTimeout(r,10));
             const speculative=!!document.querySelector('link[rel="preload"][href*="/shared.js?"]');

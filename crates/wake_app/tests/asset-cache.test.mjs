@@ -54,16 +54,38 @@ function browser() {
     let done
     handlers.activate({ waitUntil(p) { done = p } })
     await done
-    return (id, length = 10, control = 'public') => {
+    function send(request) {
+      let ready, stored
+      handlers.fetch({ request, respondWith(p) { ready = p }, waitUntil(p) { stored = p } })
+      return { ready, stored }
+    }
+    const get = (id, length = 10, control = 'public') => {
       const body = 'x'.repeat(length)
       const hash = createHash('sha256').update(body).digest('hex').slice(0, 32)
       const url = scope + 'assets/startup/' + id + '.js?wake=' + hash
       const request = { url, body, headers: new Headers({'Cache-Control': control}),
         destination: 'script', method: 'GET', mode: 'cors', credentials: 'same-origin' }
-      let ready, stored
-      handlers.fetch({ request, respondWith(p) { ready = p }, waitUntil(p) { stored = p } })
-      return { ready, stored }
+      return send(request)
     }
+    get.table = (id, revision = 0) => {
+      const body = new Uint8Array(64)
+      const view = new DataView(body.buffer)
+      view.setUint32(16, 0x574b4d33)
+      view.setUint32(20, id * 2, true)
+      body[63] = revision
+      body.set(createHash('sha256').update(body.subarray(16)).digest().subarray(0, 16))
+      const hash = Buffer.from(body.subarray(0, 16)).toString('hex')
+      return send({ url: scope + 'assets/chunks/01/0' + id.toString(16) + '/m.bin?shard=' + hash,
+        method: 'GET', headers: new Headers(), destination: '', body })
+    }
+    get.message = async data => {
+      let value, pending
+      handlers.message({ data, source: {url: scope}, ports: [{postMessage(v) { value = v }}],
+        waitUntil(p) { pending = p } })
+      await pending
+      return value
+    }
+    return get
   }
   return { start, entries, cache, sizes, history, meta, downloads: () => downloads }
 }
@@ -230,4 +252,39 @@ test('a changed version cannot inherit the former version’s protected slot', a
   assert.equal(b.downloads(), prior)
   await resume('app', 11).stored
   assert.equal(b.downloads(), prior + 1)
+})
+
+test('shard tables survive scans, coalesce loads and warm only previous exact versions', async () => {
+  const b = browser()
+  const get = await b.start(2048)
+  const one = get.table(1)
+  const two = get.table(1)
+  await Promise.all([one.stored, two.stored])
+  assert.equal(b.downloads(), 1)
+  assert.equal((await get.message('wake:table-stats')).joined, 1)
+  await get.table(2).stored
+  await get.table(3).stored
+  for (let i = 0; i < 40; i++) await get(i, 100).stored
+  const restart = await b.start(2048)
+  const before = b.downloads()
+  await restart.message('wake:warm-tables')
+  assert.equal(b.downloads(), before)
+  await restart.table(1).stored
+  await restart.table(2).stored
+  await restart.table(3).stored
+  assert.equal(b.downloads(), before)
+  await restart.table(1, 1).stored
+  assert.equal(b.downloads(), before + 1)
+  const stats = await restart.message('wake:table-stats')
+  assert.deepEqual({...stats}, {hits: 3, misses: 1, joined: 0, warmHits: 2})
+})
+
+test('no persistence means no table prewarming or history writes', async () => {
+  const b = browser()
+  const get = await b.start(0)
+  await get.table(1).stored
+  await get.message('wake:warm-tables')
+  await get.table(1).stored
+  assert.equal(b.downloads(), 2)
+  assert.equal(b.entries.size + b.history.size, 0)
 })

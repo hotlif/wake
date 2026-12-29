@@ -5,6 +5,14 @@ const pending = new Map();
 const asset = /^assets\/(?:startup\/[^/?#]+|chunks\/0[12]\/0[a-f0-9]+\/[a-f0-9]{16}\/[^/?#]+)\.(?:js|css)\?wake=([a-f0-9]{32})$/;
 const table = /^assets\/chunks\/0([12])\/0([a-f0-9]+)\/m\.bin\?(shard|release)=([a-f0-9]{32})$/;
 
+const tableStats = {hits:0, misses:0, joined:0, warmHits:0};
+self.addEventListener("message", event => {
+  if (!event.source?.url?.startsWith(scope)) return;
+  if (event.data === "wake:table-stats") event.ports[0]?.postMessage({...tableStats});
+  if (event.data === "wake:warm-tables" && MAX_CACHE_BYTES)
+    event.waitUntil(openAssets().then(cache => cache?.warmTables()).catch(() => {}));
+});
+
 function hex(bytes) {
   return Array.from(bytes, b => b.toString(16).padStart(2,"0")).join("");
 }
@@ -13,7 +21,12 @@ async function download(request, version, metadata, task) {
   const path = request.url.slice(scope.length);
   const key = !metadata && path.startsWith("assets/chunks/")
     ? scope + "assets/.wake-cache/" + path.split("/").slice(-2).join("/") : request.url;
+  const warmed = metadata && cache?.warmed.has(key);
   const cached = cache && await cache.match(key).catch(() => null);
+  if (metadata) {
+    if (cached) tableStats.hits++; else tableStats.misses++;
+    if (warmed && cached) tableStats.warmHits++;
+  }
   if (cached) {
     task.history = cache.checkpoint();
     return cached.url === request.url ? cached : new Response(cached.body, {headers:cached.headers});
@@ -48,6 +61,7 @@ self.addEventListener("fetch", event => {
   if (request.destination !== destination) return;
   const key = request.url + " " + request.mode + " " + request.credentials;
   let task = pending.get(key);
+  if (task && metadata) tableStats.joined++;
   if (!task) {
     task = {};
     pending.set(key, task);

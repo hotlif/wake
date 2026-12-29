@@ -50,6 +50,9 @@ class AssetCache {
     this.bytes = this.hotBytes = 0;
     this.ghosts = new Set();
     this.tags = new Map();
+    this.warmed = new Map();
+    this.tableBytes = 0;
+    this.tableCount = 0;
     this.saving = Promise.resolve();
   }
 
@@ -98,6 +101,7 @@ class AssetCache {
       if (i <= order[0]) {
         this.hot.set(url, size);
         this.hotBytes += size;
+        this.trackTable(url, size, 1);
       } else cold.set(url, size);
     }
     // New entries since the checkpoint are the most recent cold entries.
@@ -135,21 +139,49 @@ class AssetCache {
       this.bytes += size;
     }
     this.restoreOrder(await order);
+
     if (this.bytes > MAX_CACHE_BYTES || this.cold.size + this.hot.size > maxEntries)
       await this.trim(lowWater, maxEntries);
     return this;
   }
 
+  trackTable(url, bytes, delta) {
+    if (!url.includes("/m.bin?")) return;
+    this.tableBytes += delta * bytes;
+    this.tableCount += delta;
+  }
+
+  // Read only exact, previously protected versions. The idle pass never fetches
+  // from the network, promotes an entry or records a demand hit.
+  async warmTables() {
+    if (this.warmed.size) return;
+    let budget = 16384;
+    const recent = Array.from(this.hot.keys()).reverse();
+    for (const url of recent) {
+      const size = this.hot.get(url);
+      if (!url.includes("/m.bin?") || size > budget) continue;
+      budget -= size;
+      this.warmed.set(url, this.cache.match(url).catch(() => null));
+      if (this.warmed.size === 2) break;
+    }
+    await Promise.all(this.warmed.values());
+  }
+
   forget(url) {
     const size = this.hot.get(url) ?? this.cold.get(url) ?? 0;
-    if (this.hot.delete(url)) this.hotBytes -= size;
+    if (this.hot.delete(url)) {
+      this.hotBytes -= size;
+      this.trackTable(url, size, -1);
+    }
     this.cold.delete(url);
     this.bytes -= size;
     return size;
   }
 
   async match(url) {
-    const response = await this.cache.match(url);
+    const warmed = this.warmed.get(url);
+    this.warmed.delete(url);
+    const response = (warmed && await warmed) || await this.cache.match(url);
     if (!response || !(this.cold.has(url) || this.hot.has(url))) return response;
     const size = this.forget(url);
     this.promote(url, size);
@@ -164,6 +196,7 @@ class AssetCache {
     }
     this.hot.set(url, size);
     this.hotBytes += size;
+    this.trackTable(url, size, 1);
     this.balance();
   }
 
@@ -173,6 +206,7 @@ class AssetCache {
       const [oldest, bytes] = this.hot.entries().next().value;
       this.hot.delete(oldest);
       this.hotBytes -= bytes;
+      this.trackTable(oldest, bytes, -1);
       this.cold.set(oldest, bytes);
     }
   }
@@ -183,6 +217,7 @@ class AssetCache {
       if (!url) break;
       await this.cache.delete(url);
       this.forget(url);
+      this.warmed.delete(url);
       this.remember(this.tags.get(url));
       this.tags.delete(url);
     }
@@ -222,10 +257,13 @@ class AssetCache {
     }
     this.forget(url);
     this.tags.set(url, tag);
-    if (returning) this.promote(url, size);
+    // Bound first-touch promotion so a scan cannot crowd out popular JS/CSS.
+    const priority = url.includes("/m.bin?") && this.tableCount < 128 &&
+      this.tableBytes + size <= MAX_CACHE_BYTES / 8;
+    if (returning || priority) this.promote(url, size);
     else this.cold.set(url, size);
     this.bytes += size;
-    return returning;
+    return returning || priority;
   }
 }
 
