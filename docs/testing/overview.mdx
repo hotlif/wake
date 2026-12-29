@@ -19,36 +19,35 @@ Wake Test 是 Wake 内置的测试工具。把测试写在源码旁边，用 `wa
 
 ```tsx title="src/Counter.test.tsx"
 import { expect, test } from "@crab-dev/wake/test";
-import { render, screen, userEvent } from "@crab-dev/wake/test/dom";
+import { render } from "@crab-dev/wake/test/browser";
 import { Counter } from "./Counter";
 
 test("点击后显示新计数", async () => {
-  await render(<Counter />);
-  const user = userEvent.setup();
-  const button = screen.getByRole("button", { name: "点击次数：0" });
-  await user.click(button);
-  const updated = screen.getByRole("button", { name: "点击次数：1" });
-  expect(updated).toBeInTheDocument();
+  const { document, mouse } = await render(<Counter />);
+  const button = document.querySelector("button")!;
+  await mouse.click(button);
+  const updated = document.querySelector("button")!;
+  expect(updated.textContent).toBe("点击次数：1");
 });
 ```
 
 先按[项目结构](/app/project-structure)拆出 `src/Counter.tsx`。把测试保存在它旁边，然后从项目根目录运行。
 
 ```bash
-npx wake test src/Counter.test.tsx --environment dom --serial
+npx wake test src/Counter.test.tsx --environment browser --serial
 ```
 
-看到一个用例通过后，试着把预期次数改为 2。测试会在查找按钮时失败，因为用户只点了一次。把预期值改回 1，再运行一次。如果组件还要保留原来的按钮，可以像 [AOT DOM 入门](/app/aot-dom-intro)那样比较两次查询得到的节点。
+看到一个用例通过后，试着把预期次数改为 2。测试会在检查按钮文字时失败，因为用户只点了一次。把预期值改回 1，再运行一次。如果组件还要保留原来的按钮，可以像 [AOT DOM 入门](/app/aot-dom-intro)那样比较两次查询得到的节点。
 
 ## 选择合适的环境
 
 | 想验证什么 | 从哪里开始 |
 | --- | --- |
-| 计算结果、异常和异步返回值 | 在 `dom` 环境中直接[测试函数](/testing/first-test)，无需挂载界面 |
-| 输入、点击和条件显示 | 用 `render` 挂载组件，通过可访问名称[查询页面](/testing/dom) |
-| 焦点、布局、样式和截图 | 选择 [`browser` 环境](/testing/environments)，用本机安装的 Chrome、Edge 或 Chromium 验证 |
+| 计算结果、异常和异步返回值 | 在 `v8` 环境中直接[测试函数](/testing/first-test)，无需挂载界面 |
+| 输入、点击和条件显示 | 用 `render` 挂载组件，通过原生 DOM API[查询页面](/testing/dom) |
+| 焦点、布局、样式和截图 | 选择 [`browser` 环境](/testing/environments)，用 Chrome for Testing 验证 |
 
-测试用的 `test`、`expect` 和 `describe` 需要从 `@crab-dev/wake/test` 显式导入。组件辅助函数来自 `@crab-dev/wake/test/dom`。迁移其他测试框架时，先核对[配置](/testing/configuration)、[模拟依赖](/testing/mocks)和[断言](/testing/assertions)的支持范围。
+测试用的 `test`、`expect` 和 `describe` 需要从 `@crab-dev/wake/test` 显式导入。组件辅助函数来自 `@crab-dev/wake/test/browser`。迁移其他测试框架时，先核对[配置](/testing/configuration)、[模拟依赖](/testing/mocks)和[断言](/testing/assertions)的支持范围。
 
 ## 开发时监听，发布前检查
 

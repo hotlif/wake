@@ -61,7 +61,7 @@ npx wake docs test . --reporter json --output reports/demos.json
 ```
 
 首版只验证单站 Demo 的初始渲染；工作区聚合配置会明确拒绝，请分别指定子项目根目录。
-需要系统 Chrome、Edge 或 Chromium；外部网络不开放，Demo 应使用本地确定性资源。
+默认使用 Chrome for Testing，支持通过 `--browser-path` 指定浏览器。外部网络不开放，Demo 应使用本地确定性资源。
 浏览器 locale、timezone、sandbox、设备比例和超时沿用 `[test]` 配置；主题与视口由本命令矩阵指定。
 退出码沿用测试命令：成功 0、测试失败 1、配置/构建/宿主错误 2、取消 130。
 

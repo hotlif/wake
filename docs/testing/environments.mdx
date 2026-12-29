@@ -1,39 +1,66 @@
 +++
-title = "选择 DOM 或浏览器环境"
-description = "普通交互用 DOM 环境，布局和截图用真实浏览器。"
+title = "选择 V8 或浏览器环境"
+description = "用 V8 测试逻辑，用 Chrome for Testing 测试组件。"
 kind = "guide"
 status = "experimental"
 +++
 
-# 选择 DOM 或浏览器环境
+# 选择 V8 或浏览器环境
 
-测试文本和交互时先使用 DOM 环境；需要检查 CSS、元素位置或截图时，切换到 browser 环境。
-
-## 如何选择
-
-| 需要证明的行为 | 环境 |
-| --- | --- |
-| 函数返回值、组件条件渲染、props 更新 | dom |
-| 用户操作后文本和可访问状态变化 | 优先 dom，涉及浏览器语义时用 browser |
-| 元素几何位置、CSS 和媒体查询 | browser |
-| 原生输入、焦点移动、导航、截图 | browser |
-
-DOM 环境提供 Wake 支持范围内的 Window 和 Document，不是完整浏览器。它的通过结果不代表样式布局正确。browser 使用系统安装的 Chrome、Edge 或 Chromium，为 suite 创建独立 BrowserContext。
-
-## 运行浏览器测试
-
-沿用 Counter 测试，文件名改为 `Counter.browser.test.tsx`，并在配置中纳入 `browser_include`；或显式运行：
+普通测试在嵌入式 V8 里运行，没有 `window` 或 `document`。将组件测试命名为 `*.browser.test.tsx` 即可使用 Chrome for Testing。也可以通过 `--environment browser` 运行其他文件。
 
 ```bash
-npx wake test src/Counter.browser.test.tsx --environment browser --serial
+npx wake test src/Counter.browser.test.tsx
 ```
 
-发现不到浏览器时通过 `--browser-path` 指定本机可执行文件。`--headful` 用于观察测试过程。Wake 不会在运行期替项目下载浏览器；本地支持范围不要求项目使用 Wake 发布 CI 固定的某个主版本。
+## 固定浏览器版本
 
-## 环境配置
+无需配置时，Wake 使用随工具版本固定的 Chrome for Testing `159.0.8154.112`。只运行 V8 测试时不会启动或下载浏览器。
+
+```toml title="wake.config.toml"
+[test]
+browser = "159.0.8154.112"
+```
+
+需要覆盖多个版本时，把同一个字段改为数组。
+
+```toml title="wake.config.toml"
+[test]
+browser = ["131.0.6778.204", "159.0.8154.112"]
+```
+
+使用四段完整版本号。Wake 按配置顺序去重，编译一次，逐版本运行浏览器测试。每个版本共用一个浏览器进程，每个测试文件使用独立的 BrowserContext。普通测试只运行一次。查看终端中的版本标签或 JSON 的 `suites[].environment.browser.version` 确认实际版本。
+
+首次运行从 Google 官方存储下载到用户缓存目录。可用 `WAKE_BROWSER_CACHE` 指定缓存位置。缓存命中后无需联网。离线环境可提前填充缓存，或用 `--browser-path` 直接指定本机 Chrome、Edge 或 Chromium。指定路径时需移除版本配置。`--headful` 会显示浏览器窗口。
+
+## 在真实页面中测试组件
+
+在 `*.browser.test.tsx` 中从 `@crab-dev/wake/test/browser` 导入 `render`。可以通过 `--browser-path` 指定已经安装的 Chrome for Testing。
+
+```tsx title="src/Counter.browser.test.tsx"
+import { expect, test } from "@crab-dev/wake/test";
+import { render } from "@crab-dev/wake/test/browser";
+import { Counter } from "./Counter";
+
+test("点击后更新计数", async () => {
+  const { document, mouse } = await render(<Counter />);
+  const button = document.querySelector("button")!;
+  await mouse.click(button);
+  expect(button.textContent).toBe("点击次数：1");
+});
+```
+
+`document` 和 `window` 是当前页面的原生对象。用 `document.querySelector` 可以查找页面中的弹层，限定到本次挂载时用 `container.querySelector`。查询同步返回，找不到元素时返回 `null`。等待异步更新时，可以从同一入口导入 `waitFor`，在回调中重新查询并断言。
+
+`await rerender(next)` 在同一容器中重新挂载组件。用例结束时 Wake 自动清理，也可以提前调用 `await unmount()`。通过 `render(ui, { container })` 传入的容器会保留。
+
+## 高级配置
+
+需要设置视口时，改用下表并把版本写进 `versions`。
 
 ```toml title="wake.config.toml"
 [test.browser]
+versions = ["159.0.8154.112"]
 headless = true
 sandbox = true
 viewport = { width = 1280, height = 720, device_scale_factor = 1.0 }

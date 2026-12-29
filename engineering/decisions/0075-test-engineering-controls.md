@@ -17,7 +17,7 @@ Wake Test 已有原生测试内核，但宿主简化哈希、覆盖率仅包含�
 
 ## Invariants
 
-- 整轮生命周期由 wake_test 在独立 fast DOM realm 中执行，setup 和 teardown 共用该 realm；
+- 整轮生命周期由 wake_test 在独立 V8 realm 中执行，setup 和 teardown 共用该 realm；
   每次 run/watch 重跑均重新建立。teardown 在 setup、测试或取消失败后仍尽力执行，受独立 deadline 约束。
   phase 之间暂停 Wake 拥有的计时器，结束时取消残留任务，不引入独立后台事件循环。
 - retries 默认零，只重试普通测试回调失败，重新执行 beforeEach/afterEach 和清理；不吞掉超时、

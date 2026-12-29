@@ -13,14 +13,14 @@ status = "experimental"
 
 ```text
 wake test [PATTERN...] [--root DIR] [--name-pattern TEXT] [--project NAME]
-          [--environment auto|dom|browser] [--watch] [--changed | --changed-since REF | --related PATH...]
+          [--environment auto|v8|browser] [--watch] [--changed | --changed-since REF | --related PATH...]
           [--coverage] [--update-snapshots] [--serial] [--workers COUNT]
           [--bail [COUNT]] [--shard INDEX/TOTAL] [--seed SEED] [--shuffle]
           [--reporter pretty|json|junit] [--output FILE] [--allow-no-tests]
           [--browser-path FILE] [--headful]
 ```
 
-测试文件必须从 `@crab-dev/wake/test` 或 `@crab-dev/wake/test/dom` 显式导入 API。Wake 不注入
+测试文件必须从 `@crab-dev/wake/test` 或 `@crab-dev/wake/test/browser` 显式导入 API。Wake 不注入
 测试全局变量，也不接受 camelCase 别名、自定义 runner/plugin 路径、`--config` 或初始化命令。
 项目配置只读取 `--root` 下发现的 `wake.config.toml`；命令行覆盖对应的 `[test]` 值。
 

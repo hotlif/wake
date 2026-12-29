@@ -36,9 +36,8 @@ Wake 不导出 `jest` 命名空间，也不执行 Deno、Node 或 Jest 测试运
 - `wake_ecma_vm` 是唯一可直接依赖 crates.io 中校验和锁定的 `deno_core` 包的 Wake crate；
   `deno_v8` 保持为来自 crates.io 的传递依赖。它拥有产品中立的嵌入式 V8 isolate/realm、Promise
   任务队列、终止及稳定诊断门面。Deno CLI 和 `deno test` 不是产品依赖。
-- `wake_js_runtime` 拥有 Wake 模块标识、预处理、解析适配器、宿主操作及快速 DOM 环境生命周期。
-  其 DOM 实现是固定版本、私有且经 Wake 适配的基础层，不承诺公开兼容 jsdom、Happy DOM 或浏览器。
-- `wake_test_browser` 拥有系统 Chromium 系浏览器发现、版本报告、启动、CDP 传输、隔离
+- `wake_js_runtime` 拥有 Wake 模块标识、预处理、解析适配器、宿主操作及独立 V8 环境生命周期。
+- `wake_test_browser` 拥有 Chrome for Testing 的固定版本下载、缓存与显式浏览器路径解析、版本报告、启动、CDP 传输、隔离
   BrowserContext、经认证的回环资源、真实输入、网络拦截、截图和精确 V8 覆盖率。它不拥有发现、
   断言、快照或报告器策略，且绝不依赖 `wake_test`。
 - `wake_test_contract` 是可序列化测试选项、结果、诊断及版本化测试宿主线路的唯一所有者。它不依赖
@@ -51,9 +50,7 @@ Wake 不导出 `jest` 命名空间，也不执行 Deno、Node 或 Jest 测试运
 - `wake_app` 仍是 CLI 与 Node 调用方配置、启动、观察、取消和关闭测试会话时共同经过的产品边界。
   它只链接 `wake_test_contract`，以独立进程启动测试宿主，绝不链接运行器、JavaScript 运行时或嵌入式 V8。
 
-默认快速环境为每个套件创建全新的 V8 realm、模块注册表、Window 和 Document。DOM 基础层在 React 与
-React DOM 求值前安装，保持同 realm 构造函数标识，设置 `IS_REACT_ACT_ENVIRONMENT`，将计时器和网络
-委托给 Wake，并在套件结束后完全销毁。其兼容承诺仅限于 Wake 的版本化 React/DOM 一致性清单。
+默认逻辑环境为每个套件创建全新的 V8 realm 与模块注册表。组件测试在真实的 Chrome for Testing 页面执行，每个版本共享一个进程，每个套件使用独立 BrowserContext。
 
 浏览器环境启动或附加到显式选择的 Chrome、Edge 或 Chromium 可执行文件。一个浏览器进程可以复用，
 但每个套件都获得新的 BrowserContext 和页面。可执行文件标识与版本属于诊断、结果和缓存标识的一部分。

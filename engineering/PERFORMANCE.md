@@ -2534,13 +2534,13 @@ zlib 归档。首次访问时解压。已解析的内置依赖可并行转译，
 
 Windows x64，Core i9-10900K，Rust 1.100.1，Node 24.24.0。普通用例断言
 `expect(42).toBe(42)`，默认环境同样会初始化 DOM。显式 DOM 用例使用
-`@crab-dev/wake/test/dom` 的 `render` 和 AOT DOM 的 `jsx` 创建按钮，用
+`@crab-dev/wake/test/browser` 的 `render` 和 AOT DOM 的 `jsx` 创建按钮，用
 `screen.getByRole('button', { name: 'Ready' })` 检查文本。每次校验用例名、
 执行次数、断言数、环境、seed、测试结果和泄漏列表。
 
 ```powershell
 node node_modules/@crab-dev/wake/dist/bin/wake.mjs test basic.test.mjs --serial --reporter json --seed 42
-node node_modules/@crab-dev/wake/dist/bin/wake.mjs test dom.test.mjs --serial --reporter json --seed 42 --environment dom
+node node_modules/@crab-dev/wake/dist/bin/wake.mjs test dom.test.mjs --serial --reporter json --seed 42 --environment browser
 ```
 
 CLI 从新建 Node 进程计至退出。Node API 每轮在新进程中创建 `createTestContext`，

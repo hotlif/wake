@@ -139,7 +139,7 @@ useEffect(() => {
 | --- | --- |
 | 依赖与类型 | 移除旧渲染器及其类型包，安装同版的 @crab-dev/aot-dom。按 [TypeScript 配置](/app/aot-dom-typescript) 设置 jsxImportSource。 |
 | 入口与组件 | 用 mount 挂载，保存并调用返回的清理函数。组件函数只在挂载时执行，随状态更新的逻辑放到动态绑定或 useEffect 中。 |
-| 组件测试 | 从 `@crab-dev/wake/test/dom` 导入工具。`render(ui)` 的 `rerender(next)` 会重新挂载，`renderComponent(Component, props)` 的 `updateProps(nextProps)` 会保留实例。见[组件测试](/testing/dom)。 |
+| 组件测试 | 从 `@crab-dev/wake/test/browser` 导入工具。`render(ui)` 的 `rerender(next)` 会重新挂载。见[组件测试](/testing/dom)。 |
 | 联邦组件 | 使用 @crab-dev/wake/federation/dom。共享组件的宿主和远端需要协调根包及两个 JSX 入口。 |
 | Lint | 组件预设改为 aot-dom@1，聚合预设改为 all@2。 |
 
