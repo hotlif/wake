@@ -30,11 +30,15 @@ test("点击一次，更新原按钮上的计数", async () => {
 });
 ```
 
+## 验证方式
+
 ```bash
 npx wake test src/Counter.browser.test.tsx
 ```
 
-应看到 1 个测试通过。`toBe(button)` 比较节点身份，如果用新按钮替换原节点，即使文字正确也会失败。
+应看到 1 个测试通过。临时移除 Counter 的点击处理器再运行，计数应停在 0，最后一条断言会失败。恢复处理器后，测试应再次通过。
+
+`toBe(button)` 比较节点身份，如果用新按钮替换原节点，即使文字正确也会失败。
 
 ## 查询与等待
 
@@ -53,3 +57,13 @@ await waitFor(() => {
 `render(ui, { wrapper, container })` 接受可选的包装组件和挂载容器。`await rerender(next)` 会在同一容器中重新挂载，组件状态随之重置。每个用例结束时自动清理，也可调用 `await unmount()` 提前卸载。调用方传入的容器会保留。
 
 [配置 Chrome for Testing 和多版本运行](/testing/environments)。
+
+## 常见错误
+
+- 如果提示当前环境无法使用 `render`，检查文件名是否以 `.browser.test.tsx` 结尾。也可以在命令中加上 `--environment browser`。
+- 如果按钮查询返回 `null`，先确认组件已经挂载。对于异步出现的按钮，在 `waitFor` 中重新查询。TypeScript 的 `!` 不会等待元素出现。
+- 如果点击失败并提示按钮被遮挡，先关闭遮挡按钮的弹层，再重新查询并点击。
+
+## 下一步
+
+[构建应用并通过 HTTP 预览 dist](/app/production-build)。
