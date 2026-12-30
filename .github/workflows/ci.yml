@@ -1,9 +1,10 @@
 name: CI
 
-# PR 按改动选择检查。定时、手动、[full ci] 和未知变更保留完整回归。
+# 普通 PR 快速反馈。合并队列、canary、定时、手动和 [full ci] 保留完整回归。
 # 独立 performance 工作流对 PR 的 5% 差异给出提醒，并对兼容基准中达到 15% 且置信区间确认的回退复测后阻断。
 
 on:
+  merge_group:
   push:
     branches: [canary]
   pull_request:
@@ -64,10 +65,10 @@ jobs:
       - run: corepack yarn npm:build
         env:
           CARGO_NET_OFFLINE: "true"
-      - if: (contains(fromJSON(needs.plan.outputs.jobs), 'native') || contains(fromJSON(needs.plan.outputs.jobs), 'runtime'))
+      - if: contains(fromJSON(needs.plan.outputs.jobs), 'fast') || (contains(fromJSON(needs.plan.outputs.jobs), 'native') || contains(fromJSON(needs.plan.outputs.jobs), 'runtime'))
         run: node --test npm/aot-dom/bench/production-budget.test.mjs scripts/conformance/check-aot-dom-peers.test.mjs
       - name: Check AOT DOM production sizes and runtime dependencies
-        if: (contains(fromJSON(needs.plan.outputs.jobs), 'native') || contains(fromJSON(needs.plan.outputs.jobs), 'runtime'))
+        if: contains(fromJSON(needs.plan.outputs.jobs), 'fast') || (contains(fromJSON(needs.plan.outputs.jobs), 'native') || contains(fromJSON(needs.plan.outputs.jobs), 'runtime'))
         run: node npm/aot-dom/bench/production.mjs ./target/debug/wake
       - name: Verify sandboxed micro-apps
         if: (contains(fromJSON(needs.plan.outputs.jobs), 'native') || contains(fromJSON(needs.plan.outputs.jobs), 'runtime')) && hashFiles('npm/federation/package.json') != ''
@@ -88,7 +89,12 @@ jobs:
           path: ${{ runner.temp }}/wake
           if-no-files-found: error
       - run: git diff --exit-code -- crates/wake_app/assets/federation-runtime.mjs
+      - if: contains(fromJSON(needs.plan.outputs.jobs), 'fast')
+        run: node --test scripts/ci/*.test.mjs
+      - if: contains(fromJSON(needs.plan.outputs.jobs), 'fast')
+        run: corepack yarn release:check
       - uses: actions/upload-artifact@v7
+        if: ${{ !contains(fromJSON(needs.plan.outputs.jobs), 'fast') }}
         with:
           name: wake-js-libraries
           path: |
@@ -292,7 +298,7 @@ jobs:
 
   fmt:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'rust')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'fast') || contains(fromJSON(needs.plan.outputs.jobs), 'rust')
     name: rustfmt
     runs-on: ubuntu-latest
     steps:

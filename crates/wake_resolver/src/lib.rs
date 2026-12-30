@@ -98,6 +98,7 @@ pub struct ResolutionProfile {
 #[derive(Default)]
 struct Generation {
     paths: AppendIndex<(PathBuf, ResolutionKey), Result<PathBuf, ResolveErrorKind>>,
+    effect_rules: AppendIndex<PathBuf, Option<Arc<EffectRules>>>,
     package_configs: AppendIndex<PathBuf, Option<PackageConfig>>,
     module_identities: AppendIndex<PathBuf, Option<Arc<PackageOwner>>>,
     package_contexts: AppendIndex<PathBuf, Option<String>>,
@@ -152,6 +153,42 @@ struct PackageConfig {
     name: Option<String>,
     version: Option<String>,
     peer_dependencies: Vec<String>,
+    effects: Option<Arc<EffectRules>>,
+}
+
+#[derive(Debug)]
+struct EffectRules {
+    root: PathBuf,
+    patterns: Vec<glob::Pattern>,
+}
+
+impl EffectRules {
+    fn parse(root: &Path, value: &OrderedJsonValue) -> Option<Self> {
+        let patterns = match value {
+            OrderedJsonValue::Bool(false) => vec![],
+            OrderedJsonValue::Array(items) => items
+                .iter()
+                .map(|item| {
+                    let raw = item.as_str()?;
+                    // Fall back to effectful for unsupported glob dialects.
+                    if raw.starts_with('!') || raw.contains(['{', '}', '\\', '(', ')']) {
+                        return None;
+                    }
+                    let pattern = raw.strip_prefix("./").unwrap_or(raw);
+                    if raw.contains('/') {
+                        glob::Pattern::new(pattern).ok()
+                    } else {
+                        glob::Pattern::new(&format!("**/{pattern}")).ok()
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        Some(Self {
+            root: root.to_owned(),
+            patterns,
+        })
+    }
 }
 
 impl PackageConfig {
@@ -165,7 +202,7 @@ impl PackageConfig {
 #[derive(Clone, Debug)]
 enum OrderedJsonValue {
     Null,
-    Bool,
+    Bool(bool),
     Number,
     String(String),
     Array(Vec<OrderedJsonValue>),
@@ -219,8 +256,8 @@ impl<'de> Deserialize<'de> for OrderedJsonValue {
                 Ok(OrderedJsonValue::Null)
             }
 
-            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
-                Ok(OrderedJsonValue::Bool)
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(OrderedJsonValue::Bool(value))
             }
 
             fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
@@ -1192,6 +1229,52 @@ impl Resolver {
             .entry(&self.options.main_fields)
     }
 
+    /// Reuse the package metadata already read during resolution.
+    pub fn package_name_at(&self, root: &Path) -> Option<String> {
+        self.read_package_config(&root.join("package.json"))?.name
+    }
+
+    /// Only a valid declaration in the nearest package can authorize skipping evaluation.
+    pub fn declared_side_effect_free(&self, path: &Path) -> bool {
+        let Some(start) = path.parent() else {
+            return false;
+        };
+        let generation = self.cache.load();
+        let rules = if let Some(cached) = generation.effect_rules.get(start) {
+            cached.clone()
+        } else {
+            let mut rules = None;
+            for dir in start.ancestors() {
+                if dir.ends_with("node_modules") {
+                    break;
+                }
+                let manifest = dir.join("package.json");
+                if self.fs.is_file(&manifest) {
+                    rules = self
+                        .read_package_config(&manifest)
+                        .and_then(|config| config.effects);
+                    break;
+                }
+            }
+            generation
+                .effect_rules
+                .insert(start.to_owned(), rules.clone());
+            rules
+        };
+        let Some(rules) = rules else { return false };
+        let Some(relative) = path.strip_prefix(&rules.root).ok().and_then(Path::to_str) else {
+            return false;
+        };
+        let options = glob::MatchOptions {
+            require_literal_separator: true,
+            ..glob::MatchOptions::new()
+        };
+        !rules
+            .patterns
+            .iter()
+            .any(|pattern| pattern.matches_with(relative, options))
+    }
+
     fn read_package_config(&self, pkg: &Path) -> Option<PackageConfig> {
         let generation = self.cache.load();
         if let Some(config) = generation.package_configs.get(pkg) {
@@ -1230,6 +1313,10 @@ impl Resolver {
                     .get("version")
                     .and_then(OrderedJsonValue::as_str)
                     .map(str::to_owned),
+                effects: json
+                    .get("sideEffects")
+                    .and_then(|value| EffectRules::parse(pkg.parent()?, value))
+                    .map(Arc::new),
                 peer_dependencies,
             })
         });

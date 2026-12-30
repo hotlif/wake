@@ -2811,6 +2811,8 @@ fn portable_summary(
 /// convergence can therefore re-plan chunks without invalidating semantic optimization.
 #[derive(Clone, Hash, PartialEq, Eq, Default)]
 struct OptimizeLinkerData {
+    associated_style: Option<String>,
+    removable_requests: Vec<String>,
     discarded_calls: Vec<Span>,
     /// Deterministic BFS module identity. Combined with parser-local `SymbolId` values only inside
     /// the codegen task; it is never persisted as a semantic identifier.
@@ -3208,6 +3210,8 @@ pub struct IncrementalBundler {
 /// 扫描完成的一个模块记录。
 #[derive(Clone)]
 struct ModuleRec {
+    associated_style: Option<String>,
+    side_effect_free: bool,
     path: PathBuf,
     federation_resolution_context: FederationResolutionContext,
     /// 内容键 `hash(源类型 ‖ 源文本)`——跨进程稳定，作缓存主键。
@@ -3472,6 +3476,7 @@ enum ScanInput {
 
 /// BFS 一层内的一个待处理模块（读文件后、resolve 前）。
 struct LayerItem {
+    associated_style: Option<String>,
     early: Option<Box<ParsedLayerResult>>,
     id: u32,
     path: PathBuf,
@@ -3491,6 +3496,7 @@ struct LayerItem {
 /// 拆两遍是为把昂贵的 resolve（FS 探测）从串行的 id 分配/建图记账中剥出来并行——而 id 分配顺序
 /// （= 模块序 × 依赖序）在 Pass 2 严格复刻原单层循环，故产物逐字节不变。
 struct PendingModule {
+    associated_style: Option<String>,
     id: u32,
     path: PathBuf,
     federation_resolution_context: FederationResolutionContext,
@@ -4494,7 +4500,8 @@ impl IncrementalBundler {
         let Ok(loaded) = load_source(self.fs.as_ref(), &path, opts) else {
             return false;
         };
-        if loaded.source == previous.source
+        if loaded.associated_style == previous.associated_style
+            && loaded.source == previous.source
             && loaded.source_type == previous.source_type
             && loaded
                 .css_warnings
@@ -4651,6 +4658,16 @@ impl IncrementalBundler {
                 }
             }
             return None;
+        }
+
+        // Resource edges are attached after parsing. A structural change must
+        // re-resolve the graph even when the JS bytes stayed identical.
+        for (id, _, result) in loaded_batches.iter().flatten() {
+            let (loaded, _, _) = result.as_ref().ok()?;
+            let module = graph.modules.get(id)?;
+            if loaded.associated_style.is_some() || module.associated_style.is_some() {
+                return None;
+            }
         }
 
         struct RefreshItem {
@@ -5496,6 +5513,7 @@ impl IncrementalBundler {
                             );
                             let src = loaded.source.as_ref();
                             let st = loaded.source_type;
+                            let associated_style = loaded.associated_style.clone();
                             let module_assets = loaded.assets.clone();
                             let css = loaded.css.clone();
                             // 带外产物：超阈值资源文件（JS import 的资源 + CSS `url()` 引出的
@@ -5556,6 +5574,7 @@ impl IncrementalBundler {
                                 ))
                             };
                             layer.push(LayerItem {
+                                associated_style,
                                 early,
                                 id,
                                 path,
@@ -5668,6 +5687,7 @@ impl IncrementalBundler {
             let mut complete = true;
             for it in layer {
                 let LayerItem {
+                    associated_style,
                     mut early,
                     id,
                     path,
@@ -5769,6 +5789,26 @@ impl IncrementalBundler {
                     }
                 };
 
+                // Parsed summaries are shared by source bytes. Attach the path-specific
+                // resource only to this graph instance, after replaying the summary.
+                let associated_style = associated_style.filter(|style| {
+                    !deps
+                        .iter()
+                        .any(|dep| dep.specifier == *style && dep.kind == DependencyKind::Import)
+                });
+                let deps = if let Some(style) = &associated_style {
+                    let mut resolved = deps.to_vec();
+                    resolved.push(ParsedDep {
+                        specifier: style.clone(),
+                        kind: DependencyKind::Import,
+                        span: Span::DUMMY,
+                        injected_polyfill: false,
+                    });
+                    Arc::from(resolved)
+                } else {
+                    deps
+                };
+
                 // Preserve BFS order even for a mixed page of cache hits,
                 // injected dependencies and fully discovered modules.
                 if !deps.is_empty() {
@@ -5804,6 +5844,7 @@ impl IncrementalBundler {
                     })
                 });
                 pending.push(PendingModule {
+                    associated_style,
                     id,
                     path,
                     federation_resolution_context,
@@ -6205,6 +6246,7 @@ impl IncrementalBundler {
             let mut candidates = Vec::new();
             for pm in pending {
                 let PendingModule {
+                    associated_style,
                     id,
                     path,
                     federation_resolution_context,
@@ -6377,6 +6419,11 @@ impl IncrementalBundler {
                     candidates.push(id);
                 }
                 let record = ModuleRec {
+                    associated_style,
+                    side_effect_free: self.tree_shaking
+                        && block_info.is_some_and(|b| b.is_esm && !b.observes_commonjs_bindings)
+                        && !crate::loader::is_css_path(&path)
+                        && self.resolver.declared_side_effect_free(&path),
                     path,
                     federation_resolution_context,
                     content_key,
@@ -9149,6 +9196,8 @@ impl IncrementalBundler {
             id.hash(&mut hasher);
             path_to_slash(&module.path).hash(&mut hasher);
             module.federation_resolution_context.hash(&mut hasher);
+            module.side_effect_free.hash(&mut hasher);
+            module.associated_style.hash(&mut hasher);
             module.dep_ids.hash(&mut hasher);
             module.external_deps.hash(&mut hasher);
             module.runtime_imports.hash(&mut hasher);
@@ -9355,7 +9404,20 @@ impl OptimizerInput {
             .collect();
         internal_esm_deps.sort_unstable();
         internal_esm_deps.dedup();
+        let removable_requests = rec
+            .dep_ids
+            .iter()
+            .filter(|dep| {
+                dep.request.kind == ModuleRequestKind::StaticImport
+                    && modules
+                        .get(&dep.module_id)
+                        .is_some_and(|target| target.side_effect_free)
+            })
+            .map(|dep| dep.request.specifier.clone())
+            .collect();
         let data = OptimizeLinkerData {
+            removable_requests,
+            associated_style: rec.associated_style.clone(),
             module_id: id,
             deps: rec.dep_ids.clone(),
             internal_esm_deps,
@@ -10365,6 +10427,11 @@ fn optimize_module(
     optimize_options.module_name = Some(options.module_name.clone());
 
     let mut link_facts = OptimizeLinkFacts::default();
+    let mut removable = data.removable_requests.clone();
+    if let Some(output) = &cij {
+        removable.retain(|specifier| !output.style_providers.contains(specifier));
+    }
+    link_facts.set_request_policy(&removable, data.associated_style.as_deref());
     link_facts.set_aot_imports(&data.aot_imports);
     for request in &data.internal_esm_deps {
         link_facts.add_internal_esm_request(

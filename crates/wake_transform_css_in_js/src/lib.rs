@@ -26,6 +26,8 @@ pub enum CssInJs<'a> {
 }
 
 pub struct CssOutput {
+    /// JS providers whose styles are still needed after static substitution.
+    pub style_providers: Vec<String>,
     pub edits: TransformEdits,
     /// None leaves the existing slot untouched. An empty string removes it.
     pub style: Option<String>,
@@ -72,12 +74,42 @@ impl Transform for CssInJs<'_> {
         }
         let publish =
             result.owns_style_slot && !result.diagnostics.iter().any(Diagnostic::is_error);
+        let imported = match *self {
+            Self::Bundle { imported, .. } | Self::Library { imported, .. } => imported,
+        };
+        let mut style_providers = Vec::new();
+        if publish && !result.css.is_empty() && !imported.is_empty() {
+            for (local, request, _) in wake_css_in_js::value::collect_imports(program, interner) {
+                if imported
+                    .get(&local)
+                    .is_some_and(|v| uses_style(v, &result.css))
+                    && !style_providers.contains(&request)
+                {
+                    style_providers.push(request);
+                }
+            }
+        }
         CssOutput {
+            style_providers,
             edits,
             style: publish.then_some(result.css),
             local_classes: result.local_classes,
             diagnostics: result.diagnostics,
         }
+    }
+}
+
+// Only generated identifiers carry stylesheet provenance. Ordinary tokens
+// (including strings with the same spelling) do not keep a module alive.
+fn uses_style(value: &wake_css_in_js::StaticValue, css: &str) -> bool {
+    use wake_css_in_js::StaticValue::*;
+    match value {
+        Keyframes(name) | Class(name) => css.contains(name),
+        Variable { key, .. } => css.contains(key),
+        Obj(values) => values.iter().any(|(_, v)| uses_style(v, css)),
+        Arr(values) => values.iter().any(|v| uses_style(v, css)),
+        Frozen(v) | Checked(v) => uses_style(v, css),
+        _ => false,
     }
 }
 

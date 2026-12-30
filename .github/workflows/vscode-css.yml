@@ -1,6 +1,7 @@
 name: Crab CSS VS Code
 
 on:
+  merge_group:
   pull_request:
     paths:
       - 'Cargo.toml'
@@ -83,6 +84,7 @@ env:
 
 jobs:
   verify:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[full ci]')
     runs-on: ubuntu-24.04
     # rust-cache includes RUST_BACKTRACE in the CI bench-smoke key.
     env:
@@ -148,6 +150,7 @@ jobs:
         if: ${{ !contains(fromJSON(steps.scope.outputs.jobs || '[]'), 'architecture') }}
 
   extension-host:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[full ci]')
     runs-on: ubuntu-24.04
     # rust-cache includes RUST_BACKTRACE in the CI bench-smoke key.
     env:

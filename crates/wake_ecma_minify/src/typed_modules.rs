@@ -74,6 +74,10 @@ pub enum TypedModuleMode {
 /// Optimizer-stage policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedModuleOptions {
+    /// Static targets the linker proved safe to skip when no binding remains.
+    pub removable_requests: Vec<String>,
+    /// Resource evaluated with the owner, after its source dependencies.
+    pub associated_request: Option<String>,
     pub mode: TypedModuleMode,
     pub module_id: TypedModuleId,
     /// `true` represents the absence of linker liveness information. `false` makes `roots`
@@ -92,6 +96,8 @@ pub struct TypedModuleOptions {
 impl Default for TypedModuleOptions {
     fn default() -> Self {
         Self {
+            removable_requests: Vec::new(),
+            associated_request: None,
             mode: TypedModuleMode::PreserveEsm,
             module_id: TypedModuleId(0),
             preserve_all_exports: true,
@@ -865,7 +871,8 @@ pub(crate) fn try_plan_readable_effects(
     mut program: TypedProgram,
     options: &TypedModuleOptions,
 ) -> Result<(TypedProgram, Option<TypedModulePlan>), TypedModuleError> {
-    if options.mode != TypedModuleMode::BundledCommonJs
+    if options.associated_request.is_some()
+        || options.mode != TypedModuleMode::BundledCommonJs
         || !options.export_stars.is_empty()
         || !options.linker_liveness.roots.is_empty()
         || !program.symbols().is_empty()
@@ -951,7 +958,8 @@ pub(crate) fn try_plan_owned_trivial_bundled_module(
     options: &TypedModuleOptions,
 ) -> Result<(TypedProgram, Option<TypedModulePlan>), TypedModuleError> {
     debug_assert!(working.validate().is_ok());
-    if options.mode != TypedModuleMode::BundledCommonJs
+    if options.associated_request.is_some()
+        || options.mode != TypedModuleMode::BundledCommonJs
         || options.preserve_all_exports
         || !options.linker_liveness.roots.is_empty()
         || !working.symbols().is_empty()
@@ -2240,6 +2248,23 @@ fn lower_esm_to_common_js(
         replace_program_statement(program, statement, &replacements)?;
     }
 
+    if let Some(specifier) = &options.associated_request {
+        let factory = SyntheticFactory::new(program);
+        let statement = request_statement(
+            &factory,
+            &plan.static_import_request,
+            specifier,
+            MODULE_ORIGIN,
+        )?;
+        let end = program.list(body).expect("validated body").items().len();
+        program.splice_list(body, end..end, &[statement])?;
+        plan.requests.push(TypedModuleRequestEdge {
+            specifier: specifier.clone(),
+            kind: TypedModuleRequestKind::StaticImport,
+            origin: MODULE_ORIGIN,
+        });
+    }
+
     if !options.export_stars.is_empty() && export_star_ordinal != options.export_stars.len() {
         return Err(module_error(
             TypedModulePhase::Plan,
@@ -2398,6 +2423,10 @@ fn lower_import_declaration(
 
     let has_live = entries.iter().any(|entry| entry.live);
     if !has_live {
+        if !entries.is_empty() && options.removable_requests.contains(&specifier) {
+            plan.requests.pop();
+            return Ok(Vec::new());
+        }
         let factory = SyntheticFactory::new(program);
         return Ok(vec![request_statement(
             &factory,
@@ -3083,6 +3112,10 @@ fn lower_export_declaration(
                     origin,
                 });
                 if retained.is_empty() {
+                    if options.removable_requests.iter().any(|s| s == specifier) {
+                        plan.requests.pop();
+                        return Ok(Vec::new());
+                    }
                     let factory = SyntheticFactory::new(program);
                     return Ok(vec![request_statement(
                         &factory,
@@ -3209,6 +3242,10 @@ fn lower_export_declaration(
             if let Some(name) = exported_name.as_deref()
                 && !exported_name_live(options, name)
             {
+                if options.removable_requests.contains(&specifier) {
+                    plan.requests.pop();
+                    return Ok(Vec::new());
+                }
                 let factory = SyntheticFactory::new(program);
                 return Ok(vec![request_statement(
                     &factory,
@@ -3243,6 +3280,10 @@ fn lower_export_declaration(
                 Some(LinkerExportStarResolution::Exact(names)) if names.is_empty()
             );
             if !keep_runtime || !keep_exact {
+                if options.removable_requests.contains(&specifier) {
+                    plan.requests.pop();
+                    return Ok(Vec::new());
+                }
                 let factory = SyntheticFactory::new(program);
                 return Ok(vec![request_statement(
                     &factory,

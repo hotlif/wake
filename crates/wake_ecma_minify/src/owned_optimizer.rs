@@ -862,6 +862,8 @@ fn typed_module_options(
         mode,
         module_id,
         preserve_all_exports: input.linker_liveness.is_none(),
+        removable_requests: input.removable_requests.clone(),
+        associated_request: input.associated_request.clone(),
         export_stars: input.linker_export_stars().to_vec(),
         observed_export_names,
         linker_liveness,
