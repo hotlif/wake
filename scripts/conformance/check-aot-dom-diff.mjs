@@ -51,7 +51,9 @@ function install(cwd, version) {
 function runSuite(cwd) {
   return new Promise((resolve, reject) => {
     const grouped = process.platform !== 'win32'
-    const child = spawn(cli, ['test', '--environment', 'dom', '--serial', '--update-snapshots'], {
+    const args = ['test', '--environment', 'browser', '--serial', '--update-snapshots']
+    if (process.env.WAKE_SYSTEM_BROWSER_PATH) args.push('--browser-path', process.env.WAKE_SYSTEM_BROWSER_PATH)
+    const child = spawn(cli, args, {
       cwd, detached: grouped, stdio: ['ignore', 'pipe', 'pipe'],
     })
     let log = ''
