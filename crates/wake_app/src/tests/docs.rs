@@ -227,6 +227,7 @@ fn docs_routes_preload_only_their_static_assets_under_the_site_base() {
 #[test]
 fn docs_site_uses_versioned_route_preloads_and_scoped_cache() {
     let fixture = Fixture::new("docs-cache");
+    fixture.write("public/logo.svg", "<svg/>");
     fixture.write(
         "wake.config.toml",
         "[html]\nservice_worker=true\n[browserCache]\nmaxSize='8MiB'",
@@ -261,6 +262,8 @@ fn docs_site_uses_versioned_route_preloads_and_scoped_cache() {
     .unwrap();
     let out = fixture.0.join("docs-dist");
     let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+    assert!(out.join("logo.svg").is_file());
+    assert!(out.join("assets/chunks/public").is_dir());
     assert!(html.contains("/guide/assets/startup/entry.js?wake="));
     assert!(!out.join("manifest.json").exists());
     assert!(

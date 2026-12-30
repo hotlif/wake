@@ -5737,8 +5737,19 @@ fn materialize_docs_leaf(
         &route_assets,
     )
     .map_err(|error| WakeError::new("WAKE_BUILD", error.to_string()))?;
-    wake_docs::copy_public_assets(&prepared.root, outdir)
+    let public = wake_docs::copy_public_assets_with_inventory(&prepared.root, outdir)
         .map_err(|error| WakeError::new("WAKE_IO", error.to_string()))?;
+    if sharded && prepared.config.browser_cache.max_size > 0 {
+        let files = public
+            .into_iter()
+            .map(|(path, bytes)| OutputFile {
+                path: path.to_string_lossy().replace('\\', "/"),
+                kind: OutputFileKind::Asset,
+                bytes: bytes as usize,
+            })
+            .collect::<Vec<_>>();
+        asset_delivery::public::publish(outdir, &files, prepared.config.browser_cache.max_size)?;
+    }
     application.result.files = docs_output_inventory(outdir)?;
     application.result.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(DocsBuildResult {

@@ -3545,14 +3545,28 @@ fn atomic_write_if_changed(path: &Path, content: &[u8]) -> Result<bool, DocsErro
 
 /// Copy public after bundling, rejecting collisions with generated output.
 pub fn copy_public_assets(root: &Path, outdir: &Path) -> Result<(), DocsError> {
-    let public = root.join("public");
-    if public.is_dir() {
-        copy_public_directory(&public, &public, outdir)?;
-    }
-    Ok(())
+    copy_public_assets_with_inventory(root, outdir).map(|_| ())
 }
 
-fn copy_public_directory(base: &Path, directory: &Path, outdir: &Path) -> Result<(), DocsError> {
+/// Return only files copied from public, relative to the published site root.
+pub fn copy_public_assets_with_inventory(
+    root: &Path,
+    outdir: &Path,
+) -> Result<Vec<(PathBuf, u64)>, DocsError> {
+    let public = root.join("public");
+    let mut copied = Vec::new();
+    if public.is_dir() {
+        copy_public_directory(&public, &public, outdir, &mut copied)?;
+    }
+    Ok(copied)
+}
+
+fn copy_public_directory(
+    base: &Path,
+    directory: &Path,
+    outdir: &Path,
+    copied: &mut Vec<(PathBuf, u64)>,
+) -> Result<(), DocsError> {
     for entry in fs::read_dir(directory)
         .map_err(|error| DocsError::Io(directory.to_path_buf(), error.to_string()))?
     {
@@ -3568,7 +3582,7 @@ fn copy_public_directory(base: &Path, directory: &Path, outdir: &Path) -> Result
             )));
         }
         if metadata.is_dir() {
-            copy_public_directory(base, &path, outdir)?;
+            copy_public_directory(base, &path, outdir, copied)?;
         } else if metadata.is_file() {
             let destination = outdir.join(path.strip_prefix(base).expect("public descendant"));
             if destination.exists() {
@@ -3578,8 +3592,14 @@ fn copy_public_directory(base: &Path, directory: &Path, outdir: &Path) -> Result
                 fs::create_dir_all(parent)
                     .map_err(|error| DocsError::Io(parent.to_path_buf(), error.to_string()))?;
             }
-            fs::copy(&path, &destination)
+            let size = fs::copy(&path, &destination)
                 .map_err(|error| DocsError::Io(destination, error.to_string()))?;
+            copied.push((
+                path.strip_prefix(base)
+                    .expect("public descendant")
+                    .to_owned(),
+                size,
+            ));
         } else {
             return Err(DocsError::InvalidConfig(format!(
                 "unsupported public asset entry: {}",
