@@ -13,7 +13,7 @@
 | `assets/chunks/` | 懒加载与共享 JS、CSS、分片表 | 校验 `wake`、`shard` 或 `release` |
 | `assets/images/`、`assets/fonts/`、`assets/media/` | 未内联图片、字体和影音 | 交给浏览器 |
 | `assets/files/`、`assets/workers/` | 其他资源与业务 Worker | 交给浏览器 |
-| `assets/public/` | 手工提供的公开文件 | 交给浏览器 |
+| `assets/public/` | 手工提供的公开文件 | 按需校验并按内容版本缓存 |
 
 资源目录在模块加载和 URL 生成阶段确定，CSS 的查询串和片段保留。公共文件禁止写入两个协议保留目录。迁移示例见[静态资源](../docs/app/assets.mdx)。
 
@@ -103,9 +103,15 @@ import(page)
 
 [Worker](../crates/wake_app/src/asset_delivery/worker.js)校验动态资源后按应用作用域、AssetID、文件名与内容版本构造内部缓存键。AssetID 由逻辑文件名的 SHA-256 前 8 字节生成，构建拒绝重复身份。分片目录变化时仍可复用同一资源。首次访问未受控时直接走网络。已存在其他 Worker 时跳过注册。
 
+### 固定 URL 的公开文件
+
+[构建器](../crates/wake_app/src/asset_delivery/public.rs) 仅索引本次从 `public/` 发布的合格文件，使用发布相对路径和最终文件内容各自的 SHA-256 前 16 字节，另存 8 字节小端解码长度。按路径摘要排序，每张表最多 409 条记录，发布到 `assets/chunks/public/<摘要>.bin`。Docs 站点保留原路径。
+
+[Worker](../crates/wake_app/src/asset_delivery/public.js) 先用位图排除明显无关的请求，再按摘要定位并校验单张表，二分查找路径。缓存键仅在本地附加内容版本，网络请求保留原 URL。响应直接交给页面，后台核对长度和内容后才写入。索引不可用时回退到网络。新表随新版 Worker 激活生效，旧内容按正常容量策略淘汰。
+
 ### 按字节管理浏览器缓存
 
-编译器将 `browserCache.maxSize` 的字节数写进 `wake-sw.js`，默认 300 MiB。JS、CSS 和分片表共用同一作用域的内容预算。容量变化不改变资源版本和入口。新 Worker 激活时恢复索引并处理缩容，设为零时只删除本作用域的 Wake 缓存。
+编译器将 `browserCache.maxSize` 的字节数写进 `wake-sw.js`，默认 300 MiB。JS、CSS、分片表、公开静态资源和索引共用同一作用域的内容预算。容量变化不改变资源版本和入口。新 Worker 激活时恢复索引并处理缩容，设为零时只删除本作用域的 Wake 缓存。
 
 [缓存实现](../crates/wake_app/src/asset_delivery/cache.js) 把校验时得到的解码长度写入本地 Request 的私有头，网络请求不携带此头。旧版缺少长度的条目在迁移时读取响应体一次。条目上限为 4096。
 

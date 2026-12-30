@@ -2617,6 +2617,7 @@ fn finish_output(
             prepared.config.html.template.as_deref().map(Path::new),
         );
         let public = prepared.root.join("public");
+        let mut extra_worker_bytes = 0;
         let (public_files, target) = publish_staged_output_checked(
             &prepared.root,
             &[
@@ -2646,9 +2647,32 @@ fn finish_output(
                     }
                     paths.insert(OUTPUT_OWNERSHIP_FILE.into());
                 }
-                stage_public_assets(&public, stage, inventory, grouped)
+                let mut files =
+                    stage_public_assets(&public, stage, inventory.as_deref_mut(), grouped)?;
+                let budget = prepared.config.browser_cache.max_size;
+                if grouped
+                    && application.result.success
+                    && prepared.config.html.service_worker.unwrap_or(true)
+                    && budget > 0
+                {
+                    let (tables, extra) = asset_delivery::public::publish(stage, &files, budget)?;
+                    extra_worker_bytes = extra;
+                    if let Some(paths) = inventory {
+                        paths.extend(tables.iter().map(|f| PathBuf::from(&f.path)));
+                    }
+                    files.extend(tables);
+                }
+                Ok(files)
             },
         )?;
+        if let Some(worker) = application
+            .result
+            .files
+            .iter_mut()
+            .find(|f| f.path == "wake-sw.js")
+        {
+            worker.bytes += extra_worker_bytes;
+        }
         application.result.files.extend(public_files);
         application.result.output_dir = Some(target.to_string_lossy().into_owned());
     }
@@ -5713,8 +5737,19 @@ fn materialize_docs_leaf(
         &route_assets,
     )
     .map_err(|error| WakeError::new("WAKE_BUILD", error.to_string()))?;
-    wake_docs::copy_public_assets(&prepared.root, outdir)
+    let public = wake_docs::copy_public_assets_with_inventory(&prepared.root, outdir)
         .map_err(|error| WakeError::new("WAKE_IO", error.to_string()))?;
+    if sharded && prepared.config.browser_cache.max_size > 0 {
+        let files = public
+            .into_iter()
+            .map(|(path, bytes)| OutputFile {
+                path: path.to_string_lossy().replace('\\', "/"),
+                kind: OutputFileKind::Asset,
+                bytes: bytes as usize,
+            })
+            .collect::<Vec<_>>();
+        asset_delivery::public::publish(outdir, &files, prepared.config.browser_cache.max_size)?;
+    }
     application.result.files = docs_output_inventory(outdir)?;
     application.result.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(DocsBuildResult {
