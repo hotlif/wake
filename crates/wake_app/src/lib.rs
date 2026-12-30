@@ -2617,6 +2617,7 @@ fn finish_output(
             prepared.config.html.template.as_deref().map(Path::new),
         );
         let public = prepared.root.join("public");
+        let mut extra_worker_bytes = 0;
         let (public_files, target) = publish_staged_output_checked(
             &prepared.root,
             &[
@@ -2646,9 +2647,32 @@ fn finish_output(
                     }
                     paths.insert(OUTPUT_OWNERSHIP_FILE.into());
                 }
-                stage_public_assets(&public, stage, inventory, grouped)
+                let mut files =
+                    stage_public_assets(&public, stage, inventory.as_deref_mut(), grouped)?;
+                let budget = prepared.config.browser_cache.max_size;
+                if grouped
+                    && application.result.success
+                    && prepared.config.html.service_worker.unwrap_or(true)
+                    && budget > 0
+                {
+                    let (tables, extra) = asset_delivery::public::publish(stage, &files, budget)?;
+                    extra_worker_bytes = extra;
+                    if let Some(paths) = inventory {
+                        paths.extend(tables.iter().map(|f| PathBuf::from(&f.path)));
+                    }
+                    files.extend(tables);
+                }
+                Ok(files)
             },
         )?;
+        if let Some(worker) = application
+            .result
+            .files
+            .iter_mut()
+            .find(|f| f.path == "wake-sw.js")
+        {
+            worker.bytes += extra_worker_bytes;
+        }
         application.result.files.extend(public_files);
         application.result.output_dir = Some(target.to_string_lossy().into_owned());
     }

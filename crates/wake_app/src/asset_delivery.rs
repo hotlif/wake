@@ -10,6 +10,7 @@ const HEADER: usize = 48;
 const LIMIT: usize = 16 * 1024;
 const INLINE: usize = 4096;
 mod overflow;
+pub(super) mod public;
 use overflow::{limit_hints, registration};
 const CALLER_LIMIT: usize = 2048;
 const CALL_PREFIX: &str = "__wake__.routes(\"";

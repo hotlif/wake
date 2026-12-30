@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 
-const source = ['worker', 'cache'].map(name =>
+const source = ['worker', 'cache', 'public'].map(name =>
   readFileSync(new URL('../src/asset_delivery/' + name + '.js', import.meta.url), 'utf8')
 ).join('\n')
 const scope = 'https://wake.test/app/'
@@ -41,12 +41,18 @@ function browser() {
       entries.clear()
     },
   }
-  async function start(limit) {
+  async function start(limit, assets) {
     const handlers = {}
-    const self = { registration: {scope}, addEventListener(type, fn) { handlers[type] = fn } }
+    const self = { registration: {scope}, addEventListener(type, fn) {
+      const prior = handlers[type]
+      handlers[type] = prior ? event => { prior(event); fn(event) } : fn
+    } }
     runInNewContext(source, {
+      TextEncoder, publicFilter: assets ? 'ff' : '00',
+      publicRoutes: assets ? [['f'.repeat(32), assets.digest]] : [],
       self, caches, setTimeout, Request, Response, crypto, MAX_CACHE_BYTES: limit,
       async fetch(request) {
+        if (assets) return assets.fetch(request)
         downloads++
         return new Response(request.body, { headers: request.headers })
       },
@@ -67,6 +73,7 @@ function browser() {
         destination: 'script', method: 'GET', mode: 'cors', credentials: 'same-origin' }
       return send(request)
     }
+    get.send = send
     get.table = (id, revision = 0) => {
       const body = new Uint8Array(64)
       const view = new DataView(body.buffer)
@@ -287,4 +294,105 @@ test('no persistence means no table prewarming or history writes', async () => {
   await get.table(1).stored
   assert.equal(b.downloads(), 2)
   assert.equal(b.entries.size + b.history.size, 0)
+})
+
+function publicAssets(files) {
+  const hash = bytes => createHash('sha256').update(bytes).digest().subarray(0, 16)
+  const table = Buffer.concat(Object.entries(files).map(([path, body]) => {
+    const size = Buffer.alloc(8)
+    size.writeBigUInt64LE(BigInt(Buffer.byteLength(body)))
+    return Buffer.concat([hash(path), hash(body), size])
+  }).sort(Buffer.compare))
+  return {
+    digest: hash(table).toString('hex'),
+    requests: [],
+    fetch(request) {
+      if (typeof request === 'string') {
+        assert.equal(request, scope + 'assets/chunks/public/' + this.digest + '.bin')
+        return new Response(table)
+      }
+      const path = decodeURIComponent(request.url.slice(scope.length))
+      this.requests.push(path)
+      return new Response(files[path], {headers: {'Cache-Control': this.control ?? 'public'}})
+    },
+  }
+}
+
+async function readPublic(get, path) {
+  const { ready, stored } = get.send(new Request(scope + path))
+  const text = await (await ready).text()
+  await stored
+  return text
+}
+
+test('public URLs reuse only unchanged bytes across worker upgrades', async () => {
+  const b = browser()
+  const logo = 'assets/public/图 标.svg'
+  const files = {[logo]: 'first', 'assets/list.json': '[]'}
+  const v1 = publicAssets(files)
+  const get = await b.start(256, v1)
+  for (const path in files) {
+    assert.equal(await readPublic(get, path), files[path])
+    assert.equal(await readPublic(get, path), files[path])
+  }
+  assert.deepEqual(v1.requests, Object.keys(files))
+  const v2 = publicAssets({...files, [logo]: 'other'})
+  const next = await b.start(256, v2)
+  assert.equal(await readPublic(next, logo), 'other')
+  assert.equal(await readPublic(next, 'assets/list.json'), '[]')
+  assert.deepEqual(v2.requests, [logo])
+  assert.ok(Math.max(...b.sizes) <= 256)
+  await b.start(0)
+  assert.equal(b.entries.size, 0)
+})
+
+test('public cache bypasses special requests and rejects private or mismatched bytes', async () => {
+  const b = browser()
+  const path = 'assets/public/file.js'
+  const files = {[path]: 'new'}
+  const assets = publicAssets(files)
+  const get = await b.start(256, assets)
+  for (const opts of [{headers: {Range: 'bytes=0-1'}}, {headers: {Authorization: 'test'}},
+    {cache: 'no-store'}, {method: 'POST'}]) {
+    assert.equal(get.send(new Request(scope + path, opts)).ready, undefined)
+  }
+  assert.equal(get.send(new Request(scope + path + '?x')).ready, undefined)
+  files[path] = 'old'
+  assert.equal(await readPublic(get, path), 'old')
+  files[path] = 'new'
+  assets.control = 'private'
+  assert.equal(await readPublic(get, path), 'new')
+  assets.control = 'public'
+  assert.equal(await readPublic(get, path), 'new')
+  assert.equal(await readPublic(get, path), 'new')
+  assert.equal(assets.requests.length, 3)
+})
+
+test('a broken public index falls back to the original URL without storing unverified bytes', async () => {
+  const b = browser()
+  const path = 'assets/public/a.png'
+  const assets = publicAssets({[path]: 'image'})
+  assets.digest = '0'.repeat(32)
+  const get = await b.start(256, assets)
+  assert.equal(await readPublic(get, path), 'image')
+  assert.deepEqual(assets.requests, [path])
+  assert.equal(b.entries.size, 0)
+})
+
+test('a slow public index write does not delay the response', {timeout: 3000}, async () => {
+  const b = browser()
+  const path = 'assets/public/a.png'
+  const get = await b.start(256, publicAssets({[path]: 'image'}))
+  const put = b.cache.put
+  let release
+  const blocked = new Promise(resolve => { release = resolve })
+  b.cache.put = async (...args) => { await blocked; await put(...args) }
+  const request = get.send(new Request(scope + path))
+  try {
+    assert.equal(await (await request.ready).text(), 'image')
+  } finally {
+    release()
+  }
+  await request.stored
+  assert.equal(b.entries.size, 2)
 })

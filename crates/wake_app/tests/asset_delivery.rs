@@ -359,3 +359,78 @@ fn unsupported_scope_falls_back_and_reserved_directories_reject_public_files() {
         fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn public_files_version_the_worker_without_changing_urls_or_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let dist = root.join("dist");
+    let config = root.join("wake.config.toml");
+    fs::write(&config, "public_path='/shop/'\n[html]\nentry='main.js'").unwrap();
+    fs::write(root.join("main.js"), "window.ready=true").unwrap();
+    fs::create_dir_all(root.join("public/assets")).unwrap();
+    fs::write(root.join("public/assets/cities.json"), "[]").unwrap();
+    let logo = root.join("public/图 标.svg");
+    fs::write(&logo, "first").unwrap();
+    let run = || {
+        let result = build(
+            BuildOptions {
+                project: ProjectOptions {
+                    cwd: Some(root.into()),
+                    config_path: None,
+                },
+                ..Default::default()
+            },
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert!(result.success, "{:?}", result.diagnostics);
+        let worker = fs::read(dist.join("wake-sw.js")).unwrap();
+        assert_eq!(
+            result
+                .files
+                .iter()
+                .find(|f| f.path == "wake-sw.js")
+                .unwrap()
+                .bytes,
+            worker.len()
+        );
+        worker
+    };
+    let first = run();
+    let entry = fs::read(dist.join("assets/startup/entry.js")).unwrap();
+    assert_eq!(run(), first);
+    fs::write(&logo, "other").unwrap();
+    let changed = run();
+    assert!(
+        changed != first,
+        "same-length public update must change the worker"
+    );
+    assert_eq!(
+        fs::read(dist.join("assets/startup/entry.js")).unwrap(),
+        entry
+    );
+    assert_eq!(
+        fs::read(dist.join("assets/public/图 标.svg")).unwrap(),
+        b"other"
+    );
+    fs::remove_file(root.join("public/assets/cities.json")).unwrap();
+    assert!(changed != run());
+    for i in 0..410 {
+        fs::write(root.join(format!("public/{i}.png")), [0]).unwrap();
+    }
+    run();
+    let tables = dist.join("assets/chunks/public");
+    let sizes: Vec<_> = fs::read_dir(&tables)
+        .unwrap()
+        .map(|item| item.unwrap().metadata().unwrap().len())
+        .collect();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|size| *size <= 16384));
+    assert_eq!(sizes.iter().sum::<u64>(), 411 * 40);
+    fs::write(&config, "browserCache.maxSize=0\n[html]\nentry='main.js'").unwrap();
+    let disabled = run();
+    assert!(!tables.exists());
+    fs::write(&logo, "new").unwrap();
+    assert_eq!(disabled, run());
+}
