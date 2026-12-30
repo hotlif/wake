@@ -59,6 +59,7 @@
 - [ADR 0118: Rust 单模块转换与借用边界](0118-rust-transforms.md) — `proposed`
 - [ADR 0119: 共享浏览器目标和 ECMAScript 能力数据](0119-browser-targets.md) — `proposed`
 - [ADR 0120: 按模块使用情况加载 ECMAScript 补丁](0120-usage-polyfills.md) — `proposed`
+- [ADR 0125: 组件样式跟随模块](0125-component-module-styles.md) — `proposed`
 
 ### build
 

@@ -1434,6 +1434,56 @@ test('buildLibrary compiles a package of shared ES modules', async t => {
   await assert.rejects(buildLibrary({ cwd, modules: true, entry: 'src/index.ts' }), { code: 'WAKE_CONFIG' })
 })
 
+test('published component styles follow shared JS dependencies', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'wake-library-styles-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const components = ['button', 'select', 'tree', 'form', 'message']
+  for (const name of ['spin', ...components]) {
+    const root = join(cwd, 'node_modules', '@crab-dev', 'rc-' + name)
+    const indicator = name === 'spin'
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'package.json'), JSON.stringify({
+      name: '@crab-dev/rc-' + name,
+      version: '1.0.0',
+      sideEffects: name === 'tree' ? false : ['**/*.css'],
+      exports: { [indicator ? './indicator' : '.']: { import: './esm/index.mjs', require: './cjs/index.cjs' } },
+      dependencies: indicator ? {} : { '@crab-dev/rc-spin': '1.0.0' },
+    }))
+    await writeFile(join(root, 'src/index.ts'), "export { default } from './View'")
+    await writeFile(join(root, 'src/View.ts'), [
+      "import { css } from '@crab-dev/css'",
+      indicator ? '' : "import spin from '@crab-dev/rc-spin/indicator'",
+      'const cls = css`--marker-' + name + ':1;`',
+      'export default function render(): string { return ' + (indicator ? 'cls' : 'cls + spin()') + ' }',
+    ].join('\n'))
+    const result = await buildLibrary({ cwd: root })
+    assert.equal(result.cssEntry, undefined)
+    const style = await readFile(join(root, 'css/_wake/src/View.css'), 'utf8')
+    assert.ok(style.includes('--marker-' + name))
+    if (!indicator) assert.ok(!style.includes('--marker-spin'))
+  }
+
+  async function compile(source) {
+    await writeFile(join(cwd, 'index.tsx'), source)
+    const result = await bundle({
+      cwd, entry: './index.tsx', outfile: './dist/index.mjs',
+      platform: 'browser', format: 'esm', minify: true, cache: false,
+    })
+    return result.code
+  }
+
+  const baseline = await compile('console.log(1)')
+  for (const name of ['button', 'tree']) {
+    assert.equal(await compile(`import View from '@crab-dev/rc-${name}'; console.log(1)`), baseline)
+  }
+  const imports = components.map(name => `import ${name} from '@crab-dev/rc-${name}';`).join('\n')
+  const calls = components.map(name => name + '()').join(', ')
+  const code = await compile(imports + '\nconsole.log(' + calls + ')')
+  for (const name of ['spin', ...components]) {
+    assert.equal(code.split('--marker-' + name).length - 1, 1, name)
+  }
+})
+
 test('builds native component-library entry contracts', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'wake-library-'))
   await mkdir(join(cwd, 'src'), { recursive: true })

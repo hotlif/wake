@@ -22,6 +22,7 @@ use wake_ecma_ast::SourceType;
 pub use wake_ecma_codegen::PreserveModuleFormat;
 use wake_resolver::{ModuleIdentity, ResolutionEnvironment, ResolveOptions};
 use wake_transform::Transform;
+pub use wake_transform_auto_import_style::style_path;
 use wake_transform_css_in_js::{CssInJs, ScopeTarget, static_scope};
 
 /// Compile a typed module once, even if many public entries import it.
@@ -215,13 +216,13 @@ pub struct LibraryOutputModule {
     pub source: PathBuf,
     pub file_name: String,
     pub code: String,
+    pub css: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryJavaScriptOutput {
     pub entry: String,
     pub modules: Vec<LibraryOutputModule>,
-    pub css: Option<String>,
     pub css_metadata: Option<String>,
     pub runtime_module_count: usize,
     pub analysis_module_count: usize,
@@ -250,6 +251,11 @@ impl LibraryGraphOptions {
     }
 }
 
+struct LibraryStyles {
+    modules: FxHashMap<u32, wake_transform_css_in_js::CssOutput>,
+    exports: FxHashMap<u32, wake_css_in_js::StaticExports>,
+}
+
 pub struct LibraryGraph {
     root: PathBuf,
     package_name: String,
@@ -257,6 +263,7 @@ pub struct LibraryGraph {
     entry_id: u32,
     compiler: CompilerBackend,
     modules: FxHashMap<u32, LibraryModule>,
+    styles: std::sync::OnceLock<LibraryStyles>,
 }
 
 impl LibraryGraph {
@@ -382,6 +389,7 @@ impl LibraryGraph {
                                     || css_metadata::path(&resolved.path)
                                         .is_some_and(|path| fs.is_file(&path))
                             })
+                            .filter(|resolved| !crate::loader::is_css_path(&resolved.path))
                             .map(|resolved| {
                                 assign_module(
                                     resolved.identity,
@@ -414,6 +422,11 @@ impl LibraryGraph {
                             path.display()
                         )
                     })?;
+                // External modules are scanned only for static JS values. Their styles
+                // belong to the consuming application, never to this library.
+                if !runtime_request && crate::loader::is_css_path(&resolved.path) {
+                    continue;
+                }
                 if runtime_request && !resolved.path.starts_with(&root) {
                     return Err(format!(
                         "relative library dependency escapes project root: {}",
@@ -487,6 +500,7 @@ impl LibraryGraph {
             package_name: package_identity,
             class_prefix,
             entry_id: 0,
+            styles: Default::default(),
             compiler,
             modules,
         })
@@ -516,6 +530,7 @@ impl LibraryGraph {
             PreserveModuleFormat::CommonJs => "cjs",
         };
         let mut output_paths = FxHashMap::default();
+        let mut destinations = FxHashSet::default();
         for (&id, module) in &self.modules {
             if !module.runtime {
                 continue;
@@ -533,14 +548,42 @@ impl LibraryGraph {
                 output.set_extension(extension);
                 output
             };
+            if !destinations.insert(output.clone()) {
+                return Err(format!(
+                    "duplicate library module output: {}",
+                    output.display()
+                ));
+            }
             output_paths.insert(id, output);
         }
 
         let mut ids = output_paths.keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();
-        let (scopes, exports) = self.css_scopes();
+        // CSS names and edits must describe the same source in both formats.
+        let styles = self.styles.get_or_init(|| {
+            let (scopes, exports) = self.css_scopes();
+            let modules = ids
+                .iter()
+                .map(|&id| {
+                    let module = &self.modules[&id];
+                    let seed = self.css_seed(&module.path);
+                    let empty = wake_css_in_js::value::Scope::default();
+                    let style = module.parsed.ast().with_ast(|program| {
+                        CssInJs::Library {
+                            seed: &seed,
+                            imported: scopes.get(&id).unwrap_or(&empty),
+                            source: module.parsed.source(),
+                            class_prefix: &self.class_prefix,
+                        }
+                        .transform(program, self.compiler.interner())
+                    });
+                    (id, style)
+                })
+                .collect();
+            LibraryStyles { modules, exports }
+        });
         let mut output = Vec::with_capacity(ids.len());
-        let mut css = String::new();
+
         for id in ids {
             let module = &self.modules[&id];
             let file_name = &output_paths[&id];
@@ -550,74 +593,80 @@ impl LibraryGraph {
                 output_paths: &output_paths,
                 lower_dynamic_import_to_require: format == PreserveModuleFormat::CommonJs,
             };
-            let code = module
-                .parsed
-                .ast()
-                .with_ast(|program| -> Result<String, String> {
-                    let seed = self.css_seed(&module.path);
-                    let empty = wake_css_in_js::value::Scope::default();
-                    let transformed = CssInJs::Library {
-                        seed: &seed,
-                        imported: scopes.get(&id).unwrap_or(&empty),
-                        source: module.parsed.source(),
-                        class_prefix: &self.class_prefix,
-                    }
-                    .transform(program, self.compiler.interner());
-                    if transformed
-                        .diagnostics
-                        .iter()
-                        .any(|diagnostic| diagnostic.is_error())
-                    {
-                        let messages = transformed
-                            .diagnostics
-                            .iter()
-                            .map(|diagnostic| diagnostic.message.as_str())
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        return Err(format!(
-                            "cannot statically compile CSS in `{}`: {messages}",
-                            module.path.display()
-                        ));
-                    }
-                    if let Some(style) = &transformed.style {
-                        css.push_str(style);
-                    }
-                    let mut optimize_options = match format {
-                        PreserveModuleFormat::EsModule => OptimizeOptions::preserve_esm(),
-                        PreserveModuleFormat::CommonJs => OptimizeOptions::preserve_commonjs(),
-                    };
-                    optimize_options.module_name = Some(path_to_slash(&module.path));
-                    let optimized = self
-                        .compiler
-                        .optimize_module(
-                            &module.parsed,
-                            &optimize_options,
-                            &OptimizeLinkFacts::default(),
-                            &transformed.edits,
-                            LifetimeMode::OneShot,
-                        )
-                        .map_err(|error| error.message().to_owned())?;
-                    let facts = rewriter.finalize_facts(optimized.retained_requests());
-                    self.compiler
-                        // LibraryJavaScriptOutput has no detached map field; keep its existing
-                        // zero-map contract instead of collecting and discarding mappings.
-                        .emit_module(&optimized, &facts, MapMode::None)
-                        .map(|emission| emission.into_code())
-                        .map_err(|error| error.message().to_owned())
-                })?;
+            let transformed = &styles.modules[&id];
+            if transformed
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.is_error())
+            {
+                let messages = transformed
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(format!(
+                    "cannot statically compile CSS in `{}`: {messages}",
+                    module.path.display()
+                ));
+            }
+            let css = transformed
+                .style
+                .as_ref()
+                .filter(|style| !style.trim().is_empty())
+                .cloned()
+                .map(|mut css| {
+                    wake_css::deduplicate_rules(&mut css);
+                    css
+                });
+            let mut optimize_options = match format {
+                PreserveModuleFormat::EsModule => OptimizeOptions::preserve_esm(),
+                PreserveModuleFormat::CommonJs => OptimizeOptions::preserve_commonjs(),
+            };
+            optimize_options.module_name = Some(path_to_slash(&module.path));
+            let optimized = self
+                .compiler
+                .optimize_module(
+                    &module.parsed,
+                    &optimize_options,
+                    &OptimizeLinkFacts::default(),
+                    &transformed.edits,
+                    LifetimeMode::OneShot,
+                )
+                .map_err(|error| error.message().to_owned())?;
+            let facts = rewriter.finalize_facts(optimized.retained_requests());
+            let mut code = self
+                .compiler
+                // LibraryJavaScriptOutput has no detached map field; keep its existing
+                // zero-map contract instead of collecting and discarding mappings.
+                .emit_module(&optimized, &facts, MapMode::None)
+                .map(|emission| emission.into_code())
+                .map_err(|error| error.message().to_owned())?;
+            // Preserve evaluation of statically consumed providers across
+            // publication. CommonJS already preserves the require call.
+            if format == PreserveModuleFormat::EsModule {
+                for provider in &transformed.style_providers {
+                    let target = rewriter
+                        .rewrite(provider)
+                        .unwrap_or_else(|| provider.clone());
+                    code.push_str("\nimport ");
+                    code.push_str(&serde_json::to_string(&target).expect("UTF-8 specifier"));
+                    code.push_str(";\n");
+                }
+            }
+
             output.push(LibraryOutputModule {
                 id,
                 source: module.path.clone(),
                 file_name: path_to_slash(file_name),
+                css,
                 code,
             });
         }
 
-        wake_css::deduplicate_rules(&mut css);
         Ok(LibraryJavaScriptOutput {
             entry: format!("index.{extension}"),
-            css: (!css.is_empty()).then_some(css),
-            css_metadata: css_metadata::encode(self.entry_id, &output, &exports),
+            css_metadata: css_metadata::encode(self.entry_id, &output, &styles.exports),
             runtime_module_count: output.len(),
             analysis_module_count: self.modules.len().saturating_sub(output.len()),
             modules: output,

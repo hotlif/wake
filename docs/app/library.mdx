@@ -33,7 +33,7 @@ npx wake library build . --entry src/index.ts
 
 ## 输出和包声明
 
-输出入口为 `esm/index.mjs`、`cjs/index.cjs` 和 `declarations/index.d.ts`；存在静态样式时再生成 `css/index.css`。本地模块保持真实模块图，不保证只生成这三个文件。应包含各目录中被入口引用的辅助文件。
+输出入口为 `esm/index.mjs`、`cjs/index.cjs` 和 `declarations/index.d.ts`；有样式的模块按 JS 相对路径生成 `css/{path}.css`，ESM 和 CJS 共用，纯转导入口不生成聚合样式。本地模块保持真实模块图，不保证只生成这三个文件。应包含各目录中被入口引用的辅助文件。
 
 将以下字段合并进包清单，填写自己的包名与版本：
 
@@ -54,7 +54,7 @@ npx wake library build . --entry src/index.ts
 }
 ```
 
-有 CSS 时显式提供样式子路径，并告诉使用者如何导入；不要给没有生成样式的包声明一个不存在的文件。组件包应明确声明 `@crab-dev/aot-dom` 依赖。
+Wake 浏览器构建默认按模块关联 `@crab-dev/rc-*` 包的样式。只需发布完整的 `css/` 目录，组件之间保留 JS 导入即可。其他包可以[配置模块映射](/reference/configuration/project#组件样式自动引入)。如果还需要用户显式导入样式，可在 `exports` 中公开实际生成的 CSS 文件。组件包应明确声明 `@crab-dev/aot-dom` 依赖。
 
 ### 跨包使用 CSS 变量
 
