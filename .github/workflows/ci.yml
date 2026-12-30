@@ -580,6 +580,19 @@ jobs:
       - name: AOT DOM browser component conformance
         run: cargo test --locked --offline -p wake_test ${{ matrix.v8_target }} --test aot_dom_conformance -- --ignored --nocapture --test-threads=1
         env: *v8-test-env
+      # Keep downloaded builds separate from reviewed system-browser evidence.
+      - name: Cache pinned Chrome for Testing builds
+        if: matrix.target == 'linux-x64-gnu'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/wake-cft
+          key: wake-cft-linux64-${{ hashFiles('crates/wake_test_browser/src/chrome.rs', 'crates/wake_test/tests/browser_versions.rs') }}
+      - name: Test component input on two pinned Chrome for Testing versions
+        if: matrix.target == 'linux-x64-gnu'
+        timeout-minutes: 25
+        env:
+          WAKE_BROWSER_CACHE: ${{ runner.temp }}/wake-cft
+        run: cargo test --locked --offline -p wake_test --test browser_versions -- --ignored --nocapture
       - name: Wake Federation host and remote Chromium E2E
         run: cargo test --locked --offline -p wake_test ${{ matrix.v8_target }} --test federation_chromium -- --ignored --nocapture --test-threads=1
         env: *v8-test-env
