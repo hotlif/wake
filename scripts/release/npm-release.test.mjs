@@ -88,7 +88,7 @@ test('only superseded PR runs are cancelled and performance pushes target canary
     assert.equal(concurrency['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}")
   }
   const performance = workflow('performance')
-  assert.deepEqual(Object.keys(performance.on).sort(), ['pull_request', 'push', 'schedule', 'workflow_dispatch'])
+  assert.deepEqual(Object.keys(performance.on).sort(), ['merge_group', 'pull_request', 'push', 'schedule', 'workflow_dispatch'])
   assert.deepEqual(performance.on.push, { branches: ['canary'] })
   assert.deepEqual(Object.keys(workflow('performance-scale').on).sort(), ['schedule', 'workflow_dispatch'])
   const comment = workflow('performance-comment')
@@ -688,4 +688,19 @@ test('retry only confirmed capacity failures on the latest unpublished automatic
     [...annotations, { annotation_level: 'failure', message: 'The run was canceled by @hotlif.' }]]) {
     assert.equal(delay({}, [job], notes), 0)
   }
+})
+
+test('fast PRs run formatting, release checks and AOT budgets without publishing JS artifacts', () => {
+  for (const file of ['ci', 'performance', 'syntax-conformance', 'vscode-css']) {
+    assert.ok(Object.hasOwn(workflow(file).on, 'merge_group'), file)
+  }
+  const { jobs } = workflow('ci')
+  assert.match(jobs.fmt.if, /'fast'/)
+  const steps = jobs['yarn-pnp'].steps
+  for (const run of ['corepack yarn release:check', 'node --test scripts/ci/*.test.mjs',
+    'node npm/aot-dom/bench/production.mjs ./target/debug/wake']) {
+    assert.match(steps.find(step => step.run === run).if, /'fast'/)
+  }
+  assert.match(steps.find(step => step.with?.name === 'wake-js-libraries').if, /!contains.*'fast'/)
+  for (const job of ['verify', 'extension-host']) assert.match(workflow('vscode-css').jobs[job].if, /full ci/)
 })
