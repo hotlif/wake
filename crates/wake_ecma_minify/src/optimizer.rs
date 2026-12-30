@@ -451,6 +451,8 @@ pub struct OptimizeInput<'source> {
     pub drop_console: bool,
     pub reserved_names: Vec<String>,
     pub linker_liveness: Option<LinkerExportLiveness>,
+    pub(crate) removable_requests: Vec<String>,
+    pub(crate) associated_request: Option<String>,
     linker_export_stars: Vec<LinkerExportStar>,
     expression_replacements: Vec<TrustedExpressionEdit>,
     preserve_commonjs: bool,
@@ -475,6 +477,8 @@ impl<'source> OptimizeInput<'source> {
             drop_console: false,
             reserved_names: Vec::new(),
             linker_liveness: None,
+            removable_requests: Vec::new(),
+            associated_request: None,
             linker_export_stars: Vec::new(),
             expression_replacements: Vec::new(),
             preserve_commonjs: false,
@@ -523,6 +527,11 @@ impl<'source> OptimizeInput<'source> {
     }
 
     #[doc(hidden)]
+    pub fn set_request_policy(&mut self, removable: &[String], associated: Option<&str>) {
+        self.removable_requests = removable.to_vec();
+        self.associated_request = associated.map(str::to_owned);
+    }
+
     pub fn set_linker_export_stars(&mut self, plans: impl IntoIterator<Item = LinkerExportStar>) {
         self.linker_export_stars = plans.into_iter().collect();
     }
@@ -1150,6 +1159,11 @@ fn stable_fingerprint(
             hash.write_str(name);
         }
     }
+    hash.write_u64(input.removable_requests.len() as u64);
+    for request in &input.removable_requests {
+        hash.write_str(request);
+    }
+    hash.write_str(input.associated_request.as_deref().unwrap_or_default());
     hash.write_u64(input.linker_export_stars.len() as u64);
     for star in &input.linker_export_stars {
         hash.write_str(&star.specifier);

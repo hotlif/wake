@@ -64,6 +64,7 @@ impl Default for LoadOptions {
 /// 一次加载结果：JS 模块源码 + 源类型 + 可选带外产物。
 #[derive(Clone)]
 pub(crate) struct Loaded {
+    pub associated_style: Option<String>,
     pub css_warnings: Box<[wake_common::Diagnostic]>,
     pub source: std::sync::Arc<str>,
     pub source_type: SourceType,
@@ -101,6 +102,7 @@ pub(crate) fn load_source(
             push_js_string(&mut source, &url);
             source.push_str(";\n");
             Ok(Loaded {
+                associated_style: None,
                 css_warnings: Default::default(),
                 source: source.into(),
                 source_type: SourceType::Module,
@@ -110,6 +112,7 @@ pub(crate) fn load_source(
             })
         } else {
             Ok(Loaded {
+                associated_style: None,
                 css_warnings: Default::default(),
                 source: asset_to_js_module(path, &bytes).into(),
                 source_type: SourceType::Module,
@@ -152,6 +155,7 @@ pub(crate) fn load_source(
                 source.push_str(&polyfilled.runtime);
                 push_css_module_exports(&mut source, &exports);
                 Ok(Loaded {
+                    associated_style: None,
                     css_warnings: polyfilled.warnings,
                     source: source.into(),
                     source_type: SourceType::Module,
@@ -171,6 +175,7 @@ pub(crate) fn load_source(
                     source.push_str("export default __wake_css__;\n");
                 }
                 Ok(Loaded {
+                    associated_style: None,
                     css_warnings: polyfilled.warnings,
                     source: source.into(),
                     source_type: SourceType::Module,
@@ -181,6 +186,7 @@ pub(crate) fn load_source(
             }
         } else if is_json_path(path) {
             Ok(Loaded {
+                associated_style: None,
                 css_warnings: Default::default(),
                 source: json_to_js_module(&text).into(),
                 source_type: SourceType::Module,
@@ -190,6 +196,7 @@ pub(crate) fn load_source(
             })
         } else if is_raw_path(path) {
             Ok(Loaded {
+                associated_style: None,
                 css_warnings: Default::default(),
                 source: raw_to_js_module(&text).into(),
                 source_type: SourceType::Module,
@@ -217,8 +224,14 @@ pub(crate) fn load_source(
                     *platform,
                 )?;
             }
-            opts.auto_import_style.transform(fs, path, &mut source);
             Ok(Loaded {
+                associated_style: match &opts.dependency_resolver {
+                    Some((_, crate::BuildPlatform::Node)) => None,
+                    Some((resolver, _)) => opts
+                        .auto_import_style
+                        .resolve_with(fs, path, |root| resolver.package_name_at(root)),
+                    None => opts.auto_import_style.resolve_style(fs, path),
+                },
                 css_warnings: Default::default(),
                 source: source.into(),
                 source_type: source_type_for(path),
