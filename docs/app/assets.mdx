@@ -76,6 +76,10 @@ V8.4 将 `public/guide.pdf` 发布到 `assets/public/guide.pdf`。迁移时请�
 
 这条 URL 指向域名根。部署到 `/portal/` 时，项目需要使用相应公开前缀，例如 `/portal/assets/public/guide.pdf`。不要假定任意字符串 URL 会随 `public_path` 自动改变。
 
+启用 Wake Service Worker 时，`public/` 下常见的图片、字体、脚本、样式、JSON、PDF 和音视频等文件自动共用 `browserCache.maxSize` 预算。URL 保持不变，无需添加版本参数。Worker 按需读取索引，首次受控访问时校验内容并缓存。新版 Worker 激活后，未变的文件可直接复用。发布时请同步更新资源、索引和 `wake-sw.js`，并确保 CDN 会刷新固定 URL 的内容。
+
+页面导航、带查询参数、Range 或 Authorization 的请求，以及 HTML、隐藏路径（含 `.well-known/`）和超出预算的文件不参与此缓存。响应含 `private`、`no-store` 或 `no-cache` 时不会写入。仅在这些路径上提供公开且不因用户而异的内容。
+
 ## 选择原则
 
 | 需求 | 推荐方式 |
