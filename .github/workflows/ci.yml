@@ -716,11 +716,12 @@ jobs:
           MIRIFLAGS: -Zmiri-disable-isolation
       # wake_dataflow_engine 引擎核心：engine.rs 的 thread-local 裸指针 unsafe + 红绿对拍，默认 Stacked Borrows。
       # Crossbeam epoch 的 intrusive list 会触发 Stacked Borrows 的重标记错误。
-      # 单独用 Tree Borrows 执行 worker 用例，其他模块继续使用默认模型。
+      # worker 和使用该队列并行析构的引擎用例使用 Tree Borrows，其余用例继续使用默认模型。
       - run: >-
           cargo +nightly miri test -p wake_dataflow_engine --features incremental --lib
           --test concurrent --test fork --test gate2 --test one_shot --test publication --test red_green
           -- --skip worker::flow:: --skip worker::frontier:: --skip worker::ordered::
+          --skip incremental::engine::retained_tests::retained_release_distributes_owned_tasks_but_preserves_shared_graphs
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
       # Crossbeam 的全局 epoch 队列把指针存为整数，Miri 在进程退出时把
@@ -728,6 +729,7 @@ jobs:
       - run: >-
           cargo +nightly miri test -p wake_dataflow_engine --features incremental --lib
           -- worker::flow:: worker::frontier:: worker::ordered::
+          incremental::engine::retained_tests::retained_release_distributes_owned_tasks_but_preserves_shared_graphs
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-ignore-leaks
 
