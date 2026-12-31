@@ -3654,6 +3654,26 @@ impl LoadCache {
         self.aliases.clear();
     }
 
+    fn remove_alias(&mut self, env: &ResolutionEnvironment, path: &Path) {
+        if !self.aliases.is_empty()
+            && let Some(physical) = env.watch_alias(path)
+            && let Some(logical) = self.aliases.get_mut(&physical)
+        {
+            logical.remove(path);
+            if logical.is_empty() {
+                self.aliases.remove(&physical);
+            }
+        }
+    }
+
+    fn take_file(&mut self, path: &Path) -> Option<(PathBuf, Arc<Loaded>)> {
+        let (target, previous) = self.entries.remove_entry(path)?;
+        self.reported.remove(&target, &previous);
+        self.source_bytes -= previous.source.len();
+        self.payload_bytes -= payload_bytes(&previous);
+        Some((target, previous))
+    }
+
     fn invalidate(
         &mut self,
         env: &ResolutionEnvironment,
@@ -3663,20 +3683,9 @@ impl LoadCache {
         let mut check = Some(Recheck::Unaffected);
         for path in paths {
             let aliases = self.aliases.remove(path).unwrap_or_default();
-            if !self.aliases.is_empty()
-                && let Some(physical) = env.watch_alias(path)
-                && let Some(logical) = self.aliases.get_mut(&physical)
-            {
-                logical.remove(path);
-                if logical.is_empty() {
-                    self.aliases.remove(&physical);
-                }
-            }
+            self.remove_alias(env, path);
             for target in std::iter::once(path).chain(&aliases) {
-                if let Some((target, previous)) = self.entries.remove_entry(target) {
-                    self.reported.remove(&target, &previous);
-                    self.source_bytes -= previous.source.len();
-                    self.payload_bytes -= payload_bytes(&previous);
+                if let Some((target, previous)) = self.take_file(target) {
                     if let Some(paths) = &mut self.evicted {
                         if check.is_none() {
                             paths.insert(target);
@@ -5983,7 +5992,8 @@ impl IncrementalBundler {
                 Vec::new()
             };
             for (id, path, result) in batch {
-                let (loaded, content_key, input) = result.expect("validated load");
+                let (mut loaded, content_key, input) = result.expect("validated load");
+                reclaim::share_large_source(&self.content_cells, &self.engine, &path, &mut loaded);
                 let content_vc = if let Some(cell) =
                     self.reclamation
                         .replacing(&mut self.content_cells, &path, loaded.source.len())
@@ -6756,10 +6766,18 @@ impl IncrementalBundler {
                             .batch(batch, |(_, _, path, _)| path)
                     });
                 let mut cache = self.load_cache_enabled.then_some(&mut self.load_cache);
-                let mut publish = |index: usize, result: LoadedResult| {
+                let mut publish = |index: usize, mut result: LoadedResult| {
                     if let Some(cache) = cache.as_mut()
-                        && let (_, path, Ok(value), _, _) = &result
+                        && let (_, path, Ok(value), _, fresh) = &mut result
                     {
+                        if fresh.is_none() {
+                            reclaim::share_large_source(
+                                &self.content_cells,
+                                &self.engine,
+                                path,
+                                value,
+                            );
+                        }
                         cache.insert(
                             &self.resolution_environment,
                             path.clone(),

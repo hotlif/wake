@@ -299,18 +299,23 @@ impl BuildSession {
             let (bytes, excess) = b.sample_interner();
             report.interner_bytes = bytes;
             (report.input_bytes, report.inactive_input_bytes) = b.input_bytes();
-            let target = p
-                .memory_budget
-                .map(|budget| (budget, b.retained_estimate()));
+            let target = p.memory_budget.map(|budget| {
+                let limit = budget.saturating_sub(b.optimizer_budget.unwrap_or(0));
+                (limit, b.retained_estimate())
+            });
             if !excess {
-                (report.retired_input_bytes, report.retired_parses) = b.retire_inactive_inputs();
+                // Apply the same text weighting as retained_estimate. A
+                // previously oversized live graph cannot exempt idle bytes.
+                let source_limit = target.map(|(limit, _)| limit / 16);
+                (report.retired_input_bytes, report.retired_parses) =
+                    b.retire_inactive_inputs(source_limit);
             }
             if excess {
                 report.release_reason = Some(CacheReleaseReason::InternerGrowth);
             } else if b.excess_inactive_inputs() {
                 report.release_reason = Some(CacheReleaseReason::InactivePaths);
             }
-            if let Some((budget, before)) = target {
+            if let Some((limit, before)) = target {
                 let layout = committed
                     .deferred
                     .as_ref()
@@ -320,23 +325,26 @@ impl BuildSession {
                     .saturating_add(b.map_fragments.as_ref().map_or(0, |m| m.estimated_bytes()));
                 let fixed = bytes.saturating_add(report.output_bytes);
                 report.estimated_bytes = before.saturating_add(fixed);
-                let limit = budget.saturating_sub(b.optimizer_budget.unwrap_or(0));
                 let retained = if report.retired_input_bytes == 0 {
                     report.estimated_bytes
                 } else {
                     b.retained_estimate().saturating_add(fixed)
                 };
                 // If even a fresh graph exceeds the target, repeating a reset
-                // per edit cannot help. Allow bounded growth over that floor
-                // until the working set shrinks below the target again.
+                // per edit cannot help. After a shrink ratchet the floor
+                // down even when the new graph still exceeds the target.
                 if retained <= limit {
                     p.budget_floor = None;
-                } else if p.budget_floor == Some(0) {
-                    let allowance = (retained / 8).clamp(1 << 20, 8 << 20);
-                    p.budget_floor = Some(retained.saturating_add(allowance));
-                } else if retained > p.budget_floor.unwrap_or(limit) {
+                } else if p.budget_floor != Some(0) && retained > p.budget_floor.unwrap_or(limit) {
                     report.release_reason = Some(CacheReleaseReason::MemoryBudget);
                     p.budget_floor = Some(0);
+                } else {
+                    let allowance = (retained / 8).clamp(1 << 20, 8 << 20);
+                    let next = retained.saturating_add(allowance);
+                    p.budget_floor = Some(match p.budget_floor {
+                        Some(old) if old != 0 => old.min(next),
+                        _ => next,
+                    });
                 }
             }
             p.pressure = report.release_reason.is_some();

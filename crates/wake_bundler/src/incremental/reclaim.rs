@@ -3,11 +3,40 @@
 //! A retained input owns its source independently of the loader. Clearing
 //! the loader cannot reduce the input charge. Only unreachable inputs may
 //! shed their text, and a returning path must update the same handle first.
+//! Loader coverage is a reuse opportunity only while idle text fits its
+//! byte allowance. Eviction must release both owners at the same boundary
+//! without invalidating any live alias, accepted branch or old reader.
 use super::*;
 use std::collections::VecDeque;
 
 const MAX_PENDING: usize = 2048;
 const MAX_ATTEMPTS: usize = 128;
+const SOURCE_PAGE: usize = 4096;
+
+// The loader may see a new allocation for the same text on an authoritative
+// reread. The engine preserves the old value in that case. Share its text,
+// but never reuse previous diagnostics, assets or mode based on text alone.
+pub(super) fn share_large_source(
+    slots: &SourceSlots,
+    engine: &Engine,
+    path: &Path,
+    loaded: &mut Arc<Loaded>,
+) {
+    if loaded.source.len() < SOURCE_PAGE {
+        return;
+    }
+    let Some(old) = slots.get(path) else { return };
+    if old.bytes != loaded.source.len() {
+        return;
+    }
+    let text = engine.enter_ready(|| old.cell.read());
+    if !Arc::ptr_eq(text.as_ref(), &loaded.source)
+        && *text == loaded.source
+        && let Some(file) = Arc::get_mut(loaded)
+    {
+        file.source = Arc::clone(text.as_ref());
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SourceSlot {
@@ -29,6 +58,7 @@ struct Orphans {
 pub(super) struct Reclamation {
     pub(super) input_bytes: usize,
     inactive_sources: usize,
+    check_missing: bool,
     orphaned: Option<Orphans>,
     pending: VecDeque<(u64, Vc<ParsedModule>)>,
 }
@@ -89,6 +119,7 @@ impl Reclamation {
         slots: &SourceSlots,
     ) {
         self.orphaned = None;
+        self.check_missing = false;
         self.inactive_sources = 0;
         if slots.len() <= modules.len() {
             return;
@@ -99,24 +130,35 @@ impl Reclamation {
             .map(|s| s.bytes)
             .sum();
         self.inactive_sources = self.input_bytes.saturating_sub(active);
-        // A retained loader can still serve a rotating working set. Inspect
-        // history only after a shrink with significant unaccounted text.
-        if self.inactive_sources < 4096
-            || slots.len() <= cache.entries.len()
-            || excess_inputs(modules.len(), slots.len(), 0)
-        {
+        self.check_missing = slots.len() > cache.entries.len();
+    }
+
+    // An ordinary edit can drain a previous batch, but it must not walk
+    // history a second time. A pressure target can change between edits.
+    fn plan(
+        &mut self,
+        cache: &LoadCache,
+        modules: &ModuleTable,
+        slots: &SourceSlots,
+        source_limit: Option<usize>,
+    ) {
+        let limit = allowance(modules.len()).min(source_limit.unwrap_or(usize::MAX));
+        let evict_cached = self.inactive_sources > limit;
+        if !evict_cached && (self.inactive_sources < SOURCE_PAGE || !self.check_missing) {
             return;
         }
-        let live: FxHashSet<_> = modules
-            .values()
-            .filter_map(|m| m.content_vc.map(|v| v.raw()))
-            .collect();
+        self.check_missing = false;
+        // Even detaching every input would not save this generation.
+        if excess_inputs(modules.len(), slots.len(), 0) {
+            return;
+        }
+        let live: FxHashSet<_> = modules.values().map(|m| m.path.as_path()).collect();
         let paths = slots
             .iter()
             .filter(|(path, slot)| {
                 slot.bytes != 0
-                    && !cache.entries.contains_key(path.as_path())
-                    && !live.contains(&slot.cell.raw())
+                    && (evict_cached || !cache.entries.contains_key(path.as_path()))
+                    && !live.contains(path.as_path())
             })
             .map(|(path, _)| path.clone())
             .collect();
@@ -136,15 +178,18 @@ fn excess_inputs(live: usize, slots: usize, sources: usize) -> bool {
         && exceeds(live, inactive, sources, io_budget::current())
 }
 
+fn allowance(live: usize) -> usize {
+    live.saturating_mul(32 << 10).clamp(128 << 10, 64 << 20)
+}
+
 fn exceeds(live: usize, inactive: usize, sources: usize, pressure: io_budget::Pressure) -> bool {
     // Under pressure keep the previous count limit. With headroom allow
     // cheap paths to survive under a separate, bounded byte allowance.
-    let allowance = live.saturating_mul(32 << 10).clamp(128 << 10, 64 << 20);
     pressure != io_budget::Pressure::Normal
         || inactive
             .saturating_mul(4096)
             .saturating_add(sources.saturating_mul(16))
-            > allowance
+            > allowance(live)
 }
 
 impl IncrementalBundler {
@@ -160,11 +205,25 @@ impl IncrementalBundler {
     /// The graph and all derived queries have joined. Keep the path and
     /// its unique handle so reintroduction publishes into the original cell.
     /// A fork, output or reader holding the old Arc keeps its immutable text.
-    pub(crate) fn retire_inactive_inputs(&mut self) -> (usize, usize) {
+    pub(crate) fn retire_inactive_inputs(&mut self, source_limit: Option<usize>) -> (usize, usize) {
+        if self.reclamation.inactive_sources == 0 {
+            return (0, 0);
+        }
+        let Some(graph) = &self.stable_graph else {
+            return (0, 0);
+        };
+        if self.reclamation.orphaned.is_none() {
+            self.reclamation.plan(
+                &self.load_cache,
+                &graph.modules,
+                &self.content_cells,
+                source_limit,
+            );
+        }
         let Some(batch) = self.reclamation.orphaned.as_mut() else {
             return (0, 0);
         };
-        let (Some(_), Some(engine)) = (&self.stable_graph, Arc::get_mut(&mut self.engine)) else {
+        let Some(engine) = Arc::get_mut(&mut self.engine) else {
             return (0, 0);
         };
         let empty = Content::from("");
@@ -172,6 +231,13 @@ impl IncrementalBundler {
         let mut parses = 0;
         let end = (batch.next + MAX_ATTEMPTS).min(batch.paths.len());
         for path in &batch.paths[batch.next..end] {
+            // No watcher invalidation here. A physical spelling can have
+            // other live aliases and this path is absent from the stable graph.
+            if self.load_cache.entries.contains_key(path) {
+                self.load_cache
+                    .remove_alias(&self.resolution_environment, path);
+                drop(self.load_cache.take_file(path));
+            }
             let slot = self.content_cells.get_mut(path).unwrap();
             engine.set_input(slot.cell, empty.clone());
             parses += usize::from(engine.retire_stale_task(parse_task_id(slot.cell)));
@@ -270,7 +336,7 @@ mod tests {
         candidate.invalidate_filesystem();
         assert!(!candidate.build(root).has_errors());
         assert_eq!(candidate.input_bytes().1, old.len());
-        assert_eq!(candidate.retire_inactive_inputs().0, old.len());
+        assert_eq!(candidate.retire_inactive_inputs(None).0, old.len());
         assert_eq!(candidate.input_bytes(), ("console.log(1)".len(), 0));
         candidate.engine.enter(|| assert!(cell.read().is_empty()));
         accepted
@@ -358,6 +424,129 @@ mod tests {
                 assert!(current.entry().code.contains(&format!("new-{i}")));
             }
         }
+    }
+
+    #[test]
+    fn byte_retirement_does_not_depend_on_a_loader_miss_or_the_previous_floor() {
+        use crate::{BuildOptions, BuildRequest, BuildSession};
+
+        for (idle, batch) in [(47, false), (48, false), (48, true), (49, true)] {
+            let fs = Arc::new(MemoryFileSystem::default());
+            let root = PathBuf::from("index.js");
+            let path = |i| PathBuf::from(format!("m{i}.js"));
+            let imports = |n| {
+                (0..n)
+                    .map(|i| format!("import './m{i}.js';"))
+                    .collect::<String>()
+            };
+            let large = imports(15 + idle);
+            let small = imports(15);
+            let mut removed = 0;
+            for i in 0..15 + idle {
+                let text = format!(
+                    "/*{}*/console.log('old-{i}');",
+                    " ".repeat(if i < 15 { 0 } else { 16 << 10 })
+                );
+                if i >= 15 {
+                    removed += text.len();
+                }
+                fs.insert(path(i), text);
+            }
+            let req = BuildRequest::new(&root);
+            let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+            session.set_memory_budget(Some(2 << 20));
+            // Two builds establish the high floor of the initial graph.
+            fs.insert(&root, &*large);
+            let reader = session.build_files(req.clone());
+            assert!(session.last_execution().released_cache);
+            fs.insert(&root, format!("{large}console.log('warm');"));
+            session.invalidate_paths(std::slice::from_ref(&root), false);
+            assert!(!session.build_current_ref(req.clone()).has_errors());
+            assert!(!session.last_execution().released_cache);
+            fs.insert(&root, &*small);
+            let mut paths = vec![root.clone()];
+            if batch {
+                paths.extend((15..15 + idle).map(path));
+            }
+            session.invalidate_paths(&paths, false);
+            assert_eq!(session.build_current_ref(req.clone()).module_count, 16);
+            let report = session.last_execution();
+            assert_eq!(report.inactive_input_bytes, removed);
+            if io_budget::current() == Normal {
+                assert_eq!(report.retired_input_bytes, removed);
+                assert!(!report.released_cache);
+            }
+            assert!(reader.entry().code.contains("old-15"));
+            fs.insert(&root, format!("{small}console.log('small');"));
+            session.invalidate_paths(std::slice::from_ref(&root), false);
+            assert!(!session.build_current_ref(req.clone()).has_errors());
+            let report = session.last_execution();
+            assert_eq!(report.inactive_input_bytes, 0);
+            assert!(report.estimated_bytes < 2 << 20, "{report:?}");
+            // Reinstating the dependency reads the retired loader again.
+            fs.insert(&root, imports(16));
+            session.invalidate_paths(std::slice::from_ref(&root), false);
+            let current = session.build_current_ref(req);
+            assert!(current.entry().code.contains("old-15"));
+            assert!(session.last_execution().loads >= 2);
+        }
+    }
+
+    #[test]
+    fn pressure_floor_tracks_shrinks_while_the_active_graph_exceeds_its_target() {
+        use crate::{BuildOptions, BuildRequest, BuildSession};
+        let fs = Arc::new(MemoryFileSystem::default());
+        let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+        session.set_memory_budget(Some(2 << 20));
+        let req = BuildRequest::new("index.js");
+        // A smaller graph still exceeds the target. Growth from that new
+        // baseline must be noticed even below the previous high-water mark.
+        for (step, kib) in [384, 384, 128, 256, 256, 256].into_iter().enumerate() {
+            fs.insert(
+                "index.js",
+                format!("/*{}*/console.log({step});", " ".repeat(kib << 10)),
+            );
+            session.invalidate_paths(&["index.js".into()], false);
+            assert!(!session.build_current_ref(req.clone()).has_errors());
+            let report = session.last_execution();
+            assert_eq!(
+                report.released_cache,
+                matches!(step, 0 | 3),
+                "{step}: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_large_sources_reuse_engine_storage_on_refresh_and_rescan() {
+        let fs = Arc::new(MemoryFileSystem::default());
+        let root = Path::new("index.js");
+        let dep = Path::new("dep.js");
+        let text = format!("/*{}*/console.log('same');", " ".repeat(32 << 10));
+        fs.insert(root, "import './dep.js';");
+        fs.insert(dep, &*text);
+        let mut driver = IncrementalBundler::new(fs.clone());
+        driver.enable_load_cache();
+        assert!(!driver.build(root).has_errors());
+        let cell = driver.content_cells.get(dep).unwrap().cell;
+        let original = driver.engine.enter(|| cell.read());
+        for rescan in [false, true] {
+            fs.insert(dep, &*text);
+            if rescan {
+                driver.invalidate_filesystem();
+            } else {
+                driver.invalidate_paths(&[dep.to_owned()], false);
+            }
+            assert!(!driver.build(root).has_errors());
+            let loaded = driver.load_cache.entries.get(dep).unwrap();
+            assert!(Arc::ptr_eq(original.as_ref(), &loaded.source));
+            assert!(Arc::ptr_eq(&original, &driver.engine.enter(|| cell.read())));
+        }
+        fs.insert(dep, text.replace("same", "edit"));
+        driver.invalidate_paths(&[dep.to_owned()], false);
+        let next = driver.build(root);
+        assert!(next.entry().code.contains("edit"));
+        assert!(original.contains("same"));
     }
 
     #[test]
