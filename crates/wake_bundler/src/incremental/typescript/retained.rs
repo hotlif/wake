@@ -52,7 +52,7 @@ impl IncrementalBundler {
     pub(in crate::incremental) fn mark_type_files(&mut self, paths: &FxHashSet<PathBuf>) -> bool {
         let mut changed = false;
         for path in paths {
-            if let Some(&(id, _)) = self.type_files.get(path) {
+            if let Some(&(id, _)) = self.type_files.entries.get(path) {
                 changed = true;
                 if let Some(graph) = &mut self.type_graph {
                     graph.erased_edits.insert(id);
@@ -139,7 +139,7 @@ impl Retained {
             let Some(parsed) = bundler.read_type_file(path) else {
                 return false;
             };
-            bundler.type_files.get_mut(path).unwrap().1 = parsed.clone();
+            bundler.type_files.replace(path, parsed.clone());
             if !self.replace(id, parsed, &mut queue, &mut changed_policy) {
                 return false;
             }

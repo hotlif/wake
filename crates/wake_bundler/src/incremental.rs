@@ -64,6 +64,7 @@ use federation_runtime::{
 };
 pub(crate) use jobs::PublicationStore;
 use jobs::update_input;
+pub use source_map::DeferredSourceMaps;
 use source_map::MapPass;
 pub(crate) use source_map::map_source_name;
 use styles::{build_style_artifacts, sort_styles};
@@ -1033,6 +1034,28 @@ mod exact_relative_prefetch_tests {
     }
 
     #[test]
+    fn resident_interner_limits_rejected_forks_without_reusing_old_handles() {
+        let fs = Arc::new(MemoryFileSystem::default());
+        let mut parent = IncrementalBundler::new(fs.clone());
+        let name = parent.interner.intern("reader");
+        assert!(!parent.sample_interner().1);
+        let mut candidate = IncrementalBundler::new(fs.clone());
+        assert!(candidate.inherit_compilation(&mut parent));
+        candidate.interner.intern_js("a".repeat(8 << 20));
+        assert!(candidate.sample_interner().1);
+        let generation = Arc::clone(&parent.interner);
+        candidate.release_session_cache();
+        assert!(!candidate.sample_interner().1);
+        assert_ne!(candidate.interner.identity(), generation.identity());
+        let mut rejected = IncrementalBundler::new(fs);
+        assert!(!rejected.inherit_compilation(&mut parent));
+        assert!(parent.sample_interner().1);
+        parent.release_session_cache();
+        assert!(!parent.sample_interner().1);
+        assert_eq!(generation.resolve(name), "reader");
+    }
+
+    #[test]
     fn fork_owns_its_codegen_statistics() {
         let fs = Arc::new(CountingFileSystem::default());
         fs.insert("index.js", "console.log(1)");
@@ -1776,7 +1799,13 @@ mod exact_relative_prefetch_tests {
         let first = driver.build(path);
         assert!(!first.has_errors());
         assert!(first.hot.is_none());
-        let old = driver.stable_graph.as_ref().unwrap().factories.clone();
+        let old = driver
+            .stable_graph
+            .as_ref()
+            .unwrap()
+            .factories
+            .clone()
+            .open();
         assert!(old.len() > 1);
         for source in ["console.log('长度变化');", "console.log(0);"] {
             factory_pages::CHECKED_PAGES.set(0);
@@ -1787,8 +1816,10 @@ mod exact_relative_prefetch_tests {
             assert_eq!(next.updated_module_count, 1);
             assert!(next.hot.is_none());
             assert!(Arc::ptr_eq(
-                &old[1],
-                &driver.stable_graph.as_ref().unwrap().factories[1]
+                old[1].as_ref().unwrap(),
+                driver.stable_graph.as_ref().unwrap().factories.retained[1]
+                    .as_ref()
+                    .unwrap()
             ));
             let reference = IncrementalBundler::new(fs.clone()).build(path);
             assert_eq!(next.bundle, reference.bundle);
@@ -1806,6 +1837,78 @@ mod exact_relative_prefetch_tests {
             changed.bundle,
             IncrementalBundler::new(fs.clone()).build(path).bundle
         );
+    }
+
+    #[test]
+    fn audit_async_leaf_keeps_unrelated_factories_out_of_hot_jobs() {
+        let fs = Arc::new(MemoryFileSystem::default());
+        let mut entry = String::new();
+        for id in 0..1024 {
+            let path = format!("file-{id}.js");
+            entry.push_str(&format!("import './{path}';"));
+            fs.insert(path, format!("console.log({id});"));
+        }
+        fs.insert("index.js", entry);
+        fs.insert("file-0.js", "import './file-1.js'; console.log('cycle');");
+        fs.insert(
+            "file-1.js",
+            "import './file-0.js'; await Promise.resolve();",
+        );
+        let build = |retain: bool| {
+            let mut driver = IncrementalBundler::new(fs.clone());
+            if retain {
+                driver.enable_load_cache();
+            }
+            driver
+                .enable_code_splitting()
+                .enable_tree_shaking()
+                .enable_sourcemap()
+                .enable_css_in_js();
+            driver.module_hot = true;
+            let out = driver.build(Path::new("index.js"));
+            assert!(!out.has_errors(), "{:?}", out.diagnostics);
+            (driver, out)
+        };
+        let (mut driver, old) = build(true);
+        assert_eq!(old.bundle, build(false).1.bundle);
+        for (file, value, sparse) in [
+            ("file-31.js", "console.log('unrelated');", true),
+            (
+                "file-1.js",
+                "import './file-0.js'; await Promise.reject('test');",
+                true,
+            ),
+            (
+                "file-1.js",
+                "import './file-0.js'; console.log('sync');",
+                false,
+            ),
+            (
+                "file-1.js",
+                "import './file-0.js'; await Promise.resolve();",
+                false,
+            ),
+            ("file-32.js", "console.log('after');", true),
+        ] {
+            fs.insert(file, value);
+            driver.invalidate_paths(&[file.into()], false);
+            BODY_REQUESTS.set(0);
+            CSS_PLAN_SCANS.set(0);
+            let edited = driver.build(Path::new("index.js"));
+            assert!(!edited.has_errors(), "{:?}", edited.diagnostics);
+            if sparse {
+                assert!(
+                    BODY_REQUESTS.get() <= 4,
+                    "{} body requests",
+                    BODY_REQUESTS.get()
+                );
+                assert_eq!(CSS_PLAN_SCANS.get(), 0);
+            }
+            let reference = build(false).1;
+            assert_eq!(edited.bundle, reference.bundle);
+            assert_eq!(edited.entry().source_map, reference.entry().source_map);
+            assert_eq!(edited.entry().file_name, reference.entry().file_name);
+        }
     }
 
     #[test]
@@ -1832,7 +1935,13 @@ mod exact_relative_prefetch_tests {
         };
         let (mut driver, first) = build(true);
         assert_eq!(driver.fused_bodies, 1025);
-        let old = driver.stable_graph.as_ref().unwrap().factories.clone();
+        let old = driver
+            .stable_graph
+            .as_ref()
+            .unwrap()
+            .factories
+            .clone()
+            .open();
         let layout = driver
             .stable_graph
             .as_ref()
@@ -1849,7 +1958,13 @@ mod exact_relative_prefetch_tests {
         let edited = driver.build(Path::new("index.js"));
         assert_eq!(factory_pages::CHECKED_PAGES.get(), 1);
         assert_eq!((ENTRY_TEMPLATES.get(), COMPONENT_TABLES.get()), (0, 0));
-        let pages = &driver.stable_graph.as_ref().unwrap().factories;
+        let pages = driver
+            .stable_graph
+            .as_ref()
+            .unwrap()
+            .factories
+            .clone()
+            .open();
         assert_eq!(pages.len(), old.len());
         assert!(Arc::ptr_eq(
             &layout,
@@ -1865,7 +1980,7 @@ mod exact_relative_prefetch_tests {
             pages
                 .iter()
                 .zip(&old)
-                .filter(|(a, b)| !Arc::ptr_eq(a, b))
+                .filter(|(a, b)| !Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap()))
                 .count(),
             1
         );
@@ -3168,6 +3283,7 @@ struct RetainedOptimization {
 struct RetainedLayout {
     // Synchronous hot factories have no chunk or async consumers of edges.
     direct_static: bool,
+    asynchronous: FxHashSet<u32>,
     edges: Arc<FxHashMap<u32, ModuleEdges>>,
     live: Option<Arc<FxHashSet<u32>>>,
     split: Option<Arc<ChunkGraph>>,
@@ -3183,7 +3299,9 @@ struct ScanIndex {
     owners: FxHashMap<u64, usize>,
     has_typescript: bool,
     may_have_resources: bool,
-    has_tla: bool,
+    tla_count: usize,
+    // Invalidated by a new scan. Refresh requires identical specifiers and kinds.
+    no_css_imports: bool,
 }
 
 impl ScanIndex {
@@ -3199,7 +3317,7 @@ impl ScanIndex {
         self.may_have_resources |= module
             .block_info
             .is_none_or(|info| info.may_have_meta_property);
-        self.has_tla |= module.has_top_level_await;
+        self.tla_count += usize::from(module.has_top_level_await);
     }
 }
 
@@ -3244,6 +3362,9 @@ struct RetainedAssembly {
     components: Arc<str>,
     pages: crate::hot::BodyPages,
     boundaries: Vec<u32>,
+    // Conservative reverse reachability over *parsed* static imports.
+    // These modules must check the precise retained edges on every edit.
+    async_candidates: FxHashSet<u32>,
 }
 
 #[derive(Clone)]
@@ -3253,7 +3374,7 @@ struct StableModuleGraph {
     identities: Arc<ModuleIds>,
     replay_all: bool,
     layout: Option<Arc<RetainedLayout>>,
-    factories: Vec<Arc<FactoryPage>>,
+    factories: factory_pages::PageDirectory,
     optimized: Snapshot<Option<RetainedOptimization>>,
     // Layout-dependent factories must recheck their final emission inputs.
     assembly: Option<((u64, u64, bool), RetainedAssembly)>,
@@ -3279,6 +3400,7 @@ struct LoadCache {
     // None also covers bulk invalidation without individual path events.
     evicted: Option<FxHashSet<PathBuf>>,
     entries: FxHashMap<PathBuf, Arc<Loaded>>,
+    source_bytes: usize,
     aliases: FxHashMap<PathBuf, FxHashSet<PathBuf>>,
 }
 
@@ -3295,11 +3417,16 @@ impl LoadCache {
         if let Some(paths) = &mut self.evicted {
             paths.remove(&path);
         }
-        self.entries.insert(path, loaded);
+        let bytes = loaded.source.len();
+        if let Some(previous) = self.entries.insert(path, loaded) {
+            self.source_bytes -= previous.source.len();
+        }
+        self.source_bytes += bytes;
     }
 
     fn clear(&mut self) {
         self.evicted = None;
+        self.source_bytes = 0;
         self.entries.clear();
         self.aliases.clear();
     }
@@ -3324,6 +3451,7 @@ impl LoadCache {
             }
             for target in std::iter::once(path).chain(&aliases) {
                 if let Some((target, previous)) = self.entries.remove_entry(target) {
+                    self.source_bytes -= previous.source.len();
                     if let Some(paths) = &mut self.evicted {
                         if check.is_none() {
                             paths.insert(target);
@@ -3348,10 +3476,14 @@ impl LoadCache {
         }
         if assets {
             self.evicted = None;
-            self.entries.retain(|path, _| {
-                !path
+            self.entries.retain(|path, loaded| {
+                let css = path
                     .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("css"))
+                    .is_some_and(|e| e.eq_ignore_ascii_case("css"));
+                if css {
+                    self.source_bytes -= loaded.source.len();
+                }
+                !css
             });
             self.aliases.retain(|_, logical| {
                 logical.retain(|p| self.entries.contains_key(p));
@@ -3389,6 +3521,7 @@ thread_local! {
     static RETIRED_GRAPH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SCAN_INSTALLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OPTIMIZER_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CSS_PLAN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static BODY_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FULL_LINK_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static EARLY_PARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3857,6 +3990,11 @@ pub struct IncrementalBundler {
     resolution_environment: Arc<ResolutionEnvironment>,
     compiler: CompilerBackend,
     interner: Arc<Interner>,
+    // First completed build on this append-only table. Forks inherit the
+    // baseline so replacing the accepted session cannot reset its allowance.
+    interner_baseline: Option<usize>,
+    // Selected while pruning the scan index, consumed at the joined boundary.
+    retired_parses: Vec<Vc<ParsedModule>>,
     engine: Arc<Engine>,
     /// CLI/library one-shot builds never advance the in-memory task graph to a second generation.
     /// The transient engine therefore stores cross-stage values without red/green fingerprints.
@@ -3937,7 +4075,7 @@ pub struct IncrementalBundler {
     /// Export liveness is a pure function of semantic scan summaries and link options. Chunk
     /// planning is intentionally not cached here: it is recomputed from optimizer-retained edges.
     link_plan: Option<LinkPlan>,
-    map_fragments: Option<Arc<source_map::Fragments>>,
+    pub(crate) map_fragments: Option<DeferredSourceMaps>,
     link_plan_reuse_count: AtomicU64,
     topology_invalidated: AtomicBool,
     topology_reuse_count: AtomicU64,
@@ -4015,7 +4153,7 @@ pub struct IncrementalBundler {
     pub(crate) optimizer_budget: Option<usize>,
     pub(crate) largest_batch: usize,
     pub(crate) oversized_tasks: usize,
-    type_files: FxHashMap<PathBuf, (usize, Arc<ParsedModule>)>,
+    type_files: typescript::TypeFiles,
     pub(crate) typescript_files: Vec<PathBuf>,
     /// 目标环境指纹。即使 pass 尚未覆盖某语法，目标变化也不能复用旧转换缓存。
     target_fingerprint: u64,
@@ -4113,6 +4251,8 @@ struct CssEvaluationPlan {
 
 impl CssEvaluationPlan {
     fn from_modules(modules: &ModuleTable, it: &Interner) -> Self {
+        #[cfg(test)]
+        CSS_PLAN_SCANS.set(CSS_PLAN_SCANS.get() + 1);
         let marker = it.intern("defineTokens");
         let mut plan = Self::default();
         let mut pending = Vec::new();
@@ -4355,12 +4495,18 @@ impl IncrementalBundler {
     /// Options are checked by BuildSession before entering this boundary. Resolver/FS state
     /// stays fresh; the copied tasks capture compiler values and Vc handles, never filesystem I/O.
     pub(crate) fn inherit_compilation(&mut self, accepted: &mut Self) -> bool {
+        // Rejected forks can still append strings. Once this table is full,
+        // start further candidates cold without invalidating the accepted graph.
+        if accepted.excess_interned_bytes(accepted.interner.retained_bytes()) {
+            return false;
+        }
         let Some(engine) = Arc::get_mut(&mut accepted.engine) else {
             return false;
         };
         self.engine = Arc::new(engine.fork());
         self.compiler = accepted.compiler.clone();
         self.interner = Arc::clone(&accepted.interner);
+        self.interner_baseline = accepted.interner_baseline;
         self.content_cells = accepted.content_cells.clone();
         self.optimize_linker_cells = accepted.optimize_linker_cells.clone();
         self.emit_linker_cells = accepted.emit_linker_cells.clone();
@@ -4434,6 +4580,8 @@ impl IncrementalBundler {
             resolution_environment,
             compiler,
             interner,
+            interner_baseline: None,
+            retired_parses: Vec::new(),
             engine: Arc::new(if one_shot {
                 Engine::new_one_shot()
             } else {
@@ -4691,27 +4839,47 @@ impl IncrementalBundler {
     /// alone cannot retire the associated parse and optimization tasks. Use
     /// the scanned graph (before tree shaking) as an upper bound on live paths.
     pub(super) fn excess_inactive_inputs(&self) -> bool {
-        // Amortize a fresh scan over at least one graph of discarded inputs.
-        // A small floor keeps alternating entry points warm in tiny sessions.
-        const MIN_SPARE_PATHS: usize = 32;
+        // Keep two previous working sets hot. The third is a reclamation
+        // window. Input slots themselves are append-only until a full reset.
         let live = self.last_module_count;
-        self.content_cells.len().saturating_sub(live) > live.max(MIN_SPARE_PATHS)
+        self.content_cells.len().saturating_sub(live) > live.saturating_mul(3).max(32)
     }
 
-    /// Estimate retained source payloads and per-module arena reservations.
-    /// No scan is charged to sessions without a memory target.
-    pub(super) fn retained_estimate(&self) -> usize {
-        let mut bytes = self.content_cells.len().saturating_mul(4096);
-        for source in self
-            .load_cache
-            .entries
-            .values()
-            .map(|f| &f.source)
-            .chain(self.type_files.values().map(|(_, p)| &p.source))
-        {
-            bytes = bytes.saturating_add(source.len().saturating_mul(16));
+    pub(super) fn retire_stale_parses(&mut self) -> usize {
+        if self.retired_parses.is_empty() {
+            return 0;
         }
-        bytes
+        let Some(engine) = Arc::get_mut(&mut self.engine) else {
+            self.retired_parses.clear();
+            return 0;
+        };
+        self.retired_parses
+            .drain(..)
+            .filter(|vc| engine.retire_stale_value(*vc))
+            .count()
+    }
+
+    fn excess_interned_bytes(&self, bytes: usize) -> bool {
+        // Allow two working sets of growth above a fresh graph, with an 8 MiB
+        // floor. A large initial project must never evict itself on every build.
+        let base = self.interner_baseline.unwrap_or_default();
+        bytes.saturating_sub(base) > base.saturating_mul(2).max(8 << 20)
+    }
+
+    pub(super) fn sample_interner(&mut self) -> (usize, bool) {
+        let bytes = self.interner.retained_bytes();
+        self.interner_baseline.get_or_insert(bytes);
+        (bytes, self.excess_interned_bytes(bytes))
+    }
+
+    /// Source sizes are maintained by the two caches that own them. The
+    /// multipliers estimate task metadata and parsed arenas, not process RSS.
+    pub(super) fn retained_estimate(&self) -> usize {
+        self.load_cache
+            .source_bytes
+            .saturating_add(self.type_files.source_bytes)
+            .saturating_mul(16)
+            .saturating_add(self.content_cells.len().saturating_mul(4096))
     }
 
     /// Only called between joined generations. Published output never borrows
@@ -4747,6 +4915,7 @@ impl IncrementalBundler {
         // Forks keep their own Arc. Published chunks and disk caches own strings.
         self.compiler = CompilerBackend::new();
         self.interner = self.compiler.interner_owner();
+        self.interner_baseline = None;
     }
 
     fn reset_parse_graph(&mut self) {
@@ -4764,7 +4933,8 @@ impl IncrementalBundler {
     }
 
     fn clear_parse_indexes(&mut self) {
-        self.type_files = FxHashMap::default();
+        self.retired_parses.clear();
+        self.type_files = Default::default();
         self.type_graph = None;
         self.released_task_exec_count = 0;
         self.direct_parse_count = 0;
@@ -5672,7 +5842,7 @@ impl IncrementalBundler {
                 count >= 1024
                     && workers > 1
                     && graph.link_hash.is_some()
-                    && !graph.scan.has_tla
+                    && graph.scan.tla_count == 0
                     && graph.assembly.is_some()
                     && graph
                         .layout
@@ -5827,10 +5997,20 @@ impl IncrementalBundler {
                 graph.link_hash = None;
             }
 
-            // Source type was validated during parsing. Only these two
-            // conservative flags can become newly true on a stable edit.
             graph.scan.may_have_resources |= row.may_have_resources;
-            graph.scan.has_tla |= row.has_tla;
+            if row.had_tla != row.has_tla {
+                // The seed set changed. Even a same-size swap can change
+                // which importers must await their dependencies.
+                if row.has_tla {
+                    graph.scan.tla_count += 1;
+                } else {
+                    graph.scan.tla_count -= 1;
+                }
+                graph.assembly = None;
+                graph.layout = None;
+                graph.link_hash = None;
+                graph.optimized.clear();
+            }
             graph.scan.record_key(row.id, row.key);
         }
         self.topology_reuse_count.fetch_add(1, Ordering::Relaxed);
@@ -6022,7 +6202,7 @@ impl IncrementalBundler {
             identities = Some(graph.identities);
             next_id = graph.next_id;
             stable_link_hash = graph.link_hash;
-            previous_pages = graph.factories;
+            previous_pages = graph.factories.open();
             previous_layout = graph.layout;
             previous_optimizations = graph.optimized;
             modules = graph.modules;
@@ -7595,8 +7775,12 @@ impl IncrementalBundler {
 
         // —— codegen 阶段：设 linker cell（驱动）+ 查产物缓存 + 并行 codegen 未命中者 ——
         let default_export = self.interner.intern("default");
-        let mut css_plan = if self.css_in_js {
-            CssEvaluationPlan::from_modules(&modules, &self.interner)
+        let mut css_plan = if self.css_in_js && !scan.as_ref().is_some_and(|s| s.no_css_imports) {
+            let plan = CssEvaluationPlan::from_modules(&modules, &self.interner);
+            if let Some(scan) = &mut scan {
+                scan.no_css_imports = plan.transforms.is_empty();
+            }
+            plan
         } else {
             CssEvaluationPlan::default()
         };
@@ -7746,7 +7930,6 @@ impl IncrementalBundler {
                         .as_ref()
                         .is_some_and(|old| !old.direct_static || allow_direct)
                     && previous_optimizations.len() == ordered.len()
-                    && scan.as_ref().is_some_and(|index| !index.has_tla)
             })
             .map(|(_, mut ids, mut assembly)| {
                 // A dynamic importer depends on chunk numbers even if its own
@@ -7760,6 +7943,36 @@ impl IncrementalBundler {
             });
         let sparse = retained.is_some();
         let (edits, mut assembly) = retained.unwrap_or_default();
+        let has_tla = scan.as_ref().is_some_and(|s| s.tla_count != 0);
+        // Optimisation may prune an import today and restore it tomorrow.
+        // Only code outside this closure has an invariant empty async input.
+        if !sparse && has_tla && static_graph {
+            assembly.async_candidates = async_module_ids_with_edges(&modules, None);
+        }
+        let fixed_inputs = |id: u32, rec: &ModuleRec| {
+            (!has_tla || (static_graph && !assembly.async_candidates.contains(&id)))
+                && static_factory(rec)
+        };
+        if timing {
+            let reason = if sparse {
+                "sparse"
+            } else if !refreshed_graph {
+                "scan"
+            } else if !static_graph {
+                "layout-or-plugin"
+            } else if reused.is_none() {
+                "relink"
+            } else {
+                "assembly-or-options"
+            };
+            eprintln!(
+                "[wake-plan] path={reason} total={} edits={} async_candidates={} css_roots={}",
+                ordered.len(),
+                edits.len(),
+                assembly.async_candidates.len(),
+                css_plan.transforms.len()
+            );
+        }
         let changed_ids = sparse.then_some(edits.as_slice());
         let plan_ids = changed_ids.unwrap_or(&ordered);
         let plan_ids_count = plan_ids.len();
@@ -7772,7 +7985,7 @@ impl IncrementalBundler {
             && reused.is_none()
             && link_fingerprint.is_some()
             && resource_urls.is_empty()
-            && scan.as_ref().is_some_and(|index| !index.has_tla);
+            && scan.as_ref().is_some_and(|index| index.tla_count == 0);
         let mut plans: Vec<CgPlan> = Vec::with_capacity(plan_ids.len());
         let mut recorded = (link_fingerprint.is_some() && reused.is_none())
             .then(|| Vec::with_capacity(ordered.len()));
@@ -7845,6 +8058,7 @@ impl IncrementalBundler {
                 .filter(|old| {
                     cache_codegen
                         && old.key == optimize_key
+                        && (!has_tla || old.cell.is_some() || fixed_inputs(id, &modules[&id]))
                         && (reused.is_some()
                             || (relink_static
                                 && old.cell.is_none()
@@ -7992,14 +8206,14 @@ impl IncrementalBundler {
             && resource_urls.is_empty()
             && scan.as_ref().map_or_else(
                 || modules.values().all(|rec| !rec.has_top_level_await),
-                |s| !s.has_tla,
+                |s| s.tla_count == 0 || static_graph,
             );
         // A dynamic entry or CSS job can still mutate engine inputs. In mixed
         // batches finish preparing all inputs before starting any worker.
         let stream_static = fuse_static
-            && optimize_miss
-                .iter()
-                .all(|&i| plans[i].cache_codegen && static_factory(&modules[&plans[i].id]));
+            && optimize_miss.iter().all(|&i| {
+                plans[i].cache_codegen && fixed_inputs(plans[i].id, &modules[&plans[i].id])
+            });
         let schedule = if stream_static {
             // Static factories consume their arenas on the worker. The bounded
             // producer can refill continuously, including on first discovery.
@@ -8030,7 +8244,7 @@ impl IncrementalBundler {
         if fuse_static && let Some(window) = accepted_window {
             #[cfg(feature = "stage-profile")]
             let _install = wake_common::progress::step("effect-install", String::new);
-            (fused, optimizer_work) = window.install(self, &mut plans);
+            (fused, optimizer_work) = window.install(self, &mut plans, &assembly.async_candidates);
             if fused != 0 {
                 optimize_miss.retain(|&i| plans[i].direct.is_none());
             }
@@ -8039,6 +8253,7 @@ impl IncrementalBundler {
             }
         }
         drop(refresh_effects);
+        drop(early_effects);
         // Limit scratch using the existing contiguous admission mechanism.
         // A caller's explicit budget may only be tightened under pressure.
         let scratch_budget = if optimize_miss.len() >= 32 {
@@ -8145,7 +8360,9 @@ impl IncrementalBundler {
                     // Only use reachability known *before* this batch. Requests
                     // discovered inside it propagate later, in original plan order.
                     let fuse_module = stream_static
-                        || (fuse_static && plans[i].cache_codegen && static_factory(&modules[&id]));
+                        || (fuse_static
+                            && plans[i].cache_codegen
+                            && fixed_inputs(id, &modules[&id]));
                     let emit = (fuse_module
                         || confirmed.as_ref().is_some_and(|live| live[id as usize]))
                     .then(|| {
@@ -8261,7 +8478,6 @@ impl IncrementalBundler {
                 body_time += started.map_or(std::time::Duration::ZERO, |t| t.elapsed());
             }
         }
-        drop(early_effects);
         // The host drains this generation before publication, including on
         // early return. No worker waits for cleanup or the next graph stage.
         drop(refresh_releases);
@@ -8292,6 +8508,7 @@ impl IncrementalBundler {
         // Only a full pass can establish this proof. Sparse refreshes have
         // already checked dependency shape and ruled out top-level await.
         let direct_static = static_graph
+            && !has_tla
             && allow_direct
             && ((stream_static && total_misses == ordered.len())
                 || (sparse
@@ -8401,10 +8618,16 @@ impl IncrementalBundler {
             .as_ref()
             .map(|graph| federation_chunk_exposes(graph, &self.federation_expose_roots))
             .unwrap_or_default();
-        let async_ids = if direct_static || scan.as_ref().is_some_and(|index| !index.has_tla) {
+        let async_ids = if direct_static
+            || scan.as_ref().map_or_else(
+                || !modules.values().any(|module| module.has_top_level_await),
+                |index| index.tla_count == 0,
+            ) {
             FxHashSet::default()
+        } else if let Some(layout) = matched {
+            layout.asynchronous.clone()
         } else {
-            async_module_ids_with_edges(&modules, &final_edges)
+            async_module_ids_with_edges(&modules, Some(&final_edges))
         };
         if self.module_format == ModuleFormat::CommonJs {
             if async_ids.contains(&entry_id) {
@@ -8545,7 +8768,7 @@ impl IncrementalBundler {
             && !portable
             && (!no_esmodule || fixed_file_session)
             && !self.component_factories
-            && async_ids.is_empty()
+            && (async_ids.is_empty() || static_graph)
             && resource_urls.is_empty();
         let route_ids = chunk_graph
             .as_ref()
@@ -8560,17 +8783,19 @@ impl IncrementalBundler {
                     )
                 }))
             });
-        let static_module = |rec: &ModuleRec| static_session && static_factory(rec);
+        let static_module = |id: u32, rec: &ModuleRec| static_session && fixed_inputs(id, rec);
         for plan in pending.iter_mut().filter(|plan| is_live(&plan.id)) {
             if let Some(DirectArtifact::Emitted { .. }) = &plan.direct {
                 debug_assert!(
-                    async_ids.is_empty() && !portable && (chunk_graph.is_none() || fuse_static)
+                    !async_ids.contains(&plan.id)
+                        && !portable
+                        && (chunk_graph.is_none() || fuse_static)
                 );
                 continue;
             }
             let rec = &modules[&plan.id];
             if let Some(body) = &plan.retained_body {
-                if static_module(rec) {
+                if static_module(plan.id, &modules[&plan.id]) {
                     plan.cached_body = Some(body.code.clone());
                     if !sparse_names || body.runtime_names != *crate::hot::DEFAULT_NAMES {
                         plan.cached_runtime_names = Some(body.runtime_names.clone());
@@ -8761,6 +8986,7 @@ impl IncrementalBundler {
         };
         drop(engine);
         body_time += t_body_start.map_or(std::time::Duration::ZERO, |started| started.elapsed());
+        let mut executed_bodies = 0_usize;
         let mut timing_trivial_bodies = 0_usize;
         let mut timing_trivial_body_nanos = 0_u64;
         let mut timing_facts_nanos = 0_u64;
@@ -8790,11 +9016,11 @@ impl IncrementalBundler {
         for &i in &body_miss {
             // Preserve the original source order for diagnostics, CSS and cache recency,
             // regardless of which bodies finished during optimization.
-            let (body_vc, out, prepared) = match plans[i].direct.take() {
-                Some(DirectArtifact::Emitted { body, mappings }) => (None, body, mappings),
+            let (body_vc, out, prepared, executed) = match plans[i].direct.take() {
+                Some(DirectArtifact::Emitted { body, mappings }) => (None, body, mappings, true),
                 _ => {
-                    let (vc, body) = emitted.next().expect("deferred body result");
-                    (vc, body, None)
+                    let (vc, body, executed) = emitted.next().expect("deferred body result");
+                    (vc, body, None, executed)
                 }
             };
             extend_module_diagnostics(
@@ -8802,7 +9028,9 @@ impl IncrementalBundler {
                 &out.diagnostics,
                 &modules[&plans[i].id].path,
             );
-            if timing {
+            // Timing fields live on immutable memos, including cache hits.
+            if timing && executed {
+                executed_bodies += 1;
                 timing_facts_nanos += u64::from(out.facts_nanos);
                 if out.sealed_trivial {
                     timing_trivial_bodies += 1;
@@ -8845,7 +9073,7 @@ impl IncrementalBundler {
                 && out.diagnostics.is_empty()
                 && out.css.is_none()
                 && out.css_assets.is_none()
-                && static_module(&modules[&plans[i].id])
+                && static_module(plans[i].id, &modules[&plans[i].id])
             {
                 plans[i].retained_body = Some(out.clone());
             }
@@ -8868,7 +9096,16 @@ impl IncrementalBundler {
         {
             encoding = self.start_cache_encoding(std::iter::empty());
         }
-        if timing && !body_miss.is_empty() {
+        if timing {
+            eprintln!(
+                "[wake-body-plan] live={} planned={} requested={} executed={} memo_hits={} skipped={}",
+                live_ids.len(),
+                plans.len(),
+                body_miss.len(),
+                executed_bodies,
+                body_miss.len() - executed_bodies,
+                live_ids.len().saturating_sub(body_miss.len())
+            );
             // Sum of per-job elapsed intervals, not CPU time or critical path.
             eprintln!(
                 "[wake-work] optimize={:.3}ms final-link-facts={:.3}ms finalize-render={:.3}ms",
@@ -8877,9 +9114,9 @@ impl IncrementalBundler {
                 (timing_full_body_nanos + timing_trivial_body_nanos) as f64 / 1e6
             );
             eprintln!(
-                "[wake-body] trivial={}/{} codegen-cpu(trivial/full)={:.1}/{:.1}ms body-wall={:.1}ms",
+                "[wake-body] trivial={}/{} render-work(trivial/full)={:.1}/{:.1}ms body-wall={:.1}ms",
                 timing_trivial_bodies,
-                body_miss.len(),
+                executed_bodies,
                 timing_trivial_body_nanos as f64 / 1_000_000.0,
                 timing_full_body_nanos as f64 / 1_000_000.0,
                 body_time.as_secs_f64() * 1000.0,
@@ -8966,6 +9203,7 @@ impl IncrementalBundler {
             } else {
                 Arc::new(RetainedLayout {
                     direct_static,
+                    asynchronous: async_ids.clone(),
                     edges: final_edges.clone(),
                     live: live.clone(),
                     split: chunk_graph.clone(),
@@ -9096,6 +9334,8 @@ impl IncrementalBundler {
             &map_of,
             &bodies,
             want_map && !self.one_shot,
+            session_chunks.as_ref().is_some_and(|s| s.lazy_maps),
+            changed_ids,
         );
         let cwd = if want_map && !self.isolated_chunks {
             std::env::current_dir().ok()
@@ -9132,6 +9372,10 @@ impl IncrementalBundler {
 
         let mut pending_hot = None;
         let mut factories = Vec::new();
+        let wrappers = factory_pages::Wrappers {
+            names: runtime_names_of,
+            async_ids: &async_ids,
+        };
         let mut factory_chunk = 0;
         let mut pending_chunk = None;
         let mut output = match chunk_graph {
@@ -9140,7 +9384,7 @@ impl IncrementalBundler {
                     factories = assembly.dense.refresh(
                         previous_pages,
                         &bodies,
-                        runtime_names_of,
+                        wrappers,
                         &self.exec,
                         changed_ids,
                     );
@@ -9220,7 +9464,7 @@ impl IncrementalBundler {
                     let mut token_pages = &[][..];
                     if sparse_names
                         && self.load_cache_enabled
-                        && async_ids.is_empty()
+                        && (async_ids.is_empty() || complete_static)
                         && let Some(plan) = g.chunks.iter().max_by_key(|plan| plan.modules.len())
                         && plan.modules.len() >= 1024
                     {
@@ -9237,20 +9481,28 @@ impl IncrementalBundler {
                             factories = assembly.dense.refresh(
                                 previous_pages,
                                 &bodies,
-                                runtime_names_of,
+                                wrappers,
                                 &self.exec,
                                 changed_ids
                                     .filter(|_| matched.is_some_and(|old| old.split.is_none())),
                             );
                             token_pages = &factories;
                         } else if sparse
-                            && matched.is_some()
-                            && !previous_pages.is_empty()
-                            && !edits
-                                .iter()
-                                .any(|id| g.module_chunk.get(id) == Some(&plan.id))
+                            && complete_static
+                            && matched.is_some_and(|old| {
+                                old.split
+                                    .as_deref()
+                                    .is_some_and(|graph| std::ptr::eq(graph, g))
+                            })
+                            && let Some(pages) = factory_pages::refresh_chunk(
+                                &mut previous_pages,
+                                &plan.modules,
+                                &bodies,
+                                wrappers,
+                                &edits,
+                            )
                         {
-                            factories = previous_pages;
+                            factories = pages;
                         } else {
                             // The CLI virtual entry can put the whole application in
                             // a lazy chunk. Keep the token in original graph order.
@@ -9275,7 +9527,7 @@ impl IncrementalBundler {
                                 factories = factory_pages::prepare(
                                     &previous_pages,
                                     &selected,
-                                    runtime_names_of,
+                                    wrappers,
                                     &self.exec,
                                     None,
                                 );
@@ -9290,7 +9542,7 @@ impl IncrementalBundler {
                         assembly.split.update(
                             g,
                             &bodies,
-                            runtime_names_of,
+                            wrappers,
                             (!factories.is_empty()).then_some(factory_chunk),
                             changed_ids.filter(|_| matched.is_some()),
                             &self.exec,
@@ -9372,7 +9624,7 @@ impl IncrementalBundler {
                     &self.exec,
                     &bodies,
                     &factories,
-                    &assembly.split.chunks,
+                    &mut assembly.split,
                     factory_chunk,
                     hash_eager_entry,
                     dense_entry,
@@ -9620,8 +9872,25 @@ impl IncrementalBundler {
                 if self.load_cache_enabled {
                     if prune_summaries {
                         let index = scan.as_ref().expect("retained discovery");
-                        self.memory_summaries
-                            .retain(|k, _| index.owners.contains_key(k));
+                        // Piggyback on the existing ownership walk. Only a
+                        // summary with no live owner may nominate a parse.
+                        // The engine also excludes tasks used this revision.
+                        let live = self.last_module_count;
+                        let trim = self.content_cells.len().saturating_sub(live)
+                            > live.saturating_mul(2).max(16)
+                            && !self.excess_inactive_inputs();
+                        const MAX_RETIREMENTS: usize = 128;
+                        self.memory_summaries.retain(|key, summary| {
+                            let keep = index.owners.contains_key(key);
+                            if !keep
+                                && trim
+                                && self.retired_parses.len() < MAX_RETIREMENTS
+                                && let Some((_, parse)) = summary.parse
+                            {
+                                self.retired_parses.push(parse);
+                            }
+                            keep
+                        });
                     }
                 } else {
                     let live_content: FxHashSet<u64> =
@@ -9641,7 +9910,7 @@ impl IncrementalBundler {
                     identities: identities.unwrap_or_else(|| Arc::new(module_to_id)),
                     replay_all: replay_all || !output.diagnostics.is_empty(),
                     layout: retained_layout,
-                    factories,
+                    factories: factory_pages::PageDirectory::capture(factories),
                     optimized: previous_optimizations,
                     assembly: (complete_static && (plain_session || output.hot.is_some()))
                         .then_some((static_options, assembly)),
@@ -11788,7 +12057,7 @@ fn emit_body_request(
     compiler: CompilerBackend,
     codegen_exec_counts: CodegenExecCounts,
     codegen_counter_shard: usize,
-) -> (Vc<EmittedBody>, Arc<EmittedBody>) {
+) -> (Vc<EmittedBody>, Arc<EmittedBody>, bool) {
     let id = TaskId::of(
         "wake_bundler",
         "emit_body",
@@ -11804,7 +12073,7 @@ fn emit_body_request(
         codegen_exec_counts[codegen_counter_shard].fetch_add(1, Ordering::Relaxed);
     }
     let value = vc.read();
-    (vc, value)
+    (vc, value, executed)
 }
 
 fn emit_body(
@@ -13821,27 +14090,30 @@ fn emit(
 /// - CJS `require()`：调用点可能嵌在普通函数体内，插不进 `await`（同步 require 一个 async 模块
 ///   在任何打包器里都无解，见 `docs/TS-SYNTAX-SUPPORT.md` §11）。
 ///
-/// Recompute top-level-await propagation from the optimizer-retained static graph. This prevents
-/// a removed conditional import from keeping an otherwise synchronous module body async.
+/// With retained edges, compute the exact runtime closure. Without them,
+/// compute the upper bound needed for safe early emission. Only a static
+/// ESM import propagates await. Dynamic import and require are boundaries.
 fn async_module_ids_with_edges(
     modules: &ModuleTable,
-    retained_edges: &FxHashMap<u32, ModuleEdges>,
+    retained_edges: Option<&FxHashMap<u32, ModuleEdges>>,
 ) -> FxHashSet<u32> {
     let mut set = FxHashSet::default();
     let mut stack = Vec::new();
+    let mut importers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     for (&id, rec) in modules.iter() {
-        if rec.has_top_level_await && retained_edges.contains_key(&id) {
+        let requests = if let Some(edges) = retained_edges {
+            let Some(module) = edges.get(&id) else {
+                continue;
+            };
+            module.requests.as_slice()
+        } else {
+            rec.dep_ids.as_slice()
+        };
+        if rec.has_top_level_await {
             set.insert(id);
             stack.push(id);
         }
-    }
-    if stack.is_empty() {
-        return set;
-    }
-    // 反向边：被导入者 → 静态 ESM 导入它的模块。
-    let mut importers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    for (&id, edges) in retained_edges {
-        for request in &edges.requests {
+        for request in requests {
             if request.request.kind == ModuleRequestKind::StaticImport {
                 importers.entry(request.module_id).or_default().push(id);
             }
@@ -14136,6 +14408,8 @@ fn render_module_entries(
             }
         }
     }
+    #[cfg(feature = "stage-profile")]
+    crate::work::factory_bytes(out.len());
     (out, placements)
 }
 
@@ -14159,7 +14433,7 @@ fn emit_chunks(
     exec: &Executor,
     bodies: &[(u32, Arc<String>)],
     factories: &[Arc<FactoryPage>],
-    split_factories: &FxHashMap<u32, Arc<FactoryPage>>,
+    split: &mut factory_pages::SplitFactories,
     factory_chunk: u32,
     hash_eager_entry: bool,
     dense_entry: bool,
@@ -14183,7 +14457,7 @@ fn emit_chunks(
     mut chunk_placements: Option<&mut FxHashMap<u32, Vec<BodyPlacement>>>,
 ) -> (Vec<OutputChunk>, usize, Option<isolated_chunks::Delivery>) {
     let body_of: FxHashMap<u32, &Arc<String>> =
-        if split_factories.len() + usize::from(!factories.is_empty()) < g.chunks.len() {
+        if split.chunks.len() + usize::from(!factories.is_empty()) < g.chunks.len() {
             bodies.iter().map(|(id, b)| (*id, b)).collect()
         } else {
             FxHashMap::default()
@@ -14202,14 +14476,14 @@ fn emit_chunks(
         && !federation_entry_export_build_scoped
         && exec.num_threads() > 1
         && g.chunks.len() >= 3
-        && !split_factories.is_empty()
+        && !split.chunks.is_empty()
     {
         let tasks = g
             .chunks
             .iter()
             .filter(|p| p.id != 0)
             .filter_map(|plan| {
-                let pages = if let Some(page) = split_factories.get(&plan.id) {
+                let pages = if let Some(page) = split.chunks.get(&plan.id) {
                     vec![Arc::clone(page)]
                 } else if plan.id == factory_chunk && !factories.is_empty() && deferred.is_none() {
                     factories.to_vec()
@@ -14263,7 +14537,7 @@ fn emit_chunks(
             (code, file)
         } else {
             let paged = !factories.is_empty() && plan.id == factory_chunk;
-            let (entries, mut placements) = if let Some(page) = split_factories.get(&plan.id) {
+            let (entries, mut placements) = if let Some(page) = split.chunks.get(&plan.id) {
                 (
                     std::borrow::Cow::Borrowed(page.text.as_str()),
                     if track {
@@ -14280,7 +14554,7 @@ fn emit_chunks(
                 };
                 (
                     std::borrow::Cow::Owned(text),
-                    if track {
+                    if track && deferred.is_none() {
                         factory_pages::placements(factories)
                     } else {
                         Vec::new()
@@ -14318,10 +14592,12 @@ fn emit_chunks(
                 slot.insert(plan.id, placements);
             }
             if paged && let Some(slot) = deferred.as_deref_mut() {
-                let pending =
-                    Arc::new(DeferredChunk::new(plan.id, code, entries_offset, factories));
+                let mut pending = DeferredChunk::new(plan.id, code, entries_offset, factories);
+                if hashed {
+                    split.hash_lazy(&mut pending);
+                }
                 let file = pending.filename(&plan.name, hashed);
-                *slot = Some(pending);
+                *slot = Some(Arc::new(pending));
                 (String::new(), file)
             } else {
                 let file = chunk_filename(
@@ -14367,7 +14643,7 @@ fn emit_chunks(
     // 2. 渲染 entry chunk（内嵌 f/d 映射，引用非 entry 的文件名）。
     let entry_plan = g.chunks.iter().find(|c| c.id == 0).expect("entry chunk");
     let factories = if factory_chunk == 0 { factories } else { &[] };
-    let (entries, mut placements) = if let Some(page) = split_factories.get(&0) {
+    let (entries, mut placements) = if let Some(page) = split.chunks.get(&0) {
         (
             std::borrow::Cow::Borrowed(page.text.as_str()),
             if track {
@@ -14389,7 +14665,7 @@ fn emit_chunks(
     } else {
         (
             std::borrow::Cow::Borrowed(""),
-            if track {
+            if track && deferred.is_none() {
                 factory_pages::placements(factories)
             } else {
                 Vec::new()

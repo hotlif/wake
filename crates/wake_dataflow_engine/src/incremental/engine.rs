@@ -119,7 +119,9 @@ impl DirectDeps {
 struct Memo {
     // Published with the first result by the owner. One-shot tasks never replay.
     recompute: Option<Recompute>,
-    value: AnyValue,
+    // A quiescent graph can retire the output while preserving a handle's
+    // callback and change history. Empty memos never pass deep verification.
+    value: Option<AnyValue>,
     fingerprint: Hash64,
     changed_at: Revision,
     deps: DirectDeps,
@@ -249,6 +251,38 @@ impl Engine {
         next.incremental
             .store(self.is_incremental(), Ordering::Relaxed);
         next
+    }
+
+    /// Drop a stale derived value between query waves. Keep its stable slot,
+    /// callback and change history so even a direct read through an existing
+    /// handle can reconstruct it. Current values, inputs and one-shot graphs
+    /// are ineligible. A fork or active reader keeps its own immutable value.
+    pub fn retire_stale_value<T>(&mut self, vc: Vc<T>) -> bool {
+        let RawVc::Task(id) = vc.raw() else {
+            return false;
+        };
+        if self.one_shot {
+            return false;
+        }
+        let slot = self.tasks.slot(id);
+        let Some(claim) = slot.claim(self.revision()) else {
+            return false;
+        };
+        if claim.previous() == 0 {
+            return false;
+        }
+        let old = slot.memo.with(Clone::clone).expect("verified task");
+        claim.commit(
+            0,
+            Some(Memo {
+                recompute: old.recompute.clone(),
+                value: None,
+                fingerprint: old.fingerprint,
+                changed_at: old.changed_at,
+                deps: DirectDeps::Empty,
+            }),
+        );
+        true
     }
 
     pub fn new() -> Engine {
@@ -522,7 +556,7 @@ impl Engine {
         record_dependency(raw);
         let value = match raw {
             RawVc::Input(_) => self.value_of(raw),
-            RawVc::Task(id) => self.verified(id, |memo| memo.value.clone()),
+            RawVc::Task(id) => self.verified(id, |memo| memo.value.clone().expect("verified task")),
         };
         value
             .downcast::<T>()
@@ -552,7 +586,7 @@ impl Engine {
                 claim.commit(
                     now,
                     Some(Memo {
-                        value: Arc::new(compute()),
+                        value: Some(Arc::new(compute())),
                         fingerprint: 0,
                         changed_at: now,
                         deps: DirectDeps::Empty,
@@ -605,6 +639,7 @@ impl Engine {
         let _active = ActiveGuard;
         let snapshot = slot.memo.with(Clone::clone);
         if let Some(memo) = &snapshot
+            && memo.value.is_some()
             && self.deep_verify(memo.deps.as_slice(), claim.previous())
         {
             claim.commit(now, None);
@@ -622,7 +657,7 @@ impl Engine {
         claim.commit(
             now,
             Some(Memo {
-                value,
+                value: Some(value),
                 fingerprint,
                 changed_at,
                 deps,
@@ -676,7 +711,7 @@ impl Engine {
     fn value_of(&self, raw: RawVc) -> AnyValue {
         match raw {
             RawVc::Input(i) => self.inputs.cells[i as usize].with(|input| input.value.clone()),
-            RawVc::Task(id) => self.verified(id, |m| m.value.clone()),
+            RawVc::Task(id) => self.verified(id, |m| m.value.clone().expect("verified task")),
         }
     }
 }
@@ -712,6 +747,35 @@ mod retained_tests {
     use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     use crate::worker::flow::Completions;
+
+    #[test]
+    fn retired_values_rebuild_on_demand_and_do_not_invalidate_forks_and_readers() {
+        let mut engine = Engine::new();
+        let input = engine.new_input(7u64);
+        let unrelated = engine.new_input(0u64);
+        let (source, downstream, reader) = engine.enter(|| {
+            let source = query(TaskId(1), move || *input.read() + 1);
+            let downstream = query(TaskId(2), move || *source.read() + 1);
+            (source, downstream, source.read())
+        });
+        assert!(!engine.retire_stale_value(input));
+        assert!(!engine.retire_stale_value(source));
+        let before = engine.fork();
+        engine.set_input(unrelated, 1);
+        assert!(engine.retire_stale_value(source));
+        assert!(!engine.retire_stale_value(source));
+        let after = engine.fork();
+        let calls = engine.exec_count();
+        engine.enter(|| assert_eq!(*downstream.read(), 9));
+        // Same fingerprint. Only the retired source re-executed.
+        assert_eq!(engine.exec_count(), calls + 1);
+        after.set_input(input, 10);
+        after.enter(|| assert_eq!(*downstream.read(), 12));
+        before.enter(|| assert!(Arc::ptr_eq(&source.read(), &reader)));
+        assert_eq!(*reader, 8);
+        drop(before);
+        assert_eq!(Arc::strong_count(&reader), 1);
+    }
 
     #[test]
     fn a_partition_can_grow_past_its_bucket_count_and_fork() {

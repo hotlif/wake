@@ -89,29 +89,43 @@ fn sample(read: impl Fn(&str) -> Option<String>) -> Pressure {
     if group.split('/').any(|part| part == "..") {
         return host;
     }
-    let base = format!("/sys/fs/cgroup/{group}");
-    let get = |name: &str| read(&format!("{base}/{name}"));
+    // Each cgroup accounts for its descendants. Compare an ancestor's
+    // limit to its own working set, which also includes sibling workloads.
+    let mut pressure = host;
+    let mut base = String::from("/sys/fs/cgroup");
+    for component in std::iter::once("").chain(group.split('/').filter(|s| !s.is_empty())) {
+        if !component.is_empty() {
+            base.push('/');
+            base.push_str(component);
+        }
+        pressure = pressure.max(group_pressure(|name| read(&format!("{base}/{name}"))));
+        if pressure == Pressure::Critical {
+            break;
+        }
+    }
+    pressure
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn group_pressure(get: impl Fn(&str) -> Option<String>) -> Pressure {
     let limit = ["memory.high", "memory.max"]
         .iter()
         .filter_map(|k| get(k)?.trim().parse::<u64>().ok())
         .min();
     let Some(limit) = limit else {
-        return host;
+        return Pressure::Normal;
     };
     let Some(used) = get("memory.current").and_then(|s| s.trim().parse::<u64>().ok()) else {
-        return host;
+        return Pressure::Normal;
     };
     if level(limit.saturating_sub(used), limit) == Pressure::Normal {
-        return host;
+        return Pressure::Normal;
     }
     // A warm file cache is reclaimable. Avoid throttling an otherwise idle container.
     let cache = get("memory.stat")
         .and_then(|s| field(&s, "inactive_file"))
         .unwrap_or(0);
-    host.max(level(
-        limit.saturating_sub(used.saturating_sub(cache)),
-        limit,
-    ))
+    level(limit.saturating_sub(used.saturating_sub(cache)), limit)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -150,6 +164,24 @@ pub(super) fn current() -> Pressure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audit_ancestor_pressure_includes_sibling_workloads() {
+        let pressure = sample(|name| {
+            Some(
+                match name {
+                    "/proc/self/cgroup" => "0::/team/jobs/builder",
+                    "/sys/fs/cgroup/team/jobs/builder/memory.max" => "max",
+                    "/sys/fs/cgroup/team/jobs/memory.high" => "2000",
+                    "/sys/fs/cgroup/team/jobs/memory.current" => "200",
+                    "/sys/fs/cgroup/team/memory.max" => "9000",
+                    "/sys/fs/cgroup/team/memory.current" => "8999",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        });
+        assert_eq!(pressure, Pressure::Critical);
+    }
     #[test]
     fn lower_limit_counts_working_set_and_recovers() {
         let state = |used: &str, cache: &str| {

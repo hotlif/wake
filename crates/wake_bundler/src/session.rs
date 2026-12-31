@@ -1,5 +1,5 @@
 mod planner;
-pub use planner::{ExecutionMode, ExecutionReport, PlanReason};
+pub use planner::{CacheReleaseReason, ExecutionMode, ExecutionReport, PlanReason};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -205,11 +205,13 @@ enum Publication {
     Eager,
     Deferred,
     Http,
+    HttpLazy,
     Files,
 }
 
 struct CommittedBuild {
     http: bool,
+    lazy_maps: Option<crate::DeferredSourceMaps>,
     clean_hit: bool,
     generation: u64,
     entry: PathBuf,
@@ -401,13 +403,35 @@ impl BuildSession {
         (Arc::clone(&committed.output), committed.deferred.clone())
     }
 
+    /// HTTP publication with independently addressable, immutable source maps.
+    /// Use `maps.get(chunk.chunk_id)` instead of `chunk.source_map`. Reading
+    /// any map is safe after a subsequent build or after dropping the session.
+    #[doc(hidden)]
+    pub fn build_for_dev_server_lazy(
+        &mut self,
+        request: BuildRequest,
+    ) -> (
+        Arc<BuildOutput>,
+        Option<Arc<crate::DeferredChunk>>,
+        crate::DeferredSourceMaps,
+    ) {
+        self.ensure_current(request, Publication::HttpLazy);
+        let committed = self.committed.as_ref().unwrap();
+        (
+            Arc::clone(&committed.output),
+            committed.deferred.clone(),
+            committed.lazy_maps.clone().unwrap(),
+        )
+    }
+
     fn ensure_current(&mut self, request: BuildRequest, publication: Publication) {
         self.assert_retained_api();
         if let Some(c) = &mut self.committed {
             c.clean_hit = c.generation == self.generation
                 && c.entry == request.entry
                 && c.files_only == (publication == Publication::Files)
-                && c.http == (publication == Publication::Http);
+                && c.http == matches!(publication, Publication::Http | Publication::HttpLazy)
+                && c.lazy_maps.is_some() == (publication == Publication::HttpLazy);
             if c.clean_hit {
                 // Do not touch the cold counters unless a caller requests them.
                 return;
@@ -431,7 +455,9 @@ impl BuildSession {
             committed.generation != self.generation
                 || committed.entry != request.entry
                 || committed.files_only != (publication == Publication::Files)
-                || committed.http != (publication == Publication::Http)
+                || committed.http
+                    != matches!(publication, Publication::Http | Publication::HttpLazy)
+                || committed.lazy_maps.is_some() != (publication == Publication::HttpLazy)
         });
         if needs_build {
             self.commit_output(request, None, publication);
@@ -483,8 +509,9 @@ impl BuildSession {
 
         let link = self.link_plan_reuse_count();
         let files_only = publication == Publication::Files;
-        let defer = matches!(publication, Publication::Http | Publication::Deferred);
-        let http = publication == Publication::Http;
+        let http = matches!(publication, Publication::Http | Publication::HttpLazy);
+        let defer = http || publication == Publication::Deferred;
+        let lazy_maps = publication == Publication::HttpLazy;
         let _progress =
             wake_common::progress::phase("rebuild", || request.entry.display().to_string());
         let previous = self.committed.as_mut().and_then(|old| {
@@ -499,6 +526,7 @@ impl BuildSession {
         });
         let mut chunks = crate::incremental::SessionChunks {
             http,
+            lazy_maps,
             defer,
             previous,
             layout: None,
@@ -521,8 +549,16 @@ impl BuildSession {
         } else {
             (None, chunks.layout)
         };
+        self.planner.observe_readers(self.committed.as_ref());
         self.committed = Some(CommittedBuild {
             http,
+            lazy_maps: lazy_maps.then(|| {
+                if output.has_errors() {
+                    crate::DeferredSourceMaps::default()
+                } else {
+                    self.bundler.map_fragments.clone().unwrap_or_default()
+                }
+            }),
             clean_hit: false,
             generation: self.generation,
             entry: request.entry,
@@ -610,6 +646,7 @@ impl BuildSession {
         {
             candidate.planner.inherited = self.committed.is_some() || self.planner.inherited;
             candidate.planner.pressure = self.planner.pressure;
+            candidate.planner.budget_floor = self.planner.budget_floor;
             match changes {
                 None => {
                     candidate.planner.rescan = true;

@@ -15,6 +15,27 @@ pub(crate) struct Work {
     pub(crate) reads: usize,
 }
 
+/// Only erased sources belong here. Runtime inputs are charged by LoadCache.
+#[derive(Default)]
+pub(super) struct TypeFiles {
+    entries: FxHashMap<PathBuf, (usize, Arc<ParsedModule>)>,
+    pub(super) source_bytes: usize,
+}
+
+impl TypeFiles {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.source_bytes = 0;
+    }
+
+    fn replace(&mut self, path: &Path, parsed: Arc<ParsedModule>) {
+        let previous = &mut self.entries.get_mut(path).expect("discovered type input").1;
+        self.source_bytes -= previous.source.len();
+        self.source_bytes += parsed.source.len();
+        *previous = parsed;
+    }
+}
+
 struct Node {
     path: PathBuf,
     parsed: Arc<ParsedModule>,
@@ -65,7 +86,7 @@ impl IncrementalBundler {
         let src = self.fs.read_to_string(path).ok()?;
         #[cfg(feature = "stage-profile")]
         crate::work::read_bytes(src.len());
-        if let Some((_, previous)) = self.type_files.get(path)
+        if let Some((_, previous)) = self.type_files.entries.get(path)
             && previous.source.as_ref() == src
         {
             return Some(previous.clone());
@@ -165,7 +186,7 @@ impl IncrementalBundler {
             .enumerate()
             .map(|(i, n)| (n.path.clone(), i))
             .collect();
-        let mut files = FxHashMap::default();
+        let mut files = TypeFiles::default();
         let mut complete = true;
         let mut enqueue =
             |this: &mut Self, path: PathBuf, nodes: &mut Vec<Node>, pending: &mut Vec<usize>| {
@@ -176,7 +197,8 @@ impl IncrementalBundler {
                 extend_module_diagnostics(diagnostics, &parsed.diagnostics, &path);
                 let target = nodes.len();
                 paths.insert(path.clone(), target);
-                files.insert(path.clone(), (target, parsed.clone()));
+                files.source_bytes += parsed.source.len();
+                files.entries.insert(path.clone(), (target, parsed.clone()));
                 pending.push(target);
                 nodes.push(Node {
                     path,

@@ -12,7 +12,8 @@
 //!
 //! 线程模型：**监听线程独占 generation-owned retained `BuildSession`**（由 typed
 //! options 创建并在该线程失效 + 重建），
-//! 只把产物 `String` 经 `RwLock` 跨线程共享 → 无需 session 满足 `Send`。HTTP 处理器只读共享产物。
+//! 发布不可变产物与源码映射所需的快照，无需 session 满足 `Send`。普通挂载的入口与异步块通过
+//! `SourceMap` 响应头绑定发布代次。延后的请求只可读到该代映射，过期后返回 410。
 
 mod federation;
 mod proxy;
@@ -168,12 +169,64 @@ struct BundleState {
     chunks: HashMap<String, web::Bytes>,
     /// 带外资源产物：`文件名 → 字节`（超阈值的图片/字体等）。
     assets: HashMap<String, web::Bytes>,
-    /// 最近一次构建的 Source Map V3 JSON（`None` = 未产出）。WAKE-COMPATIBILITY §M4d。
-    map: Option<web::Bytes>,
-    /// 非入口 chunk 的 map：`<chunk file>.map → Source Map V3 JSON`。
-    chunk_maps: HashMap<String, web::Bytes>,
+    maps: HashMap<String, MapBody>,
     /// 若最近一次构建失败，格式化后的诊断文本；否则 `None`。
     error: Option<String>,
+}
+
+type MapHistory = Option<(u64, HashMap<String, MapBody>)>;
+
+enum MapError {
+    InvalidGeneration,
+    Expired,
+    Missing,
+}
+
+#[derive(Clone)]
+enum MapBody {
+    Ready(web::Bytes),
+    Lazy(wake_bundler::DeferredSourceMaps, u32),
+}
+
+struct MapBytes(Arc<String>);
+
+impl AsRef<[u8]> for MapBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl MapBody {
+    #[cfg(test)]
+    fn ready(&self) -> &web::Bytes {
+        match self {
+            Self::Ready(bytes) => bytes,
+            Self::Lazy(..) => panic!("expected eager map"),
+        }
+    }
+
+    async fn response(self) -> HttpResponse {
+        let bytes = match self {
+            Self::Ready(bytes) => bytes,
+            Self::Lazy(maps, id) => {
+                // Do not run the merger on the Actix worker. The map snapshot
+                // was selected before releasing the publication read lock.
+                let value = if maps.is_materialized(id) {
+                    maps.get(id)
+                } else {
+                    web::block(move || maps.get(id)).await.ok().flatten()
+                };
+                let Some(value) = value else {
+                    return HttpResponse::InternalServerError().finish();
+                };
+                web::Bytes::from_owner(MapBytes(value))
+            }
+        };
+        HttpResponse::Ok()
+            .content_type("application/json; charset=utf-8")
+            .insert_header(("Cache-Control", "no-cache"))
+            .body(bytes)
+    }
 }
 
 impl BundleState {
@@ -213,6 +266,9 @@ struct PublishedMountGeneration {
     bundle: BundleState,
     html: String,
     federation: federation::FederationSnapshotState,
+    map_generation: u64,
+    maps_advertised: AtomicBool,
+    previous_maps: MapHistory,
 }
 
 struct PublishedMountCandidate {
@@ -222,18 +278,68 @@ struct PublishedMountCandidate {
 }
 
 impl PublishedMountGeneration {
-    fn install(&mut self, candidate: PublishedMountCandidate) -> Option<DevUpdate> {
+    fn map_url(&self, base: &str, file: &str) -> Option<String> {
+        self.bundle.maps.contains_key(file).then(|| {
+            self.maps_advertised.store(true, Ordering::Relaxed);
+            format!("{base}{file}?wake_map={}", self.map_generation)
+        })
+    }
+
+    fn resolve_map(&self, file: &str, query: &str) -> Result<Option<MapBody>, MapError> {
+        let requested = query
+            .split('&')
+            .find_map(|part| part.strip_prefix("wake_map="));
+        let maps = match requested {
+            None => &self.bundle.maps,
+            Some(value) => {
+                let Ok(id) = value.parse::<u64>() else {
+                    return Err(MapError::InvalidGeneration);
+                };
+                if id == self.map_generation {
+                    &self.bundle.maps
+                } else if let Some((previous, maps)) = &self.previous_maps
+                    && *previous == id
+                {
+                    maps
+                } else {
+                    return Err(MapError::Expired);
+                }
+            }
+        };
+        match maps.get(file) {
+            Some(map) => Ok(Some(map.clone())),
+            None if file == "bundle.js.map" || requested.is_some() => Err(MapError::Missing),
+            None => Ok(None),
+        }
+    }
+
+    // Retire the old buffers outside the publication lock. A map reader may
+    // hold either snapshot independently of the script that advertised it.
+    fn install(
+        &mut self,
+        candidate: PublishedMountCandidate,
+    ) -> (Option<DevUpdate>, BundleState, MapHistory) {
         let PublishedMountCandidate {
             bundle,
             html,
             federation,
         } = candidate;
-        self.bundle = bundle;
+        let expired = self.previous_maps.take();
+        self.previous_maps = self
+            .maps_advertised
+            .swap(false, Ordering::Relaxed)
+            .then(|| (self.map_generation, std::mem::take(&mut self.bundle.maps)));
+        self.map_generation = self
+            .map_generation
+            .checked_add(1)
+            .expect("mount generation overflow");
+        let retired = std::mem::replace(&mut self.bundle, bundle);
         self.html = html;
-        federation.and_then(|(snapshot, update)| {
+        let update = federation.and_then(|(snapshot, update)| {
             self.federation.install(snapshot);
             update
-        })
+        });
+        (update, retired, expired)
     }
 }
 
@@ -3891,7 +3997,10 @@ fn bundle_state_from_output(output: &Arc<wake_bundler::BuildOutput>) -> BundleSt
     for (i, chunk) in output.chunks.iter().enumerate() {
         if i == output.entry_chunk {
             if chunk.source_map.is_some() {
-                bundle.map = Some(view(OutputPart::Map(i)));
+                bundle.maps.insert(
+                    "bundle.js.map".into(),
+                    MapBody::Ready(view(OutputPart::Map(i))),
+                );
             }
             continue;
         }
@@ -3904,9 +4013,10 @@ fn bundle_state_from_output(output: &Arc<wake_bundler::BuildOutput>) -> BundleSt
             .chunks
             .insert(chunk.file_name.clone(), view(OutputPart::Chunk(i)));
         if chunk.source_map.is_some() {
-            bundle
-                .chunk_maps
-                .insert(format!("{}.map", chunk.file_name), view(OutputPart::Map(i)));
+            bundle.maps.insert(
+                format!("{}.map", chunk.file_name),
+                MapBody::Ready(view(OutputPart::Map(i))),
+            );
         }
     }
     for (i, asset) in output.assets.iter().enumerate() {
@@ -3955,9 +4065,18 @@ fn rebuild_mount(
         .expect("a mount build requires a materialized plan")
         .entry;
     let generation_fs = session.session.file_system_view();
-    let (out, deferred) = session
-        .session
-        .build_for_dev_server_shared(BuildRequest::new(entry));
+    let (out, deferred, maps) = if spec.federation.enabled {
+        // Federation assembles immutable build-scoped artifact bytes and hashes.
+        let (out, deferred) = session
+            .session
+            .build_for_dev_server_shared(BuildRequest::new(entry));
+        (out, deferred, None)
+    } else {
+        let (out, deferred, maps) = session
+            .session
+            .build_for_dev_server_lazy(BuildRequest::new(entry));
+        (out, deferred, Some(maps))
+    };
     // Cache diagnostics refer to a binary snapshot, so there is no source frame to capture.
     // Publish them at the same commit point as the build that observed the problem.
     let cache_warnings: Vec<_> = out
@@ -4009,8 +4128,6 @@ fn rebuild_mount(
             Some(Diagnostic::error(error.to_string()).with_code("WAKE_IO")),
         ),
     };
-    let elapsed = t.elapsed();
-    let dur = human_dur(elapsed);
     let sep = sty.dim("·");
     if out.has_errors() || template_error.is_some() {
         let mut failures = out.diagnostics.clone();
@@ -4138,17 +4255,31 @@ fn rebuild_mount(
         } else {
             None
         };
-        let summary = BuildSummary {
+        let mut summary = BuildSummary {
             modules: out.module_count,
             updated_modules: out.updated_module_count,
             cached_modules: out.cached_module_count,
             chunks: out.chunks.len(),
             assets: out.assets.len(),
-            duration: dur.clone(),
-            duration_ms: elapsed.as_secs_f64() * 1000.0,
+            duration: String::new(),
+            duration_ms: 0.0,
         };
         let mut bundle = bundle_state_from_output(&out);
         bundle.deferred = deferred;
+        if let Some(maps) = maps {
+            for (index, chunk) in out.chunks.iter().enumerate() {
+                if maps.contains(chunk.chunk_id) {
+                    let file = if index == out.entry_chunk {
+                        "bundle.js.map".into()
+                    } else {
+                        format!("{}.map", chunk.file_name)
+                    };
+                    bundle
+                        .maps
+                        .insert(file, MapBody::Lazy(maps.clone(), chunk.chunk_id));
+                }
+            }
+        }
         if spec.hot_css {
             if let [style] = styles {
                 bundle.entry_style = Some(style.clone());
@@ -4168,27 +4299,23 @@ fn rebuild_mount(
         // Assembly above owns every fallible Federation/type/manifest operation. Only a complete
         // candidate reaches this single write critical section, so HTTP readers can never pair a
         // new development bundle with the previous Federation snapshot (or vice versa).
+        let prepared = std::env::var_os("WAKE_TIMING").map(|_| t.elapsed());
         match commit_watch_backend_publication(lease, candidate, RefreshOutcome::Committed, || {
+            let waiting = prepared.map(|start| (start, t.elapsed()));
             let mut published = mount.published.write().unwrap();
+            let acquired = waiting.map(|(start, wait)| (start, wait, t.elapsed()));
             let update = style_update(&published, &bundle, &html, &spec.base_path)
                 .or_else(|| module_update(&published, &mut bundle, &html, &spec.base_path));
-            let federation_update = published.install(PublishedMountCandidate {
-                bundle,
-                html,
-                federation,
-            });
+            let (federation_update, retired, expired) =
+                published.install(PublishedMountCandidate {
+                    bundle,
+                    html,
+                    federation,
+                });
             drop(published);
+            let milestones = acquired.map(|(start, wait, lock)| (start, wait, lock, t.elapsed()));
+            drop((retired, expired));
             report_cache_warnings();
-            if !first && !sty.quiet {
-                eprintln!(
-                    "  {}  {}  {sep}  {}  {sep}  {}  {sep}  {}",
-                    sty.ok("✓"),
-                    sty.bold("已更新"),
-                    sty.accent(&format!("{} 模块", summary.updated_modules)),
-                    sty.dim(&format!("{} 缓存命中", summary.cached_modules)),
-                    sty.dim(&format!("耗时 {dur}")),
-                );
-            }
             if !first && !spec.federation.enabled {
                 let _ = tx.send(update.unwrap_or_else(|| msg_reload(spec.name.as_deref())));
             }
@@ -4199,6 +4326,31 @@ fn rebuild_mount(
                     federation_tx,
                     tx,
                     event_handler,
+                );
+            }
+            // Report through installation and broadcast. Browser application
+            // and external event-handler time are outside the server interval.
+            let elapsed = t.elapsed();
+            summary.duration = human_dur(elapsed);
+            summary.duration_ms = elapsed.as_secs_f64() * 1000.0;
+            if let Some((prepared, waiting, acquired, installed)) = milestones {
+                eprintln!(
+                    "[wake-publish] prepare_us={} commit_wait_us={} lock_us={} install_us={} notify_us={}",
+                    prepared.as_micros(),
+                    (waiting - prepared).as_micros(),
+                    (acquired - waiting).as_micros(),
+                    (installed - acquired).as_micros(),
+                    (elapsed - installed).as_micros()
+                );
+            }
+            if !first && !sty.quiet {
+                eprintln!(
+                    "  {}  {}  {sep}  {}  {sep}  {}  {sep}  {}",
+                    sty.ok("✓"),
+                    sty.bold("已更新"),
+                    sty.accent(&format!("{} 模块", summary.updated_modules)),
+                    sty.dim(&format!("{} 缓存命中", summary.cached_modules)),
+                    sty.dim(&format!("耗时 {}", summary.duration)),
                 );
             }
             if let Some(handler) = event_handler {
@@ -4327,7 +4479,7 @@ async fn serve_default(
         return serve_html(&mount).await;
     }
 
-    {
+    let selected_map = {
         // All in-memory routes for this request are selected from one published generation. The
         // guard spans both Federation and ordinary bundle lookups so an install cannot interleave
         // between them.
@@ -4365,55 +4517,48 @@ async fn serve_default(
             return javascript_response(code.clone(), None);
         }
         if rel == "bundle.js" {
-            let map_url = bundle
-                .map
-                .as_ref()
-                .map(|_| format!("{}bundle.js.map", mount.base_path));
+            let map_url = published.map_url(&mount.base_path, "bundle.js.map");
             if let Some(pending) = bundle.deferred.as_ref().filter(|p| p.id() == 0) {
                 return paged_javascript_response(pending.clone(), map_url.as_deref());
             }
             return javascript_response(bundle.js.clone(), map_url.as_deref());
         }
-        if rel == "bundle.js.map" {
-            return match bundle.map.clone() {
-                Some(map) => HttpResponse::Ok()
-                    .content_type("application/json; charset=utf-8")
-                    .insert_header(("Cache-Control", "no-cache"))
-                    .body(map),
-                None => HttpResponse::NotFound().body("no source map"),
-            };
-        }
-
-        if let Some(map) = bundle.chunk_maps.get(&rel).cloned() {
-            return HttpResponse::Ok()
-                .content_type("application/json; charset=utf-8")
-                .insert_header(("Cache-Control", "no-cache"))
-                .body(map);
-        }
-
-        // ② chunk（内存）
-        if let Some(code) = bundle.chunks.get(&rel) {
-            let map_file = format!("{rel}.map");
-            let map_url = bundle
-                .chunk_maps
-                .contains_key(&map_file)
-                .then(|| format!("{}{map_file}", mount.base_path));
-            if let Some(pending) = bundle
-                .deferred
-                .as_ref()
-                .filter(|p| bundle.hot_files.get(&p.id()) == Some(&rel))
-            {
-                return paged_javascript_response(pending.clone(), map_url.as_deref());
+        let map = if rel.ends_with(".map") {
+            match published.resolve_map(&rel, req.query_string()) {
+                Ok(map) => map,
+                Err(MapError::InvalidGeneration) => return HttpResponse::BadRequest().finish(),
+                Err(MapError::Expired) => return HttpResponse::Gone().body("source map expired"),
+                Err(MapError::Missing) => return HttpResponse::NotFound().body("no source map"),
             }
-            return javascript_response(code.clone(), map_url.as_deref());
+        } else {
+            None
+        };
+        if map.is_none() {
+            // ② chunk（内存）
+            if let Some(code) = bundle.chunks.get(&rel) {
+                let map_file = format!("{rel}.map");
+                let map_url = published.map_url(&mount.base_path, &map_file);
+                if let Some(pending) = bundle
+                    .deferred
+                    .as_ref()
+                    .filter(|p| bundle.hot_files.get(&p.id()) == Some(&rel))
+                {
+                    return paged_javascript_response(pending.clone(), map_url.as_deref());
+                }
+                return javascript_response(code.clone(), map_url.as_deref());
+            }
+            // ③ 资源产物（内存）
+            if let Some(bytes) = bundle.assets.get(&rel).cloned() {
+                return HttpResponse::Ok()
+                    .content_type(mime_for(&rel))
+                    .insert_header(("Cache-Control", "no-cache"))
+                    .body(bytes);
+            }
         }
-        // ③ 资源产物（内存）
-        if let Some(bytes) = bundle.assets.get(&rel).cloned() {
-            return HttpResponse::Ok()
-                .content_type(mime_for(&rel))
-                .insert_header(("Cache-Control", "no-cache"))
-                .body(bytes);
-        }
+        map
+    };
+    if let Some(map) = selected_map {
+        return map.response().await;
     }
     // ④ public/ 静态文件
     if let Some((bytes, ct)) = read_public_file(&mount.public_dir, &rel) {

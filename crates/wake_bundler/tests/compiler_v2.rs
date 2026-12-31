@@ -369,6 +369,166 @@ fn production_split_tsx_matches_fresh_js_with_and_without_maps() {
 }
 
 #[test]
+fn resident_estimate_tracks_distinct_strings_and_recovers_after_release() {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+    session.set_memory_budget(Some(2 << 20));
+    let payload = "x".repeat(64 << 10);
+    let mut baseline = 0;
+    let mut releases = 0;
+    for step in 0..20 {
+        fs.insert("index.js", format!("console.log('{step:02}{payload}')"));
+        session.invalidate_paths(&["index.js".into()], false);
+        let out = session.build_current_ref(BuildRequest::new("index.js"));
+        assert!(!out.has_errors());
+        assert!(out.entry().code.contains(&format!("{step:02}xxx")));
+        let report = session.last_execution();
+        if step == 0 {
+            assert!(!report.released_cache);
+            baseline = report.estimated_bytes;
+        } else if step == 1 {
+            assert!(report.estimated_bytes >= baseline + payload.len());
+        }
+        if report.released_cache {
+            assert!(report.estimated_bytes > 1536 << 10);
+            releases += 1;
+        }
+    }
+    assert!((1..10).contains(&releases), "releases: {releases}");
+}
+
+#[test]
+fn resident_rotation_reuses_three_working_sets_after_warmup() {
+    replay_working_sets(3);
+}
+
+#[test]
+fn resident_rotation_reclaims_stale_entries_without_reloading_the_live_graph() {
+    replay_working_sets(4);
+}
+
+fn replay_working_sets(groups: usize) {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+    for i in 0..groups * 20 {
+        fs.insert(format!("m{i}.js"), format!("console.log('value-{i}!');"));
+    }
+    let mut retired = 0;
+    for step in 0..groups * 3 {
+        let start = (step % groups) * 20;
+        let entry = (start..start + 20)
+            .map(|i| format!("import './m{i}.js';"))
+            .collect::<String>();
+        fs.insert("index.js", entry);
+        session.invalidate_paths(&["index.js".into()], false);
+        let out = session.build_current_ref(BuildRequest::new("index.js"));
+        assert!(!out.has_errors());
+        assert_eq!(out.module_count, 21);
+        assert!(out.entry().code.contains(&format!("value-{start}!")));
+        let report = session.last_execution();
+        assert!(!report.released_cache);
+        assert!(report.retired_parses <= 128);
+        retired += report.retired_parses;
+        if step >= groups {
+            assert_eq!(report.loads, 1);
+        }
+    }
+    assert_eq!(retired != 0, groups > 3);
+}
+
+#[test]
+fn resident_oversized_graph_keeps_old_readers_without_repeated_resets() {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let req = BuildRequest::new("index.js");
+    let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+    session.set_memory_budget(Some(1024));
+    let mut readers = Vec::new();
+    for step in 0..24 {
+        fs.insert("index.js", format!("console.log('value-{step}!')"));
+        session.invalidate_paths(&["index.js".into()], false);
+        let out = session.build_files(req.clone());
+        let report = session.last_execution();
+        assert_eq!(report.released_cache, step == 0);
+        if step < 16 {
+            assert_eq!(report.reader_generations, step);
+            readers.push(out);
+        } else if step == 16 {
+            for (i, old) in readers.drain(..).enumerate() {
+                assert!(old.entry().code.contains(&format!("value-{i}!")));
+            }
+        }
+    }
+    assert_eq!(session.last_execution().reader_bytes, 0);
+    assert_eq!(session.last_execution().reader_generations, 0);
+}
+
+#[test]
+fn resident_retired_http_map_counts_only_the_materialized_reader() {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let req = BuildRequest::new("index.js");
+    let options = BuildOptions {
+        source_map: true,
+        module_hot: true,
+        ..Default::default()
+    };
+    let mut session = BuildSession::new(fs.clone(), options);
+    session.set_memory_budget(Some(64 << 20));
+    let mut pinned = None;
+    for step in 0..3 {
+        fs.insert("index.js", format!("console.log('value-{step}!')"));
+        session.invalidate_paths(&["index.js".into()], false);
+        let (out, _, maps) = session.build_for_dev_server_lazy(req.clone());
+        let id = out.entry().chunk_id;
+        assert!(maps.contains(id));
+        assert!(!maps.is_materialized(id));
+        let report = session.last_execution();
+        if step == 0 {
+            pinned = Some(maps.get(id).unwrap());
+        } else if step == 1 {
+            let old = pinned.take().unwrap();
+            assert_eq!(report.reader_bytes, old.capacity());
+            assert!(old.contains("value-0!"));
+        } else {
+            assert_eq!(report.reader_bytes, 0);
+        }
+    }
+}
+
+#[test]
+fn resident_source_estimate_follows_changed_and_erased_inputs() {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+    session.set_memory_budget(Some(64 << 20));
+    let req = BuildRequest::new("index.ts");
+    let mut baseline = 0;
+    for (i, (runtime, erased)) in [(0, 0), (0, 100), (20, 100), (20, 0), (0, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        fs.insert(
+            "index.ts",
+            format!(
+                "import type {{T}} from './t';export const n:T=1;{}",
+                " ".repeat(runtime)
+            ),
+        );
+        fs.insert(
+            "t.ts",
+            format!("export type T=number;{}", " ".repeat(erased)),
+        );
+        session.invalidate_paths(&["t.ts".into(), "index.ts".into()], false);
+        let out = session.build_current_ref(req.clone());
+        assert!(!out.has_errors());
+        let report = session.last_execution();
+        let inputs = report.estimated_bytes - report.output_bytes - report.interner_bytes;
+        if i == 0 {
+            baseline = inputs;
+        }
+        assert_eq!(inputs, baseline + (runtime + erased) * 16);
+    }
+}
+
+#[test]
 fn over_budget_session_releases_memos_without_invalidating_readers() {
     let fs = Arc::new(MemoryFileSystem::from_files([(
         "index.js",

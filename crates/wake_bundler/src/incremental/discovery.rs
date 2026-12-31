@@ -105,6 +105,7 @@ impl Drop for Window {
 #[derive(Default, Debug)]
 struct HeadTrace {
     heads: usize,
+    missing: usize,
     bypassed: usize,
     peak_ready: usize,
     peak_window: usize,
@@ -142,8 +143,22 @@ impl Files {
         let Some(window) = self.window.as_mut().filter(|w| w.mode == Mode::Ordered) else {
             return;
         };
-        let remaining = remaining.min(window.capacity * window.policy.max_items);
-        while window.queued < remaining && window.pending.len() < window.capacity {
+        if !window.pending.is_empty() && window.work.staged.full(window.policy.buffer_bytes) {
+            return;
+        }
+        let capacity = if window.work.staged.full(window.policy.buffer_bytes) {
+            1
+        } else if window.pending.len() < window.capacity {
+            match io_budget::current() {
+                io_budget::Pressure::Normal => window.capacity,
+                io_budget::Pressure::Elevated => window.capacity.div_ceil(2),
+                io_budget::Pressure::Critical => 1,
+            }
+        } else {
+            return;
+        };
+        let remaining = remaining.min(capacity * window.policy.max_items);
+        while window.queued < remaining && window.pending.len() < capacity {
             let mut end = (window.queued + window.width).min(remaining);
             // A recursive result can belong to a much later BFS layer.
             // Count its position but never enqueue a second read. Split
@@ -220,6 +235,12 @@ impl Files {
     /// that normal loading must take over for an undiscovered bridge.
     pub(super) fn take_ready(&mut self, path: &Path, prefix: usize) -> Option<ReadyFile> {
         let file = self.take_slot(path, prefix);
+        if let Some(trace) = &mut self.trace {
+            trace.peak_ready = trace.peak_ready.max(self.ready.len() + self.tail.len());
+        }
+        if let (Some(Ok((_, file))), Some(window)) = (&file, &self.window) {
+            window.work.staged.consume(file.loaded.source.len());
+        }
         if file.is_some()
             && let Some(stream) = &mut self.stream
             && let Some(window) = &self.window
@@ -312,7 +333,13 @@ impl Files {
             // With no prefix we must reach the head. Its job can be queued
             // behind the very batches we need to drain to release credits.
             let Some(batch) = stream.next_finished() else {
-                if self.trace.is_some() {
+                if let (Some(trace), Some((start, before))) = (&mut self.trace, start) {
+                    let elapsed = start.elapsed();
+                    trace.heads += 1;
+                    trace.missing += 1;
+                    trace.bypassed += stream.stats().batches - before;
+                    trace.total += elapsed;
+                    trace.longest = trace.longest.max(elapsed);
                     eprintln!("[wake-frontier] {:?}", stream.stats());
                 }
                 if let Some(window) = &self.window {
@@ -330,7 +357,6 @@ impl Files {
                     let elapsed = start.elapsed();
                     trace.heads += 1;
                     trace.bypassed += stream.stats().batches - before - 1;
-                    trace.peak_ready = trace.peak_ready.max(self.ready.len());
                     trace.total += elapsed;
                     trace.longest = trace.longest.max(elapsed);
                 }
@@ -409,7 +435,38 @@ impl ModuleReads {
     }
 }
 
+// One ledger per discovery, shared by all producers and the BFS consumer.
+// A source stays charged after the frontier message is dequeued, including
+// unordered results, pending ordered batches and the tail. Cancelling the
+// window drops the ledger with its producers. The limit is soft because the
+// length is known only after reading and the next head must always progress.
+#[derive(Default)]
+struct StagedSources {
+    bytes: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    trace: bool,
+}
+
+impl StagedSources {
+    fn produce(&self, bytes: usize) {
+        let total = self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if self.trace {
+            self.peak.fetch_max(total, Ordering::Relaxed);
+        }
+    }
+
+    fn consume(&self, bytes: usize) {
+        let before = self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        debug_assert!(before >= bytes);
+    }
+
+    fn full(&self, limit: usize) -> bool {
+        self.bytes.load(Ordering::Relaxed) >= limit
+    }
+}
+
 struct Discovery {
+    staged: StagedSources,
     input: Arc<ModuleReads>,
     resolver: Arc<Resolver>,
     engine: Arc<Engine>,
@@ -641,6 +698,9 @@ impl Discovery {
                         })
                         .collect::<Batch>()
                 });
+                let bytes = batch.iter().filter_map(|(_, r)| r.as_ref().ok())
+                    .map(|file| file.loaded.source.len()).sum();
+                parse.staged.produce(bytes);
                 for (path, result) in &mut batch {
                     if let Ok(file) = result
                         && !Self::fill_edges(path, file, |from, dep| {
@@ -713,14 +773,18 @@ impl Drop for Files {
                 eprintln!("[wake-frontier] {:?}", stream.stats());
             }
             eprintln!(
-                "[wake-head] heads={} bypassed={} peak_ready={} total_ns={} longest_ns={} peak_window={} ordered={}",
+                "[wake-head] heads={} bypassed={} peak_ready={} total_ns={} longest_ns={} peak_window={} ordered={} missing={} peak_staged_source_bytes={}",
                 trace.heads,
                 trace.bypassed,
                 trace.peak_ready,
                 trace.total.as_nanos(),
                 trace.longest.as_nanos(),
                 trace.peak_window,
-                trace.ordered
+                trace.ordered,
+                trace.missing,
+                self.window
+                    .as_ref()
+                    .map_or(0, |w| w.work.staged.peak.load(Ordering::Relaxed))
             );
         }
     }
@@ -734,7 +798,12 @@ impl IncrementalBundler {
     ) -> Files {
         let pressure = io_budget::current();
         let workers = pressure.lanes(self.exec.num_threads());
+        let trace = std::env::var_os("WAKE_TIMING").is_some();
         let work = Arc::new(Discovery {
+            staged: StagedSources {
+                trace,
+                ..Default::default()
+            },
             input: ModuleReads::new(self, options, None),
             resolver: self.resolver.clone(),
             engine: self.engine.clone(),
@@ -767,7 +836,7 @@ impl IncrementalBundler {
             policy.batch_bytes /= 2;
             policy.buffer_bytes /= 4;
         }
-        policy.trace = std::env::var_os("WAKE_TIMING").is_some();
+        policy.trace = trace;
         // Reserve two rounds even for a nearly full first layer. Long
         // narrow runs recycle credits as the host consumes their files.
         let count = roots.len();
@@ -790,12 +859,22 @@ impl IncrementalBundler {
         // Reserve before enqueueing, including duplicates, to bound fan-out.
         // At exhaustion leave that edge to ordered discovery, never block.
         let stream = (count < Files::MIN_WINDOW).then(|| {
+            let owner = work.clone();
             Frontier::start(
                 policy,
                 roots,
                 self.content_cells.keys().cloned(),
                 move |paths| work.launch(paths, &compute),
                 move |batch, emit| {
+                    if owner.staged.full(policy.buffer_bytes) {
+                        // Stop expanding this branch. The ordinary loader
+                        // takes any omitted edge without blocking this shard.
+                        return batch
+                            .iter()
+                            .filter_map(|(_, result)| result.as_ref().ok())
+                            .map(|file| file.loaded.source.len())
+                            .sum();
+                    }
                     successors(platform, batch, &mut |child| {
                         if budget
                             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -840,6 +919,25 @@ mod tests {
             .clamp(2 * Files::MIN_WINDOW, Files::READY_LIMIT);
         assert_eq!(w.credits.load(Ordering::Relaxed), limit);
         assert_eq!(driver.load_exec_count(), 2);
+    }
+
+    #[test]
+    fn staged_sources_survive_delivery_until_their_bfs_slots_are_taken() {
+        let fs = Arc::new(wake_common::MemoryFileSystem::from_files([
+            ("a.js", "console.log(1);"),
+            ("b.js", "console.log(2);"),
+        ]));
+        let driver = IncrementalBundler::new(fs);
+        let paths = ["a.js", "b.js"].map(PathBuf::from);
+        let mut files = driver.discover_files(Arc::new(driver.load_options()), paths.into_iter());
+        assert!(files.take_ready(Path::new("missing.js"), 0).is_none());
+        let owner = files.window.as_ref().unwrap().work.clone();
+        let bytes = "console.log(1);".len();
+        assert!(owner.staged.full(2 * bytes));
+        for (name, left) in [("b.js", bytes), ("a.js", 0)] {
+            assert!(files.take_ready(Path::new(name), 0).unwrap().is_ok());
+            assert_eq!(owner.staged.bytes.load(Ordering::Relaxed), left);
+        }
     }
 
     #[test]
@@ -950,6 +1048,13 @@ mod tests {
             let mut owned = PathBuf::with_capacity(256);
             owned.push(spelling);
             let bytes = owned.as_os_str().as_encoded_bytes().as_ptr();
+            files
+                .window
+                .as_ref()
+                .unwrap()
+                .work
+                .staged
+                .produce(leaf.loaded.source.len());
             files.ready.insert(owned, Ok(leaf));
             let ready = files.take_ready(&path, 0).unwrap();
             let (_, original, result, ..) = driver.accept_discovered(
@@ -1128,6 +1233,15 @@ mod tests {
             window: None,
             trace: None,
         }
+    }
+
+    #[test]
+    fn audit_missing_head_records_batches_and_wait() {
+        let mut files = queued_errors(["a", "b"]);
+        files.trace = Some(HeadTrace::default());
+        assert!(files.take_ready(Path::new("fallback"), 0).is_none());
+        let trace = files.trace.as_ref().unwrap();
+        assert_eq!((trace.heads, trace.bypassed, trace.peak_ready), (1, 2, 2));
     }
 
     #[test]

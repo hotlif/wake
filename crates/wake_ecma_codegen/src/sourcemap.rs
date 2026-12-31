@@ -119,7 +119,32 @@ impl SourceMap {
         ignored: &[usize],
         scopes: &[Option<String>],
         ranges: &[String],
+        resolve: impl FnMut(u32, u32) -> (u32, u32),
+    ) -> String {
+        self.to_debug_json_with_sources(ignored, scopes, ranges, resolve, |out, _| {
+            for (i, c) in self.sources_content.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                match c {
+                    Some(text) => json_string(out, text),
+                    None => out.push_str("null"),
+                }
+            }
+        })
+    }
+
+    /// A bundler may own immutable, already escaped pages of sourcesContent.
+    /// The callback receives the exact JSON span of the optional output file,
+    /// so a renamed chunk can reuse its mappings. Empty for an absent file.
+    #[doc(hidden)]
+    pub fn to_debug_json_with_sources(
+        &self,
+        ignored: &[usize],
+        scopes: &[Option<String>],
+        ranges: &[String],
         mut resolve: impl FnMut(u32, u32) -> (u32, u32),
+        write_sources: impl FnOnce(&mut String, std::ops::Range<usize>),
     ) -> String {
         // mappings 必须按产物位置有序；调用方通常已有序，这里做一次稳定排序兜底。
         let position = |m: &Mapping| (m.gen_line, m.gen_col);
@@ -134,9 +159,12 @@ impl SourceMap {
 
         let mut out = String::with_capacity(sorted.len() * 8 + 256);
         out.push_str("{\"version\":3,");
+        let mut file_span = 0..0;
         if let Some(file) = &self.file {
             out.push_str("\"file\":");
+            let start = out.len();
             json_string(&mut out, file);
+            file_span = start..out.len();
             out.push(',');
         }
         if !ignored.is_empty() {
@@ -178,15 +206,7 @@ impl SourceMap {
             json_string(&mut out, s);
         }
         out.push_str("],\"sourcesContent\":[");
-        for (i, c) in self.sources_content.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            match c {
-                Some(text) => json_string(&mut out, text),
-                None => out.push_str("null"),
-            }
-        }
+        write_sources(&mut out, file_span);
         out.push_str("],\"names\":[");
         for (i, name) in self.names.iter().enumerate() {
             if i > 0 {
@@ -291,7 +311,8 @@ pub fn unsigned_vlq(out: &mut String, mut v: u64) {
 }
 
 /// 追加一个 JSON 字符串字面量（含转义）。
-fn json_string(out: &mut String, s: &str) {
+#[doc(hidden)]
+pub fn json_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {

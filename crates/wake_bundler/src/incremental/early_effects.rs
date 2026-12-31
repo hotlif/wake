@@ -1,7 +1,64 @@
 //! Run graph-independent work during cold discovery or a stable batch refresh.
 //! The normal linker remains the only authority for accepting results.
 use super::*;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
+
+// The speculative window is a single generation. Nothing is reused until
+// installation, so ready batches and channel messages share one byte limit.
+// Join on the owner as usual. A rejected job stays a normal optimizer miss.
+struct Admission {
+    available: AtomicUsize,
+    limit: usize,
+    stats: Option<EffectStats>,
+}
+
+#[derive(Default)]
+struct EffectStats {
+    submitted: AtomicUsize,
+    completed: AtomicUsize,
+    produced_bytes: AtomicUsize,
+    installed: AtomicUsize,
+    installed_bytes: AtomicUsize,
+}
+
+impl Admission {
+    fn new(limit: usize, timing: bool) -> Self {
+        Self {
+            available: AtomicUsize::new(limit),
+            limit,
+            stats: timing.then(EffectStats::default),
+        }
+    }
+
+    fn retain(&self, bytes: usize) -> bool {
+        self.available
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                v.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if let Some(stats) = &mut self.stats {
+            let submitted = *stats.submitted.get_mut();
+            let completed = *stats.completed.get_mut();
+            let installed = *stats.installed.get_mut();
+            let produced = *stats.produced_bytes.get_mut();
+            let installed_bytes = *stats.installed_bytes.get_mut();
+            eprintln!(
+                "[wake-effects] submitted={submitted} completed={completed} rejected={} installed={installed} discarded={} produced_bytes={produced} installed_bytes={installed_bytes} discarded_bytes={} retained_bytes={} limit={}",
+                submitted - completed,
+                completed - installed,
+                produced - installed_bytes,
+                self.limit - *self.available.get_mut(),
+                self.limit
+            );
+        }
+    }
+}
 
 struct Candidate {
     id: u32,
@@ -16,6 +73,20 @@ struct Output {
     elapsed: Duration,
 }
 
+impl Output {
+    fn charge(&self) -> usize {
+        let map = &self.body.mapping_facts;
+        size_of::<Self>()
+            + size_of::<EmittedBody>()
+            + self.body.code.capacity()
+            + self.requests.capacity() * size_of::<ResolvedModuleRequest>()
+            + map.mappings.capacity() * size_of::<Mapping>()
+            + map.names.capacity() * size_of::<String>()
+            + map.names.iter().map(String::capacity).sum::<usize>()
+            + self.body.generated_module_requests.capacity() * size_of::<GeneratedModuleRequest>()
+    }
+}
+
 pub(super) struct Window {
     pending: flow::Completions<Vec<Output>>,
     ready: Vec<Output>,
@@ -26,6 +97,7 @@ pub(super) struct Window {
 
 #[derive(Clone)]
 struct Kernel {
+    admission: Arc<Admission>,
     compiler: CompilerBackend,
     map_mode: CompilerMapMode,
     options: Arc<OptimizeOptionsInput>,
@@ -59,6 +131,12 @@ impl Window {
         {
             return None;
         }
+        let pressure = io_budget::current();
+        if pressure == io_budget::Pressure::Critical {
+            return None;
+        }
+        let limit =
+            (pressure.lanes(driver.exec.num_threads()) * 8 * 1024 * 1024).min(64 * 1024 * 1024);
         Some(Self {
             pending: flow::Completions::new(
                 refresh_batches.unwrap_or_else(|| driver.exec.num_threads() * 4),
@@ -67,6 +145,7 @@ impl Window {
             #[cfg(test)]
             refresh: refresh_batches.is_some(),
             kernel: Kernel {
+                admission: Arc::new(Admission::new(limit, timing)),
                 compiler: driver.compiler.clone(),
                 map_mode: driver.direct_map_mode(),
                 options: Arc::new(OptimizeOptionsInput {
@@ -81,6 +160,17 @@ impl Window {
                 timing,
             },
         })
+    }
+
+    fn can_submit(&self) -> bool {
+        let budget = &self.kernel.admission;
+        let remaining = budget.available.load(Ordering::Relaxed);
+        remaining > size_of::<EmittedBody>()
+            && match io_budget::current() {
+                io_budget::Pressure::Normal => true,
+                io_budget::Pressure::Elevated => remaining > budget.limit / 2,
+                io_budget::Pressure::Critical => false,
+            }
     }
 
     pub(super) fn reserve(&mut self, exec: &Arc<Executor>, budget: usize) -> RefreshBatch {
@@ -104,7 +194,7 @@ impl Window {
         batch: &[(usize, LoadedResult)],
     ) -> bool {
         self.ready.extend(self.pending.ready().flatten());
-        if self.pending.available() == 0 {
+        if self.pending.available() == 0 || !self.can_submit() {
             return false;
         }
         // A large read batch must not occupy a worker for the whole layer.
@@ -147,6 +237,9 @@ impl Window {
         scan_pressure: bool,
     ) {
         self.ready.extend(self.pending.ready().flatten());
+        if ids.is_empty() || !self.can_submit() {
+            return;
+        }
         // Saturation leaves the remaining IDs for the normal ready queue.
         // Never wait for capacity or keep typed arenas between stages.
         // When the driver is short of scan results, keep at most one
@@ -193,10 +286,12 @@ impl Window {
         &mut self,
         driver: &IncrementalBundler,
         plans: &mut [CgPlan],
+        async_candidates: &FxHashSet<u32>,
     ) -> (usize, Duration) {
         let mut count = 0;
         let mut counts = [0u64; CODEGEN_COUNTER_SHARDS];
         let mut work = Duration::ZERO;
+        let mut installed_bytes = 0;
         // Both discovery and refresh already own these jobs. Join at the
         // existing barrier so late results can suppress duplicate optimization
         // instead of waiting for the same work again when the window drops.
@@ -213,8 +308,14 @@ impl Window {
                 };
                 &mut plans[index]
             };
-            if !plan.cache_codegen || plan.retained_requests.is_some() {
+            if !plan.cache_codegen
+                || plan.retained_requests.is_some()
+                || async_candidates.contains(&output.id)
+            {
                 continue;
+            }
+            if self.kernel.timing {
+                installed_bytes += output.charge();
             }
             plan.retained_requests = Some(output.requests);
             plan.direct = Some(DirectArtifact::Emitted {
@@ -224,6 +325,12 @@ impl Window {
             counts[output.id as usize & (CODEGEN_COUNTER_SHARDS - 1)] += 1;
             work += output.elapsed;
             count += 1;
+        }
+        if let Some(stats) = &self.kernel.admission.stats {
+            stats.installed.store(count, Ordering::Relaxed);
+            stats
+                .installed_bytes
+                .store(installed_bytes, Ordering::Relaxed);
         }
         for (counter, n) in driver.codegen_exec_counts.iter().zip(counts) {
             if n != 0 {
@@ -295,9 +402,27 @@ impl RefreshBatch {
 
 impl Kernel {
     fn run(&self, jobs: Vec<Candidate>) -> Vec<Output> {
-        jobs.into_iter()
-            .filter_map(|job| job.run(&self.compiler, &self.options, self.map_mode, self.timing))
-            .collect()
+        let count = jobs.len();
+        let mut outputs = Vec::with_capacity(count);
+        let mut bytes = 0;
+        for job in jobs {
+            if let Some(output) = job.run(&self.compiler, &self.options, self.map_mode, self.timing)
+            {
+                bytes += output.charge();
+                outputs.push(output);
+            }
+        }
+        if let Some(stats) = &self.admission.stats {
+            stats.submitted.fetch_add(count, Ordering::Relaxed);
+            stats.completed.fetch_add(outputs.len(), Ordering::Relaxed);
+            stats.produced_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        // Reserve once per batch. Even a single oversized result must
+        // leave capacity for later small jobs.
+        if !self.admission.retain(bytes) {
+            outputs.retain(|output| self.admission.retain(output.charge()));
+        }
+        outputs
     }
 }
 
@@ -358,4 +483,13 @@ fn small_publications_use_bounded_background_groups() {
     assert_eq!(effect_width(32, 4, 2, false), 16);
     assert_eq!(effect_width(32, 4, 3, true), 16);
     assert_eq!(effect_width(32, 4, 10, false), 32);
+}
+
+#[test]
+fn completed_outputs_share_the_window_even_before_the_host_drains_them() {
+    let ledger = Admission::new(1024, false);
+    assert!(ledger.retain(512));
+    assert!(!ledger.retain(513));
+    assert!(ledger.retain(512));
+    assert!(!ledger.retain(1));
 }

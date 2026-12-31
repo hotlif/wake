@@ -1227,7 +1227,7 @@ fn published_files_share_compiler_storage_and_pin_their_generation() {
             output.bundle.len(),
         ),
         (
-            bundle.map.as_ref().unwrap().as_ptr(),
+            bundle.maps["bundle.js.map"].ready().as_ptr(),
             output.entry().source_map.as_ref().unwrap().as_ptr(),
             9,
         ),
@@ -1237,7 +1237,7 @@ fn published_files_share_compiler_storage_and_pin_their_generation() {
             output.chunks[1].code.len(),
         ),
         (
-            bundle.chunk_maps["lazy.js.map"].as_ptr(),
+            bundle.maps["lazy.js.map"].ready().as_ptr(),
             output.chunks[1].source_map.as_ref().unwrap().as_ptr(),
             8,
         ),
@@ -1292,7 +1292,7 @@ fn repeated_shared_publications_release_generations_after_the_last_reader() {
             federation: None,
         });
         if id == 0 {
-            slow_reader = Some(published.bundle.map.clone().unwrap());
+            slow_reader = Some(published.bundle.maps["bundle.js.map"].ready().clone());
         }
         drop(output);
         for (index, generation) in generations.iter().enumerate() {
@@ -2751,6 +2751,19 @@ fn lazy_mounts_build_once_and_route_by_the_longest_base_path() {
     assert!(first.contains("window.__WAKE_MOUNT__=\"rc-grid\""));
     assert!(second.starts_with("HTTP/1.1 200"), "{second}");
     assert!(second.contains("__workspace_marker"));
+    let source_map = second
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("SourceMap")
+                .then_some(value.trim())
+        })
+        .expect("mounted script advertises a map");
+    assert!(source_map.starts_with("/components/rc-grid/workbench/bundle.js.map?wake_map="));
+    let response = http_get(port, source_map);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("__workspace_marker"));
+    assert!(!response.contains("__site_marker"));
 
     let missing = http_get(port, "/components/rc-grid/workbench/missing.js");
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
@@ -3818,7 +3831,7 @@ fn a10_late_cancelled_and_failed_fragment_writes_preserve_complete_generations()
     };
     let first = build("first");
     let old = first.bundle.deferred.clone().unwrap();
-    let retained_map = first.bundle.map.clone().unwrap();
+    let retained_map = first.bundle.maps["bundle.js.map"].ready().clone();
     let published = Arc::new(RwLock::new(PublishedMountGeneration::default()));
     published.write().unwrap().install(first);
     let failed = Arc::new(AtomicU64::new(0));
@@ -3856,7 +3869,7 @@ fn a10_late_cancelled_and_failed_fragment_writes_preserve_complete_generations()
     lease.revoke();
     let current = WatchBackendLease::new(2, failed, stop.clone());
     let latest = build("latest");
-    let expected_map = latest.bundle.map.clone().unwrap();
+    let expected_map = latest.bundle.maps["bundle.js.map"].ready().clone();
     current
         .commit(|| published.write().unwrap().install(latest))
         .unwrap();
@@ -3874,7 +3887,7 @@ fn a10_late_cancelled_and_failed_fragment_writes_preserve_complete_generations()
     ));
     let snapshot = published.read().unwrap();
     assert_eq!(snapshot.html, "latest");
-    assert_eq!(snapshot.bundle.map.as_ref(), Some(&expected_map));
+    assert_eq!(snapshot.bundle.maps["bundle.js.map"].ready(), &expected_map);
     assert_ne!(retained_map, expected_map);
     for (chunk, label) in [
         (&old, "first"),
@@ -3886,4 +3899,84 @@ fn a10_late_cancelled_and_failed_fragment_writes_preserve_complete_generations()
         assert!(String::from_utf8(bytes).unwrap().contains(label));
         assert!(!chunk.is_materialized());
     }
+}
+
+#[test]
+fn delayed_source_map_request_resolves_the_generation_that_served_the_script() {
+    use actix_web::test::{TestRequest, call_service, init_service, read_body};
+    actix_web::rt::System::new().block_on(async {
+        let published = Arc::new(RwLock::new(PublishedMountGeneration::default()));
+        let mount = Arc::new(MountedAppState {
+            name: None,
+            base_path: "/app/".into(),
+            published: published.clone(),
+            public_dir: PathBuf::new(),
+            federation_tx: broadcast::channel(1).0,
+            loading: Arc::new(MountLoadingState::new(
+                0,
+                MountLoadPhase::Loaded,
+                mpsc::channel().0,
+            )),
+        });
+        let state = AppState {
+            mounts: Arc::new(vec![mount]),
+            tx: broadcast::channel(1).0,
+            proxies: Arc::new(Vec::new()),
+            stop: Arc::new(StopSignal::new()),
+        };
+        let app = init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .default_service(web::route().to(serve_default)),
+        )
+        .await;
+        let install = |label: &'static str| {
+            let bytes = web::Bytes::from_static(label.as_bytes());
+            published.write().unwrap().install(PublishedMountCandidate {
+                bundle: BundleState {
+                    js: bytes.clone(),
+                    chunks: [("lazy.js".into(), bytes.clone())].into(),
+                    maps: [
+                        ("bundle.js.map".into(), MapBody::Ready(bytes.clone())),
+                        ("lazy.js.map".into(), MapBody::Ready(bytes)),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+                html: String::new(),
+                federation: None,
+            });
+        };
+        install("first");
+        let mut urls = Vec::new();
+        for route in ["/app/bundle.js", "/app/lazy.js"] {
+            let script = call_service(&app, TestRequest::get().uri(route).to_request()).await;
+            urls.push(
+                script
+                    .headers()
+                    .get("SourceMap")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            assert_eq!(read_body(script).await, "first");
+        }
+        install("second");
+        for url in &urls {
+            let map = call_service(&app, TestRequest::get().uri(url).to_request()).await;
+            assert_eq!(read_body(map).await, "first", "{url}");
+        }
+        install("third");
+        for url in &urls {
+            let map = call_service(&app, TestRequest::get().uri(url).to_request()).await;
+            assert_eq!(map.status(), actix_web::http::StatusCode::GONE, "{url}");
+        }
+        let current = call_service(
+            &app,
+            TestRequest::get().uri("/app/bundle.js.map").to_request(),
+        )
+        .await;
+        assert_eq!(read_body(current).await, "third");
+    });
 }

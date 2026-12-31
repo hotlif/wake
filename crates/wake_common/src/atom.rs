@@ -9,7 +9,7 @@
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use once_cell::race::OnceBox;
 
@@ -99,13 +99,26 @@ impl<T> Directory<T> {
 }
 struct Table<T, const CAPACITY: usize = SHARD_CAPACITY> {
     shards: Box<[OnceBox<Directory<T>>]>,
+    // Only winning publications count. Hits never update this counter.
+    bytes: AtomicUsize,
 }
 impl<T: Eq, const CAPACITY: usize> Table<T, CAPACITY> {
     fn new() -> Self {
         assert!(CAPACITY > 0 && CAPACITY <= SHARD_CAPACITY);
         Self {
             shards: (0..SHARD_COUNT).map(|_| OnceBox::new()).collect(),
+            bytes: AtomicUsize::new(SHARD_COUNT * size_of::<OnceBox<Directory<T>>>()),
         }
+    }
+
+    #[inline]
+    fn allocate<'a, U>(&self, slot: &'a OnceBox<U>, init: impl FnOnce() -> Box<U>) -> &'a U {
+        slot.get().unwrap_or_else(|| {
+            if slot.set(init()).is_ok() {
+                self.bytes.fetch_add(size_of::<U>(), Ordering::Relaxed);
+            }
+            slot.get().expect("slot already published")
+        })
     }
 
     fn resolve(&self, atom: Atom) -> &T {
@@ -126,9 +139,9 @@ impl<T: Eq, const CAPACITY: usize> Table<T, CAPACITY> {
     where
         T: Borrow<Q>,
     {
-        self.find(value, None::<fn(&Q) -> T>)
+        self.find(value, None::<fn(&Q) -> (T, usize)>)
     }
-    fn intern<Q: Hash + Eq + ?Sized>(&self, value: &Q, own: impl FnOnce(&Q) -> T) -> Atom
+    fn intern<Q: Hash + Eq + ?Sized>(&self, value: &Q, own: impl FnOnce(&Q) -> (T, usize)) -> Atom
     where
         T: Borrow<Q>,
     {
@@ -139,7 +152,7 @@ impl<T: Eq, const CAPACITY: usize> Table<T, CAPACITY> {
     fn find<Q: Hash + Eq + ?Sized>(
         &self,
         value: &Q,
-        mut own: Option<impl FnOnce(&Q) -> T>,
+        mut own: Option<impl FnOnce(&Q) -> (T, usize)>,
     ) -> Option<Atom>
     where
         T: Borrow<Q>,
@@ -155,13 +168,13 @@ impl<T: Eq, const CAPACITY: usize> Table<T, CAPACITY> {
                 for index in (lane..CAPACITY).step_by(WIDTH) {
                     let writing = own.is_some() || pending.is_some();
                     let group = if writing {
-                        link.get_or_init(Directory::new)
+                        self.allocate(link, Directory::new)
                     } else {
                         link.get()?
                     };
                     let n = index / WIDTH % GROUP;
                     let page = if writing {
-                        group.pages[n].get_or_init(|| {
+                        self.allocate(&group.pages[n], || {
                             Box::new(Page {
                                 slots: [const { OnceBox::new() }; WIDTH],
                             })
@@ -171,13 +184,16 @@ impl<T: Eq, const CAPACITY: usize> Table<T, CAPACITY> {
                     };
                     let slot = &page.slots[lane];
                     if slot.get().is_none() {
-                        let item = match pending.take() {
-                            Some(item) => item,
-                            None => Box::new(own.take()?(value)),
-                        };
+                        let (item, bytes) = pending.take().or_else(|| {
+                            let (item, payload) = own.take()?(value);
+                            Some((Box::new(item), size_of::<T>() + payload))
+                        })?;
                         match slot.set(item) {
-                            Ok(()) => return Some(Atom::encode(shard, index as u32)),
-                            Err(item) => pending = Some(item),
+                            Ok(()) => {
+                                self.bytes.fetch_add(bytes, Ordering::Relaxed);
+                                return Some(Atom::encode(shard, index as u32));
+                            }
+                            Err(item) => pending = Some((item, bytes)),
                         }
                     }
                     if slot.get().expect("slot already published").borrow() == value {
@@ -225,6 +241,17 @@ impl Interner {
         self.identity
     }
 
+    /// Approximate bytes held by this generation, including its index pages,
+    /// boxed slots and string allocations. Sample after joining the producers.
+    /// Shared string storage is charged once per entry, not once per handle.
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.utf8.bytes.load(Ordering::Relaxed)
+            + self.js.get().map_or(0, |js| {
+                size_of::<Table<JsString>>() + js.bytes.load(Ordering::Relaxed)
+            })
+    }
+
     /// 查找本表已有的 UTF-8 文本，不为未命中的合成名称分配句柄。
     pub fn lookup(&self, s: &str) -> Option<Atom> {
         self.utf8.lookup(s)
@@ -232,7 +259,9 @@ impl Interner {
 
     /// 驻留一个字符串，返回其 [`Atom`]。同一字符串多次调用返回相同 Atom。
     pub fn intern(&self, s: &str) -> Atom {
-        self.utf8.intern(s, |text| Arc::from(text))
+        self.utf8.intern(s, |text| {
+            (Arc::from(text), text.len() + 2 * size_of::<usize>())
+        })
     }
 
     /// 还原 Atom 为字符串。返回拥有所有权的副本，避免持锁跨越调用边界。
@@ -254,7 +283,10 @@ impl Interner {
         JsAtom(
             self.js
                 .get_or_init(|| Box::new(Table::new()))
-                .intern(&value, Clone::clone),
+                .intern(&value, |s| {
+                    let bytes = s.as_str().map_or_else(|| s.len_utf16() * 2, str::len);
+                    (s.clone(), bytes + 2 * size_of::<usize>())
+                }),
         )
     }
 
@@ -285,6 +317,27 @@ mod tests {
         let atom = table.intern("未驻留");
         assert_eq!(table.lookup("未驻留"), Some(atom));
         assert_eq!(table.lookup("未"), None);
+    }
+
+    #[test]
+    fn retained_bytes_count_both_tables_and_utf16_once() {
+        let table = Interner::new();
+        let empty = table.retained_bytes();
+        let text = "λ".repeat(1 << 16);
+        let utf8 = table.intern(&text);
+        let first = table.retained_bytes();
+        assert!(first >= empty + text.len());
+        let js = table.intern_js(text.as_str());
+        let second = table.retained_bytes();
+        assert!(second >= first + text.len());
+        let isolated = JsString::from_utf16(&vec![0xd800; 1 << 16]);
+        let surrogate = table.intern_js(isolated.clone());
+        let final_bytes = table.retained_bytes();
+        assert!(final_bytes >= second + 2 * isolated.len_utf16());
+        assert_eq!(table.intern(&text), utf8);
+        assert_eq!(table.intern_js(text.as_str()), js);
+        assert_eq!(table.intern_js(isolated), surrogate);
+        assert_eq!(table.retained_bytes(), final_bytes);
     }
 
     #[test]
@@ -338,7 +391,7 @@ mod tests {
             .collect::<Vec<_>>();
         for (name, expected) in names.iter().zip([SHARD_COUNT - 1, 0, 1]) {
             assert_eq!(table.lookup(name.as_str()), None);
-            let id = table.intern(name.as_str(), |s| Arc::from(s));
+            let id = table.intern(name.as_str(), |s| (Arc::from(s), s.len()));
             assert_eq!(id.shard(), expected);
             assert_eq!(table.lookup(name.as_str()), Some(id));
             assert_eq!(table.intern(name.as_str(), |_| unreachable!()), id);
@@ -357,7 +410,7 @@ mod tests {
         }
         let table = Table::<Key>::new();
         for i in 0..=GROUP {
-            let atom = table.intern(&Key(i), |key| Key(key.0));
+            let atom = table.intern(&Key(i), |key| (Key(key.0), 0));
             assert_eq!(table.resolve(atom).0, i);
             assert_eq!(table.lookup(&Key(i)), Some(atom));
         }
@@ -400,6 +453,11 @@ mod tests {
         for other in &results[1..] {
             assert_eq!(baseline, other);
         }
+        let serial = Interner::new();
+        for i in 0..200 {
+            serial.intern(&format!("k{i}"));
+        }
+        assert_eq!(it.retained_bytes(), serial.retained_bytes());
         // 且相同键值的 Atom 全局唯一。
         for row in &results {
             for (i, atom) in row.iter().enumerate() {

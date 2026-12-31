@@ -14,6 +14,7 @@ pub(super) struct Update {
     pub old_key: u64,
     pub key: u64,
     pub may_have_resources: bool,
+    pub had_tla: bool,
     pub has_tla: bool,
     pub memory: Option<(bool, MemoryScanSummary)>,
 }
@@ -133,6 +134,7 @@ impl Parser {
         rec.deps = result.deps;
         rec.liveness = Some(result.liveness);
         rec.block_info = Some(result.block_info);
+        let had_tla = rec.has_top_level_await;
         rec.has_top_level_await = result.parsed.has_top_level_await;
         rec.parse_vc = Some(vc);
         rec.parsed = Some(result.parsed);
@@ -141,6 +143,7 @@ impl Parser {
             old_key,
             key: item.content_key,
             may_have_resources: result.block_info.may_have_meta_property,
+            had_tla,
             has_tla: rec.has_top_level_await,
             memory,
         })

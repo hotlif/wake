@@ -1,6 +1,9 @@
 //! Plan input validation at the boundary where watcher batches are coalesced.
 //! Both strategies feed the same content-addressed compiler and linker.
-use super::BuildSession;
+use super::{BuildSession, CommittedBuild};
+use crate::{BuildOutput, DeferredChunk};
+use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum ExecutionMode {
@@ -24,6 +27,14 @@ pub enum PlanReason {
     Resolution,
     LocalEdit,
     Publication,
+}
+
+/// Policy that retired the compiler generation. None implies no full release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheReleaseReason {
+    MemoryBudget,
+    InternerGrowth,
+    InactivePaths,
 }
 
 /// Work performed during the last retained request, excluding output cloning by callers.
@@ -52,17 +63,101 @@ pub struct ExecutionReport {
     pub largest_batch: usize,
     /// Individual estimates exceeding the budget run alone.
     pub oversized_tasks: usize,
-    /// Only sampled when a memory target is configured. Includes committed payloads.
+    /// Full shared table, including strings introduced by previous edits and forks.
+    pub interner_bytes: usize,
+    /// Current publication, sampled only when a session target is configured.
+    pub output_bytes: usize,
+    /// Prior publications held by readers, sampled only with a session target.
+    /// Up to eight old generations are rechecked per build. Shared pages can
+    /// occur in several publications. Includes lazy JSON already serialized
+    /// at retirement. This is a logical size, not unique RSS.
+    pub reader_generations: usize,
+    pub reader_bytes: usize,
+    /// Before release, including current output and interner but excluding old
+    /// readers (which cannot be reclaimed by resetting the compiler).
+    /// Only sampled when a memory target is configured.
     pub estimated_bytes: usize,
-    /// Cleared retained tasks after exceeding the byte target or accumulating
-    /// too many unreachable input paths. Published output remains readable.
+    /// Stale parse results discarded without resetting the active graph.
+    pub retired_parses: usize,
+    pub release_reason: Option<CacheReleaseReason>,
+    /// Cleared retained tasks. Published output remains readable.
     pub released_cache: bool,
+}
+
+fn output_bytes(out: &BuildOutput) -> usize {
+    out.chunks
+        .iter()
+        .map(|c| c.code.len() + c.source_map.as_ref().map_or(0, String::len))
+        .chain(out.assets.iter().map(|a| a.bytes.len()))
+        .fold(out.bundle.len(), usize::saturating_add)
+}
+
+struct Reader {
+    output: Weak<BuildOutput>,
+    layout: Weak<DeferredChunk>,
+    maps: Vec<(Weak<String>, usize)>,
+    output_bytes: usize,
+    layout_bytes: usize,
+}
+
+#[derive(Default)]
+struct Readers {
+    generations: VecDeque<Reader>,
+    bytes: usize,
+}
+
+impl Readers {
+    fn observe(&mut self, old: &CommittedBuild) {
+        // Bounded round robin: many slow readers must not turn n edits into
+        // n² weak-reference probes. Never retain a page on behalf of the meter.
+        for _ in 0..self.generations.len().min(8) {
+            let mut r = self.generations.pop_front().unwrap();
+            if r.output.strong_count() == 0 {
+                self.bytes -= std::mem::take(&mut r.output_bytes);
+            }
+            if r.layout.strong_count() == 0 {
+                self.bytes -= std::mem::take(&mut r.layout_bytes);
+            }
+            r.maps.retain(|(map, bytes)| {
+                let live = map.strong_count() != 0;
+                if !live {
+                    self.bytes -= bytes;
+                }
+                live
+            });
+            if r.output_bytes != 0 || r.layout_bytes != 0 || !r.maps.is_empty() {
+                self.generations.push_back(r);
+            }
+        }
+        let output = (Arc::strong_count(&old.output) > 1).then_some(&old.output);
+        let layout = old.deferred.as_ref().filter(|d| Arc::strong_count(d) > 1);
+        let maps: Vec<_> = old
+            .lazy_maps
+            .iter()
+            .flat_map(|maps| maps.pinned())
+            .map(|text| (Arc::downgrade(text), text.capacity()))
+            .collect();
+        if output.is_some() || layout.is_some() || !maps.is_empty() {
+            let output_bytes = output.map_or(0, |o| output_bytes(o));
+            let layout_bytes = layout.map_or(0, |d| d.estimated_bytes());
+            self.bytes += output_bytes + layout_bytes + maps.iter().map(|(_, n)| n).sum::<usize>();
+            self.generations.push_back(Reader {
+                output: output.map_or_else(Weak::new, Arc::downgrade),
+                layout: layout.map_or_else(Weak::new, Arc::downgrade),
+                maps,
+                output_bytes,
+                layout_bytes,
+            });
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Planner {
     pub mode: ExecutionMode,
     pub memory_budget: Option<usize>,
+    pub budget_floor: Option<usize>,
+    readers: Readers,
     pub inherited: bool,
     pub pressure: bool,
     pub last: ExecutionReport,
@@ -72,6 +167,14 @@ pub(super) struct Planner {
 }
 
 impl Planner {
+    pub(super) fn observe_readers(&mut self, previous: Option<&CommittedBuild>) {
+        if self.memory_budget.is_some()
+            && let Some(old) = previous
+        {
+            self.readers.observe(old);
+        }
+    }
+
     pub fn choose(&self, has_inputs: bool) -> (ExecutionMode, PlanReason) {
         use ExecutionMode::*;
         use PlanReason::*;
@@ -110,6 +213,10 @@ impl BuildSession {
     /// Soft session target. Reserve a quarter for concurrent optimization.
     /// Keep live readers and the current output even when they exceed the target.
     pub fn set_memory_budget(&mut self, bytes: Option<usize>) {
+        if self.planner.memory_budget != bytes {
+            self.planner.budget_floor = None;
+            self.planner.readers = Readers::default();
+        }
         self.planner.memory_budget = bytes;
         self.set_optimizer_budget(bytes.map(|n| n / 4));
     }
@@ -143,24 +250,53 @@ impl BuildSession {
             report.oversized_tasks = b.oversized_tasks;
             let committed = self.committed.as_ref().unwrap();
             report.emitted = committed.output.updated_module_count;
-            p.pressure = b.excess_inactive_inputs();
-            if let Some(budget) = p.memory_budget {
-                let out = &committed.output;
-                let output_bytes = out.bundle.len()
-                    + out
-                        .chunks
-                        .iter()
-                        .map(|c| c.code.len() + c.source_map.as_ref().map_or(0, |m| m.len()))
-                        .sum::<usize>()
-                    + out.assets.iter().map(|a| a.bytes.len()).sum::<usize>()
-                    + committed.deferred.as_ref().map_or(0, |d| d.byte_len());
-                report.estimated_bytes = b.retained_estimate().saturating_add(output_bytes);
-                p.pressure |=
-                    report.estimated_bytes > budget.saturating_sub(b.optimizer_budget.unwrap_or(0));
+            let (bytes, excess) = b.sample_interner();
+            report.interner_bytes = bytes;
+            if excess {
+                report.release_reason = Some(CacheReleaseReason::InternerGrowth);
+            } else if b.excess_inactive_inputs() {
+                report.release_reason = Some(CacheReleaseReason::InactivePaths);
             }
+            if let Some(budget) = p.memory_budget {
+                let layout = committed
+                    .deferred
+                    .as_ref()
+                    .or(committed.eager_layout.as_ref());
+                report.output_bytes = output_bytes(&committed.output)
+                    .saturating_add(layout.map_or(0, |d| d.estimated_bytes()))
+                    .saturating_add(
+                        committed
+                            .lazy_maps
+                            .as_ref()
+                            .map_or(0, |m| m.materialized_bytes()),
+                    );
+                report.reader_generations = p.readers.generations.len();
+                report.reader_bytes = p.readers.bytes;
+                report.estimated_bytes = b
+                    .retained_estimate()
+                    .saturating_add(bytes)
+                    .saturating_add(report.output_bytes);
+                let limit = budget.saturating_sub(b.optimizer_budget.unwrap_or(0));
+                let retained = report.estimated_bytes;
+                // If even a fresh graph exceeds the target, repeating a reset
+                // per edit cannot help. Allow bounded growth over that floor
+                // until the working set shrinks below the target again.
+                if retained <= limit {
+                    p.budget_floor = None;
+                } else if p.budget_floor == Some(0) {
+                    let allowance = (retained / 8).clamp(1 << 20, 8 << 20);
+                    p.budget_floor = Some(retained.saturating_add(allowance));
+                } else if retained > p.budget_floor.unwrap_or(limit) {
+                    report.release_reason = Some(CacheReleaseReason::MemoryBudget);
+                    p.budget_floor = Some(0);
+                }
+            }
+            p.pressure = report.release_reason.is_some();
             if p.pressure {
                 b.release_session_cache();
                 report.released_cache = true;
+            } else {
+                report.retired_parses = b.retire_stale_parses();
             }
         } else {
             report.reason = PlanReason::Unchanged;

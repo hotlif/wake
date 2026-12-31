@@ -554,8 +554,13 @@ test('wake_dev_server generation owns Federation and diagnostic source views', (
   assert.ok(rebuild, 'the development mount must retain its rebuild boundary')
   assert.match(
     rebuild,
-    /let generation_fs = session\.session\.file_system_view\(\);\s*let \(out, deferred\) = session\s*\.session\s*\.build_for_dev_server_shared\(BuildRequest::new\(entry\)\);/,
-    'the HTTP build must capture its generation view before producing output and deferred chunks',
+    /let generation_fs = session\.session\.file_system_view\(\);\s*let \(out, deferred, maps\) = if spec\.federation\.enabled \{/,
+    'the HTTP build must capture its generation view before choosing how to publish maps',
+  )
+  assert.match(
+    rebuild,
+    /if spec\.federation\.enabled \{[^{}]*?let \(out, deferred\) = session\s*\.session\s*\.build_for_dev_server_shared\(BuildRequest::new\(entry\)\);\s*\(out, deferred, None\)\s*\} else \{\s*let \(out, deferred, maps\) = session\s*\.session\s*\.build_for_dev_server_lazy\(BuildRequest::new\(entry\)\);\s*\(out, deferred, Some\(maps\)\)/,
+    'Federation needs the complete artifact and ordinary mounts must return maps from the same build',
   )
   assert.match(
     rebuild,

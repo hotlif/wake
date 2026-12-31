@@ -1,7 +1,7 @@
 //! Developer-only annotations on the final chunk map. Never rewrite emitted JavaScript.
 use super::{FxHashMap, Mapping, SourceMap};
-use crate::IncrementalBundler;
-use crate::incremental::ModuleTable;
+use crate::incremental::{IncrementalBundler, ModuleRec, ParsedModule};
+use std::sync::Arc;
 use wake_ecma_ast::{ArrowBody, Expression, ObjectMember, SourceType, Visit, walk_expression};
 mod scopes;
 
@@ -22,38 +22,44 @@ pub(super) fn internal(name: &str) -> bool {
             && name.ends_with(".mjs")
 }
 
+// Resolve engine cells while the build generation is active. HTTP readers
+// retain only the few parsed modules needed for JSX events and AOT scopes.
+pub(super) fn debug_input(
+    module: &ModuleRec,
+    name: &str,
+    bundler: &IncrementalBundler,
+) -> Option<Arc<ParsedModule>> {
+    if !bundler.jsx.dev
+        || bundler.minify
+        || internal(name)
+        || !(matches!(module.source_type, SourceType::Tsx | SourceType::Jsx)
+            || module
+                .deps
+                .iter()
+                .any(|dep| dep.specifier == "@crab-dev/aot-dom"))
+    {
+        return None;
+    }
+    module
+        .parsed
+        .clone()
+        .or_else(|| module.parse_vc.map(|vc| bundler.engine.enter(|| vc.read())))
+}
+
 pub(super) fn annotate(
     map: &mut SourceMap,
-    modules: &ModuleTable,
-    sources: &FxHashMap<u32, (String, Option<String>)>,
-    bundler: &IncrementalBundler,
+    sources: &[&super::Source],
+    interner: &wake_common::Interner,
 ) -> DebugInfo {
     let mut info = DebugInfo::default();
     let mut entries = FxHashMap::default();
     let mut scopes = scopes::Encoder::default();
-    let mut ids: Vec<_> = sources.keys().copied().collect();
-    ids.sort_unstable();
-    for (index, id) in ids.into_iter().enumerate() {
-        let name = &map.sources[index];
-        if internal(name) {
+    for (index, source) in sources.iter().enumerate() {
+        if internal(&source.name) {
             info.ignored.push(index);
             continue;
         }
-        let module = &modules[&id];
-        if bundler.minify
-            || !(matches!(module.source_type, SourceType::Tsx | SourceType::Jsx)
-                || module
-                    .deps
-                    .iter()
-                    .any(|dep| dep.specifier == "@crab-dev/aot-dom"))
-        {
-            continue;
-        }
-        let parsed = module
-            .parsed
-            .clone()
-            .or_else(|| module.parse_vc.map(|vc| bundler.engine.enter(|| vc.read())));
-        let Some(parsed) = parsed else {
+        let Some(parsed) = &source.parsed else {
             continue;
         };
         parsed.ast.with_ast(|program| {
@@ -68,7 +74,7 @@ pub(super) fn annotate(
             if parsed.deps.iter().any(|dep| {
                 dep.specifier == "@crab-dev/aot-dom" || dep.specifier == "@crab-dev/aot-dom/static"
             }) {
-                scopes.add(index, map, &parsed, program, &bundler.interner, &names);
+                scopes.add(index, map, parsed, program, interner, &names);
             }
         });
     }
