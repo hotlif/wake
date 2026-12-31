@@ -1,5 +1,5 @@
 (function (load, lookup) {
-  var stack = [], index = 0, order = 0;
+  var index = 0, order = 0;
   var reserved = Object.create(null), linking, linkOnly = {};
 
   // A re-export may be read through a cycle while its importer is suspended.
@@ -70,11 +70,22 @@
       }
     }
     if (ready.length > 2) ready.sort(function (a, b) { return a.order - b.order; });
-    for (var k = 0; k < ready.length; k++) {
+    return runReady(ready, 0);
+  }
+
+  function runReady(ready, start) {
+    for (var k = start; k < ready.length; k++) {
       var current = ready[k];
       if (current.failed) continue;
       if (current.tla && current.iterator) {
         runAsync(current);
+        // A prelinked async generator may still be yielding its binding
+        // gate. The queued second next() must run the synchronous prefix
+        // before we advance to another sibling.
+        if (current.linking) {
+          if (k + 1 < ready.length) Promise.resolve().then(function () { runReady(ready, k + 1); });
+          return true;
+        }
         continue;
       }
       try {
@@ -120,7 +131,7 @@
 
   // The DFS work stack holds the next request of each suspended importer.
   // The separate SCC stack retains finished children until their root exits.
-  function push(frames, module, imports) {
+  function push(frames, stack, module, imports) {
     if (module.bindings) {
       for (var i = 0; i < module.bindings.length; i++) imports.push(module.bindings[i]);
       module.bindings = null;
@@ -132,7 +143,7 @@
     frames.push({ module: module, next: 0 });
   }
 
-  function close(module) {
+  function close(stack, module) {
     if (module.low !== module.index) return;
     var member;
     do {
@@ -143,8 +154,12 @@
   }
 
   function visit(root) {
-    var frames = [], imports = [];
-    push(frames, root, imports);
+    var frames = [], stack = [], imports = [];
+    push(frames, stack, root, imports);
+    walk(frames, stack, imports);
+  }
+
+  function walk(frames, stack, imports) {
     try {
       while (frames.length) {
         var frame = frames[frames.length - 1], module = frame.module;
@@ -156,7 +171,7 @@
           }
           if (child.ids && !child.active) {
             // Keep the edge until the child has a final low link and status.
-            push(frames, child, imports);
+            push(frames, stack, child, imports);
             continue;
           }
           frame.next++;
@@ -176,10 +191,14 @@
         module.ids = null;
         module.started = true;
         module.order = ++order;
-        if (!module.pending) finish(module);
-        close(module);
+        var gated = !module.pending && finish(module);
+        close(stack, module);
         frames.pop();
         if (module.failed) throw module.error;
+        if (gated && frames.length) {
+          Promise.resolve().then(function () { walk(frames, stack, imports); });
+          return;
+        }
       }
     } catch (error) {
       // A synchronous failure stops later siblings. Already completed,
@@ -187,7 +206,7 @@
       while (frames.length) {
         var ancestor = frames.pop().module;
         fail(ancestor, error);
-        close(ancestor);
+        close(stack, ancestor);
       }
     }
   }
@@ -195,7 +214,8 @@
   function hoistNative(module) {
     if (!module.nativeAsync || module.started || module.linking) return;
     module.linking = true;
-    module.iterator.next().catch(function (error) { fail(module, error); });
+    module.iterator.next().then(function () { module.linking = false; },
+      function (error) { fail(module, error); });
   }
 
   function linkCycle(imports, child) {

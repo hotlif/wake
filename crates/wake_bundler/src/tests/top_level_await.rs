@@ -617,6 +617,14 @@ fn top_level_await_failure_and_namespace_order() {
             "a b 1 end ok",
         ),
         (
+            "for-await-hoist-sibling",
+            "import './b.js';import {f} from './a.js';import './c.js';export function call(){return f()}console.log(f())",
+            "export function f(){return 'yes'}console.log('a');for await(const n of [1])console.log(n)",
+            "import {call} from './main.js';console.log('b',call())",
+            "console.log('c')",
+            "b yes a c 1 yes ok",
+        ),
+        (
             "for-await-hoist",
             pair,
             "import './b.js';import {f} from './c.js';export function run(){return f()}",
@@ -725,12 +733,12 @@ fn top_level_await_failure_and_namespace_order() {
 /// A deep graph is legal even on a host with a small JS call stack.
 /// Exercise both normal completion and propagation from a rejecting leaf.
 #[test]
-fn deep_async_imports_use_explicit_frames() {
+fn deep_static_imports_use_explicit_frames() {
     if !node_available() {
         return;
     }
     const DEPTH: usize = 2048;
-    for fail in [false, true] {
+    for (asynchronous, fail) in [(false, false), (true, false), (true, true)] {
         let fs = Arc::new(MemoryFileSystem::default());
         for i in 0..DEPTH - 1 {
             fs.insert(
@@ -740,7 +748,9 @@ fn deep_async_imports_use_explicit_frames() {
         }
         fs.insert(
             format!("m{}.js", DEPTH - 1),
-            if fail {
+            if !asynchronous {
+                "globalThis.n=1"
+            } else if fail {
                 "await 0;throw 'leaf'"
             } else {
                 "await 0;globalThis.n=1"

@@ -3510,6 +3510,8 @@ struct ScanIndex {
     owners: ForkMap<u64, usize>,
     has_typescript: bool,
     may_have_resources: bool,
+    // Refresh requires identical request kinds. Only discovery can add a require.
+    has_require: bool,
     tla_count: usize,
     // Invalidated by a new scan. Refresh requires identical specifiers and kinds.
     no_css_imports: bool,
@@ -3528,6 +3530,12 @@ impl ScanIndex {
         self.may_have_resources |= module
             .block_info
             .is_none_or(|info| info.may_have_meta_property);
+        if !self.has_require {
+            self.has_require = module
+                .dep_ids
+                .iter()
+                .any(|dep| dep.request.kind == ModuleRequestKind::Require);
+        }
         self.tla_count += usize::from(module.has_top_level_await);
     }
 }
@@ -3576,7 +3584,7 @@ struct RetainedAssembly {
     // Conservative reverse reachability over *parsed* static imports.
     // Stable retained edges and an unchanged TLA seed set certify the old wrappers.
     async_candidates: FxHashSet<u32>,
-    esm_cycle: bool,
+    esm_frames: bool,
 }
 
 #[derive(Clone)]
@@ -4475,41 +4483,71 @@ fn ordered_esm(rec: &ModuleRec) -> bool {
     rec.block_info.is_some_and(|info| info.is_esm)
 }
 
-// Most discovery orders have only forward edges. A backwards edge
-// is necessary but not sufficient for a cycle (shared modules are common).
-fn has_esm_cycle(modules: &ModuleTable) -> bool {
-    if !modules.iter().any(|(&id, rec)| {
-        rec.dep_ids
-            .iter()
-            .any(|dep| dep.module_id <= id && dep.request.kind == ModuleRequestKind::StaticImport)
-    }) {
-        return false;
-    }
-    let mut active = FxHashSet::default();
-    let mut seen = FxHashSet::default();
-    let mut frames = Vec::new();
+// Keep the cheap direct loader for shallow acyclic imports. A deep static
+// chain can exhaust the JS call stack even without a single await. Use the
+// same iterative runtime as cycles, without turning sync exports into promises.
+fn needs_esm_frames(modules: &ModuleTable) -> bool {
+    const DIRECT_LIMIT: u16 = 512;
+    const ACTIVE: u16 = u16::MAX;
+    // Fewer than DIRECT_LIMIT importers bound the longest path, even in a
+    // large star. Forward edges also prove acyclicity in that common case.
+    let mut importers = 0;
+    let mut backwards = false;
     for (&id, rec) in modules.iter() {
-        if !seen.insert(id) {
+        if rec.dep_ids.is_empty() {
             continue;
         }
-        active.insert(id);
-        frames.push((id, rec.dep_ids.iter()));
-        while let Some((current, deps)) = frames.last_mut() {
+        importers += 1;
+        backwards = rec
+            .dep_ids
+            .iter()
+            .any(|dep| dep.module_id <= id && dep.request.kind == ModuleRequestKind::StaticImport);
+        if backwards || importers >= DIRECT_LIMIT {
+            break;
+        }
+    }
+    if !backwards && importers < DIRECT_LIMIT {
+        return false;
+    }
+
+    // BFS IDs are dense apart from failed reads. Memoize the longest suffix
+    // so a second parent of an already completed subtree gets its full depth.
+    let mut depth = vec![0u16; modules.id_bound()];
+    let mut frames = Vec::new();
+    for (&id, rec) in modules.iter() {
+        if depth[id as usize] != 0 {
+            continue;
+        }
+        depth[id as usize] = ACTIVE;
+        frames.push((id, rec.dep_ids.iter(), 1u16));
+        while let Some((current, deps, longest)) = frames.last_mut() {
+            if *longest > DIRECT_LIMIT {
+                return true;
+            }
             let Some(dep) = deps.find(|dep| dep.request.kind == ModuleRequestKind::StaticImport)
             else {
-                active.remove(current);
+                let length = *longest;
+                depth[*current as usize] = length;
                 frames.pop();
+                if let Some((_, _, parent)) = frames.last_mut() {
+                    *parent = (*parent).max(length + 1);
+                }
                 continue;
             };
             let next = dep.module_id;
-            if active.contains(&next) {
-                return true;
-            }
-            if seen.insert(next)
-                && let Some(child) = modules.get(&next)
-            {
-                active.insert(next);
-                frames.push((next, child.dep_ids.iter()));
+            let Some(child) = modules.get(&next) else {
+                continue;
+            };
+            match depth[next as usize] {
+                ACTIVE => return true,
+                0 => {
+                    if frames.len() >= usize::from(DIRECT_LIMIT) {
+                        return true;
+                    }
+                    depth[next as usize] = ACTIVE;
+                    frames.push((next, child.dep_ids.iter(), 1));
+                }
+                length => *longest = (*longest).max(length + 1),
             }
         }
     }
@@ -8283,17 +8321,17 @@ impl IncrementalBundler {
             |s| s.tla_count != 0,
         );
         if !sparse {
-            assembly.esm_cycle =
-                self.module_format != ModuleFormat::Esm && !has_tla && has_esm_cycle(&modules);
+            assembly.esm_frames =
+                self.module_format != ModuleFormat::Esm && !has_tla && needs_esm_frames(&modules);
         }
-        let cycle_runtime = assembly.esm_cycle;
+        let sync_frames = assembly.esm_frames;
         // Optimisation may prune an import today and restore it tomorrow.
         // Only code outside this closure has an invariant empty async input.
         if !sparse && has_tla && static_graph {
             assembly.async_candidates = async_module_ids_with_edges(&modules, None);
         }
         let fixed_inputs = |id: u32, rec: &ModuleRec| {
-            !cycle_runtime
+            !sync_frames
                 && (!has_tla
                     || (static_graph
                         && !assembly.async_candidates.contains(&id)
@@ -8540,14 +8578,14 @@ impl IncrementalBundler {
         // A synchronous single file has a fixed final layout. Limit the number of
         // live optimized arenas while leaving enough independent tasks for stealing.
         let window = self.exec.num_threads().max(1).saturating_mul(128);
-        let stream = cold_single_file && optimize_miss.len() > window && !has_tla && !cycle_runtime;
+        let stream = cold_single_file && optimize_miss.len() > window && !has_tla && !sync_frames;
         // A static factory has its final linker inputs before optimization.
         // Keep only its reusable output, without a second task or a retained optimizer arena.
         // Once paths leave the active graph, avoid retaining an optimizer arena
         // and a second memo per replacement. This changes only the batch cutoff,
         // not layout retention or the proof that a factory has fixed inputs.
         let inactive_paths = plain_session && self.content_cells.len() > next_id as usize;
-        let fuse_static = !cycle_runtime
+        let fuse_static = !sync_frames
             && (fixed_file_session
                 || (self.module_hot && !self.minify && !self.dead_module_elimination))
             && self.load_cache_enabled
@@ -8867,7 +8905,7 @@ impl IncrementalBundler {
         // Only a full pass can establish this proof. Sparse refreshes have
         // already checked dependency shape and ruled out top-level await.
         let direct_static = static_graph
-            && !cycle_runtime
+            && !sync_frames
             && !has_tla
             && allow_direct
             && ((stream_static && total_misses == ordered.len())
@@ -9167,7 +9205,7 @@ impl IncrementalBundler {
         // inputs on both generations before bypassing the engine query.
         let sparse_names =
             static_pipeline && !self.minify && !self.component_factories && !portable;
-        let ordered_runtime = cycle_runtime || !async_ids.is_empty();
+        let ordered_runtime = sync_frames || !async_ids.is_empty();
         let static_session = self.load_cache_enabled
             && self.cache.is_none()
             && !portable
@@ -9801,6 +9839,9 @@ impl IncrementalBundler {
         let sync_imports = if layout.is_none()
             && startup.is_none()
             && !self.component_factories
+            // With ordered evaluation the retry table is solely for CJS.
+            // Skip the full edge walk on sparse edits to an ESM-only graph.
+            && (!ordered_runtime || scan.as_ref().is_none_or(|s| s.has_require))
             && (ordered_runtime
                 || runtime_capabilities.promise_resolve
                 || chunk_graph.is_some_and(|g| g.chunks.len() > 1))

@@ -26,6 +26,10 @@ impl<T> ModuleTable<T> {
         self.len
     }
 
+    pub(super) fn id_bound(&self) -> usize {
+        self.pages.len() * WIDTH
+    }
+
     pub(super) fn reserve(&mut self, additional: usize) {
         self.pages.reserve(
             (self.len + additional)

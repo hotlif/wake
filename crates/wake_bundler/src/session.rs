@@ -675,6 +675,7 @@ impl BuildSession {
             candidate.planner.inherited = self.committed.is_some() || self.planner.inherited;
             candidate.planner.pressure = self.planner.pressure;
             candidate.planner.budget_floor = self.planner.budget_floor;
+            candidate.planner.reentry_bytes = self.planner.reentry_bytes;
             match changes {
                 None => {
                     candidate.planner.rescan = true;

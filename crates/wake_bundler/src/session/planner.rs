@@ -181,6 +181,9 @@ pub(super) struct Planner {
     pub mode: ExecutionMode,
     pub memory_budget: Option<usize>,
     pub budget_floor: Option<usize>,
+    // One generation of headroom for source text that was actually retired.
+    // A number only: no extra owner of the discarded input or loader.
+    pub reentry_bytes: usize,
     readers: Readers,
     pub inherited: bool,
     pub pressure: bool,
@@ -256,6 +259,7 @@ impl BuildSession {
     pub fn set_memory_budget(&mut self, bytes: Option<usize>) {
         if self.planner.memory_budget != bytes {
             self.planner.budget_floor = None;
+            self.planner.reentry_bytes = 0;
             self.planner.readers = Readers::default();
         }
         self.planner.memory_budget = bytes;
@@ -333,9 +337,23 @@ impl BuildSession {
                 // If even a fresh graph exceeds the target, repeating a reset
                 // per edit cannot help. After a shrink ratchet the floor
                 // down even when the new graph still exceeds the target.
+                let live = report
+                    .input_bytes
+                    .saturating_sub(report.inactive_input_bytes);
+                let reentry = std::mem::take(&mut p.reentry_bytes).min(live.saturating_mul(16));
                 if retained <= limit {
+                    // On immediate regrowth, do not discard an already cold
+                    // reload and force a second one on the following edit.
+                    // Never exempt old readers, idle text or a larger graph.
+                    p.reentry_bytes = p
+                        .budget_floor
+                        .unwrap_or(0)
+                        .saturating_sub(limit)
+                        .min(report.retired_input_bytes.saturating_mul(16));
                     p.budget_floor = None;
-                } else if p.budget_floor != Some(0) && retained > p.budget_floor.unwrap_or(limit) {
+                } else if p.budget_floor != Some(0)
+                    && retained > p.budget_floor.unwrap_or(limit.saturating_add(reentry))
+                {
                     report.release_reason = Some(CacheReleaseReason::MemoryBudget);
                     p.budget_floor = Some(0);
                 } else {

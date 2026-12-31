@@ -493,6 +493,45 @@ mod tests {
     }
 
     #[test]
+    fn restoring_retired_inputs_does_not_discard_the_rebuilt_graph() {
+        use crate::{BuildOptions, BuildRequest, BuildSession};
+        let fs = Arc::new(MemoryFileSystem::default());
+        let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+        session.set_memory_budget(Some(2 << 20));
+        let req = BuildRequest::new("index.js");
+        fs.insert(
+            "leaf.js",
+            format!("/*{}*/console.log('leaf')", " ".repeat(512 << 10)),
+        );
+        for step in 0..9 {
+            let include = !matches!(step, 2 | 5 | 6);
+            let import = if include { "import './leaf.js';" } else { "" };
+            fs.insert("index.js", format!("{import}console.log({step});"));
+            session.invalidate_paths(&["index.js".into()], false);
+            let current = session.build_current_ref(req.clone());
+            assert_eq!(current.module_count, 1 + usize::from(include));
+            assert_eq!(current.entry().code.contains("leaf"), include);
+            let report = session.last_execution();
+            if matches!(step, 2 | 5) {
+                assert!(report.retired_input_bytes >= 512 << 10);
+            }
+            // Immediate reentry needs a reread, then an ordinary edit must
+            // load just the root. The exception expires after one small edit.
+            if step == 3 {
+                assert_eq!(report.loads, 2);
+            }
+            if step == 4 {
+                assert_eq!(report.loads, 1);
+            }
+            assert_eq!(
+                report.released_cache,
+                matches!(step, 0 | 7),
+                "{step}: {report:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pressure_floor_tracks_shrinks_while_the_active_graph_exceeds_its_target() {
         use crate::{BuildOptions, BuildRequest, BuildSession};
         let fs = Arc::new(MemoryFileSystem::default());

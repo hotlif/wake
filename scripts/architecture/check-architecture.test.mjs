@@ -314,7 +314,7 @@ test('generated JavaScript remains output-only at the bundler emit boundary', ()
   )
   assert.match(
     optimizer,
-    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v46"/,
+    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-closure-minifier-v47"/,
     'changes to module evaluation, retained requests or JSX helper bindings must invalidate optimized artifacts',
   )
   assert.doesNotMatch(

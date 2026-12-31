@@ -21,6 +21,8 @@ cp crates/wake_bundler/examples/compiler_v2_profile.rs "$snapshot/crates/wake_bu
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-3}
 for label in base head; do
     export CARGO_TARGET_DIR="$out/target-$label"
+    # Reject an old build tree even when two snapshots have identical package versions.
+    mkdir "$CARGO_TARGET_DIR"
     (
         if test "$label" = base; then cd "$snapshot"; fi
         cargo build --locked --release -p wake_bundler --example performance_scale \
@@ -28,7 +30,11 @@ for label in base head; do
         for probe in performance_scale typescript_incremental compiler_v2_profile performance_project; do
             cp "$CARGO_TARGET_DIR/release/examples/$probe" "$out/$label-$probe"
         done
-        if [[ -f "$snapshot/crates/wake_bundler/examples/compiler_v2_residency.rs" ]]; then
+        if [[ -f crates/wake_bundler/examples/compiler_v2_sessions.rs ]]; then
+            cargo build --locked --release -p wake_bundler --example compiler_v2_sessions
+            cp "$CARGO_TARGET_DIR/release/examples/compiler_v2_sessions" "$out/$label-sessions"
+        fi
+        if [[ -f crates/wake_bundler/examples/compiler_v2_residency.rs ]]; then
             cargo build --locked --release -p wake_bundler --example compiler_v2_residency
             cp "$CARGO_TARGET_DIR/release/examples/compiler_v2_residency" "$out/$label-residency"
             # Enable the allocator in the example only, leaving the compiler uninstrumented.
