@@ -407,6 +407,37 @@ fn resident_rotation_reclaims_stale_entries_without_reloading_the_live_graph() {
     replay_working_sets(4);
 }
 
+#[test]
+fn resident_rotation_keeps_small_working_sets_under_the_byte_allowance() {
+    replay_working_sets(5);
+    replay_working_sets(8);
+}
+
+#[test]
+fn resident_rotation_charges_the_size_of_inactive_sources() {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
+    let pad = " ".repeat(8192);
+    for group in 0..5 {
+        let mut entry = String::new();
+        for i in group * 20..(group + 1) * 20 {
+            fs.insert(
+                format!("m{i}.js"),
+                format!("{pad}console.log('large-{i}');"),
+            );
+            entry.push_str(&format!("import './m{i}.js';"));
+        }
+        fs.insert("index.js", entry);
+        session.invalidate_paths(&["index.js".into()], false);
+        let out = session.build_current_ref(BuildRequest::new("index.js"));
+        assert!(!out.has_errors());
+        if session.last_execution().released_cache {
+            return;
+        }
+    }
+    panic!("large inactive sources must trigger reclamation");
+}
+
 fn replay_working_sets(groups: usize) {
     let fs = Arc::new(MemoryFileSystem::default());
     let mut session = BuildSession::new(fs.clone(), BuildOptions::default());
@@ -728,4 +759,58 @@ fn fixed_ts_session_fuses_static_bodies_and_rechecks_erased_edits() {
             _ => {}
         }
     }
+}
+
+#[test]
+fn retired_map_counts_snapshot_and_late_json_without_retaining_them() {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let mut s = BuildSession::new(
+        fs.clone(),
+        BuildOptions {
+            source_map: true,
+            module_hot: true,
+            ..Default::default()
+        },
+    );
+    s.set_memory_budget(Some(64 << 20));
+    let next = |s: &mut BuildSession, n| {
+        fs.insert("index.js", format!("console.log('{n}');"));
+        s.invalidate_paths(&["index.js".into()], false);
+        s.build_for_dev_server_lazy(BuildRequest::new("index.js"))
+    };
+    let (out, _, old) = next(&mut s, 0);
+    let id = out.entry().chunk_id;
+    drop(out);
+    drop(next(&mut s, 1));
+    assert!(!old.is_materialized(id));
+    assert!(s.last_execution().reader_bytes > 0);
+    let text = old.get(id).unwrap();
+    drop(old);
+    drop(next(&mut s, 2));
+    assert_eq!(s.last_execution().reader_bytes, text.capacity());
+    assert!(text.contains("console.log('0')"));
+    drop(text);
+    drop(next(&mut s, 3));
+    assert_eq!(s.last_execution().reader_bytes, 0);
+}
+
+#[test]
+fn duplicate_notification_does_not_hide_a_pinned_file() {
+    let fs = Arc::new(MemoryFileSystem::from_files([(
+        "index.js",
+        "console.log('old');",
+    )]));
+    let mut s = BuildSession::new(fs.clone(), Default::default());
+    s.set_memory_budget(Some(64 << 20));
+    let old = s.build_files(BuildRequest::new("index.js"));
+    s.invalidate_paths(&["index.js".into()], false);
+    let out = s.build_files(BuildRequest::new("index.js"));
+    assert_eq!(out.updated_module_count, 0);
+    assert_eq!(s.last_execution().reader_generations, 1);
+    assert!(s.last_execution().reader_bytes >= old.entry().code.len());
+    drop(out);
+    fs.insert("index.js", "console.log('new');");
+    s.invalidate_paths(&["index.js".into()], false);
+    drop(s.build_files(BuildRequest::new("index.js")));
+    assert!(s.last_execution().reader_bytes >= old.entry().code.len());
 }

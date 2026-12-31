@@ -53,11 +53,10 @@ fn top_level_await_marks_async_subgraph() {
         "raw 应保持同步包装:\n{}",
         out.bundle
     );
-    // 静态导入点插入 await；同步依赖不插。
+    // The static gate waits once. Namespace reads do not suspend individually.
     assert!(
-        out.bundle
-            .contains("const __wake_namespace_0 = await __wake_require__(1);"),
-        "index 对 cfg 的导入应 await:\n{}",
+        out.bundle.contains("__wake_require__.namespace(1)"),
+        "index should read the activated cfg namespace:\n{}",
         out.bundle
     );
     assert!(
@@ -301,9 +300,158 @@ fn top_level_await_in_non_incremental_bundler() {
         out.bundle
     );
     assert!(
-        out.bundle.contains("await __wake_require__("),
-        "静态导入点应 await:\n{}",
+        out.bundle.contains("__wake_require__.enter(module,"),
+        "static imports should use the ordered gate:\n{}",
         out.bundle
     );
     assert!(out.bundle.contains("return cached.p || cached.exports;"));
+}
+
+/// Awaiting each request separately serializes siblings. A process exit of zero
+/// is insufficient when promises form a cycle, so require an explicit marker.
+#[test]
+fn top_level_await_order_and_completion() {
+    if !node_available() {
+        return;
+    }
+    let scenarios = [
+        (
+            "siblings",
+            "console.log('a1'); await 0; console.log('a2');",
+            "console.log('b');",
+            "",
+            "a1 b a2 done",
+        ),
+        (
+            "signal",
+            "console.log('a1'); await new Promise(resolve=>{globalThis.wakeReady=resolve});console.log('a2');",
+            "console.log('b');globalThis.wakeReady();",
+            "",
+            "a1 b a2 done",
+        ),
+        (
+            "cycle",
+            "import './c.js';import './b.js';console.log('a');",
+            "import './a.js';console.log('b');",
+            "await 0;console.log('c');",
+            "b c a done",
+        ),
+        (
+            "diamond",
+            "import './c.js';console.log('a');",
+            "import './c.js';console.log('b');",
+            "await 0;console.log('c');",
+            "c a b done",
+        ),
+        (
+            "late-side-effect",
+            "console.log('a1');await 0;console.log('a2');",
+            "console.log('b');",
+            "",
+            "a1 b a2 done",
+        ),
+        (
+            "late-binding",
+            "console.log('a1');export const value=await 'done';console.log('a2');",
+            "console.log('b');",
+            "",
+            "a1 b a2 done",
+        ),
+        (
+            "mixed-back-edge",
+            "import './b.js';await new Promise(ok=>{globalThis.ready=ok});console.log('a');",
+            "import './a.js';console.log('b');",
+            "globalThis.ready();console.log('c');",
+            "b c a done",
+        ),
+        (
+            "microtask",
+            "import './c.js';console.log('a');",
+            "await 0;await 0;console.log('b');",
+            "await 0;console.log('c');",
+            "c a b done",
+        ),
+        (
+            "hoisted",
+            "import './c.js';import './b.js';export function f(){return 'foo'}console.log('a');",
+            "import {f} from './a.js';console.log(f());",
+            "await 0;console.log('c');",
+            "foo c a done",
+        ),
+        (
+            "tdz",
+            "import './c.js';import './b.js';export const letter='a';",
+            "import {letter} from './a.js';console.log(letter);",
+            "await 0;console.log('c');",
+            "c ReferenceError",
+        ),
+        (
+            "reject",
+            "await Promise.reject('stop');",
+            "console.log('b');",
+            "",
+            "b stop",
+        ),
+    ];
+    let dir = std::env::temp_dir().join(format!("wake-scc-{}", std::process::id()));
+    for (name, a, b, c, expected) in scenarios {
+        for split in [false, true] {
+            for minify in [false, true] {
+                let main = match name {
+                    "mixed-back-edge" => "import './a.js';import './c.js';console.log('done');",
+                    "late-side-effect" => "console.log('done');import './a.js';import './b.js';",
+                    "late-binding" => {
+                        "const result=value;console.log(result);import {value} from './a.js';import './b.js';"
+                    }
+                    _ => "import './a.js';import './b.js';console.log('done');",
+                };
+                let fs = MemoryFileSystem::from_files([
+                    ("main.js", main),
+                    ("a.js", a),
+                    ("b.js", b),
+                    ("c.js", c),
+                    (
+                        "load.js",
+                        "export function load(){ return import('./main.js') }",
+                    ),
+                ]);
+                let mut bundle = IncrementalBundler::new(Arc::new(fs));
+                if minify {
+                    bundle.enable_minify();
+                    bundle.enable_tree_shaking();
+                }
+                if split {
+                    bundle.enable_code_splitting();
+                }
+                let out = bundle.build(Path::new(if split { "load.js" } else { "main.js" }));
+                assert!(!out.has_errors(), "{:?}", out.diagnostics);
+                let entry = write_chunks(&out, &dir);
+                let cmd = format!(
+                    "const app=require({:?});Promise.resolve({}).catch(e=>console.log(e.name || e)).then(()=>console.log('resolved'));",
+                    entry.to_string_lossy(),
+                    if split { "app.load()" } else { "app" }
+                );
+                let result = std::process::Command::new("node")
+                    .arg("-e")
+                    .arg(cmd)
+                    .output()
+                    .unwrap();
+                let log = String::from_utf8_lossy(&result.stdout)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    result.status.success(),
+                    "{name} {split} {minify} {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(
+                    log,
+                    format!("{expected} resolved"),
+                    "{name} {split} {minify}"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

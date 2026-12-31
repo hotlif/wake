@@ -373,16 +373,20 @@ function __wake_require__(id) {
 /// 与 [`PRELUDE`] 的唯一差别是 `__wake_require__`：async 模块的包装器是 `async function`，
 /// `.call(...)` 返回 Promise → 缓存该 Promise（`module.p`）并返回它，使导入方 `await` 得到
 /// 求值完毕的 `module.exports`。同步模块的返回值是 `undefined`（非 thenable），走原路径不受影响。
-/// 循环依赖下先拿到的是**部分填充**的 exports，与同步路径语义一致（不会死锁）。
+/// Static imports use the ordered evaluator. Outside a cycle, even a direct
+/// request for one of its members must observe completion of its root.
 pub(crate) const PRELUDE_ASYNC: &str = r#"(function(root) {
 var __wake_cache__ = {};
 function __wake_require__(id) {
   var cached = __wake_cache__[id];
+  if (cached && cached.cycle && cached.cycle.p)
+    return cached.cycle.p.then(function () { return cached.exports; });
   if (cached) return cached.p || cached.exports;
   var module = { exports: {} };
   __wake_cache__[id] = module;
   var r = __wake_modules__[id].call(module.exports, module, module.exports, __wake_require__);
   if (r && typeof r.then === "function") {
+    module.evaluation = r;
     module.p = r.then(function () { return module.exports; });
     return module.p;
   }

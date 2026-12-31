@@ -57,10 +57,102 @@ impl<T: Clone> Published<T> {
     }
 }
 
+// At a quiescent fork both branches surrender their private page. The
+// inherited page never escapes this type: all interior mutations (including
+// promotion and task verification) go through local(). Unrelated pages can
+// pass through arbitrarily many forks without copying a cell or building a
+// chain of ancestors.
+#[derive(Default)]
+struct ForkPage<T> {
+    local: OnceLock<T>,
+    inherited: Mutex<Option<Arc<T>>>,
+}
+
+impl<T: Default + Clone> ForkPage<T> {
+    fn fork(&mut self) -> Self {
+        let inherited = self.inherited.get_mut().unwrap();
+        if let Some(private) = self.local.take() {
+            debug_assert!(inherited.is_none());
+            *inherited = Some(Arc::new(private));
+        }
+        Self {
+            local: OnceLock::new(),
+            inherited: Mutex::new(inherited.clone()),
+        }
+    }
+
+    fn local(&self) -> &T {
+        self.local.get_or_init(|| {
+            let page = self.inherited.lock().unwrap().take();
+            page.map(Arc::unwrap_or_clone).unwrap_or_default()
+        })
+    }
+}
+
+const INPUT_WIDTH: usize = 128;
+struct InputPage(Box<[OnceLock<Published<InputCell>>; INPUT_WIDTH]>);
+impl Default for InputPage {
+    fn default() -> Self {
+        Self(Box::new([const { OnceLock::new() }; INPUT_WIDTH]))
+    }
+}
+impl Clone for InputPage {
+    fn clone(&self) -> Self {
+        let next = Self::default();
+        for (source, target) in self.0.iter().zip(next.0.iter()) {
+            if let Some(input) = source.get() {
+                target.get_or_init(|| Published::new(input.with(Clone::clone)));
+            }
+        }
+        next
+    }
+}
+
+#[derive(Default)]
+pub(super) struct InputPages {
+    pages: boxcar::Vec<ForkPage<InputPage>>,
+    length: AtomicUsize,
+    grow: Mutex<()>,
+}
+
+impl InputPages {
+    pub fn fork_into(&mut self, next: &Self) {
+        let len = *self.length.get_mut();
+        next.length.store(len, Relaxed);
+        for i in 0..len.div_ceil(INPUT_WIDTH) {
+            next.pages.push(self.pages.get_mut(i).unwrap().fork());
+        }
+    }
+
+    pub fn push(&self, value: Published<InputCell>) -> usize {
+        // Reservation order need not be completion order. Only directory
+        // growth needs serialization; slots are distinct and published once.
+        let i = self.length.fetch_add(1, Relaxed);
+        let p = i / INPUT_WIDTH;
+        let page = self.pages.get(p).unwrap_or_else(|| {
+            let _grow = self.grow.lock().unwrap();
+            while self.pages.count() <= p {
+                self.pages.push(ForkPage::default());
+            }
+            &self.pages[p]
+        });
+        assert!(page.local().0[i % INPUT_WIDTH].set(value).is_ok());
+        i
+    }
+
+    pub fn cell(&self, i: usize) -> &Published<InputCell> {
+        self.pages[i / INPUT_WIDTH].local().0[i % INPUT_WIDTH]
+            .get()
+            .expect("published input")
+    }
+}
+
 const FROZEN: usize = 1 << (usize::BITS - 1);
 #[derive(Default)]
 pub(super) struct Inputs {
+    // One-shot engines transfer the append buffer directly into release jobs.
     pub cells: boxcar::Vec<Published<InputCell>>,
+    pub retained: InputPages,
     writers: AtomicUsize,
     changed: Signal,
 }
@@ -174,18 +266,38 @@ impl Drop for Claim<'_> {
 }
 
 #[derive(Default)]
-pub(super) struct Partition(OnceLock<AppendIndex<TaskId, Slot, 2>>);
+struct TaskIndex(AppendIndex<TaskId, Slot, 2>);
+
+impl Clone for TaskIndex {
+    fn clone(&self) -> Self {
+        let next = Self::default();
+        for (&id, source) in self.0.iter() {
+            if let Some(memo) = source.memo.with(Clone::clone) {
+                let slot = Slot {
+                    verified: AtomicU64::new(source.verified.load(Relaxed)),
+                    ready: Signal::default(),
+                    memo: Published::new(Some(memo)),
+                };
+                next.0.insert(id, slot);
+            }
+        }
+        next
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Partition(ForkPage<TaskIndex>);
 
 impl Partition {
     fn slot(&self, id: TaskId) -> &Slot {
-        let index = self.0.get_or_init(Default::default);
+        let index = &self.0.local().0;
         index
             .get(&id)
             .unwrap_or_else(|| index.insert(id, Slot::new()).0)
     }
     #[cfg(not(loom))]
     pub fn count(&self) -> usize {
-        let Some(index) = self.0.get() else {
+        let Some(TaskIndex(index)) = self.0.local.get() else {
             return 0;
         };
         index
@@ -207,20 +319,26 @@ impl Tasks {
     pub fn slot(&self, id: TaskId) -> &Slot {
         self.0[(id.0 >> 32) as usize & (SHARD_COUNT - 1)].slot(id)
     }
-    pub fn copy_into(&self, next: &Self) {
-        for partition in &self.0 {
-            let Some(index) = partition.0.get() else {
-                continue;
-            };
-            for (&id, source) in index.iter() {
-                if let Some(memo) = source.memo.with(Clone::clone) {
-                    let target = next.slot(id);
-                    drop(target.memo.swap(Some(memo)));
-                    target
-                        .verified
-                        .store(source.verified.load(Relaxed), Release);
-                }
-            }
+    // When a sibling still owns the page, a retirement would first copy
+    // every slot in it without freeing the underlying memo. Only reclaim
+    // from a private index or an exclusively inherited page.
+    pub fn reclaimable_slot(&mut self, id: TaskId) -> Option<&Slot> {
+        let page = &mut self.0[(id.0 >> 32) as usize & (SHARD_COUNT - 1)].0;
+        if page.local.get().is_none()
+            && !page
+                .inherited
+                .get_mut()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| Arc::strong_count(p) == 1)
+        {
+            return None;
+        }
+        page.local().0.get(&id)
+    }
+    pub fn fork_into(&mut self, next: &mut Self) {
+        for (source, target) in self.0.iter_mut().zip(next.0.iter_mut()) {
+            target.0 = source.0.fork();
         }
     }
 }
@@ -230,13 +348,51 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     #[test]
-    fn empty_and_unverified_shards_do_not_allocate_in_a_fork() {
-        let tasks = Tasks::new();
-        let fork = Tasks::new();
+    fn empty_and_unverified_shards_do_not_populate_private_indexes_in_a_fork() {
+        let mut tasks = Tasks::new();
+        let mut fork = Tasks::new();
         tasks.slot(TaskId(1));
-        assert_eq!(tasks.0.iter().filter(|p| p.0.get().is_some()).count(), 1);
-        tasks.copy_into(&fork);
-        assert!(fork.0.iter().all(|p| p.0.get().is_none()));
+        assert_eq!(
+            tasks.0.iter().filter(|p| p.0.local.get().is_some()).count(),
+            1
+        );
+        tasks.fork_into(&mut fork);
+        assert!(fork.0.iter().all(|p| p.0.local.get().is_none()));
+    }
+
+    #[test]
+    fn a_fork_detaches_only_the_shard_it_verifies() {
+        let mut accepted = Engine::new();
+        let input = accepted.new_input(1u64);
+        let (first, second) = accepted.enter(|| {
+            (
+                query(TaskId(1), move || *input.read()),
+                query(TaskId(1 << 32), move || *input.read() + 1),
+            )
+        });
+        let mut child = accepted.fork();
+        let local_count = |e: &Engine| {
+            e.tasks
+                .0
+                .iter()
+                .filter(|p| p.0.local.get().is_some())
+                .count()
+        };
+        assert_eq!(local_count(&child), 0);
+        assert_eq!(local_count(&accepted), 0);
+        child.set_input(input, 9);
+        assert!(!child.retire_local_stale_value(second));
+        assert_eq!(local_count(&child), 0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| child.enter(|| assert_eq!(*first.read(), 9)));
+            }
+        });
+        assert_eq!(local_count(&child), 1);
+        assert_eq!(local_count(&accepted), 0);
+        assert_eq!(child.exec_count(), 1);
+        assert_eq!(accepted.enter(|| (*first.read(), *second.read())), (1, 2));
+        assert_eq!(child.enter(|| *second.read()), 10);
     }
 
     #[test]

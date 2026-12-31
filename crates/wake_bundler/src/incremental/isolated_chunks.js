@@ -7,6 +7,7 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
   var records = plan.records, layers = plan.index.layers, deps = plan.index.deps;
   var W = { publicPath: plan.path, require: require, register: register };
 
+  W.lookup = function (id) { return instances[id].module; };
   function register(batch) {
     Object.assign(factories, batch);
   }
@@ -20,6 +21,12 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     }
     function local(slot) { return require(target(slot)[0]); }
     Object.assign(local, require);
+    if (require.enter) {
+      local.enter = function (module, ids) {
+        return require.enter(module, ids.map(function (slot) { return target(slot)[0]; }));
+      };
+      local.namespace = function (slot) { return require.namespace(target(slot)[0]); };
+    }
     local.import = function (_, slot) {
       var pair = target(slot);
       return require.import(pair[1], pair[0]);
@@ -31,6 +38,8 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     var hit = instances[id];
     if (hit) {
       if (hit.failed) throw hit.error;
+      if (hit.module.cycle && hit.module.cycle.p)
+        return hit.module.cycle.p.then(function () { return hit.module.exports; });
       return hit.pending || hit.module.exports;
     }
     var factory = factories[id];
@@ -42,7 +51,8 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     try {
       var result = factory.call(module.exports, module, module.exports, localRequire(id));
       if (result && typeof result.then === "function") {
-        instance.pending = result.then(function () { return module.exports; });
+        module.evaluation = result;
+        instance.pending = module.p = result.then(function () { return module.exports; });
         return instance.pending;
       }
       return module.exports;

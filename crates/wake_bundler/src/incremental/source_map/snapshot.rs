@@ -10,6 +10,8 @@ use crate::incremental::{
     DeferredChunk, FactoryPage, IncrementalBundler, ModuleRec, ModuleTable, ParsedModule,
     factory_pages,
 };
+mod pages;
+use pages::Layout;
 use std::cell::OnceCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -41,34 +43,82 @@ impl DeferredSourceMaps {
         self.0.values().filter_map(|chunk| chunk.json.get())
     }
 
-    // HTTP may keep just the serialized bytes after dropping the snapshot.
-    pub(crate) fn pinned(&self) -> impl Iterator<Item = &Arc<String>> {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.0
+            .values()
+            .map(|chunk| chunk.snapshot_bytes())
+            .sum::<usize>()
+            .saturating_add(self.materialized_bytes())
+    }
+
+    pub(crate) fn readers(&self) -> impl Iterator<Item = MapReader> + '_ {
         let shared = Arc::strong_count(&self.0) > 1;
-        self.materialized()
-            .filter(move |json| shared || Arc::strong_count(json) > 1)
+        self.0.values().filter_map(move |chunk| {
+            if !shared
+                && !chunk
+                    .json
+                    .get()
+                    .is_some_and(|text| Arc::strong_count(text) > 1)
+            {
+                return None;
+            }
+            // Register before sampling: a concurrent first read either sees
+            // the ticket or completed before our sample.
+            let ticket = chunk.ticket.get_or_init(Default::default).clone();
+            if let Some(json) = chunk.json.get() {
+                ticket.get_or_init(|| Arc::downgrade(json));
+            }
+            Some(MapReader {
+                snapshot: if shared {
+                    Arc::downgrade(chunk)
+                } else {
+                    Weak::new()
+                },
+                ticket,
+            })
+        })
     }
 
     /// No filesystem or compiler access. A concurrent reader waits only for
     /// the first reader of this chunk, never for a new watch generation.
     pub fn get(&self, id: u32) -> Option<Arc<String>> {
         let chunk = self.0.get(&id)?;
-        Some(
-            chunk
-                .json
-                .get_or_init(|| {
-                    let start = std::env::var_os("WAKE_TIMING").map(|_| std::time::Instant::now());
-                    let json = chunk.render();
-                    if let Some(start) = start {
-                        eprintln!(
-                            "[wake-source-map] chunk={id} json_bytes={} first_request_ns={}",
-                            json.len(),
-                            start.elapsed().as_nanos()
-                        );
-                    }
-                    Arc::new(json)
-                })
-                .clone(),
-        )
+        let text = chunk.json.get_or_init(|| {
+            let start = std::env::var_os("WAKE_TIMING").map(|_| std::time::Instant::now());
+            let json = chunk.render();
+            if let Some(start) = start {
+                eprintln!(
+                    "[wake-source-map] chunk={id} json_bytes={} first_request_ns={}",
+                    json.len(),
+                    start.elapsed().as_nanos()
+                );
+            }
+            Arc::new(json)
+        });
+        if let Some(ticket) = chunk.ticket.get() {
+            ticket.get_or_init(|| Arc::downgrade(text));
+        }
+        Some(Arc::clone(text))
+    }
+}
+
+// Only weak links to input and output. A JSON reader can outlive the
+// snapshot, even if its first request arrives after publication retirement.
+type Ticket = Arc<OnceLock<Weak<String>>>;
+pub(crate) struct MapReader {
+    snapshot: Weak<Chunk>,
+    ticket: Ticket,
+}
+impl MapReader {
+    pub(crate) fn bytes(&self) -> usize {
+        self.snapshot
+            .upgrade()
+            .map_or(0, |chunk| chunk.snapshot_bytes())
+            + self
+                .ticket
+                .get()
+                .and_then(Weak::upgrade)
+                .map_or(0, |text| text.capacity())
     }
 }
 
@@ -209,7 +259,10 @@ struct Page {
     factory: Option<Weak<FactoryPage>>,
     rows: Vec<Placement>,
     ordered: bool,
+    independent: bool,
+    needs_interner: bool,
     encoded: OnceLock<String>,
+    inputs: OnceLock<usize>,
 }
 
 impl Page {
@@ -250,26 +303,71 @@ fn append_source(out: &mut String, source: &Source) {
     json_string(out, &source.content);
 }
 
-// The two sides of sourcesContent. Do not retain a chain of past snapshots.
-struct Layout {
-    json: String,
-    split: usize,
-    file: Range<usize>,
-}
-
 pub(super) struct Chunk {
     pub file: String,
     pages: Vec<Arc<Page>>,
     bases: Vec<u32>,
+    dev: bool,
     interner: Option<Arc<Interner>>,
     base: Option<PathBuf>,
     project_root: Option<PathBuf>,
     minify: bool,
+    // This cell owns encoded data only, never the old Chunk or a history
+    // chain. A request may use data already produced by a concurrent reader.
+    previous: Option<Arc<OnceLock<Layout>>>,
     layout: Arc<OnceLock<Layout>>,
     json: OnceLock<Arc<String>>,
+    ticket: OnceLock<Ticket>,
 }
 
 impl Chunk {
+    // Logical payload. Shared pages may occur in several publications.
+    // Never instantiate strings or align coordinates solely for accounting.
+    fn snapshot_bytes(&self) -> usize {
+        let pages = self
+            .pages
+            .iter()
+            .map(|p| {
+                let inputs = p.inputs.get_or_init(|| {
+                    size_of::<Page>()
+                        + p.rows.capacity() * size_of::<Placement>()
+                        + p.rows
+                            .iter()
+                            .map(|row| {
+                                row.source
+                                    .as_ref()
+                                    .map_or(0, |s| s.content.len() + s.name.capacity())
+                                    + row.fragment.as_ref().map_or(0, |f| {
+                                        f.original.capacity()
+                                            + f.emitted.capacity()
+                                            + f.facts.mappings.capacity() * size_of::<Mapping>()
+                                            + f.facts.names.capacity() * size_of::<String>()
+                                            + f.facts
+                                                .names
+                                                .iter()
+                                                .map(String::capacity)
+                                                .sum::<usize>()
+                                            + f.aligned
+                                                .get()
+                                                .map_or(0, |v| v.capacity() * size_of::<Mapping>())
+                                    })
+                            })
+                            .sum::<usize>()
+                });
+                *inputs + p.encoded.get().map_or(0, String::capacity)
+            })
+            .sum::<usize>();
+        size_of::<Self>()
+            + pages
+            + self.bases.capacity() * size_of::<u32>()
+            + self.layout.get().map_or(0, Layout::estimated_bytes)
+            + self
+                .previous
+                .as_ref()
+                .and_then(|prev| prev.get())
+                .map_or(0, Layout::estimated_bytes)
+    }
+
     pub fn placements(&self) -> impl Iterator<Item = (u32, &Placement)> {
         self.bases
             .iter()
@@ -291,26 +389,18 @@ impl Chunk {
         let indexed = self.sources();
         let mut map = self.merge_bundle_map(&indexed);
         let sources: Vec<_> = indexed.into_iter().map(|(_, source)| source).collect();
-        let debug = self
-            .interner
-            .as_deref()
-            .map(|interner| dev::annotate(&mut map, &sources, interner))
-            .unwrap_or_default();
+        let debug = if self.dev {
+            dev::annotate(&mut map, &sources, self.interner.as_deref())
+        } else {
+            dev::DebugInfo::default()
+        };
         serialize_map(&map, &sources, &debug, |out, file| {
             write(out, file, &sources)
         })
     }
 
     fn render(&self) -> String {
-        let layout = self.layout.get_or_init(|| {
-            let mut split = 0;
-            let mut file = 0..0;
-            let json = self.encode(|out, span, _| {
-                split = out.len();
-                file = span;
-            });
-            Layout { json, split, file }
-        });
+        let layout = self.layout.get_or_init(|| Layout::build(self));
         let mut last = None;
         let ordered = self.pages.iter().all(|page| {
             if page.rows.is_empty() {
@@ -333,23 +423,7 @@ impl Chunk {
             }
             vec![sorted.as_str()]
         };
-        let total = layout.json.len() - layout.file.len()
-            + self.file.len()
-            + 2
-            + content.iter().map(|s| s.len()).sum::<usize>()
-            + content.len().saturating_sub(1);
-        let mut out = String::with_capacity(total);
-        out.push_str(&layout.json[..layout.file.start]);
-        json_string(&mut out, &self.file);
-        out.push_str(&layout.json[layout.file.end..layout.split]);
-        for (index, page) in content.into_iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            out.push_str(page);
-        }
-        out.push_str(&layout.json[layout.split..]);
-        out
+        layout.render(&self.file, &content)
     }
 }
 
@@ -418,13 +492,14 @@ impl<'a> MapPass<'a> {
                 old.base.as_deref() == base
                     && old.project_root == bundler.project_root
                     && old.minify == bundler.minify
-                    && old.interner.is_some() == bundler.jsx.dev
+                    && old.dev == bundler.jsx.dev
                     && old
                         .interner
                         .as_ref()
                         .is_none_or(|it| Arc::ptr_eq(it, &bundler.interner))
             });
         let mut same_layout = previous.is_some();
+        let mut same_sources = previous.is_some();
         let positions = if pending.is_none() {
             generated_positions(&output.code, placements)
         } else {
@@ -463,6 +538,7 @@ impl<'a> MapPass<'a> {
             let same_count = prior.is_some_and(|old| old.rows.len() == items.len());
             let mut reuse_page = factory.is_none() && same_count;
             same_layout &= same_count;
+            same_sources &= same_count;
             let mut rows = Vec::with_capacity(items.len());
             for (i, (item, &start)) in items.iter().zip(positions).enumerate() {
                 let id = item.module_id;
@@ -500,6 +576,9 @@ impl<'a> MapPass<'a> {
                     source,
                     fragment,
                 };
+                same_sources &= old.is_some_and(|prior| {
+                    row.source.as_ref().map(|s| &s.name) == prior.source.as_ref().map(|s| &s.name)
+                });
                 if reuse_page && !old.is_some_and(|old| row.identical(old)) {
                     reuse_page = false;
                 }
@@ -513,27 +592,54 @@ impl<'a> MapPass<'a> {
                 continue;
             }
             let ordered = rows.windows(2).all(|w| w[0].id < w[1].id);
+            // Plain scripts and JSX event stops need no atom lookup after
+            // publication. Scope reconstruction is the only remaining user.
+            let needs_interner = rows.iter().any(|row| {
+                row.source
+                    .as_ref()
+                    .and_then(|s| s.parsed.as_deref())
+                    .is_some_and(dev::has_aot_bindings)
+            });
+            let independent = ordered
+                && !needs_interner
+                && rows
+                    .iter()
+                    .all(|row| row.source.is_some() && row.start <= row.end)
+                && rows.windows(2).all(|w| w[0].end <= w[1].start);
             pages.push(Arc::new(Page {
                 factory: factory.map(Arc::downgrade),
                 rows,
                 ordered,
+                independent,
+                needs_interner,
                 encoded: OnceLock::new(),
+                inputs: OnceLock::new(),
             }));
         }
         align_jobs(jobs, bundler);
+        let previous = previous.filter(|old| old.pages.len() == pages.len());
         let previous_layout = previous.filter(|old| same_layout && old.bases == bases);
+        let interner = pages
+            .iter()
+            .any(|page| page.needs_interner)
+            .then(|| bundler.interner.clone());
         let chunk = Chunk {
             file: output.file_name.clone(),
             pages,
             bases,
-            interner: bundler.jsx.dev.then(|| bundler.interner.clone()),
+            dev: bundler.jsx.dev,
+            interner,
             base: base.map(Path::to_owned),
             project_root: bundler.project_root.clone(),
             minify: bundler.minify,
+            previous: previous
+                .filter(|_| same_sources && previous_layout.is_none())
+                .map(|old| old.layout.clone()),
             layout: previous_layout
                 .map(|old| old.layout.clone())
                 .unwrap_or_default(),
             json: OnceLock::new(),
+            ticket: OnceLock::new(),
         };
         if let Some(next) = &mut self.next {
             if !self.lazy {
@@ -581,6 +687,63 @@ mod tests {
     use super::*;
     use crate::{BuildOptions, BuildRequest, BuildSession};
     use wake_common::MemoryFileSystem;
+
+    fn canonical_map(chunk: &Chunk) -> String {
+        chunk.encode(|out, _, sources| {
+            for (index, source) in sources.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                json_string(out, &source.content);
+            }
+        })
+    }
+
+    #[test]
+    fn page_boundaries_preserve_name_deltas_and_utf16_after_edits() {
+        let fs = Arc::new(MemoryFileSystem::default());
+        let mut entry = String::new();
+        for id in 0..192 {
+            entry.push_str(&format!("import './m{id}.js';"));
+            fs.insert(
+                format!("m{id}.js"),
+                format!("const n{id} = {id}; console.log(n{id});"),
+            );
+        }
+        fs.insert("app.js", entry);
+        let mut options = BuildOptions {
+            source_map: true,
+            ..Default::default()
+        };
+        options.jsx.development = true;
+        let req = BuildRequest::new("app.js");
+        let mut session = BuildSession::new(fs.clone(), options.clone());
+        // Change the last source in page zero. The first source in page one
+        // needs a new delta when n62 moves. Then change the global name table.
+        for source in [
+            "const n62 = 62; console.log(n62);",
+            "const n62 = 622; console.log(n62);",
+            "const n62 = '😀';\r\nconsole.log(n62);",
+            "const n62 = 1;\u{2028}console.log(n62);",
+            "const renamed = 2;\u{2029}console.log(renamed);",
+            "console.log(62);",
+            "const n62 = 62; console.log(n62);",
+        ] {
+            fs.insert("m62.js", source);
+            session.invalidate_paths(&["m62.js".into()], false);
+            let (out, _, maps) = session.build_for_dev_server_lazy(req.clone());
+            assert!(!out.has_errors(), "{:?}", out.diagnostics);
+            let chunk = &maps.0[&0];
+            assert!(chunk.independent_pages());
+            assert!(chunk.dev && chunk.interner.is_none());
+            let actual = maps.get(0).unwrap();
+            assert!(chunk.layout.get().unwrap().estimated_bytes() > 0);
+            assert_eq!(*actual, canonical_map(chunk));
+            let mut cold = BuildSession::new(fs.clone(), options.clone());
+            let reference = cold.build_for_dev_server_shared(req.clone()).0;
+            assert_eq!(Some(actual.as_ref()), reference.entry().source_map.as_ref());
+        }
+    }
 
     #[test]
     fn audit_lazy_maps_keep_unrequested_split_sources_and_switch_to_eager() {
@@ -747,12 +910,19 @@ mod tests {
         );
         let mut cold = BuildSession::new(fs, options);
         let expected = cold.build_for_dev_server_shared(req.clone()).0;
+        super::super::RESOLVED_SOURCES.set(0);
         let shifted_json = shifted.get(0).unwrap();
+        assert!(
+            super::super::RESOLVED_SOURCES.get() <= 128,
+            "a local width or line change should resolve at most two pages, got {}",
+            super::super::RESOLVED_SOURCES.get()
+        );
         assert_eq!(
             Some(shifted_json.as_ref()),
             expected.entry().source_map.as_ref()
         );
         assert!(Arc::ptr_eq(&next.get(0).unwrap(), &json));
+        assert_eq!(*shifted_json, canonical_map(moved));
 
         // A file publication uses its hashed file name even when the rest of
         // the encoded map can be reused from the HTTP publication.

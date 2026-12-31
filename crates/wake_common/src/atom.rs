@@ -8,8 +8,8 @@
 
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 use once_cell::race::OnceBox;
 
@@ -73,32 +73,112 @@ impl std::fmt::Debug for Atom {
     }
 }
 
-// Each page owns a disjoint range of stable indices. A probe visits one
-// lane per page before trying the other lanes on capacity overflow. Slots
-// never move or become vacant, so the first empty slot proves absence.
+// Each shard has one direct slot per lane. Early, common names stay on
+// the lock-free path. Collisions use a growing forward index independent
+// of the append-only atom IDs. A resize moves only (hash, id) pairs.
 const WIDTH: usize = 128;
-// A directory bounds linked depth even for pathological hash collisions.
-// Most compilation units use just one page per occupied shard. Keep the
-// first directory small without changing the index, probe order or capacity.
-const GROUP: usize = 64;
-struct Page<T> {
+struct Shard<T> {
     slots: [OnceBox<T>; WIDTH],
+    overflow: OnceBox<Overflow<T>>,
 }
-struct Directory<T> {
-    pages: [OnceBox<Page<T>>; GROUP],
-    next: OnceBox<Directory<T>>,
-}
-
-impl<T> Directory<T> {
+impl<T> Shard<T> {
     fn new() -> Box<Self> {
         Box::new(Self {
-            pages: [const { OnceBox::new() }; GROUP],
-            next: OnceBox::new(),
+            slots: [const { OnceBox::new() }; WIDTH],
+            overflow: OnceBox::new(),
         })
     }
 }
+
+#[derive(Default, Clone, Copy)]
+struct Bucket {
+    hash: u32,
+    // Zero denotes an empty bucket. Indexed IDs start at WIDTH.
+    id: u32,
+}
+
+struct Overflow<T> {
+    values: boxcar::Vec<T>,
+    index: RwLock<Vec<Bucket>>,
+}
+
+impl<T> Overflow<T> {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            values: boxcar::Vec::new(),
+            index: RwLock::default(),
+        })
+    }
+
+    fn position(
+        &self,
+        buckets: &[Bucket],
+        hash: u32,
+        matches: impl Fn(&T) -> bool,
+    ) -> Result<u32, usize> {
+        if buckets.is_empty() {
+            return Err(0);
+        }
+        let mask = buckets.len() - 1;
+        let mut p = hash as usize & mask;
+        loop {
+            let bucket = buckets[p];
+            if bucket.id == 0 {
+                return Err(p);
+            }
+            if bucket.hash == hash && matches(&self.values[bucket.id as usize - WIDTH]) {
+                return Ok(bucket.id);
+            }
+            p = (p + 1) & mask;
+        }
+    }
+
+    fn grow(buckets: &mut Vec<Bucket>) -> usize {
+        let size = (buckets.len() * 2).max(8);
+        let mut next = vec![Bucket::default(); size];
+        for &bucket in buckets.iter().filter(|b| b.id != 0) {
+            let mut p = bucket.hash as usize & (size - 1);
+            while next[p].id != 0 {
+                p = (p + 1) & (size - 1);
+            }
+            next[p] = bucket;
+        }
+        let delta = next.capacity() - buckets.capacity();
+        *buckets = next;
+        delta * size_of::<Bucket>()
+    }
+    // Return None only if every secondary ID is in use. The caller can
+    // then use spare primary lanes before proceeding to another shard.
+    fn intern(
+        &self,
+        hash: u32,
+        limit: usize,
+        matches: impl Fn(&T) -> bool,
+        own: impl FnOnce() -> (T, usize),
+        bytes: &AtomicUsize,
+    ) -> Option<u32> {
+        let mut buckets = self.index.write().unwrap();
+        let count = self.values.count();
+        let mut allocation = 0;
+        let position = match self.position(&buckets, hash, &matches) {
+            Ok(id) => return Some(id),
+            Err(_) if count >= limit => return None,
+            // Always leave at least one empty bucket for terminating misses.
+            Err(_) if count >= buckets.len() / 4 * 3 => {
+                allocation = Self::grow(&mut buckets);
+                self.position(&buckets, hash, matches).unwrap_err()
+            }
+            Err(position) => position,
+        };
+        let (item, charge) = own();
+        let id = (WIDTH + self.values.push(item)) as u32;
+        buckets[position] = Bucket { hash, id };
+        bytes.fetch_add(allocation + charge, Ordering::Relaxed);
+        Some(id)
+    }
+}
 struct Table<T, const CAPACITY: usize = SHARD_CAPACITY> {
-    shards: Box<[OnceBox<Directory<T>>]>,
+    shards: Box<[OnceBox<Shard<T>>]>,
     // Only winning publications count. Hits never update this counter.
     bytes: AtomicUsize,
 }
@@ -107,7 +187,7 @@ impl<T: Eq, const CAPACITY: usize> Table<T, CAPACITY> {
         assert!(CAPACITY > 0 && CAPACITY <= SHARD_CAPACITY);
         Self {
             shards: (0..SHARD_COUNT).map(|_| OnceBox::new()).collect(),
-            bytes: AtomicUsize::new(SHARD_COUNT * size_of::<OnceBox<Directory<T>>>()),
+            bytes: AtomicUsize::new(SHARD_COUNT * size_of::<OnceBox<Shard<T>>>()),
         }
     }
 
@@ -123,16 +203,12 @@ impl<T: Eq, const CAPACITY: usize> Table<T, CAPACITY> {
 
     fn resolve(&self, atom: Atom) -> &T {
         let index = atom.index() as usize;
-        let mut page = self.shards[atom.shard()].get().expect("foreign atom");
-        for _ in 0..index / WIDTH / GROUP {
-            page = page.next.get().expect("foreign atom");
+        let shard = self.shards[atom.shard()].get().expect("foreign atom");
+        if index < WIDTH {
+            shard.slots[index].get().expect("foreign atom")
+        } else {
+            &shard.overflow.get().expect("foreign atom").values[index - WIDTH]
         }
-        page.pages[index / WIDTH % GROUP]
-            .get()
-            .expect("foreign atom")
-            .slots[index % WIDTH]
-            .get()
-            .expect("foreign atom")
     }
 
     fn lookup<Q: Hash + Eq + ?Sized>(&self, value: &Q) -> Option<Atom>
@@ -157,51 +233,76 @@ impl<T: Eq, const CAPACITY: usize> Table<T, CAPACITY> {
     where
         T: Borrow<Q>,
     {
-        let hash = BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(value) as usize;
+        let hash = BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(value);
         let width = WIDTH.min(CAPACITY);
+        let lane_hash = (hash >> SHARD_BITS) as u32;
+        let writing = own.is_some();
         let mut pending = None;
         for offset in 0..SHARD_COUNT {
-            let shard = hash.wrapping_add(offset) & (SHARD_COUNT - 1);
+            let shard = (hash as usize).wrapping_add(offset) & (SHARD_COUNT - 1);
+            let link = &self.shards[shard];
+            let page = if writing {
+                self.allocate(link, Shard::new)
+            } else {
+                link.get()?
+            };
+            // Additional lanes (and, eventually, another shard) are only
+            // needed at the u32 capacity boundary. A full shard stays full,
+            // so every future lookup follows the same fallback sequence.
             for probe in 0..width {
-                let lane = ((hash >> SHARD_BITS) + probe) % width;
-                let mut link = &self.shards[shard];
-                for index in (lane..CAPACITY).step_by(WIDTH) {
-                    let writing = own.is_some() || pending.is_some();
-                    let group = if writing {
-                        self.allocate(link, Directory::new)
-                    } else {
-                        link.get()?
-                    };
-                    let n = index / WIDTH % GROUP;
-                    let page = if writing {
-                        self.allocate(&group.pages[n], || {
-                            Box::new(Page {
-                                slots: [const { OnceBox::new() }; WIDTH],
-                            })
-                        })
-                    } else {
-                        group.pages[n].get()?
-                    };
-                    let slot = &page.slots[lane];
-                    if slot.get().is_none() {
-                        let (item, bytes) = pending.take().or_else(|| {
-                            let (item, payload) = own.take()?(value);
-                            Some((Box::new(item), size_of::<T>() + payload))
-                        })?;
-                        match slot.set(item) {
-                            Ok(()) => {
-                                self.bytes.fetch_add(bytes, Ordering::Relaxed);
-                                return Some(Atom::encode(shard, index as u32));
-                            }
-                            Err(item) => pending = Some((item, bytes)),
+                let lane = (lane_hash as usize).wrapping_add(probe) % width;
+                let slot = &page.slots[lane];
+                if slot.get().is_none() {
+                    let (item, bytes) = pending.take().or_else(|| {
+                        let (item, payload) = own.take()?(value);
+                        Some((Box::new(item), size_of::<T>() + payload))
+                    })?;
+                    match slot.set(item) {
+                        Ok(()) => {
+                            self.bytes.fetch_add(bytes, Ordering::Relaxed);
+                            return Some(Atom::encode(shard, lane as u32));
                         }
+                        Err(item) => pending = Some((item, bytes)),
                     }
-                    if slot.get().expect("slot already published").borrow() == value {
-                        return Some(Atom::encode(shard, index as u32));
+                }
+                if slot.get().expect("slot already published").borrow() == value {
+                    return Some(Atom::encode(shard, lane as u32));
+                }
+                if probe != 0 || CAPACITY <= WIDTH {
+                    continue;
+                }
+                let overflow = if writing {
+                    self.allocate(&page.overflow, Overflow::new)
+                } else {
+                    page.overflow.get()?
+                };
+                let matches = |item: &T| item.borrow() == value;
+                if !writing {
+                    let buckets = overflow.index.read().unwrap();
+                    if let Ok(id) = overflow.position(&buckets, lane_hash, matches) {
+                        return Some(Atom::encode(shard, id));
                     }
-                    if n + 1 == GROUP {
-                        link = &group.next;
+                    if overflow.values.count() < CAPACITY - WIDTH {
+                        return None;
                     }
+                    continue;
+                }
+                let id = overflow.intern(
+                    lane_hash,
+                    CAPACITY - WIDTH,
+                    matches,
+                    || {
+                        if let Some((item, charge)) = pending.take() {
+                            (*item, charge)
+                        } else {
+                            let (item, payload) = own.take().expect("one publication")(value);
+                            (item, size_of::<T>() + payload)
+                        }
+                    },
+                    &self.bytes,
+                );
+                if let Some(id) = id {
+                    return Some(Atom::encode(shard, id));
                 }
             }
         }
@@ -242,7 +343,8 @@ impl Interner {
     }
 
     /// Approximate bytes held by this generation, including its index pages,
-    /// boxed slots and string allocations. Sample after joining the producers.
+    /// occupied slots and string allocations. Sample after joining the producers.
+    /// The append buffer is charged by occupied values, excluding spare capacity.
     /// Shared string storage is charged once per entry, not once per handle.
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>()
@@ -399,8 +501,8 @@ mod tests {
     }
 
     #[test]
-    fn colliding_names_cross_directory_boundary() {
-        // Use the same hash for every key to exercise the linked directory.
+    fn colliding_names_cross_overflow_and_shard_boundaries() {
+        // Use the same hash for every key to exercise exact equality at every step.
         #[derive(Eq, PartialEq)]
         struct Key(usize);
         impl std::hash::Hash for Key {
@@ -408,8 +510,8 @@ mod tests {
                 state.write_u8(0);
             }
         }
-        let table = Table::<Key>::new();
-        for i in 0..=GROUP {
+        let table = Table::<Key, { WIDTH + 33 }>::new();
+        for i in 0..2 * WIDTH {
             let atom = table.intern(&Key(i), |key| (Key(key.0), 0));
             assert_eq!(table.resolve(atom).0, i);
             assert_eq!(table.lookup(&Key(i)), Some(atom));
@@ -472,5 +574,84 @@ mod tests {
         let a = it.intern("hello");
         let len = it.with_resolved(a, |s| s.len());
         assert_eq!(len, 5);
+    }
+
+    #[test]
+    fn racing_collisions_keep_one_id_through_index_growth() {
+        #[derive(Clone, Eq, PartialEq)]
+        struct Colliding(u32);
+        impl Hash for Colliding {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(1);
+            }
+        }
+        let table = Table::<Colliding>::new();
+        let count = if cfg!(miri) { 16 } else { 200 };
+        let ids = std::thread::scope(|s| {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let workers: Vec<_> = (0..4)
+                .map(|thread| {
+                    let start = barrier.clone();
+                    let table = &table;
+                    s.spawn(move || {
+                        start.wait();
+                        for i in 0..count {
+                            let value = Colliding((i + thread * (count / 4)) % count);
+                            let id = table.intern(&value, |item| (item.clone(), 0));
+                            assert_eq!(table.lookup(&value), Some(id));
+                            assert_eq!(table.resolve(id).0, value.0);
+                        }
+                        (0..count)
+                            .map(|i| table.lookup(&Colliding(i)).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(ids.iter().all(|row| row == &ids[0]));
+        let shard = table.shards[ids[0][0].shard()].get().unwrap();
+        assert_eq!(
+            shard.overflow.get().unwrap().values.count(),
+            count as usize - 1
+        );
+    }
+    #[test]
+    #[cfg(not(miri))]
+    fn growing_reverse_index_bounds_comparisons_and_preserves_early_ids() {
+        use std::cell::Cell;
+        #[derive(Clone)]
+        struct Measured<'a>(u64, &'a Cell<usize>);
+        impl Hash for Measured<'_> {
+            fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+                self.0.hash(h);
+            }
+        }
+        impl PartialEq for Measured<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.set(self.1.get() + 1);
+                self.0 == other.0
+            }
+        }
+        impl Eq for Measured<'_> {}
+        let comparisons = Cell::new(0);
+        let table = Table::<Measured>::new();
+        let count = SHARD_COUNT * WIDTH * 6;
+        let atoms: Vec<_> = (0..count)
+            .map(|i| table.intern(&Measured(i as u64, &comparisons), |item| (item.clone(), 0)))
+            .collect();
+        assert!(
+            comparisons.get() < 2 * count,
+            "{} string comparisons",
+            comparisons.get()
+        );
+        for (i, id) in atoms.into_iter().enumerate() {
+            let item = Measured(i as u64, &comparisons);
+            assert_eq!(table.resolve(id).0, item.0);
+            assert_eq!(table.lookup(&item), Some(id));
+        }
     }
 }

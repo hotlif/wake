@@ -38,27 +38,23 @@ type Previous = Vec<Option<Arc<FactoryPage>>>;
 #[derive(Clone, Copy)]
 pub(super) struct Wrappers<'a> {
     pub names: &'a Names,
-    pub async_ids: &'a FxHashSet<u32>,
+    pub async_ids: &'a Arc<FxHashSet<u32>>,
 }
 
 impl Wrappers<'_> {
     // Only copy the exceptions that a worker will actually emit.
-    fn select(self, ids: impl Iterator<Item = u32>) -> (Names, FxHashSet<u32>) {
+    fn select(self, ids: impl Iterator<Item = u32>) -> (Names, Arc<FxHashSet<u32>>) {
         let mut names = Names::default();
-        let mut asynchronous = FxHashSet::default();
-        if !self.names.is_empty() || !self.async_ids.is_empty() {
+        if !self.names.is_empty() {
             for id in ids {
                 if let Some(name) = self.names.get(&id)
                     && !name.is_canonical()
                 {
                     names.insert(id, name.clone());
                 }
-                if self.async_ids.contains(&id) {
-                    asynchronous.insert(id);
-                }
             }
         }
-        (names, asynchronous)
+        (names, Arc::clone(self.async_ids))
     }
 }
 
@@ -358,7 +354,7 @@ pub(super) fn batch_size(count: usize, workers: usize, minimum: usize) -> usize 
 #[derive(Clone, Default)]
 pub(super) struct DensePages {
     output_bytes: usize,
-    async_ids: FxHashSet<u32>,
+    asynchronous: Option<Arc<FxHashSet<u32>>>,
     changed: Option<usize>,
     // Only replace_one proves that all other bytes in the page are unchanged.
     changed_body: Option<usize>,
@@ -377,12 +373,15 @@ impl DensePages {
         exec: &Executor,
         edits: Option<&[u32]>,
     ) -> Vec<Arc<FactoryPage>> {
-        // A leaf gaining or losing top-level await also changes its ancestors'
-        // wrappers. Body edit IDs alone cannot prove that generation unchanged.
+        // A changed async leaf can change unedited wrappers. Check the
+        // identity of the immutable set, not all its members on every edit.
         let edits = edits.filter(|_| {
             self.output_bytes != 0
                 && pages.len() == bodies.len().div_ceil(PAGE_SIZE)
-                && self.async_ids == *wrappers.async_ids
+                && self.asynchronous.as_ref().is_some_and(|old| {
+                    Arc::ptr_eq(old, wrappers.async_ids)
+                        || (old.is_empty() && wrappers.async_ids.is_empty())
+                })
         });
         let first = edits
             .and_then(|ids| ids.first())
@@ -430,7 +429,7 @@ impl DensePages {
         if pages.is_empty() {
             *self = Self::default();
         } else if edits.is_none() {
-            self.async_ids.clone_from(wrappers.async_ids);
+            self.asynchronous = Some(Arc::clone(wrappers.async_ids));
         }
         pages
     }
@@ -1185,8 +1184,8 @@ mod tests {
     use super::*;
 
     fn sync(names: &Names) -> Wrappers<'_> {
-        static EMPTY: std::sync::LazyLock<FxHashSet<u32>> =
-            std::sync::LazyLock::new(FxHashSet::default);
+        static EMPTY: std::sync::LazyLock<Arc<FxHashSet<u32>>> =
+            std::sync::LazyLock::new(Arc::default);
         Wrappers {
             names,
             async_ids: &EMPTY,
@@ -1310,8 +1309,8 @@ mod tests {
         let names = Names::default();
         let mut dense = DensePages::default();
         let bodies: Inputs = (0..640).map(|id| (id, Arc::new("run();".into()))).collect();
-        let old_ids = FxHashSet::from_iter([1, 635]);
-        let new_ids = FxHashSet::from_iter([2, 635]);
+        let old_ids = Arc::new(FxHashSet::from_iter([1, 635]));
+        let new_ids = Arc::new(FxHashSet::from_iter([2, 635]));
         let before = Wrappers {
             names: &names,
             async_ids: &old_ids,

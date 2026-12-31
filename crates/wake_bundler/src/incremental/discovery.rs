@@ -411,6 +411,15 @@ impl ModuleReads {
         keys: Vec<K>,
         path: fn(&K) -> &Path,
     ) -> Flow<ReadBatch<K>> {
+        self.read_batch(keys, path, None)
+    }
+
+    fn read_batch<K: Send + 'static>(
+        self: &Arc<Self>,
+        keys: Vec<K>,
+        path: fn(&K) -> &Path,
+        ledger: Option<Arc<StagedSources>>,
+    ) -> Flow<ReadBatch<K>> {
         let source = self.clone();
         self.io.start(move || {
             let mut count = 0;
@@ -426,6 +435,11 @@ impl ModuleReads {
                         count += 1;
                         load_source(source.fs.as_ref(), name, &source.options).map(Arc::new)
                     };
+                    // Account as soon as the read completes, including a
+                    // slow remainder of this batch and a busy parse queue.
+                    if let (Some(ledger), Ok(file)) = (&ledger, &loaded) {
+                        ledger.produce(file.source.len());
+                    }
                     (key, loaded)
                 })
                 .collect();
@@ -466,7 +480,7 @@ impl StagedSources {
 }
 
 struct Discovery {
-    staged: StagedSources,
+    staged: Arc<StagedSources>,
     input: Arc<ModuleReads>,
     resolver: Arc<Resolver>,
     engine: Arc<Engine>,
@@ -686,7 +700,7 @@ impl Discovery {
         let parse = self.clone();
         let resolve = self.clone();
         self.input
-            .batch(paths, |path| path)
+            .read_batch(paths, |path| path, Some(self.staged.clone()))
             .then(compute.clone(), move |loaded| {
                 let mut batch = parse.engine.enter_ready(|| {
                     let mut recent = ScanBatch::memory();
@@ -698,9 +712,6 @@ impl Discovery {
                         })
                         .collect::<Batch>()
                 });
-                let bytes = batch.iter().filter_map(|(_, r)| r.as_ref().ok())
-                    .map(|file| file.loaded.source.len()).sum();
-                parse.staged.produce(bytes);
                 for (path, result) in &mut batch {
                     if let Ok(file) = result
                         && !Self::fill_edges(path, file, |from, dep| {
@@ -800,10 +811,10 @@ impl IncrementalBundler {
         let workers = pressure.lanes(self.exec.num_threads());
         let trace = std::env::var_os("WAKE_TIMING").is_some();
         let work = Arc::new(Discovery {
-            staged: StagedSources {
+            staged: Arc::new(StagedSources {
                 trace,
                 ..Default::default()
-            },
+            }),
             input: ModuleReads::new(self, options, None),
             resolver: self.resolver.clone(),
             engine: self.engine.clone(),
@@ -919,6 +930,23 @@ mod tests {
             .clamp(2 * Files::MIN_WINDOW, Files::READY_LIMIT);
         assert_eq!(w.credits.load(Ordering::Relaxed), limit);
         assert_eq!(driver.load_exec_count(), 2);
+    }
+
+    #[test]
+    fn successful_reads_are_charged_before_any_parse_runs() {
+        let fs = Arc::new(wake_common::MemoryFileSystem::from_files([("a.js", "abc")]));
+        let driver = IncrementalBundler::new(fs);
+        let input = ModuleReads::new(&driver, Arc::new(driver.load_options()), None);
+        let ledger = Arc::new(StagedSources::default());
+        let files = input
+            .read_batch(
+                vec![PathBuf::from("a.js"), PathBuf::from("missing.js")],
+                |path| path,
+                Some(ledger.clone()),
+            )
+            .finish();
+        assert!(files[0].1.is_ok() && files[1].1.is_err());
+        assert_eq!(ledger.bytes.load(Ordering::Relaxed), 3);
     }
 
     #[test]

@@ -446,6 +446,7 @@ impl BuildSession {
             // The filesystem generation still advances together with the dev server.
             committed.generation = self.generation;
             if committed.output.updated_module_count != 0 {
+                self.planner.detach_output(&committed.output);
                 let output = Arc::make_mut(&mut committed.output);
                 output.cached_module_count += output.updated_module_count;
                 output.updated_module_count = 0;

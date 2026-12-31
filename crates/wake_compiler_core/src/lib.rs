@@ -785,6 +785,7 @@ struct RequestRewrite {
 /// from it is deliberately private and exists only during [`CompilerBackend::emit_module`].
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct ModuleFinalizeFacts {
+    ordered_async_evaluation: bool,
     resolutions: Vec<FinalModuleResolution>,
     rewrites: Vec<RequestRewrite>,
     resource_urls: Vec<(Span, String, String)>,
@@ -793,6 +794,11 @@ pub struct ModuleFinalizeFacts {
 }
 
 impl ModuleFinalizeFacts {
+    /// Defer static suspension to the bundler's ordered module evaluator.
+    pub fn enable_ordered_async_evaluation(&mut self) {
+        self.ordered_async_evaluation = true;
+    }
+
     /// Rewrite a parser-proven resource URL literal without editing source or generated text.
     /// The original span and value identify the typed literal; the URL belongs to the linker.
     pub fn rewrite_resource_url(&mut self, span: Span, source: String, url: String) {
@@ -2016,6 +2022,10 @@ impl<'a> FinalLinker<'a> {
 }
 
 impl ModuleLinker for FinalLinker<'_> {
+    fn ordered_async_evaluation(&self) -> bool {
+        self.facts.ordered_async_evaluation
+    }
+
     fn synchronous_effect_target(&self, specifier: &str) -> Option<u32> {
         if !self.facts.resource_urls.is_empty() {
             return None;

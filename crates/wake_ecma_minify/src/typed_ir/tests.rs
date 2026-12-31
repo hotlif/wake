@@ -1152,7 +1152,7 @@ fn effect_requests_share_text_but_keep_occurrence_identity() {
     };
     let (mut ir, plan) = try_plan_readable_effects(ir, &options).unwrap();
     let plan = plan.unwrap();
-    assert_eq!(plan.effect_sites(), Some([0, 2].as_slice()));
+    assert_eq!(plan.effect_sites(), Some([0, 1].as_slice()));
     let strings: Vec<_> = ir
         .nodes()
         .iter()

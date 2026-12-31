@@ -59,7 +59,7 @@ enum OptimizerInputs {
 /// Reuse the path's cell so unchanged values preserve the engine revision.
 pub(super) fn update_input<T: TaskOutput>(
     engine: &Engine,
-    cells: &mut FxHashMap<PathBuf, Vc<T>>,
+    cells: &mut super::ForkMap<PathBuf, Vc<T>>,
     path: &Path,
     data: T,
 ) -> Vc<T> {

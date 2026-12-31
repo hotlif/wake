@@ -125,6 +125,10 @@ pub trait ModuleLinker {
     fn is_async_module(&self, _id: u32) -> bool {
         false
     }
+    /// Opt in only when the host implements the ordered static-entry protocol.
+    fn ordered_async_evaluation(&self) -> bool {
+        false
+    }
 }
 
 /// Rewrites one module specifier while preserving the surrounding module syntax.
@@ -677,6 +681,7 @@ fn bundled_module_facts(
         modules,
         no_esmodule,
         resource_urls: linker.resource_urls(),
+        ordered_async_evaluation: linker.ordered_async_evaluation(),
         ..TypedFinalModuleFacts::default()
     }
 }

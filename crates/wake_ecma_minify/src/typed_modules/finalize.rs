@@ -178,6 +178,36 @@ pub(super) fn finalize_requests(
             },
         )?
     };
+    // The sealing pass preserves source order. The replacement walk runs
+    // backwards, so collect the ordered dependencies before consuming sites.
+    let mut first_static = None;
+    let mut dependencies = Vec::new();
+    if facts.ordered_async_evaluation {
+        for &site in &nodes {
+            let Some(IrNodeData::CallExpression {
+                callee, arguments, ..
+            }) = program.node(site).map(IrNode::data)
+            else {
+                continue;
+            };
+            if identifier_symbol(program, *callee) != Some(plan.static_import_request.symbol) {
+                continue;
+            }
+            let Some(specifier) = program
+                .list(*arguments)
+                .and_then(|list| list.items().first())
+                .and_then(|id| string_value(program, *id))
+            else {
+                continue;
+            };
+            if let Some(TypedFinalModuleTarget::Internal { module_id, .. }) =
+                resolved_target(resolved, specifier, TypedModuleRequestKind::StaticImport)
+            {
+                first_static.get_or_insert(site);
+                dependencies.push(module_id.0);
+            }
+        }
+    }
     for node in nodes.into_iter().rev() {
         let Some(record) = program.node(node) else {
             continue;
@@ -271,7 +301,7 @@ pub(super) fn finalize_requests(
             TypedGeneratedModuleRequestRole::Value
         };
         let origin = program.node(node).expect("request node").origin();
-        let replacement = match kind {
+        let mut replacement = match kind {
             TypedModuleRequestKind::StaticImport => {
                 if arguments.len() != 1 {
                     return Err(module_error(
@@ -294,7 +324,11 @@ pub(super) fn finalize_requests(
                     plan,
                     &target,
                     origin,
-                    true,
+                    if facts.ordered_async_evaluation {
+                        StaticLoad::Scheduled
+                    } else {
+                        StaticLoad::Await
+                    },
                     namespace_interop,
                     report,
                 )?
@@ -308,7 +342,15 @@ pub(super) fn finalize_requests(
                     ));
                 }
                 report.lowered_require_requests += 1;
-                final_static_request(program, plan, &target, origin, false, false, report)?
+                final_static_request(
+                    program,
+                    plan,
+                    &target,
+                    origin,
+                    StaticLoad::Require,
+                    false,
+                    report,
+                )?
             }
             TypedModuleRequestKind::DynamicImport => {
                 if arguments.len() > 2 {
@@ -334,6 +376,10 @@ pub(super) fn finalize_requests(
                 )?
             }
         };
+        if first_static == Some(node) {
+            replacement.root =
+                enter_static_dependencies(program, plan, origin, &dependencies, replacement.root)?;
+        }
         program.replace_node(node, replacement.root)?;
         if let (Some(target_node), TypedFinalModuleTarget::Internal { module_id, .. }) =
             (replacement.target_node, &target)
@@ -436,12 +482,56 @@ struct FinalizedModuleRequest {
     target_node: Option<NodeId>,
 }
 
+// The gate lives at an existing static request, after directives and
+// namespace initialization. A back edge with no pending child must not add
+// even one await tick. Keep all synthetic code in typed IR for source maps.
+fn enter_static_dependencies(
+    program: &mut TypedProgram,
+    plan: &TypedModulePlan,
+    origin: IrOrigin,
+    deps: &[u32],
+    loaded: NodeId,
+) -> Result<NodeId, TypedModuleError> {
+    let f = SyntheticFactory::new(program);
+    let require = binding_reference(&f, &plan.runtime.internal_require)?;
+    let enter = f.member(require, "enter")?;
+    let ids = deps
+        .iter()
+        .map(|id| f.number(f64::from(*id)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let module = || binding_reference(&f, &plan.runtime.module);
+    let test = f.call(enter, vec![module()?, f.array(ids)?])?;
+    let argument = f.member(module()?, "waiting")?;
+    let wait = f
+        .program
+        .borrow_mut()
+        .append_detached_node_with(derived_origin(origin), |_| {
+            Ok(IrNodeData::AwaitExpression { argument })
+        })?;
+    let gate = f.logical(LogicalOperator::And, test, wait)?;
+    let result =
+        f.program
+            .borrow_mut()
+            .append_detached_node_with(derived_origin(origin), |builder| {
+                let expressions = builder.list(ChildRole::SequenceItems, [gate, loaded])?;
+                Ok(IrNodeData::SequenceExpression { expressions })
+            })?;
+    Ok(result)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticLoad {
+    Require,
+    Await,
+    Scheduled,
+}
+
 fn final_static_request(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
     target: &TypedFinalModuleTarget,
     origin: IrOrigin,
-    allow_await: bool,
+    load: StaticLoad,
     namespace_interop: bool,
     report: &mut TypedFinalModuleReport,
 ) -> Result<FinalizedModuleRequest, TypedModuleError> {
@@ -468,9 +558,15 @@ fn final_static_request(
         } => {
             let id = factory.number(f64::from(module_id.0))?;
             let require = binding_reference(&factory, &plan.runtime.internal_require)?;
+            let require = if *async_dependency && load == StaticLoad::Scheduled {
+                report.requires_async_module = true;
+                factory.member(require, "namespace")?
+            } else {
+                require
+            };
             let call = factory.call(require, vec![id])?;
             let call = set_derived_origin(&factory, call, origin)?;
-            if *async_dependency && allow_await {
+            if *async_dependency && load == StaticLoad::Await {
                 report.requires_async_module = true;
                 let awaited = factory
                     .program

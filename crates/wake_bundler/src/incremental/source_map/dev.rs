@@ -2,6 +2,7 @@
 use super::{FxHashMap, Mapping, SourceMap};
 use crate::incremental::{IncrementalBundler, ModuleRec, ParsedModule};
 use std::sync::Arc;
+use wake_common::source::EcmaPositions;
 use wake_ecma_ast::{ArrowBody, Expression, ObjectMember, SourceType, Visit, walk_expression};
 mod scopes;
 
@@ -46,10 +47,16 @@ pub(super) fn debug_input(
         .or_else(|| module.parse_vc.map(|vc| bundler.engine.enter(|| vc.read())))
 }
 
+pub(super) fn has_aot_bindings(parsed: &ParsedModule) -> bool {
+    parsed.deps.iter().any(|dep| {
+        dep.specifier == "@crab-dev/aot-dom" || dep.specifier == "@crab-dev/aot-dom/static"
+    })
+}
+
 pub(super) fn annotate(
     map: &mut SourceMap,
     sources: &[&super::Source],
-    interner: &wake_common::Interner,
+    interner: Option<&wake_common::Interner>,
 ) -> DebugInfo {
     let mut info = DebugInfo::default();
     let mut entries = FxHashMap::default();
@@ -66,14 +73,15 @@ pub(super) fn annotate(
             let mut names = FxHashMap::default();
             Events {
                 source: &parsed.source,
+                lines: Default::default(),
+                prefixes: Default::default(),
                 index: index as u32,
                 entries: &mut entries,
                 names: &mut names,
             }
             .visit_program(program);
-            if parsed.deps.iter().any(|dep| {
-                dep.specifier == "@crab-dev/aot-dom" || dep.specifier == "@crab-dev/aot-dom/static"
-            }) {
+            if has_aot_bindings(parsed) {
+                let interner = interner.expect("AOT scope snapshots retain their own atom table");
                 scopes.add(index, map, parsed, program, interner, &names);
             }
         });
@@ -108,6 +116,8 @@ pub(super) fn annotate(
 struct Events<'s> {
     names: &'s mut FxHashMap<wake_common::Span, wake_common::Atom>,
     source: &'s str,
+    lines: std::cell::OnceCell<EcmaPositions<'s>>,
+    prefixes: FxHashMap<u32, u32>,
     index: u32,
     entries: &'s mut FxHashMap<(u32, u32), u32>,
 }
@@ -144,16 +154,21 @@ impl<'a> Visit<'a> for Events<'_> {
                         None => continue,
                     },
                 };
-                let before = &self.source[..entry as usize];
-                let start = before
-                    .rmatch_indices(['\n', '\r', '\u{2028}', '\u{2029}'])
-                    .next()
-                    .map_or(0, |(i, separator)| i + separator.len());
-                if let Some(prefix) = before.get(start..prop.span.lo as usize) {
-                    let prefix = prefix.trim_start();
-                    if prefix.starts_with('<') || prefix.is_empty() {
-                        self.entries.insert((self.index, entry), start as u32);
-                    }
+                // A generated component may have thousands of handlers on
+                // one line. Resolve the line once and scan its indent once.
+                let start = self
+                    .lines
+                    .get_or_init(|| EcmaPositions::new(self.source))
+                    .line_start_at(entry);
+                if start > prop.span.lo {
+                    continue;
+                }
+                let first = *self.prefixes.entry(start).or_insert_with(|| {
+                    let rest = self.source[start as usize..].trim_start();
+                    (self.source.len() - rest.len()) as u32
+                });
+                if first >= prop.span.lo || self.source.as_bytes()[first as usize] == b'<' {
+                    self.entries.insert((self.index, entry), start);
                 }
             }
         }

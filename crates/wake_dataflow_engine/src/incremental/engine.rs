@@ -238,16 +238,10 @@ impl Engine {
     /// shared instrumentation separately. Exclusive access prevents snapshotting an active graph.
     pub fn fork(&mut self) -> Self {
         assert!(!self.one_shot, "one-shot graphs cannot be forked");
-        let next = Self::new();
+        let mut next = Self::new();
         next.revision.store(self.revision(), Ordering::Relaxed);
-        for (i, cell) in &self.inputs.cells {
-            let index = next
-                .inputs
-                .cells
-                .push(Published::new(cell.with(Clone::clone)));
-            debug_assert_eq!(i, index);
-        }
-        self.tasks.copy_into(&next.tasks);
+        self.inputs.retained.fork_into(&next.inputs.retained);
+        self.tasks.fork_into(&mut next.tasks);
         next.incremental
             .store(self.is_incremental(), Ordering::Relaxed);
         next
@@ -258,14 +252,32 @@ impl Engine {
     /// handle can reconstruct it. Current values, inputs and one-shot graphs
     /// are ineligible. A fork or active reader keeps its own immutable value.
     pub fn retire_stale_value<T>(&mut self, vc: Vc<T>) -> bool {
+        self.retire_memo(vc, false)
+    }
+
+    /// Best-effort eviction for routine cache maintenance. Unlike explicit
+    /// retirement, never copy a shared index just to discard a memo.
+    pub fn retire_local_stale_value<T>(&mut self, vc: Vc<T>) -> bool {
+        self.retire_memo(vc, true)
+    }
+
+    fn retire_memo<T>(&mut self, vc: Vc<T>, local_only: bool) -> bool {
         let RawVc::Task(id) = vc.raw() else {
             return false;
         };
         if self.one_shot {
             return false;
         }
-        let slot = self.tasks.slot(id);
-        let Some(claim) = slot.claim(self.revision()) else {
+        let revision = self.revision();
+        let slot = if local_only {
+            let Some(slot) = self.tasks.reclaimable_slot(id) else {
+                return false;
+            };
+            slot
+        } else {
+            self.tasks.slot(id)
+        };
+        let Some(claim) = slot.claim(revision) else {
             return false;
         };
         if claim.previous() == 0 {
@@ -479,11 +491,16 @@ impl Engine {
             value.fingerprint()
         };
         let now = self.revision.load(Ordering::Acquire);
-        let idx = self.inputs.cells.push(Published::new(InputCell {
+        let cell = Published::new(InputCell {
             value: Arc::new(value),
             fingerprint,
             changed_at: now,
-        }));
+        });
+        let idx = if self.one_shot {
+            self.inputs.cells.push(cell)
+        } else {
+            self.inputs.retained.push(cell)
+        };
         Vc::from_raw(RawVc::Input(idx.try_into().expect("input index overflow")))
     }
 
@@ -531,7 +548,7 @@ impl Engine {
             return self.inputs.set_once(i, Arc::new(value));
         }
         let fingerprint = fingerprint.unwrap_or_else(|| value.fingerprint());
-        let cell = &self.inputs.cells[i];
+        let cell = self.inputs.retained.cell(i);
         if cell.with(|input| input.fingerprint) != fingerprint {
             let changed_at =
                 *revision.get_or_insert_with(|| self.revision.fetch_add(1, Ordering::AcqRel) + 1);
@@ -703,14 +720,25 @@ impl Engine {
     /// `raw` 的值自 revision `since` 起是否可能变化。
     fn maybe_changed_since(&self, raw: RawVc, since: Revision) -> bool {
         match raw {
-            RawVc::Input(i) => self.inputs.cells[i as usize].with(|input| input.changed_at > since),
+            RawVc::Input(i) => self
+                .inputs
+                .retained
+                .cell(i as usize)
+                .with(|input| input.changed_at > since),
             RawVc::Task(id) => self.verified(id, |memo| memo.changed_at) > since,
         }
     }
 
     fn value_of(&self, raw: RawVc) -> AnyValue {
         match raw {
-            RawVc::Input(i) => self.inputs.cells[i as usize].with(|input| input.value.clone()),
+            RawVc::Input(i) => {
+                let cell = if self.one_shot {
+                    &self.inputs.cells[i as usize]
+                } else {
+                    self.inputs.retained.cell(i as usize)
+                };
+                cell.with(|input| input.value.clone())
+            }
             RawVc::Task(id) => self.verified(id, |m| m.value.clone().expect("verified task")),
         }
     }

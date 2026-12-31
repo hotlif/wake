@@ -418,6 +418,8 @@ pub struct TypedModuleSpecifierRewrite {
 /// Link/chunk facts which become stable only immediately before final emission.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TypedFinalModuleFacts {
+    /// The host can enter all static dependencies before suspending a factory.
+    pub ordered_async_evaluation: bool,
     pub modules: Vec<TypedResolvedModule>,
     pub request_rewrites: Vec<TypedModuleSpecifierRewrite>,
     /// Source span, original string value, and linker-owned public resource URL.
@@ -902,6 +904,12 @@ pub(crate) fn try_plan_readable_effects(
         }
     }
     validate_liveness(&program, options)?;
+    if sites.last().is_some_and(|&last| last + 1 != sites.len()) {
+        program.hoist_static_requests(body);
+        for (i, site) in sites.iter_mut().enumerate() {
+            *site = i;
+        }
+    }
     let mut reserved = collect_reserved_names(&program);
     let mut plan = allocate_module_plan(&mut program, options, Some(sites), &mut reserved)?;
     // Allocate edge strings only after proving the entire body. The new
@@ -1326,7 +1334,19 @@ fn finalize_typed_modules_in_place(
     rewrite_native_specifiers(program, facts, &mut report)?;
     rewrite_resource_urls(program, facts)?;
     insert_esmodule_marker(program, plan, facts.no_esmodule)?;
-    finalize_runtime_sentinels(program, plan)?;
+    finalize_runtime_sentinels(program, plan, facts.ordered_async_evaluation)?;
+    if facts.ordered_async_evaluation {
+        // An async wrapper that completed synchronously (e.g. an SCC back edge)
+        // must not force its importer to suspend. Only successful completion
+        // reaches this point, so a thrown body still propagates via its promise.
+        let body = program_body(program)?;
+        let end = program.list(body).expect("program body").items().len();
+        let f = SyntheticFactory::new(program);
+        let module = binding_reference(&f, &plan.runtime.module)?;
+        let done = f.member(module, "done")?;
+        let mark = f.expression_statement(f.assignment(done, f.boolean(true)?)?)?;
+        program.splice_list(body, end..end, &[mark])?;
+    }
     validate_no_pending_module_requests(program, plan)?;
     plan.finalized = true;
     plan.sealed_revision = Some(program.revision());
@@ -2167,6 +2187,9 @@ fn lower_esm_to_common_js(
     reserved: &mut HashSet<String>,
 ) -> Result<(), TypedModuleError> {
     let body = program_body(program)?;
+    if plan.mode == TypedModuleMode::BundledCommonJs {
+        program.hoist_static_requests(body);
+    }
     let original = program
         .list(body)
         .expect("validated body list")
@@ -3978,6 +4001,7 @@ fn default_snapshot_read(
 fn finalize_runtime_sentinels(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
+    ordered: bool,
 ) -> Result<(), TypedModuleError> {
     // The ordinary synchronous internal loader is already final. Only
     // materialize the reverse traversal when a sentinel can be present.
@@ -3997,6 +4021,7 @@ fn finalize_runtime_sentinels(
     {
         return Ok(());
     }
+    let mut getters = Vec::new();
     let nodes = program.preorder_validated()?;
     for node in nodes.into_iter().rev() {
         let Some(record) = program.node(node) else {
@@ -4027,7 +4052,7 @@ fn finalize_runtime_sentinels(
                     "export-live sentinel must have exports, name and getter arguments",
                 ));
             };
-            if let Some(read) = default_snapshot_read(program, plan, name, getter) {
+            if !ordered && let Some(read) = default_snapshot_read(program, plan, name, getter) {
                 let exports = program.clone_detached_subtree(exports)?;
                 let value = program.clone_detached_subtree(read)?;
                 let factory = SyntheticFactory::new(program);
@@ -4217,7 +4242,24 @@ fn finalize_runtime_sentinels(
         } else {
             continue;
         };
-        program.replace_node(node, replacement)?;
+        if ordered && symbol == plan.runtime.export_live.symbol {
+            // Install getter closures before traversing the SCC. Hoisted
+            // functions are usable immediately, while lexical reads retain
+            // their native TDZ. Optimizers may have merged the call into a
+            // sequence; leave its discarded position side-effect free.
+            let f = SyntheticFactory::new(program);
+            getters.push(f.expression_statement(replacement)?);
+            let empty = f.number(0.0)?;
+            program.replace_node(node, empty)?;
+        } else {
+            program.replace_node(node, replacement)?;
+        }
+    }
+    if !getters.is_empty() {
+        getters.reverse();
+        let body = program_body(program)?;
+        let insert = directive_prefix_len(program, body);
+        program.splice_list(body, insert..insert, &getters)?;
     }
     Ok(())
 }

@@ -6,6 +6,7 @@ mod dev;
 mod snapshot;
 pub use snapshot::DeferredSourceMaps;
 pub(super) use snapshot::MapPass;
+pub(crate) use snapshot::MapReader;
 use snapshot::{Chunk, Source};
 
 use wake_common::{FxHashMap, source::advance_ecma_utf16};
@@ -63,6 +64,30 @@ fn serialize_map(
     let _progress = wake_common::progress::step("sourcemap-serialize", || {
         sm.file.clone().unwrap_or_default()
     });
+    let locations = source_locations(sm, sources);
+    sm.to_debug_json_with_sources(
+        &debug.ignored,
+        &debug.scopes,
+        &debug.ranges,
+        |src_index, offset| {
+            locations
+                .get(src_index as usize)
+                .and_then(|locations| locations.get(&offset))
+                .copied()
+                .unwrap_or((0, 0))
+        },
+        write_sources,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static RESOLVED_SOURCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn source_locations(sm: &SourceMap, sources: &[&Source]) -> Vec<FxHashMap<u32, (u32, u32)>> {
+    #[cfg(test)]
+    RESOLVED_SOURCES.set(RESOLVED_SOURCES.get() + sources.len());
     let mut offsets = vec![Vec::new(); sm.sources.len()];
     for mapping in &sm.mappings {
         if !mapping.is_unmapped
@@ -71,7 +96,7 @@ fn serialize_map(
             requested.push(mapping.src_offset);
         }
     }
-    let locations: Vec<FxHashMap<u32, (u32, u32)>> = sources
+    sources
         .iter()
         .zip(offsets)
         .map(|(input, mut requested)| {
@@ -89,20 +114,7 @@ fn serialize_map(
             }
             locations
         })
-        .collect();
-    sm.to_debug_json_with_sources(
-        &debug.ignored,
-        &debug.scopes,
-        &debug.ranges,
-        |src_index, offset| {
-            locations
-                .get(src_index as usize)
-                .and_then(|locations| locations.get(&offset))
-                .copied()
-                .unwrap_or((0, 0))
-        },
-        write_sources,
-    )
+        .collect()
 }
 
 #[cfg(test)]
@@ -570,87 +582,98 @@ impl Chunk {
     // name indices follow placement order, even after a chunk has been split.
     fn merge_bundle_map(&self, sources: &[(u32, &Source)]) -> SourceMap {
         let _progress = wake_common::progress::step("sourcemap-merge", || self.file.clone());
-        let mut sm = SourceMap {
-            file: Some(self.file.clone()),
-            ..SourceMap::new()
-        };
-        let mut name_indices: FxHashMap<String, u32> = FxHashMap::default();
-        let mut src_index = FxHashMap::default();
-        for &(id, source) in sources {
-            src_index.insert(id, sm.sources.len() as u32);
-            sm.sources.push(source.name.clone());
-        }
-        // Wrapper code has no source association. Fence each island even
-        // when token alignment drops every local source anchor.
-        sm.mappings.push(Mapping::unmapped(0, 0));
-        for (line, placement) in self.placements() {
-            let (base_line, base_col) = (line + placement.start.0, placement.start.1);
-            let (end_line, end_col) = (line + placement.end.0, placement.end.1);
-            sm.mappings.push(Mapping::unmapped(base_line, base_col));
-            let (Some(fragment), Some(&si)) = (&placement.fragment, src_index.get(&placement.id))
-            else {
-                sm.mappings.push(Mapping::unmapped(end_line, end_col));
-                continue;
-            };
-            let mm = &fragment.facts;
-            let local = fragment.local();
-            for m in local {
-                let gen_line = base_line + m.gen_line;
-                let gen_col = if m.gen_line == 0 {
-                    base_col + m.gen_col
-                } else {
-                    m.gen_col
-                };
-                if m.is_unmapped {
-                    sm.mappings.push(Mapping::unmapped(gen_line, gen_col));
-                } else {
-                    let name_index = m
-                        .name_index
-                        .and_then(|index| mm.names.get(index as usize))
-                        .map(|name| {
-                            if let Some(index) = name_indices.get(name) {
-                                *index
-                            } else {
-                                let index = sm.names.len() as u32;
-                                sm.names.push(name.clone());
-                                name_indices.insert(name.clone(), index);
-                                index
-                            }
-                        });
-                    sm.mappings.push(Mapping {
-                        gen_line,
-                        gen_col,
-                        src_index: si,
-                        src_offset: m.src_offset,
-                        name_index,
-                        is_unmapped: false,
-                    });
-                }
-            }
-            sm.mappings.push(Mapping::unmapped(end_line, end_col));
-        }
-        sm.mappings.sort_by_key(|m| (m.gen_line, m.gen_col));
-        let mut deduplicated: Vec<Mapping> = Vec::with_capacity(sm.mappings.len());
-        for mapping in sm.mappings.drain(..) {
-            if let Some(previous) = deduplicated.last_mut()
-                && previous.gen_line == mapping.gen_line
-                && previous.gen_col == mapping.gen_col
-            {
-                // Stable insertion order models ownership boundaries: a module mapping replaces its
-                // leading wrapper fence, while the trailing fence replaces a mapping at body end.
-                // For two source anchors, retain the richer named segment as before.
-                if previous.is_unmapped != mapping.is_unmapped
-                    || (!mapping.is_unmapped
-                        && previous.name_index.is_none()
-                        && mapping.name_index.is_some())
-                {
-                    *previous = mapping;
-                }
-            } else {
-                deduplicated.push(mapping);
-            }
-        }
-        sm.mappings = deduplicated;
-        sm
+        merge_placements(&self.file, sources, self.placements(), true)
     }
+}
+
+fn merge_placements<'a>(
+    file: &str,
+    sources: &[(u32, &Source)],
+    placements: impl Iterator<Item = (u32, &'a snapshot::Placement)>,
+    initial_fence: bool,
+) -> SourceMap {
+    let mut sm = SourceMap {
+        file: Some(file.to_owned()),
+        ..SourceMap::new()
+    };
+    let mut name_indices: FxHashMap<String, u32> = FxHashMap::default();
+    let mut src_index = FxHashMap::default();
+    for &(id, source) in sources {
+        src_index.insert(id, sm.sources.len() as u32);
+        sm.sources.push(source.name.clone());
+    }
+    // Wrapper code has no source association. Fence each island even
+    // when token alignment drops every local source anchor.
+    if initial_fence {
+        sm.mappings.push(Mapping::unmapped(0, 0));
+    }
+    for (line, placement) in placements {
+        let (base_line, base_col) = (line + placement.start.0, placement.start.1);
+        let (end_line, end_col) = (line + placement.end.0, placement.end.1);
+        sm.mappings.push(Mapping::unmapped(base_line, base_col));
+        let (Some(fragment), Some(&si)) = (&placement.fragment, src_index.get(&placement.id))
+        else {
+            sm.mappings.push(Mapping::unmapped(end_line, end_col));
+            continue;
+        };
+        let mm = &fragment.facts;
+        let local = fragment.local();
+        for m in local {
+            let gen_line = base_line + m.gen_line;
+            let gen_col = if m.gen_line == 0 {
+                base_col + m.gen_col
+            } else {
+                m.gen_col
+            };
+            if m.is_unmapped {
+                sm.mappings.push(Mapping::unmapped(gen_line, gen_col));
+            } else {
+                let name_index = m
+                    .name_index
+                    .and_then(|index| mm.names.get(index as usize))
+                    .map(|name| {
+                        if let Some(index) = name_indices.get(name) {
+                            *index
+                        } else {
+                            let index = sm.names.len() as u32;
+                            sm.names.push(name.clone());
+                            name_indices.insert(name.clone(), index);
+                            index
+                        }
+                    });
+                sm.mappings.push(Mapping {
+                    gen_line,
+                    gen_col,
+                    src_index: si,
+                    src_offset: m.src_offset,
+                    name_index,
+                    is_unmapped: false,
+                });
+            }
+        }
+        sm.mappings.push(Mapping::unmapped(end_line, end_col));
+    }
+    sm.mappings.sort_by_key(|m| (m.gen_line, m.gen_col));
+    let mut deduplicated: Vec<Mapping> = Vec::with_capacity(sm.mappings.len());
+    for mapping in sm.mappings.drain(..) {
+        if let Some(previous) = deduplicated.last_mut()
+            && previous.gen_line == mapping.gen_line
+            && previous.gen_col == mapping.gen_col
+        {
+            // Stable insertion order models ownership boundaries: a module mapping replaces its
+            // leading wrapper fence, while the trailing fence replaces a mapping at body end.
+            // For two source anchors, retain the richer named segment as before.
+            if previous.is_unmapped != mapping.is_unmapped
+                || (!mapping.is_unmapped
+                    && previous.name_index.is_none()
+                    && mapping.name_index.is_some())
+            {
+                *previous = mapping;
+            }
+        } else {
+            deduplicated.push(mapping);
+        }
+    }
+    sm.mappings = deduplicated;
+    sm
 }

@@ -938,6 +938,7 @@ fn require_dynamic_import_cycles_and_external_fallback_lower_structurally() {
         }],
         resource_urls: Vec::new(),
         lower_external_dynamic_to_require: false,
+        ordered_async_evaluation: false,
         no_esmodule: false,
     };
     let report = finalize_typed_modules(&mut program, &mut plan, &facts).unwrap();

@@ -69,8 +69,8 @@ pub struct ExecutionReport {
     pub output_bytes: usize,
     /// Prior publications held by readers, sampled only with a session target.
     /// Up to eight old generations are rechecked per build. Shared pages can
-    /// occur in several publications. Includes lazy JSON already serialized
-    /// at retirement. This is a logical size, not unique RSS.
+    /// occur in several publications. Tracks snapshots and lazy JSON even
+    /// when first read after retirement. This is a logical size, not unique RSS.
     pub reader_generations: usize,
     pub reader_bytes: usize,
     /// Before release, including current output and interner but excluding old
@@ -95,7 +95,7 @@ fn output_bytes(out: &BuildOutput) -> usize {
 struct Reader {
     output: Weak<BuildOutput>,
     layout: Weak<DeferredChunk>,
-    maps: Vec<(Weak<String>, usize)>,
+    maps: Vec<(crate::incremental::MapReader, usize)>,
     output_bytes: usize,
     layout_bytes: usize,
 }
@@ -107,7 +107,7 @@ struct Readers {
 }
 
 impl Readers {
-    fn observe(&mut self, old: &CommittedBuild) {
+    fn refresh(&mut self) {
         // Bounded round robin: many slow readers must not turn n edits into
         // n² weak-reference probes. Never retain a page on behalf of the meter.
         for _ in 0..self.generations.len().min(8) {
@@ -118,24 +118,31 @@ impl Readers {
             if r.layout.strong_count() == 0 {
                 self.bytes -= std::mem::take(&mut r.layout_bytes);
             }
-            r.maps.retain(|(map, bytes)| {
-                let live = map.strong_count() != 0;
-                if !live {
-                    self.bytes -= bytes;
-                }
-                live
+            r.maps.retain_mut(|(map, bytes)| {
+                let current = map.bytes();
+                self.bytes -= *bytes;
+                self.bytes += current;
+                *bytes = current;
+                current != 0
             });
             if r.output_bytes != 0 || r.layout_bytes != 0 || !r.maps.is_empty() {
                 self.generations.push_back(r);
             }
         }
+    }
+
+    fn observe(&mut self, old: &CommittedBuild) {
+        self.refresh();
         let output = (Arc::strong_count(&old.output) > 1).then_some(&old.output);
         let layout = old.deferred.as_ref().filter(|d| Arc::strong_count(d) > 1);
         let maps: Vec<_> = old
             .lazy_maps
             .iter()
-            .flat_map(|maps| maps.pinned())
-            .map(|text| (Arc::downgrade(text), text.capacity()))
+            .flat_map(|maps| maps.readers())
+            .map(|reader| {
+                let bytes = reader.bytes();
+                (reader, bytes)
+            })
             .collect();
         if output.is_some() || layout.is_some() || !maps.is_empty() {
             let output_bytes = output.map_or(0, |o| output_bytes(o));
@@ -167,6 +174,22 @@ pub(super) struct Planner {
 }
 
 impl Planner {
+    // Rechecking an unchanged notification may detach just the output
+    // counters. Its layout and map still belong to the current publication.
+    pub(super) fn detach_output(&mut self, old: &Arc<BuildOutput>) {
+        if self.memory_budget.is_some() && Arc::strong_count(old) > 1 {
+            let bytes = output_bytes(old);
+            self.readers.bytes += bytes;
+            self.readers.generations.push_back(Reader {
+                output: Arc::downgrade(old),
+                output_bytes: bytes,
+                layout: Weak::new(),
+                layout_bytes: 0,
+                maps: Vec::new(),
+            });
+        }
+    }
+
     pub(super) fn observe_readers(&mut self, previous: Option<&CommittedBuild>) {
         if self.memory_budget.is_some()
             && let Some(old) = previous
@@ -264,14 +287,7 @@ impl BuildSession {
                     .or(committed.eager_layout.as_ref());
                 report.output_bytes = output_bytes(&committed.output)
                     .saturating_add(layout.map_or(0, |d| d.estimated_bytes()))
-                    .saturating_add(
-                        committed
-                            .lazy_maps
-                            .as_ref()
-                            .map_or(0, |m| m.materialized_bytes()),
-                    );
-                report.reader_generations = p.readers.generations.len();
-                report.reader_bytes = p.readers.bytes;
+                    .saturating_add(b.map_fragments.as_ref().map_or(0, |m| m.estimated_bytes()));
                 report.estimated_bytes = b
                     .retained_estimate()
                     .saturating_add(bytes)
@@ -300,7 +316,12 @@ impl BuildSession {
             }
         } else {
             report.reason = PlanReason::Unchanged;
+            if p.memory_budget.is_some() {
+                p.readers.refresh();
+            }
         }
+        report.reader_generations = p.readers.generations.len();
+        report.reader_bytes = p.readers.bytes;
         p.events = 0;
         p.structural = false;
         p.rescan = false;

@@ -235,6 +235,7 @@ impl Window {
         modules: &ModuleTable,
         ids: &[u32],
         scan_pressure: bool,
+        has_await: bool,
     ) {
         self.ready.extend(self.pending.ready().flatten());
         if ids.is_empty() || !self.can_submit() {
@@ -261,6 +262,19 @@ impl Window {
                 return None;
             }
             let deps = static_dependencies(module)?;
+            // A static edge to an already discovered await is sufficient
+            // proof that install() will reject this speculative body. Never
+            // delay other branches while waiting for unresolved siblings.
+            if has_await
+                && deps.iter().any(|dep| {
+                    dep.request.kind == ModuleRequestKind::StaticImport
+                        && modules
+                            .get(&dep.module_id)
+                            .is_some_and(|m| m.has_top_level_await)
+                })
+            {
+                return None;
+            }
             Some(Candidate {
                 id,
                 parsed: parsed.clone(),

@@ -55,6 +55,11 @@ impl<'s> EcmaPositions<'s> {
         }
     }
 
+    /// Byte offset of the current ECMAScript line, including CRLF as one break.
+    pub fn line_start_at(&self, offset: u32) -> u32 {
+        self.index.starts[self.index.line(offset)]
+    }
+
     /// Zero-based line and UTF-16 column.
     pub fn location0_utf16(&self, offset: u32) -> (u32, u32) {
         self.index.location0_utf16(self.src, offset)
@@ -330,6 +335,20 @@ fn compute_line_starts(src: &str) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ecma_line_starts_use_byte_offsets_and_treat_crlf_as_one_break() {
+        let src = "😀a\r\nβ\r日\n😀\u{2028}x\u{2029}a\r";
+        let index = EcmaPositions::new(src);
+        let mut start = 0;
+        for (byte, ch) in src.char_indices() {
+            assert_eq!(index.line_start_at(byte as u32), start);
+            if ecma_line_break(src, byte, ch, false) {
+                start = (byte + ch.len_utf8()) as u32;
+            }
+        }
+        assert_eq!(index.line_start_at(src.len() as u32), start);
+    }
 
     #[test]
     fn streaming_and_indexed_coordinates_agree_at_every_byte_boundary() {

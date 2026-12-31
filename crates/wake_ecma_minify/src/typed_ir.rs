@@ -1882,6 +1882,32 @@ impl TypedProgram {
         self.validate_grammar_ancestors(parent)
     }
 
+    /// Move static requests ahead of user statements before lowering can merge
+    /// their declarations or calls. The stable partition preserves directives,
+    /// request order and all parent links, including the original source spans.
+    pub(crate) fn hoist_static_requests(&mut self, body: ListId) {
+        let statements = &mut self.lists[body.index()];
+        debug_assert_eq!(statements.role, ChildRole::ProgramBody);
+        let key = |id: &NodeId| {
+            !matches!(
+                self.nodes[id.index()].data,
+                IrNodeData::ExpressionStatement {
+                    directive: true,
+                    ..
+                } | IrNodeData::ImportDeclaration { .. }
+                    | IrNodeData::ExportAllDeclaration { .. }
+                    | IrNodeData::ExportNamedDeclaration {
+                        source: Some(_),
+                        ..
+                    }
+            )
+        };
+        if !statements.items.is_sorted_by_key(key) {
+            statements.items.sort_by_key(key);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Apply import expansions in source order. All positions refer to the original
     /// body, including when a namespace import expands into several statements.
     pub(crate) fn replace_imports(
