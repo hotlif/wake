@@ -1,0 +1,80 @@
++++
+title = "浏览器缓存与版本切换"
+description = "构建一个按需加载的页面，用开发者工具验证首次访问、缓存复用和发布更新。"
+kind = "guide"
+status = "stable"
++++
+
+# 浏览器缓存与版本切换
+
+用一次按钮点击触发动态导入，分别观察首屏、分片表和脚本的请求。整个练习使用同一个浏览器配置文件和同一个端口。
+
+## 创建按需加载的页面
+
+沿用[浏览器入口](/start/how-it-works)的配置，替换入口并添加一个模块。
+
+```ts title="src/main.ts"
+const button = document.createElement("button")
+button.textContent = "打开报表"
+button.onclick = async () => {
+  const report = await import("./report")
+  button.textContent = report.title
+}
+document.body.append(button)
+```
+
+```ts title="src/report.ts"
+export const title = "报表 v1"
+```
+
+```bash
+npx wake build --outdir dist
+python -m http.server 8080 --bind 127.0.0.1 --directory dist
+```
+
+使用安装了 Python 3 的终端。打开 `http://127.0.0.1:8080/`。线上需使用 HTTPS 和同源资源路径。`wake dev` 不注册 Worker，`--sourcemap` 等模式默认使用[另一套输出路径](/app/assets)。
+
+## 首次访问
+
+1. 用新的浏览器配置文件打开页面。HTML 直接引用 `assets/startup/` 下的首屏文件，无需等待 Worker 安装或先下载全站清单。
+2. 在 Application → Service Workers 确认 `wake-sw.js` 已激活，普通刷新一次。控制台中 `navigator.serviceWorker.controller?.scriptURL` 应指向这个脚本。已有其他 Worker 时，先核对作用域，Wake 会跳过注册。
+3. 在 Network 筛选 `m.bin`，点击“打开报表”，确认出现“报表 v1”。每张表只描述一个分片的版本和依赖。加载器可以提前并行请求相关表，浏览器空闲时也可能已经预热。小项目的文件数取决于实际分包。
+
+## 验证方式
+
+### 再次访问
+
+保持 Bypass for network 关闭。普通刷新后再次点击。对照 Network 的传输来源、Application → Cache Storage 中的 `wake-v84:` 条目和[分片表命中统计](/reference/configuration/docs)。仅看请求行数无法判断下载量。
+
+| 观察到的现象 | 如何判断 |
+| --- | --- |
+| 同页第二次点击没有请求 | 模块或分片表可能已在页面内存中复用 |
+| 请求经过 Service Worker | Worker 也可能回源，比较统计中的 hits 和 misses |
+| 浏览器显示 disk cache 或 memory cache | 属于 HTTP 缓存，和 Worker 管理的 Cache Storage 分开计算 |
+| 重新构建时 `--cache` 命中 | 复用本机 `.wake` 编译结果，与页面访问无关 |
+
+Worker 管理版本化的 JS、CSS 和分片表，也会缓存构建时收录的 [`public/` 静态资源](/app/assets)及其索引。HTML、接口与未收录的资源按各自的 HTTP 策略处理。Worker 重启会重置统计，已写入的资源与冷热记录可以恢复。隐私模式、用户清理和浏览器配额回收都会影响留存。
+
+### 能加载却一直未命中
+
+先看 `m.bin` 和脚本响应头。Wake 跳过含 `no-store`、`private` 或 `no-cache` 的响应，也跳过除空值与 `Accept-Encoding` 以外的 `Vary`。如果代理给整站统一添加 `no-cache`，Worker 即使接管了页面也不会保存这些资源。仅对公开、按版本区分的资源调整缓存头，保留 HTML 与 Worker 脚本的重新验证策略。
+
+## 发布新版本
+
+将 `src/report.ts` 的文本改为“报表 v2”，在另一终端重新构建。刷新并点击后应看到新文本。对比两次的完整 URL，`wake` 表示内容版本，`shard` 表示表版本，`release` 表示分片快照。文件名相同也可能需要更新。
+
+本地静态服务只能验证新页面。生产环境还要保留一个未点击的旧标签页，发布后分别打开报表，确认各自读取对应版本。CDN 缓存键和回源规则要保留版本参数，并能按版本取回旧内容。先上传所有资源，再切换 HTML，详见[部署应用](/app/deployment)。
+
+## 限制磁盘用量
+
+默认每个应用作用域的预算为 300 MiB，按解压后的内容计量。预计超过 288 MiB 时优先回收冷资源，目标为 264 MiB。需要更小的预算时，在 `wake.config.toml` 的第一个表头之前添加一行。
+
+```toml
+browserCache.maxSize = "128MiB"
+```
+
+重新构建并等待新版 Worker 激活。单个资源超过预算仍能加载，但不写入持久缓存。设为 `0` 会清理本作用域的 Wake 缓存，保留版本校验。关闭注册与退役已安装的 Worker 是两个操作，详见[配置与限制](/reference/configuration/project)。
+
+## 下一步
+
+按[分包、性能与缓存](/app/performance)分别测量首屏和交互成本。

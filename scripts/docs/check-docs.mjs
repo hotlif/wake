@@ -208,7 +208,16 @@ function validatePageContract(file, source, kind) {
   }
 
   if (kind === 'overview') {
-    if (!/<(?:PageActions|HomeLead|OverviewLead)\b/.test(source)) errors.push(`${display(file)}: overview requires a primary task entry`)
+    const homes = { index: 'wake', 'aot-dom': 'dom', css: 'css', test: 'test', docs: 'docs' }
+    const id = Object.keys(homes).find(key => file === join(docsRoot, key + '.mdx'))
+    if (id) {
+      const entry = `<ProductHome product="${homes[id]}" />`
+      if (!source.includes(entry) || h2.length) {
+        errors.push(`${display(file)}: expected a standalone ${entry} page`)
+      }
+      return
+    }
+    if (!/<(?:PageActions|OverviewLead)\b/.test(source)) errors.push(`${display(file)}: overview requires a primary task entry`)
     if (h2.length < 2) errors.push(`${display(file)}: overview requires at least two task-oriented sections`)
     return
   }
@@ -684,8 +693,9 @@ const searchIndex = createSearchIndex(placements.flatMap(({ page }) => {
   }]
 }))
 for (const [query, route] of [
-  ['快速开始', '/start/create-aot-dom-app'], ['创建项目', '/start/create-aot-dom-app'],
-  ['安装', '/start/install'], ['useState', '/app/aot-dom'], ['AOT DOM', '/app/aot-dom-intro'],
+  ['快速开始', '/start/next-steps'], ['创建项目', '/start/create-aot-dom-app'],
+  ['安装', '/start/install'], ['useState', '/app/aot-dom'], ['AOT DOM', '/aot-dom'],
+  ['AOT DOM 入门', '/app/aot-dom-intro'],
   ['代理', '/app/aliases-and-proxy'], ['反向代理', '/app/aliases-and-proxy'],
   ['lint', '/reference/cli/lint'], ['缓存', '/app/performance'],
   ['主题', '/wake-docs/theming'], ['wake build', '/reference/cli/build'],
@@ -694,14 +704,20 @@ for (const [query, route] of [
   if (match?.split('#')[0] !== route) errors.push(`Search "${query}" should lead to ${route}, got ${match}`)
 }
 
-const tutorial = ['start/install', 'start/create-aot-dom-app', 'app/project-structure', 'testing/dom', 'app/production-build', 'app/deployment']
-for (const [index, page] of tutorial.slice(0, -1).entries()) {
+const nextSteps = [
+  ['start/install', 'start/how-it-works'],
+  ['start/create-aot-dom-app', 'app/project-structure'],
+  ['app/project-structure', 'testing/dom'],
+  ['testing/dom', 'app/production-build'],
+  ['app/production-build', 'app/deployment'],
+]
+for (const [page, destination] of nextSteps) {
   const file = pages.get(page)
   if (!file) continue // Missing routes are reported above.
   const next = withoutFencedCode(readFileSync(file, 'utf8')).split(/^## 下一步\s*$/m)[1] ?? ''
   const links = [...next.matchAll(/\]\((\/[^)]+)\)/g)]
-  if (links.length !== 1 || links[0][1] !== '/' + tutorial[index + 1]) {
-    errors.push(`${display(file)}: expected one next step to ${tutorial[index + 1]}`)
+  if (links.length !== 1 || links[0][1] !== '/' + destination) {
+    errors.push(`${display(file)}: expected one next step to ${destination}`)
   }
 }
 

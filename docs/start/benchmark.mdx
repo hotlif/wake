@@ -10,6 +10,24 @@ import { BenchmarkTimes, BenchmarkMemory, BenchmarkSizes, FrameworkBenchmark } f
 
 # 构建器 Benchmark
 
+## Wake 0.8.0 实测
+
+一个 TypeScript 入口静态导入 200 个模块，将求和结果写到页面。修改其中一个模块后，检查页面上的总和。以下是本次机器上的中位数。
+
+| 场景 | 计时边界 | 耗时 |
+| --- | --- | --- |
+| 首次生产构建 | 新项目、空构建缓存，启动 CLI 到进程退出 | 277.1 ms |
+| 修改后生产构建 | 同一项目，复用磁盘缓存，重新启动 CLI | 241.9 ms |
+| 常驻开发服务 | 保存单个模块到 Chromium 检测到新文本 | 249.9 ms |
+
+前两项运行 `wake build --outdir dist --cache`，包含进程启动成本。第三项沿用同一 `wake dev` 进程，包含文件监听、重建、页面更新和检测延迟，不能用它推算编译器本身的耗时。
+
+2026 年 12 月 30 日在 Linux x64、AMD EPYC 9V74、Node.js 24.22.3 和 Chromium 156 上预热 1 轮，采样 7 轮。当时的逐轮记录见 `scripts/docs/examples/results-0.8.0.json`。在仓库根运行 `node scripts/docs/run-examples.mjs --measure` 可用当前示例锁定的版本测量同一场景。
+
+## 历史对比 · 0.2.0
+
+以下跨工具数据来自另一组测试，输入、环境和计时边界与上面的 0.8.0 样例不同，不能直接换算版本提升。
+
 汇总表的前十行比较 Wake、esbuild、Bun、Rolldown、Vite、Rspack、Rsbuild、Parcel、Rollup 和 webpack 打包浏览器脚本的成本。最后两行是 Next.js + webpack 和 Next.js + Turbopack。两组的工作范围不同，表中分别标出组内最低值。
 
 在独立打包组中，Bun 的首次构建和修改后重建耗时中位数最低，分别为 202.7 ms 和 185.0 ms。Wake 两项均排第二，分别为 294.1 ms 和 242.2 ms。Rspack 生成的 JS 文件最小，经过 gzip 或 Brotli 压缩后，Wake 的文件最小。
@@ -18,7 +36,7 @@ import { BenchmarkTimes, BenchmarkMemory, BenchmarkSizes, FrameworkBenchmark } f
 
 想比较 AOT DOM、React、Vue 3、Vue Vapor Mode、Angular、Svelte 和 Solid 在浏览器中更新表格的速度，请看[框架交互 Benchmark](/start/dom-benchmark)。
 
-## 构建性能汇总
+## 构建性能汇总 · 0.2.0
 
 2026 年 12 月 14 日测量，Wake 版本为 0.2.0。修改后重建会启动新进程，不能代表常驻开发服务的增量耗时。
 

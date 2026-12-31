@@ -44,7 +44,7 @@ jobs:
       - run: npm run build
 ```
 
-示例运行纯逻辑和 DOM 测试。包含真实浏览器测试时，还需要 runner 提供可发现或显式指定的系统 Chromium 浏览器，见[测试 CI](/testing/ci)。不要把“测试没运行”当作成功。
+默认情况下，普通测试在嵌入式 V8 中运行，`*.browser.test.tsx` 使用 Chrome for Testing。首次运行浏览器测试时 Wake 会下载固定版本。离线 CI 可以预填 `WAKE_BROWSER_CACHE` 或用 `--browser-path` 指定本机浏览器，详见[测试 CI](/testing/ci)。
 
 ## 缓存与产物
 

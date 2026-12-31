@@ -57,11 +57,18 @@ Worker 不依赖页面模块表，也不继承页面 federation 上下文；循�
 
 默认同源应用构建将静态资源集中到 `dist/assets/`。首屏文件在 `startup/`，动态和共享分片在 `chunks/`，每个分片的 `m.bin` 同时保存版本与依赖。未内联的图片、字体和影音分别进入 `images/`、`fonts/` 和 `media/`，业务 Worker 进入 `workers/`，其他导入文件进入 `files/`。模块引用由 Wake 生成对应 URL。
 
-应用根保留 `index.html` 和 `wake-sw.js`。Worker 仅管理带版本的 Wake 脚本、样式和分片表。适用条件见[项目配置](/reference/configuration/project)。
+应用根保留 `index.html` 和 `wake-sw.js`。Worker 管理带版本的 Wake 脚本、样式和分片表，以及构建时收录的公开文件和索引。适用条件见[项目配置](/reference/configuration/project)。
 
 ## public 文件
 
 把 `robots.txt`、固定名称的下载文件或站点图标放到 `public`。代码使用它们的公开 URL；文件内容中的路径不会因为它位于 public 就自动获得模块导入的重写语义。
+
+根路径部署时，先核对构建方式，再填写下载地址。以下结果使用默认的 Worker 设置。
+
+| 构建方式 | 下载链接 | 入口与缓存 |
+| --- | --- | --- |
+| `wake build` | `/assets/public/guide.pdf` | `assets/startup/` 和 `wake-sw.js` |
+| `wake build --sourcemap` | `/guide.pdf` | 哈希脚本和映射，无 `wake-sw.js` |
 
 V8.4 将 `public/guide.pdf` 发布到 `assets/public/guide.pdf`。迁移时请同步调整模板、业务代码中的固定链接。开发服务器也支持新路径。已有的 `public/assets/` 直接映射到 `assets/`，其中 `startup/` 和 `chunks/` 由 Wake 保留。站点约定的 `robots.txt`、`sitemap.xml`、`favicon.ico`、`manifest.webmanifest` 和 `.well-known/` 保留原路径。
 

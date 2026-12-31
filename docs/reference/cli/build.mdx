@@ -27,7 +27,7 @@ npx wake build [ENTRY] [--config FILE] [--outdir DIR] [--cache] [--sourcemap] [-
 | `--outdir` | `dist` | 输出目录 |
 | `--cache` | 关闭 | 启用持久构建缓存 |
 | `--config` | 自动查找 | 指定 `wake.config.toml`，相对路径从当前工作目录解析 |
-| `--sourcemap` | 关闭 | 输出与生产压缩、代码分割兼容的 source map |
+| `--sourcemap` | 关闭 | 输出映射。默认关闭 V8.4，改变 [public 路径](/app/assets)，与显式开启 `service_worker = true` 冲突 |
 | `--analyze` | 关闭 | 成功后将 JSON 产物清单写入标准输出，与 `--watch` 互斥 |
 | `--watch` | 关闭 | 持续监听项目输入并重建输出文件 |
 | `--progress` | 关闭 | 在 stderr 报告活动阶段、模块和耗时，自动使用 plain 界面 |

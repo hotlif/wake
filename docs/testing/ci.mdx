@@ -23,10 +23,16 @@ environment = "auto"
 
 ```bash
 npx wake test --serial
+```
+
+需要 JUnit 报告时，改用下面的命令。先创建输出目录，已有目录可以复用。
+
+```bash
+node -e "require('node:fs').mkdirSync('reports', { recursive: true })"
 npx wake test --reporter junit --output reports/tests.xml
 ```
 
-第二条是需要 JUnit 时的替代运行方式，不要求每次重复整个测试集。JSON reporter 提供 `wake.test.v1` 结构化结果；自动化读取退出码和报告，不解析终端进度文字。失败为 1，参数、配置和宿主等错误为 2，取消为 130。
+JSON reporter 提供 `wake.test.v1` 结构化结果；自动化读取退出码和报告，不解析终端进度文字。失败为 1，参数、配置和宿主等错误为 2，取消为 130。
 
 ## 浏览器准备
 

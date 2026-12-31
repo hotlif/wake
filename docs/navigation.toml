@@ -1,37 +1,92 @@
 [[group]]
 id = "start"
-title = "开始使用"
-pages = ["index", "start/next-steps", "start/how-it-works", "start/install", "start/create-aot-dom-app", "start/existing-project", "start/support"]
+title = "指南"
+pages = ["index", "start/next-steps", "start/how-it-works", "start/install", "start/existing-project", "start/support"]
 
 [[group.section]]
 id = "start-local"
 title = "本地开发"
-pages = ["app/project-structure", "app/dev-server", "app/live-reload", "app/modules", "app/aliases-and-proxy", "app/assets"]
+pages = ["app/dev-server", "app/live-reload", "app/modules", "app/aliases-and-proxy", "app/assets"]
+
+[[group.section]]
+id = "start-build"
+title = "构建与优化"
+pages = ["app/production-build", "app/output", "app/library", "app/performance", "app/browser-cache"]
 
 [[group.section]]
 id = "start-release"
-title = "检查与发布"
-pages = ["app/production-build", "app/output", "app/deployment", "app/ci", "app/library"]
+title = "持续集成与部署"
+pages = ["app/ci", "app/deployment"]
+
+[[group]]
+id = "integration"
+title = "集成方式"
+pages = ["integration/overview", "integration/node-api", "integration/build-pipeline", "integration/browser-preview"]
 
 [[group.section]]
-id = "start-performance"
-title = "性能与实测"
-pages = ["app/performance", "start/benchmark", "start/dom-benchmark"]
+id = "integration-remote"
+title = "远程模块与组件"
+pages = ["integration/remote-components", "integration/federation", "integration/remote-isolated", "integration/remote-delivery"]
+
+[[group]]
+id = "reference"
+title = "配置与 API"
+pages = ["reference/overview"]
+
+[[group.section]]
+id = "reference-cli"
+title = "命令行"
+pages = ["reference/cli/dev", "reference/cli/build", "reference/cli/bundle", "reference/cli/library", "reference/cli/lint", "reference/cli/federation"]
+
+[[group.section]]
+id = "reference-config"
+title = "配置文件"
+pages = ["reference/configuration/project", "reference/configuration/dev-server", "reference/configuration/lint", "reference/configuration/federation"]
+
+[[group.section]]
+id = "reference-node"
+title = "Node.js API"
+pages = ["reference/node-api/build", "reference/node-api/dev-server", "reference/node-api/lint", "reference/node-api/federation"]
+
+[[group.section]]
+id = "reference-api"
+title = "运行时与实验 API"
+pages = ["reference/federation-runtime", "reference/experimental"]
+
+[[group.section]]
+id = "reference-help"
+title = "排错与兼容性"
+pages = ["reference/troubleshooting", "reference/errors", "reference/compatibility", "reference/glossary"]
+
+[[group]]
+id = "benchmark"
+title = "性能实测"
+pages = ["start/benchmark"]
 
 [[group]]
 id = "aot-dom"
 title = "组件"
-pages = ["app/aot-dom-intro", "app/aot-dom", "app/aot-dom-scope", "app/aot-dom-typescript"]
+pages = ["aot-dom", "start/create-aot-dom-app", "app/project-structure", "app/aot-dom-intro", "app/aot-dom-api", "app/aot-dom", "app/aot-dom-scope", "app/aot-dom-typescript"]
 
 [[group.section]]
-id = "aot-dom-styles"
-title = "样式"
-pages = ["styles/overview", "styles/local-styles", "styles/global-styles", "styles/composition", "styles/dynamic-values", "styles/animation", "styles/static-boundary"]
+id = "dom-integration"
+title = "应用与实测"
+pages = ["integration/remote-aot-dom", "start/tour", "start/dom-benchmark"]
+
+[[group]]
+id = "css"
+title = "编写样式"
+pages = ["css", "styles/overview", "styles/local-styles", "styles/global-styles", "styles/composition", "styles/dynamic-values", "styles/animation", "styles/static-boundary"]
+
+[[group.section]]
+id = "css-reference"
+title = "接口参考"
+pages = ["reference/css-api"]
 
 [[group]]
 id = "testing"
 title = "选择路径"
-pages = ["testing/overview", "testing/environments", "testing/first-test", "testing/dom"]
+pages = ["test", "testing/overview", "testing/environments", "testing/first-test", "testing/dom"]
 
 [[group.section]]
 id = "testing-writing"
@@ -43,30 +98,15 @@ id = "testing-run"
 title = "运行与验收"
 pages = ["testing/configuration", "testing/snapshots", "testing/ci"]
 
-[[group]]
-id = "integration"
-title = "选择方案"
-pages = ["integration/overview"]
-
 [[group.section]]
-id = "integration-automation"
-title = "Node 自动化"
-pages = ["integration/node-api", "integration/build-pipeline"]
-
-[[group.section]]
-id = "integration-remote"
-title = "远程模块与组件"
-pages = ["integration/remote-components", "integration/federation", "integration/remote-aot-dom", "integration/remote-isolated", "integration/remote-delivery"]
-
-[[group.section]]
-id = "integration-browser"
-title = "浏览器编译"
-pages = ["integration/browser-preview"]
+id = "test-reference"
+title = "命令、配置与 API"
+pages = ["reference/cli/test", "reference/configuration/test", "reference/node-api/test", "reference/test-api"]
 
 [[group]]
 id = "wake-docs"
 title = "创建与发布"
-pages = ["wake-docs/overview", "wake-docs/create-site", "wake-docs/pages-and-navigation", "wake-docs/mdx", "wake-docs/deployment"]
+pages = ["docs", "wake-docs/overview", "wake-docs/create-site", "wake-docs/pages-and-navigation", "wake-docs/mdx", "wake-docs/deployment"]
 
 [[group.section]]
 id = "wake-docs-examples"
@@ -78,27 +118,7 @@ id = "wake-docs-ui"
 title = "主题与界面"
 pages = ["wake-docs/theming", "wake-docs/ui", "wake-docs/ui-layout", "wake-docs/ui-navigation", "wake-docs/ui-content", "wake-docs/crab-ui"]
 
-[[group]]
-id = "reference"
-title = "查阅与排错"
-pages = ["reference/overview", "reference/troubleshooting", "reference/errors", "reference/compatibility", "reference/glossary"]
-
 [[group.section]]
-id = "reference-cli"
-title = "命令行"
-pages = ["reference/cli/dev", "reference/cli/build", "reference/cli/bundle", "reference/cli/library", "reference/cli/test", "reference/cli/lint", "reference/cli/federation", "reference/cli/docs"]
-
-[[group.section]]
-id = "reference-config"
-title = "配置文件"
-pages = ["reference/configuration/project", "reference/configuration/dev-server", "reference/configuration/test", "reference/configuration/docs", "reference/configuration/lint", "reference/configuration/federation"]
-
-[[group.section]]
-id = "reference-node"
-title = "Node API"
-pages = ["reference/node-api/build", "reference/node-api/dev-server", "reference/node-api/test", "reference/node-api/lint", "reference/node-api/federation", "reference/node-api/docs"]
-
-[[group.section]]
-id = "reference-api"
-title = "组件与运行时"
-pages = ["reference/css-api", "reference/test-api", "reference/docs-ui", "reference/federation-runtime", "reference/experimental"]
+id = "docs-reference"
+title = "命令、配置与 API"
+pages = ["reference/cli/docs", "reference/configuration/docs", "reference/node-api/docs", "reference/docs-ui"]

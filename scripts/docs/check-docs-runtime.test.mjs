@@ -3,9 +3,9 @@ import { readdirSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 import { hasReactRuntime } from './check-docs-runtime.mjs'
 
-test('the homepage shows the actual Counter and preserves the two different state reads', () => {
+test('the interactive tour shows the actual Counter and preserves the two different state reads', () => {
   const read = file => readFileSync(new URL('../../docs/' + file, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
-  const home = read('index.mdx')
+  const home = read('start/tour.mdx')
   assert.doesNotMatch(home, /React/)
   const demo = home.split('<CompileDemo>')[1].split('</CompileDemo>')[0]
   const blocks = [...demo.matchAll(/^```(?:tsx|js) title="(.+?)"\n([\s\S]*?)\n```/gm)]

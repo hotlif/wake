@@ -20,7 +20,16 @@ console.log(server.url);
 server.on("rebuilt", (event) => console.log(event.durationMs));
 server.on("diagnostic", (diagnostic) => console.error(diagnostic));
 
-await server.waitUntilClosed();
+const stop = () => { void server.close(); };
+process.once("SIGINT", stop);
+process.once("SIGTERM", stop);
+try {
+  await server.waitUntilClosed();
+} finally {
+  process.removeListener("SIGINT", stop);
+  process.removeListener("SIGTERM", stop);
+  await server.close();
+}
 ```
 
 应用开发服务器默认只在当前会话中复用 Worker 产物。传入 `workerCache: true` 可将顶层原生 Web Worker

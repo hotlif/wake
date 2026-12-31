@@ -33,11 +33,11 @@ test("等待 Promise 成功和失败", async () => {
 
 测试回调可以返回 Promise 或声明为 async。对异步 matcher、render、用户交互和时钟操作都应按公开签名等待。未等待的 Promise 可能在测试完成后才失败，无法可靠表达本次断言。
 
-对 AOT DOM 中稍后出现的元素使用 `findBy*`，或用 `waitFor` 重试包含断言的回调。不要为接口完成随意睡眠固定毫秒；优先等待具体状态。
+等待异步渲染的元素时，从 `@crab-dev/wake/test/browser` 导入 [`waitFor`](/testing/dom)。在回调中用 `document.querySelector` 重新查询元素并断言。断言失败时，`waitFor` 会重试，直到通过或超时。
 
 ## 超时与断言计数
 
-```ts title="设置单个测试的等待边界"
+```ts title="src/timeout.test.ts"
 import { expect, test } from "@crab-dev/wake/test";
 
 test("异步分支确实执行", async () => {

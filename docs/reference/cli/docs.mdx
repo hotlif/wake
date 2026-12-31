@@ -57,6 +57,12 @@ light/dark × 1280×720/390×844；重复 `--theme` 或 `--viewport` 可以覆�
 
 ```bash
 npx wake docs test . --update-snapshots
+```
+
+CI 使用已审核的基线。写入 JSON 报告前先创建父目录。
+
+```bash
+node -e "require('node:fs').mkdirSync('reports', { recursive: true })"
 npx wake docs test . --reporter json --output reports/demos.json
 ```
 

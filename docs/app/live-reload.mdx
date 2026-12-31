@@ -74,7 +74,7 @@ export function Counter() {
 ### 异步依赖与按需 Polyfill
 
 异步依赖（包括按需加载的 Polyfill）完成后才提交新组件。直接修改含顶层 `await` 的模块时仍整页刷新。
-Yarn PnP 项目在 `[env]` 中启用 `polyfill = "usage"` 时，请在应用工作区声明 `@crab-dev/wake-polyfill`。
+Yarn PnP 项目在 `[env]` 中启用 `polyfill = "usage"` 时，请在应用工作区直接声明 [`@crab-dev/wake-polyfill`](/reference/configuration/project)。
 编译器注入的请求使用应用入口的依赖声明，显式导入仍使用所在模块的声明。
 
 ## 仅热替换入口样式（实验性）
@@ -126,7 +126,7 @@ Federation 的 `types-only`、`isolated-remount` 和 `full-reload` 是独立的�
 
 ## 验证方式
 
-打开应用后先改变一个输入框、展开状态或滚动位置，再修改会显示在页面上的源码。成功重建后应看到
+先按[开发服务器练习](/app/dev-server)确认独立组件可以保留计数。要观察回退，先改变一个输入框，再修改未接受热更新的入口文件。成功重建后应看到
 新内容，但先前的页面状态会重置；浏览器网络工具可同时观察到 `/__wake_live_reload` 的 `reload`
 消息和一次新的文档请求。制造一个编译错误时应只显示诊断，不应请求新文档；修复后才刷新一次。
 

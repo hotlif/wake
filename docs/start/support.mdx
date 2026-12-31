@@ -20,10 +20,10 @@ status = "stable"
 | 项目依赖的行为 | Wake 当前边界 | 接入方式 |
 | --- | --- | --- |
 | TypeScript 检查 | 编译阶段擦除类型，不执行完整类型检查 | 保留独立 `tsc --noEmit` |
-| 修改组件保留状态 | 普通开发服务使用整页自动刷新 | 按刷新后重新初始化状态验证 |
+| 修改组件保留状态 | 独立应用默认尝试单模块热替换 | [符合条件的组件](/app/live-reload)可复用状态，整页刷新会重置状态 |
 | 第三方构建插件 | 不提供其他构建器的插件兼容层 | 逐项核对插件承担的工作 |
 | Web API 补齐 | 浏览器语法目标不等于 polyfill | 显式安装和加载所需实现 |
-| AOT DOM/DOM 测试 | Wake Test 仍为 experimental | 对项目交互建立测试后再替换现有流程 |
+| 组件测试 | Wake Test 仍为 experimental | 在[浏览器环境](/testing/environments)中验证 AOT DOM 交互 |
 | 微前端 | 使用 Wake-native 浏览器 Federation | 先运行最小 host/remote，不直接复用其他 container |
 
 ## 如何理解状态标记

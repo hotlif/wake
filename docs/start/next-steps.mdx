@@ -1,28 +1,54 @@
 +++
-title = "从这里开始"
-description = "选择一条适合你的路线。新项目可以从一个能点击的计数器开始，已有项目可以先并行验证构建。"
-kind = "overview"
+title = "快速开始"
+description = "用 Wake 把一个 TypeScript 文件打包成 JavaScript，再用 Node.js 运行它。"
+kind = "guide"
 status = "stable"
 +++
 
-import { OverviewLead } from "../site/components.tsx"
+import { NextActions, NextLink } from "../site/components.tsx"
 
-# 从这里开始
+# 快速开始
 
-<OverviewLead primaryHref="/start/install" primaryLabel="新建应用" secondaryHref="/start/existing-project" secondaryLabel="接入已有项目">从空目录开始，或保留现有项目试用 Wake。只需要一项功能时，直接选择下方工具。</OverviewLead>
+<div className="wake-quick-start">
 
-## 新建应用
+已有项目？[查看接入指南](/start/existing-project)。
 
-安装后[创建计数器](/start/create-aot-dom-app)。看到按钮从 0 变到 1 后，把它拆成组件，写一条交互测试，最后构建并部署 `dist`。
+## 初始化项目
 
-## 接入已有项目
+使用 Node.js 22.14 至 26.x，在空目录中运行以下命令。
 
-保留原来的开发命令和发布目录，选一个入口[并行接入 Wake](/start/existing-project)。比较两份输出，再决定是否切换。
+```bash
+npm init -y
+npm install -D @crab-dev/wake
+```
 
-## 单独使用一个工具
+## 编写入口
 
-- [打包脚本](/reference/cli/bundle)生成一个浏览器可加载的文件。
-- [运行测试](/testing/overview)检查函数、组件或浏览器行为。
-- [创建文档站](/wake-docs/create-site)发布 Markdown、MDX 和交互示例。
+在 `package.json` 同级目录新建 `main.ts`。
 
-需要查参数或处理报错时，打开[参考手册](/reference/overview)。
+```ts title="main.ts"
+const message: string = "Hello, Wake";
+console.log(message);
+```
+
+## 打包并验证
+
+运行 [wake bundle](/reference/cli/bundle) 生成 `out/main.js`，然后执行产物。
+
+```bash
+npx wake bundle main.ts --outfile out/main.js
+node out/main.js
+```
+
+终端显示 `Hello, Wake`，说明打包和运行都已成功。保留 `out` 存放脚本，下一步的浏览器应用会独立使用 `dist`。
+
+</div>
+
+## 下一步
+
+<NextActions>
+  <NextLink href="/start/how-it-works" title="在浏览器中预览" description="添加网页入口，启动本地开发服务器。" />
+  <NextLink href="/start/create-aot-dom-app" title="创建 AOT DOM 应用" description="在新目录中编写计数器，配置类型检查和构建脚本。" />
+</NextActions>
+
+开发可复用的包时，查看[库构建](/app/library)。使用 Yarn 或精简版工具时，查看[安装指南](/start/install)。

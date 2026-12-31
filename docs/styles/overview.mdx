@@ -33,6 +33,8 @@ npm install @crab-dev/css
 
 遇到样式值无法提取的诊断时，查看[静态求值范围](/styles/static-boundary)，选择常量、CSS 变量或普通 CSS 资源路径。
 
+发布[组件库](/app/library)时，Wake 为每个含样式的模块生成独立的 CSS 文件。ESM 和 CommonJS 的同一模块共用这份样式。应用使用 `@crab-dev/rc-*` 包时会自动引入对应样式，其他包可配置[模块与样式的映射](/reference/configuration/project#组件样式自动引入)。
+
 ## VS Code 编辑体验
 
 仓库提供 Crab CSS 扩展，可为 JS、TS、JSX、TSX 中按 import binding 识别的模板提供高亮、补全、悬停、颜色与诊断。别名 import 可识别，局部同名变量不应被当作样式 API。

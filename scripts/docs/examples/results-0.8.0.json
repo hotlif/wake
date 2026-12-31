@@ -1,0 +1,132 @@
+{
+  "meta": {
+    "date": "2026-12-30T08:48:24.811Z",
+    "platform": [
+      "linux",
+      "6.18.64",
+      "x64"
+    ],
+    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "node": "v24.22.3",
+    "chromium": "156.0.8078.79",
+    "versions": {
+      "@crab-dev/aot-dom": "0.8.0",
+      "@crab-dev/css": "0.8.0",
+      "@crab-dev/wake": "0.8.0",
+      "@crab-dev/wake-polyfill": "0.8.0",
+      "playwright-core": "1.62.1",
+      "smol-toml": "1.4.2",
+      "typescript": "6.0.3",
+      "yaml": "2.8.3"
+    },
+    "command": "node scripts/docs/run-examples.mjs --measure",
+    "file": "npm/aot-dom/bench/js-framework-benchmark/app.tsx",
+    "warmup": 1,
+    "rounds": 7,
+    "unit": "ms",
+    "hash": "SHA-256",
+    "tableInput": "ed9d4414e8a384d8d4de0ec4307308007ef8e27ebdce9c96c7faad7d13da3d39",
+    "tableOutput": "cd58e0401ae2df991b27d5b1b4b53ac6cf42f2b5f7c5832d51f04d4310859959",
+    "initialInput": "51a65bd318a32b51b2e6ac4a9deedbfe6b4ff24047579dd95fa94fcbde839437",
+    "changedInput": "da0cc1b196ecfc8b3d1246abcecc2882c77d2a3fbe6fd0254deb4bdbb828b744"
+  },
+  "median": {
+    "create": 14.699999999254942,
+    "update": 0.30000000074505806,
+    "swap": 0.5,
+    "clear": 1.199999999254942,
+    "cold": 277.0514869999997,
+    "cached": 241.94255900000007,
+    "dev": 249.94963499999903
+  },
+  "warmup": {
+    "create": 37,
+    "update": 1.800000000745058,
+    "swap": 1.199999999254942,
+    "clear": 5.300000000745058,
+    "cold": 445.5666630000005,
+    "coldOutput": "86ec1d6a73bd9c4cecfc5c4bcb1bd426e19c477bd849695f1a89f381287ea856",
+    "cached": 261.31083300000046,
+    "cachedOutput": "306651cdec6c362ec41aa4de7b28f9577c0d5c1c035de9b2a9ccf3d5bb1ba5c7",
+    "dev": 297.73461300000054
+  },
+  "samples": [
+    {
+      "create": 25.300000000745058,
+      "update": 0.4000000022351742,
+      "swap": 0.5999999977648258,
+      "clear": 2.300000000745058,
+      "cold": 258.658332,
+      "coldOutput": "86ec1d6a73bd9c4cecfc5c4bcb1bd426e19c477bd849695f1a89f381287ea856",
+      "cached": 258.0368900000003,
+      "cachedOutput": "306651cdec6c362ec41aa4de7b28f9577c0d5c1c035de9b2a9ccf3d5bb1ba5c7",
+      "dev": 288.7279120000003
+    },
+    {
+      "create": 12.800000000745058,
+      "update": 0.30000000074505806,
+      "swap": 0.3999999985098839,
+      "clear": 0.8999999985098839,
+      "cold": 277.0514869999997,
+      "coldOutput": "86ec1d6a73bd9c4cecfc5c4bcb1bd426e19c477bd849695f1a89f381287ea856",
+      "cached": 271.2401890000001,
+      "cachedOutput": "306651cdec6c362ec41aa4de7b28f9577c0d5c1c035de9b2a9ccf3d5bb1ba5c7",
+      "dev": 237.6291369999999
+    },
+    {
+      "create": 14,
+      "update": 0.30000000074505806,
+      "swap": 0.5,
+      "clear": 1,
+      "cold": 304.60742299999947,
+      "coldOutput": "86ec1d6a73bd9c4cecfc5c4bcb1bd426e19c477bd849695f1a89f381287ea856",
+      "cached": 241.94255900000007,
+      "cachedOutput": "306651cdec6c362ec41aa4de7b28f9577c0d5c1c035de9b2a9ccf3d5bb1ba5c7",
+      "dev": 250.1196319999999
+    },
+    {
+      "create": 14.699999999254942,
+      "update": 0.8000000007450581,
+      "swap": 0.4000000022351742,
+      "clear": 5.100000001490116,
+      "cold": 166.7994089999993,
+      "coldOutput": "86ec1d6a73bd9c4cecfc5c4bcb1bd426e19c477bd849695f1a89f381287ea856",
+      "cached": 232.44050100000095,
+      "cachedOutput": "306651cdec6c362ec41aa4de7b28f9577c0d5c1c035de9b2a9ccf3d5bb1ba5c7",
+      "dev": 243.43865600000026
+    },
+    {
+      "create": 26.600000001490116,
+      "update": 1.5999999977648258,
+      "swap": 1,
+      "clear": 3.300000000745058,
+      "cold": 246.8267909999995,
+      "coldOutput": "86ec1d6a73bd9c4cecfc5c4bcb1bd426e19c477bd849695f1a89f381287ea856",
+      "cached": 280.04705900000044,
+      "cachedOutput": "306651cdec6c362ec41aa4de7b28f9577c0d5c1c035de9b2a9ccf3d5bb1ba5c7",
+      "dev": 262.6074179999996
+    },
+    {
+      "create": 15.700000002980232,
+      "update": 0.29999999701976776,
+      "swap": 0.19999999925494194,
+      "clear": 1.199999999254942,
+      "cold": 466.853294999999,
+      "coldOutput": "86ec1d6a73bd9c4cecfc5c4bcb1bd426e19c477bd849695f1a89f381287ea856",
+      "cached": 187.81297399999858,
+      "cachedOutput": "306651cdec6c362ec41aa4de7b28f9577c0d5c1c035de9b2a9ccf3d5bb1ba5c7",
+      "dev": 249.94963499999903
+    },
+    {
+      "create": 14.200000002980232,
+      "update": 0.29999999701976776,
+      "swap": 1.1000000014901161,
+      "clear": 1,
+      "cold": 407.88640699999996,
+      "coldOutput": "86ec1d6a73bd9c4cecfc5c4bcb1bd426e19c477bd849695f1a89f381287ea856",
+      "cached": 228.61659900000086,
+      "cachedOutput": "306651cdec6c362ec41aa4de7b28f9577c0d5c1c035de9b2a9ccf3d5bb1ba5c7",
+      "dev": 222.9572819999994
+    }
+  ]
+}

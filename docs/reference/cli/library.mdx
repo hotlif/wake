@@ -28,9 +28,33 @@ wake library build [PROJECT] --modules
 从包内的 `src/` 递归编译，保留相对目录结构。默认写入包根，可在 `wake.library.json` 中
 将 `outDir` 指定为包内的输出目录。输出目录不能指向源码目录、包外路径或符号链接。
 每个模块只有一份 `.ts` 源码，默认生成 ESM。下例将 `src/bin/tool.ts` 编译成 `dist/bin/tool.mjs`。
-包根可用 `wake.library.json` 指定格式，`overrides` 的键为相对 `src/` 的源码路径。
+在含有 `package.json` 的包中创建以下两个文件。
 
-```json
+```ts title="src/bin/tool.ts"
+export function greet(name: string): string {
+  return `Hello, ${name}`;
+}
+```
+
+```json title="wake.library.json"
+{
+  "outDir": "dist",
+  "format": "esm"
+}
+```
+
+在包根运行构建，第二条命令应输出 `Hello, Wake`。
+
+```bash
+npx wake library build . --modules
+node --input-type=module -e "import { greet } from './dist/bin/tool.mjs'; console.log(greet('Wake'))"
+```
+
+### 为部分文件指定格式
+
+如果包内还存在 `src/index.ts`、`src/shared.ts` 和 `src/util.ts`，可将配置替换为下面的版本。`overrides` 中的路径相对于 `src/`，每一项都要对应真实源码。只有 `tool.ts` 时请使用上面的最小配置。
+
+```json title="wake.library.json 多入口配置"
 {
   "outDir": "dist",
   "format": "esm",
