@@ -200,7 +200,10 @@ impl Window {
         // A large read batch must not occupy a worker for the whole layer.
         let mut candidates = batch.iter().filter_map(|(_, (id, _, loaded, _, fresh))| {
             let parsed = fresh.as_ref()?.2.as_deref()?;
-            if loaded.as_ref().ok()?.source_type != SourceType::Module
+            let loaded = loaded.as_ref().ok()?;
+            // Parser dependencies do not include loader-associated styles.
+            if loaded.source_type != SourceType::Module
+                || loaded.associated_style.is_some()
                 || !parsed.deps.is_empty()
                 || !parsed.block_info.binding_free_effects
                 || !eligible_source(&parsed.parsed)
@@ -363,6 +366,7 @@ impl Window {
 
 fn static_dependencies(module: &ModuleRec) -> Option<Arc<DepIds>> {
     (module.source_type == SourceType::Module
+        && module.associated_style.is_none()
         && module.external_deps.is_empty()
         && static_factory(module))
     .then(|| module.dep_ids.clone())
@@ -506,4 +510,55 @@ fn completed_outputs_share_the_window_even_before_the_host_drains_them() {
     assert!(!ledger.retain(513));
     assert!(ledger.retain(512));
     assert!(!ledger.retain(1));
+}
+
+#[test]
+fn speculative_effects_preserve_component_style_edges() {
+    use wake_common::MemoryFileSystem;
+
+    // HMR offers resolved modules. A wide replacement also offers parsed
+    // leaves before the loader's synthetic style edge enters the graph.
+    for (hot, width) in [(true, 128), (false, 1024)] {
+        let fs = Arc::new(MemoryFileSystem::from_files([
+            ("index.js", "console.log('before');"),
+            ("pkg/package.json", r#"{"name":"@crab-dev/rc-card"}"#),
+            ("pkg/esm/Card.js", "console.log('card');"),
+            ("pkg/css/Card.css", ".card{color:red}"),
+        ]));
+        let entry = Path::new("index.js");
+        let mut driver = IncrementalBundler::new(fs.clone());
+        driver.set_test_thread_count(4).enable_sourcemap();
+        driver.enable_load_cache();
+        driver.module_hot = hot;
+        if !hot {
+            assert!(!driver.build(entry).has_errors());
+        }
+        let mut source = String::from("import './pkg/esm/Card.js';");
+        for id in 1..width {
+            let name = format!("leaf-{id}.js");
+            source.push_str(&format!("import './{name}';"));
+            fs.insert(name, format!("console.log('leaf-{id}');"));
+        }
+        fs.insert(entry, source);
+        if !hot {
+            driver.invalidate_paths(&[entry.into()], false);
+        }
+        SCAN_INSTALLED.set(0);
+        let actual = driver.build(entry);
+        assert!(!actual.has_errors(), "{:?}", actual.diagnostics);
+        assert!(
+            SCAN_INSTALLED.get() > 0,
+            "plain leaves should still overlap for width {width}"
+        );
+
+        let mut reference = IncrementalBundler::new(fs);
+        reference.set_test_thread_count(1).enable_sourcemap();
+        reference.enable_load_cache();
+        reference.module_hot = hot;
+        let expected = reference.build(entry);
+        assert!(!expected.has_errors(), "{:?}", expected.diagnostics);
+        assert_eq!(expected.module_count, width + 2);
+        assert_eq!(actual.bundle, expected.bundle);
+        assert_eq!(actual.entry().source_map, expected.entry().source_map);
+    }
 }
