@@ -52,6 +52,7 @@ mod refresh;
 mod reported;
 mod request_lookup;
 mod returning;
+pub use returning::ReturningWork;
 mod source_map;
 mod styles;
 mod typescript;
@@ -6413,9 +6414,7 @@ impl IncrementalBundler {
             && self.federation_remotes.is_empty()
             && self.external_packages.is_empty()
             && io_budget::current() == io_budget::Pressure::Normal;
-        if !allow_returning {
-            self.load_cache.returning.clear();
-        }
+        let allow_returning = self.load_cache.returning.begin(allow_returning);
         // User-provided define text is parsed by the compiler core once for this build, never once
         // per module. The raw form remains the Vc/cache identity; the opaque prepared form is bound
         // to this bundler's backend/interner and cannot be reused with different raw options.
@@ -8347,7 +8346,7 @@ impl IncrementalBundler {
             // Persistent keys omit CSS scope and style seed. Emission records omit CSS
             // and its diagnostics. Keep both reads and writes local to ordinary JS.
             let cache_codegen = !css_plan.transforms.contains(&id);
-            let prior = previous_optimizations
+            let mut prior = previous_optimizations
                 .get(index)
                 .and_then(Option::as_ref)
                 .filter(|old| {
@@ -8363,19 +8362,20 @@ impl IncrementalBundler {
             // Only a detached, dependency-free body can survive a full BFS.
             // Revalidate its loader object, input slot, assigned ID and final
             // optimizer key. Never carry an optimizer cell across this boundary.
-            let prior = prior.or_else(|| {
-                if allow_returning && !refreshed_graph && static_graph && !has_tla && cache_codegen
-                {
-                    self.load_cache.returning.lookup(
-                        id,
-                        &modules[&id],
-                        optimize_key,
-                        &self.load_cache.entries,
-                    )
-                } else {
-                    None
-                }
-            });
+            if prior.is_none()
+                && allow_returning
+                && !refreshed_graph
+                && static_graph
+                && !has_tla
+                && cache_codegen
+            {
+                prior = self.load_cache.returning.lookup(
+                    id,
+                    &modules[&id],
+                    optimize_key,
+                    &self.load_cache.entries,
+                );
+            }
             let cached_retained_requests = if let Some(old) = prior {
                 Some(Arc::clone(&old.requests))
             } else if !cache_codegen {

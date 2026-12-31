@@ -64,6 +64,8 @@ pub struct ExecutionReport {
     /// Read attempts for type-only sources outside the runtime loader.
     pub type_file_reads: usize,
     pub emitted: usize,
+    /// Detached leaf reuse across topology changes within this session.
+    pub returning: crate::ReturningWork,
     pub reused_topology: bool,
     pub reused_link_plan: bool,
     /// Largest optimizer submission after admission control.
@@ -293,6 +295,7 @@ impl BuildSession {
             report.oversized_tasks = b.oversized_tasks;
             let committed = self.committed.as_ref().unwrap();
             report.emitted = committed.output.updated_module_count;
+            report.returning = b.returning_work();
             let (bytes, excess) = b.sample_interner();
             report.interner_bytes = bytes;
             (report.input_bytes, report.inactive_input_bytes) = b.input_bytes();

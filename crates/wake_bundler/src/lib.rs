@@ -24,7 +24,7 @@ mod hot;
 mod incremental;
 pub use hot::HotSnapshot;
 pub use incremental::dependency_center::dependency_versions;
-pub use incremental::{DeferredChunk, DeferredSourceMaps};
+pub use incremental::{DeferredChunk, DeferredSourceMaps, ReturningWork};
 pub use incremental::{reverse_lookup, route_decoder};
 pub mod library;
 mod loader;
