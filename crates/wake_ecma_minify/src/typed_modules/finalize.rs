@@ -417,12 +417,8 @@ pub(super) fn finalize_requests(
     if facts.ordered_async_evaluation {
         let origin = first_static.unwrap_or_else(|| program.node(program.root()).unwrap().origin());
         let native = plan.has_top_level_await && super::prepare_module_awaits(program)?;
-        let gate = enter_static_dependencies(program, plan, origin, &dependencies, native)?;
-        if native {
-            // An async generator would add a microtask at its first yield.
-            // Register the dependencies on the wrapper and start it once ready.
-            return Ok(Some(gate));
-        }
+        let (gate, registration) =
+            enter_static_dependencies(program, plan, origin, &dependencies, native)?;
         let body = super::program_body(program)?;
         let prefix = super::directive_prefix_len(program, body);
         if bindings.is_empty() {
@@ -437,6 +433,7 @@ pub(super) fn finalize_requests(
             statements.extend(late);
             program.splice_list(body, 0..0, &statements)?;
         }
+        return Ok(registration);
     }
     Ok(None)
 }
@@ -535,7 +532,7 @@ fn enter_static_dependencies(
     origin: IrOrigin,
     deps: &[u32],
     native: bool,
-) -> Result<NodeId, TypedModuleError> {
+) -> Result<(NodeId, Option<NodeId>), TypedModuleError> {
     let f = SyntheticFactory::new(program);
     let require = binding_reference(&f, &plan.runtime.internal_require)?;
     let enter = f.member(require, "enter")?;
@@ -548,10 +545,17 @@ fn enter_static_dependencies(
     if plan.has_top_level_await {
         args.push(f.boolean(true)?);
     }
-    let test = f.call(enter, args)?;
-    if native {
-        return Ok(f.expression_statement(test)?);
-    }
+    let enter = f.call(enter, args)?;
+    // Only a native async iterator fetched early for a live binding has
+    // to yield. Otherwise it must start synchronously in evaluation order.
+    let (test, registration) = if native {
+        (
+            f.member(module()?, "linking")?,
+            Some(f.expression_statement(enter)?),
+        )
+    } else {
+        (enter, None)
+    };
     let wait = f
         .program
         .borrow_mut()
@@ -561,7 +565,10 @@ fn enter_static_dependencies(
                 delegate: false,
             })
         })?;
-    Ok(f.expression_statement(f.logical(LogicalOperator::And, test, wait)?)?)
+    Ok((
+        f.expression_statement(f.logical(LogicalOperator::And, test, wait)?)?,
+        registration,
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

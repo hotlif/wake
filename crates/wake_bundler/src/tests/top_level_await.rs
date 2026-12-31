@@ -609,6 +609,30 @@ fn top_level_await_failure_and_namespace_order() {
             "c a b 1 done ok",
         ),
         (
+            "for-await-binding",
+            "import {f} from './a.js';import './b.js';console.log(f())",
+            "export function f(){return 'end'}console.log('a');for await(const n of [1])console.log(n)",
+            "console.log('b')",
+            "",
+            "a b 1 end ok",
+        ),
+        (
+            "for-await-hoist",
+            pair,
+            "import './b.js';import {f} from './c.js';export function run(){return f()}",
+            "import {run} from './a.js';console.log(run())",
+            "export function f(){return 'foo'}for await(const n of [1])console.log(n)",
+            "foo 1 done ok",
+        ),
+        (
+            "commonjs-retry",
+            "await 0;for(let i=0;i<2;i++)try{console.log(require('./a.js'))}catch(e){console.log('retry')}",
+            "globalThis.n=(globalThis.n||0)+1;if(globalThis.n===1)throw Error('once');module.exports=42",
+            "",
+            "",
+            "retry 42 ok",
+        ),
+        (
             "late-hoist-sync-graph",
             pair,
             "import './b.js';import {f} from './c.js';export function run(){return f()}",
@@ -695,5 +719,58 @@ fn top_level_await_failure_and_namespace_order() {
                 assert_eq!(actual, expected, "{case} minify={minify} split={split}");
             }
         }
+    }
+}
+
+/// A deep graph is legal even on a host with a small JS call stack.
+/// Exercise both normal completion and propagation from a rejecting leaf.
+#[test]
+fn deep_async_imports_use_explicit_frames() {
+    if !node_available() {
+        return;
+    }
+    const DEPTH: usize = 2048;
+    for fail in [false, true] {
+        let fs = Arc::new(MemoryFileSystem::default());
+        for i in 0..DEPTH - 1 {
+            fs.insert(
+                format!("m{i}.js"),
+                format!("import './m{}.js';globalThis.n++;", i + 1),
+            );
+        }
+        fs.insert(
+            format!("m{}.js", DEPTH - 1),
+            if fail {
+                "await 0;throw 'leaf'"
+            } else {
+                "await 0;globalThis.n=1"
+            },
+        );
+        let mut bundler = IncrementalBundler::new(fs);
+        if fail {
+            bundler.enable_minify();
+            bundler.enable_tree_shaking();
+        }
+        let out = bundler.build(Path::new("m0.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_chunks(&out, dir.path());
+        let script = format!(
+            "Promise.resolve(require({:?})).then(()=>console.log(globalThis.n),e=>console.log(e))",
+            path.to_string_lossy()
+        );
+        let run = std::process::Command::new("node")
+            .args(["--stack-size=512", "-e", &script])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            if fail { "leaf" } else { "2048" }
+        );
     }
 }
