@@ -76,6 +76,7 @@ struct Delivery<B> {
 }
 #[derive(Default)]
 struct Pressure {
+    duplicates: AtomicUsize,
     buffered: AtomicUsize,
     cancelled: AtomicBool,
 }
@@ -157,6 +158,7 @@ impl<B: Send + 'static> Frontier<B> {
             let mut position = 0usize;
             for key in roots {
                 if !states[owner(&key, policy.shards)].seen.insert(key.clone()) {
+                    pressure.duplicates.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 let batch = position.div_ceil(width);
@@ -240,6 +242,16 @@ impl<B: Send + 'static> Frontier<B> {
         }
         item.batch
     }
+    /// Keys rejected by their owner since the previous call. A bounded
+    /// producer may reclaim these reservations without admitting more work
+    /// for any key that is still in the queue or awaiting publication.
+    pub fn take_duplicates(&mut self) -> usize {
+        if self.pressure.duplicates.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        self.pressure.duplicates.swap(0, Ordering::Relaxed)
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats
     }
@@ -319,6 +331,7 @@ impl<K: Hash + Eq + Clone + Send + 'static, B: Send + 'static> Run<K, B> {
                 }
                 let mut state = shard.state.pop().expect("one state per active shard");
                 let count = shard.pending.load(Ordering::Acquire);
+                let mut duplicates = 0;
                 for _ in 0..count {
                     let event = shard.messages.pop().expect("published before notification");
                     if let Some(cost) = event.cost {
@@ -329,8 +342,15 @@ impl<K: Hash + Eq + Clone + Send + 'static, B: Send + 'static> Run<K, B> {
                         if !state.seen.contains(&child) {
                             state.seen.insert(child.clone());
                             state.queue.push_back((child, event.parent));
+                        } else {
+                            duplicates += 1;
                         }
                     }
+                }
+                if duplicates != 0 {
+                    self.pressure
+                        .duplicates
+                        .fetch_add(duplicates, Ordering::Relaxed);
                 }
                 while state.active < self.policy.per_shard
                     && !state.queue.is_empty()

@@ -32,12 +32,12 @@ struct Kernel {
     timing: bool,
 }
 
-// A short publication should not consume the entire speculative window.
-// Keep enough work per dispatch while bounding the time before a worker
-// checks for the next foreground continuation.
-fn effect_width(items: usize, workers: usize, scan_pressure: bool) -> usize {
+// Spread a short publication only over lanes not already covered by
+// outstanding work. Once all lanes have work, fill a bounded group
+// before paying for another queue entry.
+fn effect_width(items: usize, workers: usize, active: usize, scan_pressure: bool) -> usize {
     items
-        .div_ceil(workers)
+        .div_ceil(workers.saturating_sub(active).max(1))
         .clamp(8, if scan_pressure { 16 } else { 32 })
 }
 
@@ -152,30 +152,35 @@ impl Window {
         // When the driver is short of scan results, keep at most one
         // speculative job per worker. Skipped candidates take the normal path.
         let workers = driver.exec.num_threads().max(1);
-        let available =
-            self.pending
-                .available()
-                .saturating_sub(if scan_pressure { workers * 3 } else { 0 });
-        let width = effect_width(ids.len(), workers, scan_pressure);
-        for group in ids.chunks(width).take(available) {
-            let jobs: Vec<_> = group
-                .iter()
-                .filter_map(|&id| {
-                    let module = &modules[&id];
-                    let parsed = module.parsed.as_ref()?;
-                    if !module.block_info?.binding_free_effects || !eligible_source(parsed) {
-                        return None;
-                    }
-                    Some(Candidate {
-                        id,
-                        parsed: parsed.clone(),
-                        deps: static_dependencies(module)?,
-                    })
-                })
-                .collect();
-            if jobs.is_empty() {
-                continue;
+        let active = (workers * 4).saturating_sub(self.pending.available());
+        let available = if scan_pressure {
+            workers.saturating_sub(active)
+        } else {
+            self.pending.available()
+        };
+        let width = effect_width(ids.len(), workers, active, scan_pressure);
+        // Filter before filling a slot. A group of ineligible IDs must not
+        // consume an admission or hide later independent work in this page.
+        let mut candidates = ids.iter().filter_map(|&id| {
+            let module = &modules[&id];
+            let parsed = module.parsed.as_ref()?;
+            if !module.block_info?.binding_free_effects || !eligible_source(parsed) {
+                return None;
             }
+            let deps = static_dependencies(module)?;
+            Some(Candidate {
+                id,
+                parsed: parsed.clone(),
+                deps,
+            })
+        });
+        for _ in 0..available {
+            let Some(first) = candidates.next() else {
+                break;
+            };
+            let mut jobs = Vec::with_capacity(width.min(ids.len()));
+            jobs.push(first);
+            jobs.extend(candidates.by_ref().take(width - 1));
             let kernel = self.kernel.clone();
             #[cfg(test)]
             SCAN_OPTIMIZE.set(SCAN_OPTIMIZE.get() + jobs.len());
@@ -346,8 +351,11 @@ impl Candidate {
 
 #[test]
 fn small_publications_use_bounded_background_groups() {
-    assert_eq!(effect_width(8, 4, true), 8);
-    assert_eq!(effect_width(40, 4, false), 10);
-    assert_eq!(effect_width(512, 4, true), 16);
-    assert_eq!(effect_width(512, 4, false), 32);
+    assert_eq!(effect_width(8, 4, 0, true), 8);
+    assert_eq!(effect_width(40, 4, 0, false), 10);
+    assert_eq!(effect_width(512, 4, 0, true), 16);
+    assert_eq!(effect_width(512, 4, 0, false), 32);
+    assert_eq!(effect_width(32, 4, 2, false), 16);
+    assert_eq!(effect_width(32, 4, 3, true), 16);
+    assert_eq!(effect_width(32, 4, 10, false), 32);
 }

@@ -987,6 +987,40 @@ fn is_presemantic_inert_initializer(expression: Expression<'_>) -> bool {
     }
 }
 
+// Most synthetic calls contain only a callee and one argument. Keep the
+// common case inline, but preserve expected linear work for long lists.
+struct DetachedChildren {
+    inline: [NodeId; 4],
+    len: usize,
+    spill: Option<HashSet<NodeId>>,
+}
+
+impl DetachedChildren {
+    fn new() -> Self {
+        Self {
+            inline: [NodeId(0); 4],
+            len: 0,
+            spill: None,
+        }
+    }
+
+    fn insert(&mut self, child: NodeId) -> bool {
+        if let Some(set) = &mut self.spill {
+            return set.insert(child);
+        }
+        if self.inline[..self.len].contains(&child) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = child;
+            self.len += 1;
+        } else {
+            self.spill = Some(self.inline.into_iter().chain([child]).collect());
+        }
+        true
+    }
+}
+
 /// Transactional constructor for one detached compound node.
 ///
 /// Child nodes must already be detached. Lists allocated through [`Self::list`] remain private to
@@ -1007,7 +1041,7 @@ impl DetachedNodeBuilder<'_> {
     ) -> Result<ListId, TypedIrError> {
         debug_assert!(self.program.lists.len() >= self.first_list);
         let items = items.into_iter().collect::<Vec<_>>();
-        let mut unique = HashSet::with_capacity(items.len());
+        let mut unique = DetachedChildren::new();
         for &item in &items {
             self.program.ensure_detached_builder_child(item)?;
             if !unique.insert(item) {
@@ -1295,15 +1329,31 @@ impl TypedProgram {
         symbol: Option<SymbolId>,
         origin: IrOrigin,
     ) -> Result<NodeId, TypedIrError> {
-        if let Some(symbol) = symbol
-            && self.symbol(symbol).is_none()
-        {
-            return Err(error(
-                None,
-                format!("unknown symbol id {symbol} for detached name"),
-            ));
-        }
-        let original: Arc<str> = original.into().into();
+        self.append_generated_name(&original.into(), role, syntax, symbol, origin)
+    }
+
+    pub(crate) fn append_generated_name(
+        &mut self,
+        spelling: &str,
+        role: NameRole,
+        syntax: NameSyntax,
+        symbol: Option<SymbolId>,
+        origin: IrOrigin,
+    ) -> Result<NodeId, TypedIrError> {
+        // Keep independent occurrences. Only immutable text can be shared,
+        // and an alias with a distinct original spelling must stay distinct.
+        let original: Arc<str> = if let Some(id) = symbol {
+            let binding = self
+                .symbol(id)
+                .ok_or_else(|| error(None, format!("unknown symbol id {id} for detached name")))?;
+            if binding.original_name() == spelling {
+                binding.original_name.clone()
+            } else {
+                spelling.into()
+            }
+        } else {
+            spelling.into()
+        };
         let name = NameId(push_index(self.names.len(), "name")?);
         self.names.push(IrName {
             emitted: original.clone(),
@@ -3121,9 +3171,15 @@ impl TypedProgram {
         first_list: usize,
         data: &IrNodeData,
     ) -> Result<(), TypedIrError> {
-        let mut children = HashSet::new();
-        let mut referenced_lists = HashSet::new();
-        for edge in data.edges() {
+        let mut children = DetachedChildren::new();
+        // NodeEdges contains at most four fields, independent of list length.
+        let edges = data.edges();
+        let references = |fields: &[Edge], id: ListId| {
+            fields
+                .iter()
+                .any(|edge| matches!(edge, Edge::List(_, list) if *list == id))
+        };
+        for (index, edge) in edges.iter().copied().enumerate() {
             match edge {
                 Edge::Child(role, child) => {
                     self.ensure_detached_builder_child(child)?;
@@ -3148,7 +3204,7 @@ impl TypedProgram {
                             "compound node references a list outside its builder transaction",
                         ));
                     }
-                    if !referenced_lists.insert(list_id) {
+                    if references(&edges[..index], list_id) {
                         return Err(error(
                             Some(parent),
                             "compound node references the same list through multiple fields",
@@ -3180,7 +3236,7 @@ impl TypedProgram {
                     "typed IR list arena exceeded u32::MAX entries",
                 )
             })?);
-            if !referenced_lists.contains(&list) {
+            if !references(&edges, list) {
                 return Err(error(
                     Some(parent),
                     format!(

@@ -80,6 +80,7 @@ struct Window {
     capacity: usize,
     width: usize,
     policy: Policy,
+    credits: Arc<std::sync::atomic::AtomicUsize>,
     mode: Mode,
 }
 
@@ -218,6 +219,21 @@ impl Files {
     /// while constructing the ordered load slots. An empty prefix signals
     /// that normal loading must take over for an undiscovered bridge.
     pub(super) fn take_ready(&mut self, path: &Path, prefix: usize) -> Option<ReadyFile> {
+        let file = self.take_slot(path, prefix);
+        if file.is_some()
+            && let Some(stream) = &mut self.stream
+            && let Some(window) = &self.window
+        {
+            // A returned file and keys rejected by shard deduplication
+            // no longer occupy the speculative window.
+            window
+                .credits
+                .fetch_add(1 + stream.take_duplicates(), Ordering::Relaxed);
+        }
+        file
+    }
+
+    fn take_slot(&mut self, path: &Path, prefix: usize) -> Option<ReadyFile> {
         if let Some((first, _)) = self.tail.as_slice().first()
             && first.as_os_str() == path.as_os_str()
         {
@@ -299,6 +315,11 @@ impl Files {
                 if self.trace.is_some() {
                     eprintln!("[wake-frontier] {:?}", stream.stats());
                 }
+                if let Some(window) = &self.window {
+                    window
+                        .credits
+                        .fetch_add(stream.take_duplicates(), Ordering::Relaxed);
+                }
                 self.stream = None;
                 return None;
             };
@@ -320,7 +341,12 @@ impl Files {
 
     pub(super) fn scan_pressure(&mut self) -> bool {
         if let Some(window) = self.window.as_ref().filter(|w| w.mode == Mode::Ordered) {
-            return window.pending.front().is_some_and(|job| !job.is_ready());
+            // Publication must still wait for the head, but a completed
+            // sibling shows that the pipeline is making progress. Check
+            // readiness without claiming results or returning any credit.
+            return self.tail.len() == 0
+                && !window.pending.is_empty()
+                && !window.pending.iter().any(Flow::is_ready);
         }
         self.drain_until(None);
         self.stream.as_ref().is_some_and(|s| {
@@ -704,7 +730,7 @@ impl IncrementalBundler {
     pub(super) fn discover_files(
         &self,
         options: Arc<LoadOptions>,
-        roots: impl Iterator<Item = PathBuf>,
+        roots: impl ExactSizeIterator<Item = PathBuf>,
     ) -> Files {
         let pressure = io_budget::current();
         let workers = pressure.lanes(self.exec.num_threads());
@@ -742,7 +768,16 @@ impl IncrementalBundler {
             policy.buffer_bytes /= 4;
         }
         policy.trace = std::env::var_os("WAKE_TIMING").is_some();
+        // Reserve two rounds even for a nearly full first layer. Long
+        // narrow runs recycle credits as the host consumes their files.
+        let count = roots.len();
+        let limit = (policy.shards * policy.per_shard * policy.max_items)
+            .clamp(2 * Files::MIN_WINDOW, Files::READY_LIMIT);
+        let budget = Arc::new(std::sync::atomic::AtomicUsize::new(
+            limit.saturating_sub(count),
+        ));
         let window = Window {
+            credits: budget.clone(),
             work: work.clone(),
             compute: compute.clone(),
             pending: Default::default(),
@@ -752,10 +787,8 @@ impl IncrementalBundler {
             mode: Mode::Discovering,
             policy,
         };
-        // Bound recursive lookahead even when the next BFS key is missing.
-        // Count attempts (including duplicate edges) to avoid a second visited set.
-        let count = roots.size_hint().0;
-        let budget = std::sync::atomic::AtomicUsize::new(Files::MIN_WINDOW.saturating_sub(count));
+        // Reserve before enqueueing, including duplicates, to bound fan-out.
+        // At exhaustion leave that edge to ordered discovery, never block.
         let stream = (count < Files::MIN_WINDOW).then(|| {
             Frontier::start(
                 policy,
@@ -786,6 +819,56 @@ impl IncrementalBundler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicate_edges_release_discovery_capacity() {
+        let fs = Arc::new(wake_common::MemoryFileSystem::from_files([
+            ("a.js", "import './b.js';"),
+            ("b.js", "import './a.js';"),
+        ]));
+        let driver = IncrementalBundler::new(fs);
+        let mut files = driver.discover_files(
+            Arc::new(driver.load_options()),
+            std::iter::once(PathBuf::from("a.js")),
+        );
+        for path in ["a.js", "b.js"] {
+            assert!(files.take_ready(Path::new(path), 0).unwrap().is_ok());
+        }
+        assert!(files.take_ready(Path::new("missing.js"), 0).is_none());
+        let w = files.window.as_ref().unwrap();
+        let policy = w.policy;
+        let limit = (policy.shards * policy.per_shard * policy.max_items)
+            .clamp(2 * Files::MIN_WINDOW, Files::READY_LIMIT);
+        assert_eq!(w.credits.load(Ordering::Relaxed), limit);
+        assert_eq!(driver.load_exec_count(), 2);
+    }
+
+    #[test]
+    fn narrow_chains_cross_the_initial_discovery_wave() {
+        let fs = Arc::new(wake_common::MemoryFileSystem::from_files((0..192).map(
+            |i| {
+                (
+                    format!("src/m{i}.js"),
+                    if i < 184 {
+                        format!("import './m{}.js';", i + 8)
+                    } else {
+                        String::new()
+                    },
+                )
+            },
+        )));
+        let mut driver = IncrementalBundler::new(fs);
+        driver.set_test_thread_count(4);
+        let path = |i| PathBuf::from(format!("src/m{i}.js"));
+        let mut files = driver.discover_files(Arc::new(driver.load_options()), (0..8).map(path));
+        for i in 0..192 {
+            assert!(
+                files.take_ready(&path(i), 0).is_some_and(|v| v.is_ok()),
+                "slot {i}"
+            );
+        }
+        assert_eq!(driver.load_exec_count(), 192);
+    }
+
     use super::*;
 
     #[test]
@@ -904,7 +987,11 @@ mod tests {
         let (fast, next) = Flow::pending(Vec::new);
         window.pending.extend([head, next]);
         window.queued = 2;
+        assert!(files.scan_pressure());
         fast.complete(vec![("b".into(), Err(std::io::ErrorKind::NotFound.into()))]);
+        // A stalled predecessor does not imply the scan pool is saturated.
+        assert!(!files.scan_pressure());
+        assert_eq!(files.window.as_ref().unwrap().pending.len(), 2);
         assert!(files.take_ready(Path::new("a"), 1).is_none());
         files.refill(10000, |_| panic!("credit returned too early"));
         slow.complete(vec![(

@@ -210,23 +210,26 @@ where
 {
     // Byte ranges may split UTF-8, and a block may span several pages.
     let mut scratch = [0u8; BLOCK];
+    // The same page normally supplies many consecutive blocks. Retain
+    // its borrowed bytes for this tile, including the last page of a split.
     let mut cursor = 0;
+    let mut current = part(0);
     move |start: usize, size: usize, secret_start: usize| {
         if offsets[cursor] > start || offsets[cursor + 1] <= start {
             cursor = offsets.partition_point(|&o| o <= start) - 1;
+            current = part(cursor);
         }
-        let mut i = cursor;
-        let first = &part(i)[start - offsets[i]..];
+        let first = &current[start - offsets[cursor]..];
         if first.len() >= size {
             return contribution(&first[..size], secret_start);
         }
         scratch[..first.len()].copy_from_slice(first);
         let mut filled = first.len();
         while filled < size {
-            i += 1;
-            let bytes = part(i);
-            let n = bytes.len().min(size - filled);
-            scratch[filled..filled + n].copy_from_slice(&bytes[..n]);
+            cursor += 1;
+            current = part(cursor);
+            let n = current.len().min(size - filled);
+            scratch[filled..filled + n].copy_from_slice(&current[..n]);
             filled += n;
         }
         contribution(&scratch[..size], secret_start)

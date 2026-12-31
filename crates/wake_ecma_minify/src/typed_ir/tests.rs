@@ -1126,3 +1126,114 @@ fn validation_reuses_checked_edges_and_rejects_duplicate_list_items() {
     items.push(items[0]);
     assert!(ir.validate().is_err());
 }
+
+#[test]
+fn effect_requests_share_text_but_keep_occurrence_identity() {
+    use crate::typed_modules::{TypedModuleMode, TypedModuleOptions, try_plan_readable_effects};
+    let ir = lower_source(
+        "import './α'; logger.info('a'); import './β';",
+        SourceType::Module,
+    );
+    let original: Vec<_> = ir
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            if let IrNodeData::ImportDeclaration { source, .. } = node.data()
+                && let IrNodeData::StringLiteral { value } = ir.node(*source)?.data()
+            {
+                return Some(value.clone());
+            }
+            None
+        })
+        .collect();
+    let options = TypedModuleOptions {
+        mode: TypedModuleMode::BundledCommonJs,
+        ..Default::default()
+    };
+    let (mut ir, plan) = try_plan_readable_effects(ir, &options).unwrap();
+    let plan = plan.unwrap();
+    assert_eq!(plan.effect_sites(), Some([0, 2].as_slice()));
+    let strings: Vec<_> = ir
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            if !node.is_tombstone()
+                && let IrNodeData::StringLiteral { value } = node.data()
+                && value.as_str()?.starts_with("./")
+            {
+                return value.as_str();
+            }
+            None
+        })
+        .collect();
+    assert_eq!(strings, ["./α", "./β"]);
+    for (old, new) in original.iter().zip(strings) {
+        assert!(std::ptr::eq(old.as_str().unwrap(), new));
+    }
+    let references: Vec<_> = ir
+        .names()
+        .iter()
+        .enumerate()
+        .filter_map(|(id, name)| {
+            (name.original() == "__wake_static_import_request").then_some(NameId(id as u32))
+        })
+        .collect();
+    assert_eq!(references.len(), 2);
+    let first = ir.name(references[0]).unwrap();
+    let second = ir.name(references[1]).unwrap();
+    assert!(Arc::ptr_eq(&first.original, &second.original));
+    assert!(Arc::ptr_eq(
+        &first.original,
+        &ir.symbol(first.symbol().unwrap()).unwrap().original_name
+    ));
+    ir.set_emitted_name(references[0], "changed").unwrap();
+    assert_eq!(
+        ir.name(references[1]).unwrap().emitted(),
+        "__wake_static_import_request"
+    );
+}
+
+#[test]
+fn detached_calls_reject_duplicate_children_before_and_after_spilling() {
+    let mut ir = lower_source("", SourceType::Script);
+    let origin = IrOrigin::Synthetic {
+        anchor: None,
+        kind: SyntheticOriginKind::External,
+    };
+    let ids: Vec<_> = (0..20)
+        .map(|_| {
+            ir.append_detached_leaf(IrNodeData::NullLiteral, origin)
+                .unwrap()
+        })
+        .collect();
+    for width in [1, 4, 5, 19] {
+        let n = ir.lists().len();
+        let result = ir.append_detached_node_with(origin, |builder| {
+            let arguments = builder.list(ChildRole::Arguments, ids[1..=width].iter().copied())?;
+            Ok(IrNodeData::CallExpression {
+                callee: ids[width],
+                arguments,
+                optional: false,
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(ir.lists().len(), n);
+        assert!(
+            ids.iter()
+                .all(|id| ir.node(*id).unwrap().parent().is_none())
+        );
+        let result = ir.append_detached_node_with(origin, |builder| {
+            let arguments = builder.list(
+                ChildRole::Arguments,
+                ids[1..=width].iter().copied().chain([ids[1]]),
+            )?;
+            Ok(IrNodeData::CallExpression {
+                callee: ids[0],
+                arguments,
+                optional: false,
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(ir.lists().len(), n);
+    }
+}

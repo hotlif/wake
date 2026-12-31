@@ -874,7 +874,6 @@ pub(crate) fn try_plan_readable_effects(
     }
     let body = program_body(&program)?;
     let mut sites = Vec::new();
-    let mut requests = Vec::new();
     for (index, &stmt) in program
         .list(body)
         .expect("validated body")
@@ -892,15 +891,10 @@ pub(crate) fn try_plan_readable_effects(
                 .list(specifiers)
                 .is_some_and(|list| list.items().is_empty()) =>
             {
-                let Some(text) = string_value(&program, source) else {
+                if string_value(&program, source).is_none() {
                     return Ok((program, None));
-                };
+                }
                 sites.push(index);
-                requests.push(TypedModuleRequestEdge {
-                    specifier: text.to_owned(),
-                    kind: TypedModuleRequestKind::StaticImport,
-                    origin: derived_origin(record.origin()),
-                });
             }
             IrNodeData::ExpressionStatement { expression, .. }
                 if plain_effect_call(&program, expression) => {}
@@ -910,20 +904,42 @@ pub(crate) fn try_plan_readable_effects(
     validate_liveness(&program, options)?;
     let mut reserved = collect_reserved_names(&program);
     let mut plan = allocate_module_plan(&mut program, options, Some(sites), &mut reserved)?;
-    plan.had_esm = !requests.is_empty();
-    let mut edits = Vec::with_capacity(requests.len());
-    for (&index, edge) in plan.effect_sites.as_deref().unwrap().iter().zip(&requests) {
+    // Allocate edge strings only after proving the entire body. The new
+    // literal can share the original JsString while retaining its own origin.
+    let sites = plan.effect_sites.as_deref().unwrap();
+    plan.had_esm = !sites.is_empty();
+    let mut edits = Vec::with_capacity(sites.len());
+    plan.requests.reserve_exact(sites.len());
+    for &index in sites {
         let stmt = program.list(body).expect("validated body").items()[index];
-        let origin = program.node(stmt).expect("validated import").origin();
+        let record = program.node(stmt).expect("validated import");
+        let origin = record.origin();
+        let IrNodeData::ImportDeclaration { source, .. } = *record.data() else {
+            unreachable!("effect sites are imports");
+        };
+        let value = match program
+            .node(source)
+            .expect("validated module source")
+            .data()
+        {
+            IrNodeData::StringLiteral { value } => value.clone(),
+            _ => string_value(&program, source)
+                .expect("validated source name")
+                .into(),
+        };
+        plan.requests.push(TypedModuleRequestEdge {
+            specifier: value.as_str().expect("validated UTF-8 request").to_owned(),
+            kind: TypedModuleRequestKind::StaticImport,
+            origin: derived_origin(origin),
+        });
         let request = request_statement(
             &SyntheticFactory::new(&mut program),
             &plan.static_import_request,
-            &edge.specifier,
+            value,
             origin,
         )?;
         edits.push((index, [request]));
     }
-    plan.requests = requests;
     if !edits.is_empty() {
         program.replace_imports(body, &edits)?;
         program.validate()?;
@@ -1837,7 +1853,7 @@ fn symbol_reference(
 ) -> Result<NodeId, TypedModuleError> {
     let emitted = {
         let program = factory.program.borrow();
-        program
+        let emitted = program
             .symbol(symbol)
             .ok_or_else(|| {
                 module_error(
@@ -1846,11 +1862,11 @@ fn symbol_reference(
                     format!("unknown symbol {symbol} while creating a module reference"),
                 )
             })?
-            .emitted_name()
-            .to_owned()
+            .emitted_name();
+        (emitted != original_name).then(|| emitted.to_owned())
     };
     let identifier = factory.identifier(original_name, NameRole::Reference, Some(symbol))?;
-    if emitted != original_name {
+    if let Some(emitted) = emitted {
         let occurrence = {
             let program = factory.program.borrow();
             let IrNodeData::Identifier { name } =
@@ -1937,7 +1953,7 @@ fn request_call(
 fn request_statement(
     factory: &SyntheticFactory<'_>,
     binding: &TypedRuntimeBinding,
-    specifier: &str,
+    specifier: impl Into<wake_common::JsString>,
     origin: IrOrigin,
 ) -> Result<NodeId, TypedModuleError> {
     let source = factory.string(specifier)?;

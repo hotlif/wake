@@ -10,6 +10,7 @@ use wake_common::FxHashMap;
 const PAGE_SIZE: usize = 64;
 #[cfg(test)]
 thread_local! {
+    static RENDERED_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHECKED_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
@@ -33,6 +34,7 @@ type Inputs = Vec<(u32, Arc<String>)>;
 type Names = FxHashMap<u32, GeneratedModuleRuntimeNames>;
 
 pub(super) struct FactoryPage {
+    canonical: bool,
     inputs: Inputs,
     pub(super) text: String,
     pub(super) placements: Vec<BodyPlacement>,
@@ -51,8 +53,30 @@ fn line_breaks(text: &str) -> u32 {
     }
 }
 
+// Count only mandatory bytes. Both the wrapper and token contain at
+// least one digit for the module ID. Indentation never shortens a line,
+// even when a CRLF pair is replaced with LF and two spaces.
+fn minimum_page_bytes(group: &[(u32, Arc<String>)], names: &Names) -> usize {
+    const FIXED: usize = std::mem::size_of::<BodyPlacement>()
+        + std::mem::size_of::<(u32, u32)>()
+        + "0: function(, , ) {\n},\n".len()
+        + "#0:00000000".len();
+    let spelling =
+        |n: &GeneratedModuleRuntimeNames| n.module.len() + n.exports.len() + n.require.len();
+    if names.is_empty() {
+        return group.len() * (FIXED + spelling(&DEFAULT_NAMES))
+            + group.iter().map(|(_, body)| body.len()).sum::<usize>();
+    }
+    group
+        .iter()
+        .map(|(id, body)| FIXED + spelling(names.get(id).unwrap_or(&DEFAULT_NAMES)) + body.len())
+        .sum()
+}
+
 impl FactoryPage {
     fn render(group: Inputs, names: &Names) -> Arc<Self> {
+        #[cfg(test)]
+        RENDERED_PAGES.set(RENDERED_PAGES.get() + 1);
         let mut text = String::with_capacity(group.iter().map(|(_, body)| body.len() + 80).sum());
         let mut placements = Vec::with_capacity(group.len());
         let mut token_input = String::with_capacity(group.len() * 16);
@@ -83,6 +107,7 @@ impl FactoryPage {
         #[cfg(feature = "stage-profile")]
         crate::work::factory_bytes(text.len());
         Arc::new(Self {
+            canonical,
             inputs: if canonical { group } else { Vec::new() },
             text,
             placements,
@@ -150,6 +175,7 @@ impl FactoryPage {
             crate::work::copied_bytes(self.text.len() - self.placements[index].len);
         }
         Some(Arc::new(Self {
+            canonical: true,
             inputs: group.to_vec(),
             text,
             placements,
@@ -157,6 +183,17 @@ impl FactoryPage {
             positions,
             lines: self.lines - header + next_header,
         }))
+    }
+
+    // Only compact newly rendered pages. Active HTTP readers may still own
+    // earlier generations. Body identity is optional: without it, ordinary
+    // validation misses and a changed dense run is rendered from scratch.
+    fn compact(page: &mut Arc<Self>) {
+        if let Some(page) = Arc::get_mut(page) {
+            page.text.shrink_to_fit();
+            page.token_input.shrink_to_fit();
+            page.inputs = Vec::new();
+        }
     }
 
     fn bytes(&self) -> usize {
@@ -218,10 +255,8 @@ impl DensePages {
             #[cfg(test)]
             CHECKED_PAGES.set(CHECKED_PAGES.get() + 1);
             self.bytes -= pages[first].bytes();
-            if group.iter().map(|(_, body)| body.len() + 80).sum::<usize>()
-                <= MAX_CACHED_BYTES - self.bytes
-            {
-                let page = match ids {
+            if minimum_page_bytes(group, names) <= MAX_CACHED_BYTES - self.bytes {
+                let mut page = match ids {
                     [id] => {
                         let index = *id as usize % PAGE_SIZE;
                         pages[first]
@@ -231,6 +266,9 @@ impl DensePages {
                     _ => None,
                 }
                 .unwrap_or_else(|| FactoryPage::render(group.to_vec(), names));
+                if page.bytes() > MAX_CACHED_BYTES - self.bytes {
+                    FactoryPage::compact(&mut page);
+                }
                 self.resized = page.text.len() != pages[first].text.len();
                 pages[first] = page;
                 self.bytes += pages[first].bytes();
@@ -267,9 +305,9 @@ impl DensePages {
     }
 
     pub(super) fn begin_reflow(&mut self, pending: &mut DeferredChunk) {
-        let id = Arc::new(());
-        pending.publication = Some(id.clone());
-        self.publication = Some(id);
+        // During reflow the hash still describes the preceding generation.
+        // Its changed page starts at the same offset when the prefix fits.
+        self.mark_publication(pending);
     }
 
     pub(super) fn publish_resized(
@@ -298,6 +336,10 @@ impl DensePages {
             &pending.suffix,
             self.changed,
         ) as u32);
+        self.mark_publication(pending);
+    }
+
+    fn mark_publication(&mut self, pending: &mut DeferredChunk) {
         // A page index is meaningful only for the exact preceding publication.
         // Keep its identity without retaining an old snapshot or its buffers.
         let current = Arc::new(());
@@ -339,7 +381,18 @@ pub(super) fn prepare(
             .is_some()
         {}
         let hit = previous.get(index).filter(|old| {
-            if dense_edits.is_some() && !touched && old.inputs.len() == group.len() {
+            if dense_edits.is_some()
+                && !touched
+                && old.placements.len() == group.len()
+                && (old.inputs.len() == group.len()
+                    || (old.canonical
+                        && old.placements.iter().zip(group).all(|(p, (id, _))| {
+                            p.module_id == *id
+                                && names
+                                    .get(id)
+                                    .is_none_or(GeneratedModuleRuntimeNames::is_canonical)
+                        })))
+            {
                 return true;
             }
             #[cfg(test)]
@@ -362,7 +415,7 @@ pub(super) fn prepare(
             Some(old) => old.bytes(),
             None => {
                 misses.push((index, group));
-                group.iter().map(|(_, body)| body.len() + 80).sum()
+                minimum_page_bytes(group, names)
             }
         };
         let Some(left) = remaining.checked_sub(cost) else {
@@ -406,7 +459,12 @@ pub(super) fn prepare(
             pages[i] = Some(page);
         }
     }
-    let pages: Vec<_> = pages.into_iter().map(Option::unwrap).collect();
+    let mut pages: Vec<_> = pages.into_iter().map(Option::unwrap).collect();
+    if pages.iter().map(|page| page.bytes()).sum::<usize>() > MAX_CACHED_BYTES {
+        for page in &mut pages {
+            FactoryPage::compact(page);
+        }
+    }
     if pages.iter().map(|page| page.bytes()).sum::<usize>() > MAX_CACHED_BYTES {
         Vec::new()
     } else {
@@ -794,6 +852,29 @@ impl DeferredChunk {
         if self.pages.len() != old.pages.len() {
             return self.render();
         }
+        // One certified changed page. Patch wrappers before moving the
+        // suffix so both ranges still refer to the old buffer. Unrelated
+        // generations and resized wrappers use the general diff below.
+        if let Some(site) = &self.patch_site
+            && old
+                .publication
+                .as_ref()
+                .is_some_and(|id| Arc::ptr_eq(id, &site.prior))
+            && self.prefix.len() == old.prefix.len()
+            && self.suffix.len() == old.suffix.len()
+        {
+            let before = &old.pages[site.page].text;
+            let after = &self.pages[site.page].text;
+            let growth = after.len().saturating_sub(before.len());
+            if growth > text.capacity() - text.len() {
+                text.reserve_exact(growth + headroom(text.len() + growth));
+            }
+            let end = text.len() - self.suffix.len();
+            text.replace_range(end.., &self.suffix);
+            text.replace_range(..self.prefix.len(), &self.prefix);
+            text.replace_range(site.start..site.start + before.len(), after);
+            return text;
+        }
         let mut offset = 0;
         let mut resized = None;
         for (index, (before, after)) in old.parts().zip(self.parts()).enumerate() {
@@ -871,6 +952,109 @@ impl DeferredChunk {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oversized_page_is_rejected_before_rendering_the_wrapper() {
+        let exec = Executor::new(1);
+        let tables = std::mem::size_of::<BodyPlacement>() + std::mem::size_of::<(u32, u32)>();
+        let bodies = [(0, Arc::new("x".repeat(MAX_CACHED_BYTES - tables - 48)))];
+        RENDERED_PAGES.set(0);
+        let pages = prepare(&[], &bodies, &Names::default(), &exec, None);
+        assert!(pages.is_empty());
+        assert_eq!(RENDERED_PAGES.get(), 0);
+    }
+
+    #[test]
+    fn minimum_page_charge_fits_compact_text_with_short_names_and_crlf() {
+        let mut runtime = GeneratedModuleRuntimeNames::canonical();
+        runtime.require = "r".into();
+        runtime.module = "m".into();
+        runtime.exports = "e".into();
+        let names = Names::from_iter([(0, runtime)]);
+        let group = vec![
+            (0, Arc::new(String::new())),
+            (12, Arc::new("α\r\nβ".into())),
+        ];
+        for names in [&names, &Names::default()] {
+            let mut page = FactoryPage::render(group.clone(), names);
+            FactoryPage::compact(&mut page);
+            assert!(minimum_page_bytes(&group, names) <= page.bytes());
+        }
+    }
+
+    #[test]
+    fn compact_pages_validate_names_per_run() {
+        let exec = Executor::new(2);
+        let names = Names::default();
+        let bodies: Inputs = (0..192)
+            .map(|id| (id, Arc::new(format!("run({id});"))))
+            .collect();
+        let mut pages = prepare(&[], &bodies, &names, &exec, None);
+        for page in &mut pages {
+            FactoryPage::compact(page);
+        }
+        let mut runtime = GeneratedModuleRuntimeNames::canonical();
+        runtime.require = "custom".into();
+        let names = Names::from_iter([(0, runtime)]);
+        let next = prepare(&pages, &bodies, &names, &exec, Some(&[0, 191]));
+        assert!(Arc::ptr_eq(&pages[1], &next[1]));
+        assert!(next[0].text.contains("custom"));
+        let full = prepare(&[], &bodies, &names, &exec, None);
+        for (edited, cold) in next.iter().zip(full.iter()) {
+            assert_eq!(edited.text, cold.text);
+            assert_eq!(edited.token_input, cold.token_input);
+        }
+    }
+
+    #[test]
+    fn resized_page_splices_the_previous_publication_without_scanning_siblings() {
+        let mut dense = DensePages::default();
+        let mut pages: Vec<_> = (0..5)
+            .map(|i| FactoryPage::render(vec![(i, Arc::new("x".repeat(8192)))], &Names::default()))
+            .collect();
+        let mut old = DeferredChunk::new(0, "a\n尾".into(), 2, &pages);
+        dense.hash_entry(&mut old);
+        let exec = Executor::new(2);
+        for (index, body) in [(0, "λ"), (3, "more"), (0, "東京"), (4, "end")] {
+            let stale = old.render();
+            pages[index] = FactoryPage::render(
+                vec![(index as u32, Arc::new(body.into()))],
+                &Names::default(),
+            );
+            dense.changed = Some(index);
+            let mut new = DeferredChunk::new(0, "b\n新".into(), 2, &pages);
+            dense.begin_reflow(&mut new);
+            assert!(new.patch_site.is_some());
+            let new = Arc::new(new);
+            let hash = dense
+                .file_hash
+                .publish_digest(&new, dense.changed, &exec, || {});
+            assert_eq!(hash, xxhash_rust::xxh3::xxh3_64(new.render().as_bytes()));
+            assert_eq!(new.patch(&old, stale), new.render());
+            old = Arc::try_unwrap(new).ok().unwrap();
+        }
+    }
+    #[test]
+    fn compact_pages_keep_publication_and_rebuild_only_dirty_runs() {
+        let exec = Executor::new(2);
+        let mut bodies: Inputs = (0..50000)
+            .map(|id| (id, Arc::new("x".repeat(195))))
+            .collect();
+        let names = Names::default();
+        let mut dense = DensePages::default();
+        let pages = dense.refresh(Vec::new(), &bodies, &names, &exec, None);
+        assert_eq!(pages.len(), bodies.len().div_ceil(PAGE_SIZE));
+        assert!(dense.bytes <= MAX_CACHED_BYTES);
+        let old = pages.clone();
+        bodies[0].1 = Arc::new("a".repeat(195));
+        let next = dense.refresh(pages, &bodies, &names, &exec, Some(&[0]));
+        assert_eq!(next.len(), old.len());
+        assert!(Arc::ptr_eq(&old[1], &next[1]));
+        assert_ne!(old[0].text, next[0].text);
+        let expected = FactoryPage::render(bodies[..PAGE_SIZE].to_vec(), &names);
+        assert_eq!(next[0].text, expected.text);
+        assert_eq!(next[0].token_input, expected.token_input);
+    }
+
     use super::*;
 
     #[test]
