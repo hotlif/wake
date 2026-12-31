@@ -11,7 +11,7 @@
 //! 入口：[`codegen`]（默认 dev 可读风格）。往返 `parse → codegen → parse` 语义等价（见测试）。
 
 /// Stable emitter implementation identity for caller-owned cache keys.
-pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v8";
+pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v9";
 
 use std::error::Error;
 use std::fmt::{self, Write as _};

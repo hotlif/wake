@@ -462,7 +462,7 @@ globalThis.__wake_result=lazy.then(module=>({
         build.code
     );
     assert!(
-        build.code.contains("__wake_require__.import(7,6,!0)"),
+        build.code.contains("__wake_require__.import(7,6,1)"),
         "{}",
         build.code
     );
