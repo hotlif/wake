@@ -61,12 +61,15 @@ fn top_level_await_marks_async_subgraph() {
     );
     assert!(
         out.bundle
-            .contains("const __wake_namespace_0 = __wake_require__(2);"),
+            .contains("const __wake_namespace_0 = __wake_require__.namespace(2);"),
         "cfg 对 raw 的导入不应 await:\n{}",
         out.bundle
     );
     // runtime 换成 Promise 感知版。
-    assert!(out.bundle.contains("return cached.p || cached.exports;"));
+    assert!(
+        out.bundle
+            .contains("return __wake_require__.value(cached, internal);")
+    );
 }
 
 #[test]
@@ -304,7 +307,10 @@ fn top_level_await_in_non_incremental_bundler() {
         "static imports should use the ordered gate:\n{}",
         out.bundle
     );
-    assert!(out.bundle.contains("return cached.p || cached.exports;"));
+    assert!(
+        out.bundle
+            .contains("return __wake_require__.value(cached, internal);")
+    );
 }
 
 /// Awaiting each request separately serializes siblings. A process exit of zero
@@ -454,4 +460,192 @@ fn top_level_await_order_and_completion() {
         }
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Static evaluation stops at an abrupt dependency. A module whose own
+/// asynchronous body rejects must still let unrelated siblings begin.
+/// Dynamic imports observe the component's final result, including failures.
+#[test]
+fn top_level_await_failure_and_namespace_order() {
+    if !node_available() {
+        return;
+    }
+    let pair = "import './a.js';import './b.js';console.log('done');";
+    let cases = [
+        (
+            "await-parent",
+            pair,
+            "import './c.js';throw 'a';await 0;",
+            "await 0;await 0;throw 'b';",
+            "await 0;",
+            "err a",
+        ),
+        (
+            "sync-namespace",
+            pair,
+            "import {f} from './c.js';import './b.js';export function run(){return f()}await 0;",
+            "import {run} from './a.js';console.log(run())",
+            "export function f(){return 'foo'}",
+            "foo done ok",
+        ),
+        (
+            "then-again",
+            "for(let i=0;i<2;i++)try{console.log(await import('./a.js'))}catch(e){console.log(e)}",
+            "let n=0;export function then(ok){if(++n===1) throw 'once';ok(n)}await 0;",
+            "",
+            "",
+            "once 2 ok",
+        ),
+        (
+            "static",
+            pair,
+            "import './c.js';await 0;",
+            "console.log('sibling')",
+            "throw 'stop'",
+            "err stop",
+        ),
+        (
+            "cyclic",
+            pair,
+            "import './c.js';await 0;",
+            "console.log('sibling')",
+            "import './a.js';throw 'stop'",
+            "err stop",
+        ),
+        (
+            "own",
+            pair,
+            "import './c.js';",
+            "console.log('sibling')",
+            "throw 'stop';await 0",
+            "sibling err stop",
+        ),
+        (
+            "race",
+            pair,
+            "import './c.js';",
+            "await 0;throw 'late'",
+            "await 0;throw 'early'",
+            "err early",
+        ),
+        (
+            "race-before",
+            pair,
+            "import './c.js';",
+            "throw 'late';await 0",
+            "throw 'early';await 0",
+            "err early",
+        ),
+        (
+            "diamond",
+            pair,
+            "import './c.js';console.log('a')",
+            "import './c.js';console.log('b')",
+            "await 0;console.log('c');queueMicrotask(()=>queueMicrotask(()=>console.log('tick')))",
+            "c a b done tick ok",
+        ),
+        (
+            "reexport",
+            pair,
+            "import './c.js';import './b.js';export {f} from './c.js';",
+            "import {f} from './a.js';console.log(f())",
+            "export function f(){return 'foo'}await 0;console.log('c')",
+            "foo c done ok",
+        ),
+        (
+            "hoist",
+            pair,
+            "import './c.js';import './b.js';import {f} from './c.js';export function run(){return f()}",
+            "import {run} from './a.js';console.log(run())",
+            "export function f(){return 'foo'}await 0;console.log('c')",
+            "foo c done ok",
+        ),
+        (
+            "then",
+            pair,
+            "export function then(resolve){console.log('then');resolve(1)}await 0;console.log('a')",
+            "console.log('b')",
+            "",
+            "b a done ok",
+        ),
+        (
+            "repeat",
+            "for(let i=0;i<2;i++)try{await import('./a.js');console.log('success')}catch(e){console.log(e)}",
+            "throw 'stop'",
+            "",
+            "",
+            "stop stop ok",
+        ),
+        (
+            "catch",
+            "await import('./a.js').then(()=>console.log('success')).catch(()=>console.log('caught'))",
+            "throw 'stop'",
+            "",
+            "",
+            "caught ok",
+        ),
+        (
+            "later",
+            "const p=import('./a.js');console.log('after');await p;console.log('done')",
+            "console.log('a');await 0",
+            "",
+            "",
+            "after a done ok",
+        ),
+        (
+            "dynamic-cycle",
+            "try{await import('./a.js')}catch(e){console.log('error')}",
+            "import './b.js';await 0;throw 'fail'",
+            "import './a.js';import('./a.js').then(()=>console.log('success'),()=>console.log('failed'))",
+            "",
+            "error failed ok",
+        ),
+    ];
+    for (case, main, a, b, c, expected) in cases {
+        for minify in [false, true] {
+            for split in [false, true] {
+                let fs = MemoryFileSystem::from_files([
+                    ("main.js", main),
+                    ("a.js", a),
+                    ("b.js", b),
+                    ("c.js", c),
+                    (
+                        "load.js",
+                        "export function load(){return import('./main.js')}",
+                    ),
+                ]);
+                let mut bundle = IncrementalBundler::new(Arc::new(fs));
+                if split {
+                    bundle.enable_code_splitting();
+                }
+                if minify {
+                    bundle.enable_minify();
+                    bundle.enable_tree_shaking();
+                }
+                let out = bundle.build(Path::new(if split { "load.js" } else { "main.js" }));
+                assert!(!out.has_errors(), "{case} {:?}", out.diagnostics);
+                let dir = tempfile::tempdir().unwrap();
+                let entry = write_chunks(&out, dir.path());
+                let script = format!(
+                    "const app=require({:?});Promise.resolve({}).then(()=>console.log('ok'),e=>console.log('err',e.name||e));",
+                    entry.to_string_lossy(),
+                    if split { "app.load()" } else { "app" }
+                );
+                let result = std::process::Command::new("node")
+                    .args(["-e", &script])
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{case} {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let actual = String::from_utf8_lossy(&result.stdout)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert_eq!(actual, expected, "{case} minify={minify} split={split}");
+            }
+        }
+    }
 }

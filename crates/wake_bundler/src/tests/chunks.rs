@@ -1,5 +1,82 @@
 use super::*;
 
+// Dynamic imports of a synchronously failing factory must reject with the
+// very first exception, including falsy values. A direct CommonJS require
+// still retries after failure. Neither path exposes bookkeeping on exports.
+#[test]
+fn sync_dynamic_failure_is_cached_across_imports_but_require_can_retry() {
+    if !node_available() {
+        return;
+    }
+    for (split, minify) in [(false, false), (false, true), (true, false), (true, true)] {
+        let fs = MemoryFileSystem::from_files([
+            (
+                "index.js",
+                r#"
+              export function load(){return import('./a.js')}
+              export function nested(){return import('./parent.js')}
+              export function falsy(){return import('./empty.js')}
+              export function retry(){return require('./retry.cjs')}
+            "#,
+            ),
+            ("a.js", "globalThis.runs++;throw globalThis.failure;"),
+            (
+                "parent.js",
+                "import './a.js'; globalThis.impossible = true;",
+            ),
+            ("empty.js", "globalThis.emptyRuns++;throw undefined;"),
+            (
+                "retry.cjs",
+                "if(++globalThis.tries===1)throw globalThis.failure;module.exports=42;",
+            ),
+        ]);
+        let mut bundler = IncrementalBundler::new(Arc::new(fs));
+        if split {
+            bundler.enable_code_splitting();
+        }
+        if minify {
+            bundler.enable_minify();
+        }
+        let out = bundler.build(Path::new("index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(out.chunks.len() > 1, split);
+        let dir = tempfile::tempdir().unwrap();
+        let entry = write_chunks(&out, dir.path());
+        let result = std::process::Command::new("node")
+            .arg("-e")
+            .arg(
+                r#"
+                const a = require('node:assert/strict');
+                const app = require(process.argv[1]);
+                globalThis.runs = globalThis.emptyRuns = globalThis.tries = 0;
+                globalThis.failure = {};
+                (async () => {
+                    for (const load of [app.load, app.load, app.nested, app.nested]) {
+                        await a.rejects(load(), e => e === globalThis.failure);
+                    }
+                    for (let i = 0; i < 2; i++) await a.rejects(app.falsy(), e => e === undefined);
+                    a.equal(globalThis.runs, 1);
+                    a.equal(globalThis.emptyRuns, 1);
+                    a.equal(globalThis.impossible, undefined);
+                    a.throws(app.retry, e => e === globalThis.failure);
+                    a.equal(app.retry(), 42);
+                    a.equal(globalThis.tries, 2);
+                    process.stdout.write('ok');
+                })().catch(e => { console.error(e); process.exitCode = 1; });
+            "#,
+            )
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stdout == b"ok",
+            "split={split} minify={minify}: {}\n{}",
+            String::from_utf8_lossy(&result.stderr),
+            out.bundle
+        );
+    }
+}
+
 #[test]
 fn readable_bundle_reuses_live_getters_without_snapshotting_values() {
     for split in [false, true] {
@@ -523,7 +600,7 @@ fn inline_import_when_target_in_entry() {
     assert_eq!(out.chunks.len(), 1, "目标在 entry 闭包 → 单包");
     assert!(
         out.bundle
-            .contains("__wake_require__.promiseResolve(__wake_require__("),
+            .contains("__wake_require__.promiseResolve().then("),
         "应内联而非切 chunk:\n{}",
         out.bundle
     );

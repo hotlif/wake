@@ -368,29 +368,35 @@ function __wake_require__(id) {
 }
 "#;
 
-/// mini runtime 前半的 **async 变体**：产物含顶层 await 时启用（DESIGN §6.1.1）。
-///
-/// 与 [`PRELUDE`] 的唯一差别是 `__wake_require__`：async 模块的包装器是 `async function`，
-/// `.call(...)` 返回 Promise → 缓存该 Promise（`module.p`）并返回它，使导入方 `await` 得到
-/// 求值完毕的 `module.exports`。同步模块的返回值是 `undefined`（非 thenable），走原路径不受影响。
-/// Static imports use the ordered evaluator. Outside a cycle, even a direct
-/// request for one of its members must observe completion of its root.
-pub(crate) const PRELUDE_ASYNC: &str = r#"(function(root) {
+/// Only a failed evaluation replaces its cycle placeholder. Reading the
+/// failed record rethrows even `undefined`, without adding properties to
+/// the module namespace, the user's module object or the loader function.
+pub(crate) const PRELUDE_SYNC_IMPORT: &str = r#"(function(root) {
 var __wake_cache__ = {};
 function __wake_require__(id) {
   var cached = __wake_cache__[id];
-  if (cached && cached.cycle && cached.cycle.p)
-    return cached.cycle.p.then(function () { return cached.exports; });
-  if (cached) return cached.p || cached.exports;
-  var module = { exports: {} };
-  __wake_cache__[id] = module;
-  var r = __wake_modules__[id].call(module.exports, module, module.exports, __wake_require__);
-  if (r && typeof r.then === "function") {
-    module.evaluation = r;
-    module.p = r.then(function () { return module.exports; });
-    return module.p;
+  if (cached) return cached.exports;
+  var module = __wake_cache__[id] = { exports: {} };
+  try {
+    __wake_modules__[id].call(__WAKE_RECEIVER__, module, module.exports, __wake_require__);
+  } catch (error) {
+    if (__WAKE_RETRY__[id]) delete __wake_cache__[id];
+    else __wake_cache__[id] = { get exports() { throw error; } };
+    throw error;
   }
   return module.exports;
+}
+"#;
+
+/// Static traversals use module records. Only the public loader projects
+/// an async completion to an exports object. Both share the same cache.
+pub(crate) const PRELUDE_ASYNC: &str = r#"(function(root) {
+var __wake_cache__ = {};
+function __wake_require__(id, internal) {
+  var cached = __wake_cache__[id];
+  if (cached) return __wake_require__.value(cached, internal);
+  var module = __wake_cache__[id] = { exports: {} };
+  return __wake_require__.evaluate(id, module, __wake_modules__[id], __wake_require__, internal);
 }
 "#;
 

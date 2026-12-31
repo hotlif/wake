@@ -319,20 +319,15 @@ impl Tasks {
     pub fn slot(&self, id: TaskId) -> &Slot {
         self.0[(id.0 >> 32) as usize & (SHARD_COUNT - 1)].slot(id)
     }
-    // When a sibling still owns the page, a retirement would first copy
-    // every slot in it without freeing the underlying memo. Only reclaim
-    // from a private index or an exclusively inherited page.
-    pub fn reclaimable_slot(&mut self, id: TaskId) -> Option<&Slot> {
+    // Routine retirement skips shared pages. Explicit eviction can detach
+    // them but must never create a new task for an absent query.
+    pub fn retirement_slot(&mut self, id: TaskId, local_only: bool) -> Option<&Slot> {
         let page = &mut self.0[(id.0 >> 32) as usize & (SHARD_COUNT - 1)].0;
-        if page.local.get().is_none()
-            && !page
-                .inherited
-                .get_mut()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|p| Arc::strong_count(p) == 1)
-        {
-            return None;
+        if page.local.get().is_none() {
+            let shared = page.inherited.get_mut().unwrap().as_ref()?;
+            if Arc::strong_count(shared) > 1 && (local_only || shared.0.get(&id).is_none()) {
+                return None;
+            }
         }
         page.local().0.get(&id)
     }
@@ -380,6 +375,8 @@ mod tests {
         };
         assert_eq!(local_count(&child), 0);
         assert_eq!(local_count(&accepted), 0);
+        assert!(!child.retire_stale_task(TaskId(2)));
+        assert_eq!(local_count(&child), 0);
         child.set_input(input, 9);
         assert!(!child.retire_local_stale_value(second));
         assert_eq!(local_count(&child), 0);

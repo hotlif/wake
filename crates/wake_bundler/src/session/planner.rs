@@ -45,6 +45,13 @@ pub struct ExecutionReport {
     pub generation: u64,
     /// Reported path events, including repeated notifications before this request.
     pub events: usize,
+    /// Read attempts to rule out unreported aliases, including failures.
+    /// These are generation filesystem queries, separate from module loads.
+    pub reported_file_reads: usize,
+    /// UTF-8 bytes returned by successful alias checks, including mismatches.
+    pub reported_file_bytes: usize,
+    /// Untagged notification batches that required a conservative full rescan.
+    pub reported_rescans: usize,
     pub loads: u64,
     pub resolutions: u64,
     pub tasks: u64,
@@ -65,6 +72,14 @@ pub struct ExecutionReport {
     pub oversized_tasks: usize,
     /// Full shared table, including strings introduced by previous edits and forks.
     pub interner_bytes: usize,
+    /// Runtime input text before reclamation. A fork charges its own logical
+    /// snapshot even if the backing storage is shared with another generation.
+    pub input_bytes: usize,
+    /// Subset of input_bytes outside the current module graph.
+    pub inactive_input_bytes: usize,
+    /// Input text detached without discarding the active graph. Readers and
+    /// other sessions may still own these bytes.
+    pub retired_input_bytes: usize,
     /// Current publication, sampled only when a session target is configured.
     pub output_bytes: usize,
     /// Prior publications held by readers, sampled only with a session target.
@@ -168,6 +183,7 @@ pub(super) struct Planner {
     pub inherited: bool,
     pub pressure: bool,
     pub last: ExecutionReport,
+    pub reported: crate::incremental::ReportedWork,
     pub events: usize,
     pub structural: bool,
     pub rescan: bool,
@@ -261,6 +277,10 @@ impl BuildSession {
         let p = &mut self.planner;
         let report = &mut p.last;
         let b = &mut self.bundler;
+        let reported = std::mem::take(&mut p.reported);
+        report.reported_file_reads = reported.reads;
+        report.reported_file_bytes = reported.bytes;
+        report.reported_rescans = reported.rescans;
         report.loads = b.load_exec_count().saturating_sub(report.loads);
         report.resolutions = b.resolve_exec_count().saturating_sub(report.resolutions);
         report.tasks = b.task_exec_count().saturating_sub(report.tasks);
@@ -275,12 +295,19 @@ impl BuildSession {
             report.emitted = committed.output.updated_module_count;
             let (bytes, excess) = b.sample_interner();
             report.interner_bytes = bytes;
+            (report.input_bytes, report.inactive_input_bytes) = b.input_bytes();
+            let target = p
+                .memory_budget
+                .map(|budget| (budget, b.retained_estimate()));
+            if !excess {
+                (report.retired_input_bytes, report.retired_parses) = b.retire_inactive_inputs();
+            }
             if excess {
                 report.release_reason = Some(CacheReleaseReason::InternerGrowth);
             } else if b.excess_inactive_inputs() {
                 report.release_reason = Some(CacheReleaseReason::InactivePaths);
             }
-            if let Some(budget) = p.memory_budget {
+            if let Some((budget, before)) = target {
                 let layout = committed
                     .deferred
                     .as_ref()
@@ -288,12 +315,14 @@ impl BuildSession {
                 report.output_bytes = output_bytes(&committed.output)
                     .saturating_add(layout.map_or(0, |d| d.estimated_bytes()))
                     .saturating_add(b.map_fragments.as_ref().map_or(0, |m| m.estimated_bytes()));
-                report.estimated_bytes = b
-                    .retained_estimate()
-                    .saturating_add(bytes)
-                    .saturating_add(report.output_bytes);
+                let fixed = bytes.saturating_add(report.output_bytes);
+                report.estimated_bytes = before.saturating_add(fixed);
                 let limit = budget.saturating_sub(b.optimizer_budget.unwrap_or(0));
-                let retained = report.estimated_bytes;
+                let retained = if report.retired_input_bytes == 0 {
+                    report.estimated_bytes
+                } else {
+                    b.retained_estimate().saturating_add(fixed)
+                };
                 // If even a fresh graph exceeds the target, repeating a reset
                 // per edit cannot help. Allow bounded growth over that floor
                 // until the working set shrinks below the target again.
@@ -312,7 +341,7 @@ impl BuildSession {
                 b.release_session_cache();
                 report.released_cache = true;
             } else {
-                report.retired_parses = b.retire_stale_parses();
+                report.retired_parses += b.retire_stale_parses(report.retired_parses);
             }
         } else {
             report.reason = PlanReason::Unchanged;

@@ -287,7 +287,8 @@ pub(super) fn local_slots(data: &mut super::EmitLinkerData, edges: &ModuleEdges)
     data.deps = edges.requests.clone();
     data.dyn_chunks.clear();
     for (slot, dep) in data.deps.iter_mut().enumerate() {
-        if dep.request.kind == ModuleRequestKind::StaticImport && async_ids.contains(&dep.module_id)
+        if dep.request.kind == ModuleRequestKind::StaticImport
+            && async_ids.binary_search(&dep.module_id).is_ok()
         {
             data.async_deps.push(slot as u32);
         }

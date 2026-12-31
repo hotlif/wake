@@ -615,8 +615,15 @@ impl BuildSession {
     #[doc(hidden)]
     pub fn invalidate_reported_paths(&mut self, paths: &[PathBuf]) -> u64 {
         use crate::incremental::ReportedFile;
-        let known = match self.bundler.classify_reported_files(paths) {
-            ReportedFile::Ambiguous => return self.invalidate_filesystem(),
+        let known = match self
+            .bundler
+            .classify_reported_files(paths, &mut self.planner.reported)
+        {
+            ReportedFile::Ambiguous => {
+                self.planner.reported.rescans += 1;
+                self.planner.events = self.planner.events.saturating_add(paths.len());
+                return self.invalidate_filesystem();
+            }
             ReportedFile::Structural => false,
             ReportedFile::CurrentScript => self.committed.as_ref().is_some_and(|committed| {
                 committed.generation == self.generation && committed.output.diagnostics.is_empty()

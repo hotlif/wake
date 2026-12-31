@@ -257,6 +257,9 @@ impl Placement {
 
 struct Page {
     factory: Option<Weak<FactoryPage>>,
+    // Equal coordinates can outlive a source-content revision. The token
+    // identifies only that layout, without keeping any old page alive.
+    layout_id: Arc<()>,
     rows: Vec<Placement>,
     ordered: bool,
     independent: bool,
@@ -316,6 +319,9 @@ pub(super) struct Chunk {
     // chain. A request may use data already produced by a concurrent reader.
     previous: Option<Arc<OnceLock<Layout>>>,
     layout: Arc<OnceLock<Layout>>,
+    // If another reader still owns the same layout's JSON, its mappings
+    // already form a contiguous slice. Never pin that output for reuse.
+    previous_json: Option<Weak<String>>,
     json: OnceLock<Arc<String>>,
     ticket: OnceLock<Ticket>,
 }
@@ -402,28 +408,36 @@ impl Chunk {
     fn render(&self) -> String {
         let layout = self.layout.get_or_init(|| Layout::build(self));
         let mut last = None;
-        let ordered = self.pages.iter().all(|page| {
-            if page.rows.is_empty() {
-                return true;
-            }
-            let valid = page.ordered && last.is_none_or(|id| id < page.rows[0].id);
-            last = Some(page.rows.last().unwrap().id);
-            valid
-        });
-        let mut sorted = String::new();
-        let content = if ordered {
-            self.pages
-                .iter()
-                .map(|page| page.content())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-        } else {
+        // A paged layout has already validated ordering across page edges.
+        let ordered = layout.is_paged()
+            || self.pages.iter().all(|page| {
+                if page.rows.is_empty() {
+                    return true;
+                }
+                let valid = page.ordered && last.is_none_or(|id| id < page.rows[0].id);
+                last = Some(page.rows.last().unwrap().id);
+                valid
+            });
+        if !ordered {
+            let mut sorted = String::new();
             for (_, source) in self.sources() {
                 append_source(&mut sorted, source);
             }
-            vec![sorted.as_str()]
-        };
-        layout.render(&self.file, &content)
+            return layout.render(&self.file, &[&sorted], None);
+        }
+        let mut content = Vec::with_capacity(self.pages.len());
+        for page in &self.pages {
+            let text = page.content();
+            if !text.is_empty() {
+                content.push(text);
+            }
+        }
+        let previous = self.previous_json.as_ref().and_then(Weak::upgrade);
+        layout.render(
+            &self.file,
+            &content,
+            previous.as_ref().map(|json| json.as_str()),
+        )
     }
 }
 
@@ -537,7 +551,7 @@ impl<'a> MapPass<'a> {
             }
             let same_count = prior.is_some_and(|old| old.rows.len() == items.len());
             let mut reuse_page = factory.is_none() && same_count;
-            same_layout &= same_count;
+            let mut same_page_layout = same_count;
             same_sources &= same_count;
             let mut rows = Vec::with_capacity(items.len());
             for (i, (item, &start)) in items.iter().zip(positions).enumerate() {
@@ -582,11 +596,12 @@ impl<'a> MapPass<'a> {
                 if reuse_page && !old.is_some_and(|old| row.identical(old)) {
                     reuse_page = false;
                 }
-                if !reuse_page && same_layout && !old.is_some_and(|old| row.same_layout(old)) {
-                    same_layout = false;
+                if !reuse_page && same_page_layout && !old.is_some_and(|old| row.same_layout(old)) {
+                    same_page_layout = false;
                 }
                 rows.push(row);
             }
+            same_layout &= same_page_layout;
             if reuse_page && let Some(old) = prior {
                 pages.push(old.clone());
                 continue;
@@ -608,6 +623,10 @@ impl<'a> MapPass<'a> {
                 && rows.windows(2).all(|w| w[0].end <= w[1].start);
             pages.push(Arc::new(Page {
                 factory: factory.map(Arc::downgrade),
+                layout_id: prior
+                    .filter(|_| same_page_layout)
+                    .map(|old| old.layout_id.clone())
+                    .unwrap_or_else(|| Arc::new(())),
                 rows,
                 ordered,
                 independent,
@@ -638,6 +657,7 @@ impl<'a> MapPass<'a> {
             layout: previous_layout
                 .map(|old| old.layout.clone())
                 .unwrap_or_default(),
+            previous_json: previous_layout.and_then(|old| old.json.get().map(Arc::downgrade)),
             json: OnceLock::new(),
             ticket: OnceLock::new(),
         };
@@ -813,6 +833,7 @@ mod tests {
             fs.insert(format!("m{i}.js"), format!("console.log('{i}');"));
         }
         fs.insert("app.js", entry);
+        fs.insert("m0.js", "/*a*/ console.log('0');");
         let options = BuildOptions {
             source_map: true,
             code_splitting: true,
@@ -823,7 +844,8 @@ mod tests {
         let (_, deferred, before) = session.build_for_dev_server_lazy(req.clone());
         assert!(deferred.is_none());
         let first = before.get(0).unwrap();
-        fs.insert("m0.js", "console.log('x');");
+        // The erased comment keeps source positions but needs a JSON escape.
+        fs.insert("m0.js", "/*\"*/ console.log('x');");
         session.invalidate_paths(&["m0.js".into()], false);
         let (_, _, after) = session.build_for_dev_server_lazy(req.clone());
         let pages = &after.0[&0].pages;
@@ -837,12 +859,91 @@ mod tests {
             1
         );
         let actual = after.get(0).unwrap();
-        assert_ne!(first, actual);
-        let mut clean = BuildSession::new(fs, options);
-        let expected = clean.build_for_dev_server_shared(req).0;
+        assert_eq!(first.len() + 1, actual.len());
+        assert!(
+            after.0[&0]
+                .previous_json
+                .as_ref()
+                .unwrap()
+                .upgrade()
+                .is_some()
+        );
+        let mut clean = BuildSession::new(fs.clone(), options);
+        let expected = clean.build_for_dev_server_shared(req.clone()).0;
         assert_eq!(
             actual.as_ref(),
             expected.entry().source_map.as_ref().unwrap()
+        );
+
+        // Drop both readers before the next first read. The old JSON must
+        // be collectible, and the paged path must produce the same suffix.
+        fs.insert("m0.js", "/*a*/ console.log('0');");
+        session.invalidate_paths(&["m0.js".into()], false);
+        let restored = session.build_for_dev_server_lazy(req).2;
+        drop(actual);
+        drop(after);
+        assert!(
+            restored.0[&0]
+                .previous_json
+                .as_ref()
+                .unwrap()
+                .upgrade()
+                .is_none()
+        );
+        assert_eq!(restored.get(0).unwrap(), first);
+    }
+
+    #[test]
+    fn restored_edits_do_not_accumulate_vlq_work_on_the_next_width_change() {
+        let fs = Arc::new(MemoryFileSystem::default());
+        let mut entry = String::new();
+        for id in 0..512 {
+            entry.push_str(&format!("import './m{id}.js';"));
+            fs.insert(format!("m{id}.js"), "console.log('a');");
+        }
+        fs.insert("app.js", entry);
+        let mut options = BuildOptions {
+            source_map: true,
+            module_hot: true,
+            tree_shaking: true,
+            code_splitting: true,
+            css_in_js: true,
+            ..Default::default()
+        };
+        options.jsx.development = true;
+        let req = BuildRequest::new("app.js");
+        let mut session = BuildSession::new(fs.clone(), options.clone());
+        let warm = session
+            .build_for_dev_server_lazy(req.clone())
+            .2
+            .get(0)
+            .unwrap();
+        // Every edit replaces the source page, even when the contents return
+        // to their initial value. Drop every previous snapshot immediately.
+        for id in (0..512).step_by(64) {
+            let path = PathBuf::from(format!("m{id}.js"));
+            for c in ["b", "a"] {
+                fs.insert(&path, format!("console.log('{c}');"));
+                session.invalidate_paths(std::slice::from_ref(&path), false);
+                let maps = session.build_for_dev_server_lazy(req.clone()).2;
+                super::super::RESOLVED_SOURCES.set(0);
+                let actual = maps.get(0).unwrap();
+                assert_eq!(super::super::RESOLVED_SOURCES.get(), 0);
+                assert_eq!(actual == warm, c == "a");
+            }
+        }
+        fs.insert("m0.js", "console.log('bb');");
+        session.invalidate_paths(&["m0.js".into()], false);
+        let maps = session.build_for_dev_server_lazy(req.clone()).2;
+        super::super::RESOLVED_SOURCES.set(0);
+        let actual = maps.get(0).unwrap();
+        let resolved = super::super::RESOLVED_SOURCES.get();
+        assert_eq!(resolved, 64, "only the first page has new delta inputs");
+        assert_eq!(*actual, canonical_map(&maps.0[&0]));
+        let mut cold = BuildSession::new(fs, options);
+        assert_eq!(
+            actual,
+            cold.build_for_dev_server_lazy(req).2.get(0).unwrap()
         );
     }
 

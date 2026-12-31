@@ -181,6 +181,7 @@ pub(super) fn finalize_requests(
     // The sealing pass preserves source order. The replacement walk runs
     // backwards, so collect the ordered dependencies before consuming sites.
     let mut first_static = None;
+    let mut bindings = HashSet::new();
     let mut dependencies = Vec::new();
     if facts.ordered_async_evaluation {
         for &site in &nodes {
@@ -203,7 +204,7 @@ pub(super) fn finalize_requests(
             if let Some(TypedFinalModuleTarget::Internal { module_id, .. }) =
                 resolved_target(resolved, specifier, TypedModuleRequestKind::StaticImport)
             {
-                first_static.get_or_insert(site);
+                first_static.get_or_insert(program.node(site).unwrap().origin());
                 dependencies.push(module_id.0);
             }
         }
@@ -301,7 +302,7 @@ pub(super) fn finalize_requests(
             TypedGeneratedModuleRequestRole::Value
         };
         let origin = program.node(node).expect("request node").origin();
-        let mut replacement = match kind {
+        let replacement = match kind {
             TypedModuleRequestKind::StaticImport => {
                 if arguments.len() != 1 {
                     return Err(module_error(
@@ -312,6 +313,30 @@ pub(super) fn finalize_requests(
                 }
                 report.lowered_static_requests += 1;
                 let namespace = request_namespace_symbol(program, node);
+                // Only move an entire generated namespace declaration. Arbitrary
+                // expressions and CJS interop still run after dependency evaluation.
+                if facts.ordered_async_evaluation
+                    && namespace.is_some()
+                    && matches!(
+                        target,
+                        TypedFinalModuleTarget::Internal {
+                            async_dependency: true,
+                            ..
+                        } | TypedFinalModuleTarget::Internal { is_esm: true, .. }
+                    )
+                    && let Some(decl) = program
+                        .node(node)
+                        .and_then(IrNode::parent)
+                        .and_then(|p| program.node(p.parent()))
+                        .and_then(IrNode::parent)
+                    && let Some(IrNodeData::VariableDeclaration { declarations, .. }) =
+                        program.node(decl.parent()).map(IrNode::data)
+                    && program
+                        .list(*declarations)
+                        .is_some_and(|l| l.items().len() == 1)
+                {
+                    bindings.insert(decl.parent());
+                }
                 let namespace_interop = namespace.is_some_and(|symbol| {
                     plan.namespace_requires_interop(symbol)
                         && !matches!(
@@ -376,10 +401,6 @@ pub(super) fn finalize_requests(
                 )?
             }
         };
-        if first_static == Some(node) {
-            replacement.root =
-                enter_static_dependencies(program, plan, origin, &dependencies, replacement.root)?;
-        }
         program.replace_node(node, replacement.root)?;
         if let (Some(target_node), TypedFinalModuleTarget::Internal { module_id, .. }) =
             (replacement.target_node, &target)
@@ -391,6 +412,23 @@ pub(super) fn finalize_requests(
                 specifier: specifier.clone(),
                 kind,
             });
+        }
+    }
+    if let Some(origin) = first_static {
+        let gate = enter_static_dependencies(program, plan, origin, &dependencies)?;
+        let body = super::program_body(program)?;
+        let prefix = super::directive_prefix_len(program, body);
+        if bindings.is_empty() {
+            program.splice_list(body, prefix..prefix, &[gate])?;
+        } else {
+            let mut statements = program.take_program_statements(body);
+            let (mut early, late): (Vec<_>, Vec<_>) = statements
+                .drain(prefix..)
+                .partition(|id| bindings.contains(id));
+            statements.append(&mut early);
+            statements.push(gate);
+            statements.extend(late);
+            program.splice_list(body, 0..0, &statements)?;
         }
     }
     Ok(())
@@ -482,15 +520,13 @@ struct FinalizedModuleRequest {
     target_node: Option<NodeId>,
 }
 
-// The gate lives at an existing static request, after directives and
-// namespace initialization. A back edge with no pending child must not add
-// even one await tick. Keep all synthetic code in typed IR for source maps.
+// The generator continuation of a synchronous importer resumes in the same
+// job as the last dependency. Only a genuine TLA body may incur an await tick.
 fn enter_static_dependencies(
     program: &mut TypedProgram,
     plan: &TypedModulePlan,
     origin: IrOrigin,
     deps: &[u32],
-    loaded: NodeId,
 ) -> Result<NodeId, TypedModuleError> {
     let f = SyntheticFactory::new(program);
     let require = binding_reference(&f, &plan.runtime.internal_require)?;
@@ -501,22 +537,16 @@ fn enter_static_dependencies(
         .collect::<Result<Vec<_>, _>>()?;
     let module = || binding_reference(&f, &plan.runtime.module);
     let test = f.call(enter, vec![module()?, f.array(ids)?])?;
-    let argument = f.member(module()?, "waiting")?;
     let wait = f
         .program
         .borrow_mut()
         .append_detached_node_with(derived_origin(origin), |_| {
-            Ok(IrNodeData::AwaitExpression { argument })
+            Ok(IrNodeData::YieldExpression {
+                argument: None,
+                delegate: false,
+            })
         })?;
-    let gate = f.logical(LogicalOperator::And, test, wait)?;
-    let result =
-        f.program
-            .borrow_mut()
-            .append_detached_node_with(derived_origin(origin), |builder| {
-                let expressions = builder.list(ChildRole::SequenceItems, [gate, loaded])?;
-                Ok(IrNodeData::SequenceExpression { expressions })
-            })?;
-    Ok(result)
+    Ok(f.expression_statement(f.logical(LogicalOperator::And, test, wait)?)?)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -554,12 +584,13 @@ fn final_static_request(
         TypedFinalModuleTarget::Internal {
             module_id,
             async_dependency,
+            is_esm,
             ..
         } => {
             let id = factory.number(f64::from(module_id.0))?;
             let require = binding_reference(&factory, &plan.runtime.internal_require)?;
-            let require = if *async_dependency && load == StaticLoad::Scheduled {
-                report.requires_async_module = true;
+            let require = if (*async_dependency || *is_esm) && load == StaticLoad::Scheduled {
+                report.requires_async_module |= *async_dependency;
                 factory.member(require, "namespace")?
             } else {
                 require
@@ -635,7 +666,12 @@ fn final_dynamic_request(
                     (external, resolve)
                 };
                 let loaded = factory.call(external, vec![source])?;
-                let promise = factory.call(resolve, vec![loaded])?;
+                // import() always returns a promise, even if the factory throws.
+                // Defer the load so reentrant imports cannot see a partial record.
+                let ready = factory.call(resolve, vec![])?;
+                let then = factory.member(ready, "then")?;
+                let thunk = ordinary_function_expression(&factory, &[], loaded)?;
+                let promise = factory.call(then, vec![thunk])?;
                 let then = factory.member(promise, "then")?;
                 let namespace = namespace_interop_function(&factory, plan)?;
                 let call = factory.call(then, vec![namespace])?;
@@ -668,7 +704,13 @@ fn final_dynamic_request(
                 let require = binding_reference(&factory, &plan.runtime.internal_require)?;
                 let import = factory.member(require, "import")?;
                 let chunk = factory.number(f64::from(chunk.0))?;
-                let call = factory.call(import, vec![chunk, id])?;
+                // Project ESM directly. Wrapping after Promise resolution would
+                // turn a user-exported then() result into a CJS default export.
+                let mut args = vec![chunk, id];
+                if *is_esm {
+                    args.push(factory.boolean(true)?);
+                }
+                let call = factory.call(import, args)?;
                 set_derived_origin(&factory, call, origin).map(|root| FinalizedModuleRequest {
                     root,
                     target_node: Some(id),
@@ -679,7 +721,12 @@ fn final_dynamic_request(
                 plan.runtime_capabilities.promise_resolve = true;
                 let resolve = binding_reference(&factory, &plan.runtime.internal_require)?;
                 let resolve = factory.member(resolve, "promiseResolve")?;
-                let promise = factory.call(resolve, vec![loaded])?;
+                // import() always returns a promise, even if the factory throws.
+                // Defer the load so reentrant imports cannot see a partial record.
+                let ready = factory.call(resolve, vec![])?;
+                let then = factory.member(ready, "then")?;
+                let thunk = ordinary_function_expression(&factory, &[], loaded)?;
+                let promise = factory.call(then, vec![thunk])?;
                 let call = if *is_esm {
                     promise
                 } else {

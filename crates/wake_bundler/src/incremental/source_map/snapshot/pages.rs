@@ -2,9 +2,9 @@
 //! can move a run by any number of lines without changing the bytes in it.
 //! Source, original position and name deltas still flow from run to run.
 use super::super::{merge_placements, source_locations};
-use super::{Chunk, Page, dev};
+use super::{Chunk, dev};
 use std::ops::Range;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use wake_common::FxHashMap;
 use wake_ecma_codegen::{SourceMap, sourcemap::MappingDeltas};
 
@@ -20,10 +20,13 @@ pub(super) struct Layout {
     bytes: std::sync::OnceLock<usize>,
     header: Arc<Header>,
     runs: Vec<(usize, Arc<Run>)>,
+    // Everything after the source contents is invariant across this layout,
+    // even when escaping changes the byte count of a source or the file name.
+    suffix_bytes: usize,
 }
 
 struct Run {
-    page: Weak<Page>,
+    layout_id: Arc<()>,
     // First-use order, including names on anchors replaced by a fence.
     names: Vec<String>,
     indices: Vec<u32>,
@@ -77,6 +80,7 @@ impl Layout {
         });
         let mappings = json.len();
         Layout {
+            suffix_bytes: mappings - content,
             bytes: Default::default(),
             header: Arc::new(Header {
                 json,
@@ -89,18 +93,18 @@ impl Layout {
         }
     }
 
-    pub(super) fn render(&self, file: &str, content: &[&str]) -> String {
+    pub(super) fn is_paged(&self) -> bool {
+        !self.runs.is_empty()
+    }
+
+    pub(super) fn render(&self, file: &str, content: &[&str], previous: Option<&str>) -> String {
         let header = &self.header;
-        let total = header.json.len() - header.file.len()
+        let total = header.content - header.file.len()
             + file.len()
             + 2
             + content.iter().map(|s| s.len()).sum::<usize>()
             + content.len().saturating_sub(1)
-            + self
-                .runs
-                .iter()
-                .map(|(gap, run)| gap + run.encoded.len())
-                .sum::<usize>();
+            + self.suffix_bytes;
         let mut out = String::with_capacity(total);
         out.push_str(&header.json[..header.file.start]);
         wake_ecma_codegen::sourcemap::json_string(&mut out, file);
@@ -110,6 +114,10 @@ impl Layout {
                 out.push(',');
             }
             out.push_str(page);
+        }
+        if let Some(previous) = previous {
+            out.push_str(&previous[previous.len() - self.suffix_bytes..]);
+            return out;
         }
         out.push_str(&header.json[header.content..header.mappings]);
         for (gap, run) in &self.runs {
@@ -146,6 +154,7 @@ impl Chunk {
     fn encode_pages(&self, old: Option<&Layout>) -> Option<Layout> {
         let mut runs = Vec::with_capacity(self.pages.len());
         let mut state = MappingDeltas::default();
+        let mut mapping_bytes = 0;
         let mut index = 0u32;
         let mut end = 0;
         let mut header = SourceMap::new();
@@ -159,10 +168,11 @@ impl Chunk {
             index += page.rows.len() as u32;
             let prior = old.map(|old| &old.runs[i].1);
             if let Some(previous) = prior
-                && previous.page.as_ptr() == Arc::as_ptr(page)
+                && Arc::ptr_eq(&previous.layout_id, &page.layout_id)
                 && previous.incoming == state
             {
                 state = previous.outgoing;
+                mapping_bytes += gap + previous.encoded.len();
                 runs.push((gap, previous.clone()));
                 continue;
             }
@@ -222,10 +232,11 @@ impl Chunk {
                 name_count,
                 &mut |src, offset| locations[(src - first) as usize][&offset],
             );
+            mapping_bytes += gap + encoded.len();
             runs.push((
                 gap,
                 Arc::new(Run {
-                    page: Arc::downgrade(page),
+                    layout_id: page.layout_id.clone(),
                     names: map.names,
                     indices,
                     incoming,
@@ -264,6 +275,7 @@ impl Chunk {
             })
         };
         Some(Layout {
+            suffix_bytes: header.json.len() - header.content + mapping_bytes,
             header,
             runs,
             bytes: Default::default(),

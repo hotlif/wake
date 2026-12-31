@@ -252,30 +252,31 @@ impl Engine {
     /// handle can reconstruct it. Current values, inputs and one-shot graphs
     /// are ineligible. A fork or active reader keeps its own immutable value.
     pub fn retire_stale_value<T>(&mut self, vc: Vc<T>) -> bool {
-        self.retire_memo(vc, false)
+        self.retire_memo(vc.raw(), false)
+    }
+
+    /// Equivalent to [`Self::retire_stale_value`] for a known query key.
+    /// A cache owner need not evaluate a discarded query to recover its handle.
+    pub fn retire_stale_task(&mut self, id: TaskId) -> bool {
+        self.retire_memo(RawVc::Task(id), false)
     }
 
     /// Best-effort eviction for routine cache maintenance. Unlike explicit
     /// retirement, never copy a shared index just to discard a memo.
     pub fn retire_local_stale_value<T>(&mut self, vc: Vc<T>) -> bool {
-        self.retire_memo(vc, true)
+        self.retire_memo(vc.raw(), true)
     }
 
-    fn retire_memo<T>(&mut self, vc: Vc<T>, local_only: bool) -> bool {
-        let RawVc::Task(id) = vc.raw() else {
+    fn retire_memo(&mut self, raw: RawVc, local_only: bool) -> bool {
+        let RawVc::Task(id) = raw else {
             return false;
         };
         if self.one_shot {
             return false;
         }
         let revision = self.revision();
-        let slot = if local_only {
-            let Some(slot) = self.tasks.reclaimable_slot(id) else {
-                return false;
-            };
-            slot
-        } else {
-            self.tasks.slot(id)
+        let Some(slot) = self.tasks.retirement_slot(id, local_only) else {
+            return false;
         };
         let Some(claim) = slot.claim(revision) else {
             return false;
@@ -775,6 +776,23 @@ mod retained_tests {
     use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     use crate::worker::flow::Completions;
+
+    #[test]
+    fn explicit_retirement_never_registers_a_missing_query_or_retires_the_current_value() {
+        let mut engine = Engine::new();
+        let id = TaskId(1);
+        assert!(!engine.retire_stale_task(id));
+        let input = engine.new_input(4u64);
+        let value = engine.enter(|| query(id, move || *input.read() + 1));
+        assert!(!engine.retire_stale_task(id));
+        let fork = engine.fork();
+        engine.set_input(input, 7);
+        assert!(engine.retire_stale_task(id));
+        assert!(!engine.retire_stale_task(id));
+        assert_eq!(engine.enter(|| *value.read()), 8);
+        assert_eq!(fork.enter(|| *value.read()), 5);
+        assert_eq!(fork.exec_count(), 0);
+    }
 
     #[test]
     fn retired_values_rebuild_on_demand_and_do_not_invalidate_forks_and_readers() {

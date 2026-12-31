@@ -68,14 +68,7 @@ impl<'a> Plan<'a> {
             for dep in &edge.requests {
                 let target = dep.module_id;
                 let key = layout.ids[&target].as_str();
-                let module = &modules[&target];
-                if dep.request.kind == ModuleRequestKind::Require
-                    && !module.block_info.is_some_and(|info| info.is_esm)
-                    && !matches!(
-                        module.path.extension().and_then(|ext| ext.to_str()),
-                        Some("mjs" | "mts")
-                    )
-                {
+                if super::retryable_commonjs(dep, modules) {
                     commonjs.insert(key);
                 }
                 let chunk = layout.graph.module_chunk[&target];

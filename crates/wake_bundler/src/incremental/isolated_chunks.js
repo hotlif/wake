@@ -7,7 +7,7 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
   var records = plan.records, layers = plan.index.layers, deps = plan.index.deps;
   var W = { publicPath: plan.path, require: require, register: register };
 
-  W.lookup = function (id) { return instances[id].module; };
+  W.lookup = function (id) { return instances[id] && instances[id].module; };
   function register(batch) {
     Object.assign(factories, batch);
   }
@@ -27,19 +27,18 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
       };
       local.namespace = function (slot) { return require.namespace(target(slot)[0]); };
     }
-    local.import = function (_, slot) {
+    local.import = function (_, slot, esm) {
       var pair = target(slot);
-      return require.import(pair[1], pair[0]);
+      return require.import(pair[1], pair[0], esm);
     };
     return local;
   }
 
-  function require(id) {
+  function require(id, internal) {
     var hit = instances[id];
     if (hit) {
       if (hit.failed) throw hit.error;
-      if (hit.module.cycle && hit.module.cycle.p)
-        return hit.module.cycle.p.then(function () { return hit.module.exports; });
+      if (require.evaluate) return require.value(hit.module, internal);
       return hit.pending || hit.module.exports;
     }
     var factory = factories[id];
@@ -49,6 +48,7 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     // imports run in a later turn and join the same async evaluation, if any.
     var instance = instances[id] = { module: module };
     try {
+      if (require.evaluate) return require.evaluate(id, module, factory, localRequire(id), internal);
       var result = factory.call(module.exports, module, module.exports, localRequire(id));
       if (result && typeof result.then === "function") {
         module.evaluation = result;
@@ -327,7 +327,7 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     return acquire(record.file, id, "script", record.hashes[record.file]);
   }
 
-  require.import = function (cid, id) {
+  require.import = function (cid, id, esm) {
     var ordered = closure(cid), maps = [], owned = [], styled = [];
     ordered.forEach(function (key) {
       var layer = layers[key];
@@ -388,6 +388,7 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     }).then(function () {
       release(true);
       var value = require(id);
+      if (esm) return value;
       return value && typeof value.then === "function" ? value.then(interopStar) : interopStar(value);
     }, function (error) {
       open = false;

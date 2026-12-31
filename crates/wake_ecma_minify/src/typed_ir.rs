@@ -1992,6 +1992,19 @@ impl TypedProgram {
         self.validate_node_grammar(parent)
     }
 
+    /// Move statements into another body without cloning their names, request sites
+    /// or source origins. Only valid during a structural rewrite of the program.
+    pub(crate) fn take_program_statements(&mut self, body: ListId) -> Vec<NodeId> {
+        let list = &mut self.lists[body.index()];
+        assert_eq!(list.parent, self.root);
+        let statements = std::mem::take(&mut list.items);
+        for &id in &statements {
+            self.nodes[id.index()].parent = None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        statements
+    }
+
     /// Replace a range of a stable child list with detached node IDs.
     pub fn splice_list(
         &mut self,

@@ -1335,17 +1335,29 @@ fn finalize_typed_modules_in_place(
     rewrite_resource_urls(program, facts)?;
     insert_esmodule_marker(program, plan, facts.no_esmodule)?;
     finalize_runtime_sentinels(program, plan, facts.ordered_async_evaluation)?;
-    if facts.ordered_async_evaluation {
-        // An async wrapper that completed synchronously (e.g. an SCC back edge)
-        // must not force its importer to suspend. Only successful completion
-        // reaches this point, so a thrown body still propagates via its promise.
-        let body = program_body(program)?;
-        let end = program.list(body).expect("program body").items().len();
+    if facts.ordered_async_evaluation && report.lowered_static_requests > 0 {
+        // Keep the whole lexical environment, including export getters and TDZ
+        // bindings, alive across the single dependency suspension. A generator
+        // lets the runtime resume synchronous ancestors without a Promise job.
+        let list = program_body(program)?;
+        let statements = program.take_program_statements(list);
         let f = SyntheticFactory::new(program);
+        let function = f.function_expression(&[], statements)?;
+        let mut data = f.program.borrow().node(function).unwrap().data().clone();
+        if let IrNodeData::Function {
+            is_generator,
+            is_async,
+            ..
+        } = &mut data
+        {
+            *is_generator = true;
+            *is_async = plan.has_top_level_await;
+        }
+        f.program.borrow_mut().replace_node_data(function, data)?;
         let module = binding_reference(&f, &plan.runtime.module)?;
-        let done = f.member(module, "done")?;
-        let mark = f.expression_statement(f.assignment(done, f.boolean(true)?)?)?;
-        program.splice_list(body, end..end, &[mark])?;
+        let steps = f.member(module, "steps")?;
+        let install = f.expression_statement(f.assignment(steps, function)?)?;
+        program.splice_list(list, 0..0, &[install])?;
     }
     validate_no_pending_module_requests(program, plan)?;
     plan.finalized = true;
@@ -1744,17 +1756,18 @@ fn allocate_namespace_binding(
 fn contains_top_level_await(program: &TypedProgram) -> Result<bool, TypedModuleError> {
     // Arena order cannot establish reachability, but absence proves that no
     // live node can match. Only walk from the root when there is a candidate.
-    if !program
-        .nodes()
-        .iter()
-        .any(|node| matches!(node.data(), IrNodeData::AwaitExpression { .. }))
-    {
+    if !program.nodes().iter().any(|node| {
+        matches!(
+            node.data(),
+            IrNodeData::AwaitExpression { .. } | IrNodeData::ForOfStatement { is_await: true, .. }
+        )
+    }) {
         return Ok(false);
     }
     for node in program.preorder_validated()? {
         if !matches!(
             program.node(node).expect("validated node").data(),
-            IrNodeData::AwaitExpression { .. }
+            IrNodeData::AwaitExpression { .. } | IrNodeData::ForOfStatement { is_await: true, .. }
         ) {
             continue;
         }

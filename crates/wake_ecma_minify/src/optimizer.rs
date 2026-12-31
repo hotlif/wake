@@ -24,7 +24,7 @@ impl From<wake_ecma_ast::DependencyKind> for ModuleRequestKind {
 }
 
 /// Bump whenever pass semantics, ordering, or fingerprint inputs change.
-pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v45";
+pub const PIPELINE_VERSION: &str = "wake-closure-minifier-v46";
 
 /// Use lowering's binding identities for debugger previews, including aliases and shadowing.
 pub fn aot_state_bindings(
