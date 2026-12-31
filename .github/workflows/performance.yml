@@ -1,6 +1,8 @@
 name: Performance
+run-name: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '[full ci]')) && 'Skip PR benchmarks' || format('Performance {0}', github.sha) }}
 
 on:
+  merge_group:
   pull_request:
   push:
     branches: [canary]

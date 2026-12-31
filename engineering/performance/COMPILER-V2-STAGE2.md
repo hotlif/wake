@@ -1,6 +1,6 @@
 # Wake 编译器 V2 第二阶段复测
 
-以[第一阶段](COMPILER-V2.md)的最终工作区为直接对照。其补丁基于 `6e48502`，SHA-256 为 `4c63bfab6f580bc980abdba38d7750e00c6ba386466406960963a1f10b55aade`。另用原始提交的二进制独立复测。具体决策见 [ADR 0125](../decisions/0125-compiler-session.md)。
+以[第一阶段](COMPILER-V2.md)的最终工作区为直接对照。其补丁基于 `6e48502`，SHA-256 为 `4c63bfab6f580bc980abdba38d7750e00c6ba386466406960963a1f10b55aade`。另用原始提交的二进制独立复测。具体决策见 [ADR 0126](../decisions/0126-compiler-session.md)。
 
 ## 结果
 

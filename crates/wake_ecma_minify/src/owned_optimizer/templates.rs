@@ -198,12 +198,16 @@ fn same_module_policy(a: &TypedModuleOptions, b: &TypedModuleOptions) -> bool {
         module_id,
         preserve_all_exports,
         export_stars,
+        removable_requests,
+        associated_request,
         observed_export_names,
         linker_liveness,
     } = a;
     *mode == b.mode
         && *preserve_all_exports == b.preserve_all_exports
         && *export_stars == b.export_stars
+        && *removable_requests == b.removable_requests
+        && *associated_request == b.associated_request
         && *observed_export_names == b.observed_export_names
         && linker_liveness.roots.len() == b.linker_liveness.roots.len()
         && linker_liveness

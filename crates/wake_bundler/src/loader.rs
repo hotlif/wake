@@ -64,6 +64,7 @@ impl Default for LoadOptions {
 /// 一次加载结果：JS 模块源码 + 源类型 + 可选带外产物。
 #[derive(Clone)]
 pub(crate) struct Loaded {
+    pub associated_style: Option<String>,
     pub css_warnings: Box<[wake_common::Diagnostic]>,
     pub source: std::sync::Arc<str>,
     pub source_type: SourceType,
@@ -104,6 +105,7 @@ pub(crate) fn load_source(
             push_js_string(&mut source, &url);
             source.push_str(";\n");
             Ok(Loaded {
+                associated_style: None,
                 css_warnings: Default::default(),
                 source: source.into(),
                 source_type: SourceType::Module,
@@ -113,6 +115,7 @@ pub(crate) fn load_source(
             })
         } else {
             Ok(Loaded {
+                associated_style: None,
                 css_warnings: Default::default(),
                 source: asset_to_js_module(path, &bytes).into(),
                 source_type: SourceType::Module,
@@ -158,6 +161,7 @@ pub(crate) fn load_source(
                 source.push_str(&polyfilled.runtime);
                 push_css_module_exports(&mut source, &exports);
                 Ok(Loaded {
+                    associated_style: None,
                     css_warnings: polyfilled.warnings,
                     source: source.into(),
                     source_type: SourceType::Module,
@@ -177,6 +181,7 @@ pub(crate) fn load_source(
                     source.push_str("export default __wake_css__;\n");
                 }
                 Ok(Loaded {
+                    associated_style: None,
                     css_warnings: polyfilled.warnings,
                     source: source.into(),
                     source_type: SourceType::Module,
@@ -187,6 +192,7 @@ pub(crate) fn load_source(
             }
         } else if is_json_path(path) {
             Ok(Loaded {
+                associated_style: None,
                 css_warnings: Default::default(),
                 source: json_to_js_module(&text).into(),
                 source_type: SourceType::Module,
@@ -196,6 +202,7 @@ pub(crate) fn load_source(
             })
         } else if is_raw_path(path) {
             Ok(Loaded {
+                associated_style: None,
                 css_warnings: Default::default(),
                 source: raw_to_js_module(&text).into(),
                 source_type: SourceType::Module,
@@ -210,39 +217,42 @@ pub(crate) fn load_source(
                     .is_some_and(|dir| dir.ends_with("wake-polyfill/modules"));
             let dependencies = opts.dependency_resolver.is_some()
                 && crate::incremental::dependency_center::may_lower(&text);
-            if !polyfill && !dependencies && !opts.auto_import_style.may_transform(path) {
-                return Ok(Loaded {
-                    css_warnings: Default::default(),
-                    source: text,
-                    source_type: source_type_for(path),
-                    assets: Vec::new(),
-                    css: None,
-                    local_classes: None,
-                });
-            }
-            let mut source = text.to_string();
-            if let Some(split) = opts.browser_polyfills
-                && let Some(dir) = path.parent()
-                && dir.ends_with("wake-polyfill/modules")
-                && let Some(module) = path.file_stem().and_then(|s| s.to_str())
-                && let Some(guarded) =
-                    wake_transform_ecma_polyfill::browser_entry(module, &source, split)
-            {
-                source = guarded;
-            }
-            if let Some((resolver, platform)) = &opts.dependency_resolver {
-                crate::incremental::dependency_center::lower(
-                    &mut source,
-                    path,
-                    source_type_for(path),
-                    resolver,
-                    *platform,
-                )?;
-            }
-            opts.auto_import_style.transform(fs, path, &mut source);
+            // Styles attach a resource edge without changing JavaScript.
+            // Keep the original buffer even for non-entry component modules.
+            let source = if polyfill || dependencies {
+                let mut source = text.to_string();
+                if let Some(split) = opts.browser_polyfills
+                    && let Some(dir) = path.parent()
+                    && dir.ends_with("wake-polyfill/modules")
+                    && let Some(module) = path.file_stem().and_then(|s| s.to_str())
+                    && let Some(guarded) =
+                        wake_transform_ecma_polyfill::browser_entry(module, &source, split)
+                {
+                    source = guarded;
+                }
+                if dependencies && let Some((resolver, platform)) = &opts.dependency_resolver {
+                    crate::incremental::dependency_center::lower(
+                        &mut source,
+                        path,
+                        source_type_for(path),
+                        resolver,
+                        *platform,
+                    )?;
+                }
+                source.into()
+            } else {
+                text
+            };
             Ok(Loaded {
+                associated_style: match &opts.dependency_resolver {
+                    Some((_, crate::BuildPlatform::Node)) => None,
+                    Some((resolver, _)) => opts
+                        .auto_import_style
+                        .resolve_with(fs, path, |root| resolver.package_name_at(root)),
+                    None => opts.auto_import_style.resolve_style(fs, path),
+                },
                 css_warnings: Default::default(),
-                source: source.into(),
+                source,
                 source_type: source_type_for(path),
                 assets: Vec::new(),
                 css: None,

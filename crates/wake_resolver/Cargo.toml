@@ -16,6 +16,7 @@ rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 fancy-regex.workspace = true
+glob.workspace = true
 xxhash-rust.workspace = true
 
 [dev-dependencies]

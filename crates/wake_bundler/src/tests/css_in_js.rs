@@ -2067,3 +2067,41 @@ fn p1_css_subpath_uses_module_record_even_in_nested_dist_directory() {
     let css = String::from_utf8_lossy(&out.assets[0].bytes);
     assert!(css.contains("var(--same,blue)"), "{css}");
 }
+
+#[test]
+fn module_styles_retain_inlined_keyframes() {
+    let fs = MemoryFileSystem::from_files([
+        ("node_modules/@crab-dev/css/package.json", CRAB_CSS_PKG_JSON),
+        ("node_modules/@crab-dev/css/index.js", CRAB_CSS_INDEX),
+        (
+            "src/package.json",
+            r#"{"name":"@crab-dev/rc-spin","sideEffects":false}"#,
+        ),
+        (
+            "src/animation.ts",
+            "import {keyframes} from '@crab-dev/css'; export const spin = keyframes`from{opacity:0}to{opacity:1}`;",
+        ),
+        (
+            "src/index.ts",
+            "import {css} from '@crab-dev/css'; import {spin} from './animation'; export const indicator = css`animation:${spin} 1s linear;`;",
+        ),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_css_in_js()
+        .enable_tree_shaking()
+        .enable_minify()
+        .enable_dead_module_elimination()
+        .enable_css_extraction();
+    let out = b.build(Path::new("src/index.ts"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let css = out
+        .assets
+        .iter()
+        .filter(|a| a.is_css)
+        .map(|a| String::from_utf8_lossy(&a.bytes))
+        .collect::<String>();
+    assert!(
+        css.contains("@keyframes") && css.contains("animation:"),
+        "{css}"
+    );
+}

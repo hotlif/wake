@@ -1,6 +1,6 @@
 # Wake 编译器 V2 对照实验
 
-基于 `6e48502` 比较 `feat/compiler-v2` 工作区。决策和回退方式见 [ADR 0125](../decisions/0125-compiler-session.md)。负值表示用时或内存减少。所有计时都是本机观测值。
+基于 `6e48502` 比较 `feat/compiler-v2` 工作区。决策和回退方式见 [ADR 0126](../decisions/0126-compiler-session.md)。负值表示用时或内存减少。所有计时都是本机观测值。
 
 ## 关键结果和复测
 

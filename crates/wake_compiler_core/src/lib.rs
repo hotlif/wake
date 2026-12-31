@@ -670,6 +670,8 @@ enum ExportStarFacts {
 /// Graph/link facts which are stable before optimization and retained-edge convergence.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct OptimizeLinkFacts {
+    removable_requests: Vec<String>,
+    associated_request: Option<String>,
     export_liveness: Option<ExportLivenessFacts>,
     aot_imports: wake_ecma_minify::LinkerAotImports,
     export_stars: Vec<ExportStarFacts>,
@@ -677,6 +679,10 @@ pub struct OptimizeLinkFacts {
 }
 
 impl OptimizeLinkFacts {
+    pub fn set_request_policy(&mut self, removable: &[String], associated: Option<&str>) {
+        self.removable_requests = removable.to_vec();
+        self.associated_request = associated.map(str::to_owned);
+    }
     /// Local binding, optional namespace member and public AOT DOM export.
     pub fn set_aot_imports(&mut self, imports: &[(String, Option<String>, String)]) {
         self.aot_imports = wake_ecma_minify::LinkerAotImports::new(imports);
@@ -1643,6 +1649,20 @@ impl CompilerBackend {
                 },
             })
             .collect();
+        input.set_request_policy(
+            &link_facts.removable_requests,
+            link_facts.associated_request.as_deref(),
+        );
+        if let Some(request) = &link_facts.associated_request {
+            input.dependencies.push(OptimizeDependency {
+                specifier: request.clone(),
+                kind: ModuleRequestKind::StaticImport.into_minify(),
+                origin: NodeOrigin::Synthetic {
+                    anchor: None,
+                    reason: SyntheticReason::LoweringGenerated,
+                },
+            });
+        }
         for (target, source) in edits.expression_replacements() {
             let parsed_replacement = parse(source, &self.interner, SourceType::Module);
             if parsed_replacement.has_errors() {

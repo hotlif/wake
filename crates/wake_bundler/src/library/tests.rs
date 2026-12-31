@@ -349,7 +349,7 @@ export const button = css`color: ${color};`;
     let entry = &esm.modules[0].code;
     assert!(!entry.contains("@crab-dev/css"), "{entry}");
     assert!(entry.contains("button-"), "{entry}");
-    let css = esm.css.unwrap();
+    let css = esm.modules[0].css.as_ref().unwrap();
     assert!(css.contains("color: red"), "{css}");
     assert!(css.contains(".button-"), "{css}");
 }
@@ -367,7 +367,10 @@ fn library_css_names_are_root_independent_and_package_prefixed() {
         );
         let graph = LibraryGraph::scan(LibraryGraphOptions::new(root, "src/index.ts")).unwrap();
         let output = graph.emit(PreserveModuleFormat::EsModule).unwrap();
-        (output.modules[0].code.clone(), output.css.unwrap())
+        (
+            output.modules[0].code.clone(),
+            output.modules[0].css.clone().unwrap(),
+        )
     }
 
     let first = tempdir().unwrap();
@@ -653,4 +656,104 @@ fn library_resolves_esm_requests_to_typescript_sources() {
             .iter()
             .any(|m| m.code.contains("./_wake/dep.mjs"))
     );
+}
+
+#[test]
+fn external_styles_are_not_javascript_or_local_styles() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("package.json"),
+        r#"{"name":"@crab-dev/rc-button"}"#,
+    );
+    write(
+        &root.join("src/index.ts"),
+        "export { spin } from '@crab-dev/rc-spin';",
+    );
+    let pkg = root.join("node_modules/@crab-dev/rc-spin");
+    write(
+        &pkg.join("package.json"),
+        r#"{"name":"@crab-dev/rc-spin","module":"index.mjs"}"#,
+    );
+    write(
+        &pkg.join("index.mjs"),
+        "import './spin.css'; export const spin = 1;",
+    );
+    write(&pkg.join("spin.css"), ".spin{color:red}");
+    let graph = LibraryGraph::scan(LibraryGraphOptions::new(root, "src/index.ts")).unwrap();
+    let out = graph.emit(PreserveModuleFormat::EsModule).unwrap();
+    assert_eq!(out.modules.len(), 1);
+    assert!(out.modules[0].code.contains("@crab-dev/rc-spin"));
+}
+
+#[test]
+fn published_component_styles_follow_live_js_in_both_formats() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let pkg = root.join("node_modules/@crab-dev/rc-spin");
+    write(
+        &pkg.join("package.json"),
+        r#"{"name":"@crab-dev/rc-spin","sideEffects":false,"exports":{".":{"import":"./esm/index.mjs","require":"./cjs/index.cjs"}}}"#,
+    );
+    write(
+        &pkg.join("src/index.ts"),
+        "export {indicator} from './Indicator';",
+    );
+    write(
+        &pkg.join("src/Indicator.ts"),
+        "import {css} from '@crab-dev/css'; import {spin} from './animation'; export const indicator = css`animation:${spin} 1s linear;`;",
+    );
+    write(
+        &pkg.join("src/animation.ts"),
+        "import {keyframes} from '@crab-dev/css'; export const spin = keyframes`from{opacity:0}to{opacity:1}`;",
+    );
+    let graph = LibraryGraph::scan(LibraryGraphOptions::new(&pkg, "src/index.ts")).unwrap();
+    for (format, folder) in [
+        (PreserveModuleFormat::EsModule, "esm"),
+        (PreserveModuleFormat::CommonJs, "cjs"),
+    ] {
+        let output = graph.emit(format).unwrap();
+        write_output(&pkg.join(folder), &output);
+        for module in output.modules {
+            if let Some(css) = &module.css {
+                let target = pkg.join(style_path(Path::new(&module.file_name)));
+                if folder == "esm" {
+                    write(&target, css);
+                } else {
+                    assert_eq!(&fs::read_to_string(target).unwrap(), css);
+                }
+            }
+        }
+    }
+    let build = |source: &str| {
+        let entry = root.join("app.tsx");
+        write(&entry, source);
+        let mut b = crate::IncrementalBundler::new(Arc::new(OsFileSystem));
+        b.enable_tree_shaking()
+            .enable_dead_module_elimination()
+            .enable_css_extraction()
+            .enable_minify();
+        let result = b.build(&entry);
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        result
+    };
+    let empty = build("console.log(1)");
+    let unused = build("import {indicator} from '@crab-dev/rc-spin';console.log(1)");
+    assert_eq!(empty.bundle, unused.bundle);
+    assert!(unused.assets.is_empty());
+    for source in [
+        "import {indicator} from '@crab-dev/rc-spin';console.log(indicator)",
+        "console.log(require('@crab-dev/rc-spin').indicator)",
+        "import {indicator} from '@crab-dev/rc-spin';console.log(indicator,require('@crab-dev/rc-spin').indicator)",
+    ] {
+        let result = build(source);
+        let css = result
+            .assets
+            .iter()
+            .filter(|a| a.is_css)
+            .map(|a| String::from_utf8_lossy(&a.bytes))
+            .collect::<String>();
+        assert_eq!(css.matches("@keyframes").count(), 1, "{source}: {css}");
+        assert_eq!(css.matches("animation:").count(), 1, "{source}: {css}");
+    }
 }

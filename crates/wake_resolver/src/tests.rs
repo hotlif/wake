@@ -1221,3 +1221,32 @@ fn esm_runtime_candidates_cover_jsx_and_mts_without_declarations() {
     );
     assert!(r.resolve("./types.js", src).is_err());
 }
+
+#[test]
+fn side_effects_match_the_nearest_package_and_fail_closed() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "pkg/package.json",
+            r#"{"sideEffects":["**/*.css","./esm/init.mjs","setup.js"]}"#,
+        ),
+        ("pkg/child/package.json", r#"{"sideEffects":true}"#),
+        ("pkg/unknown/package.json", r#"{"sideEffects":["["]}"#),
+        ("pkg/empty/package.json", r#"{}"#),
+    ]);
+    let resolver = Resolver::new(Arc::new(fs));
+    assert!(resolver.declared_side_effect_free(Path::new("pkg/esm/button.mjs")));
+    for path in [
+        "pkg/index.css",
+        "pkg/css/button.css",
+        "pkg/esm/init.mjs",
+        "pkg/lib/setup.js",
+        "pkg/child/a.js",
+        "pkg/empty/b.js",
+        "pkg/unknown/c.js",
+    ] {
+        assert!(
+            !resolver.declared_side_effect_free(Path::new(path)),
+            "{path}"
+        );
+    }
+}

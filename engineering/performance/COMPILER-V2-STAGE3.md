@@ -1,6 +1,6 @@
 # Wake 编译器 V2 第三阶段复测
 
-本阶段直接对比[第二阶段工作树](COMPILER-V2-STAGE2.md)，两者均基于 `6e48502`。第二阶段树为 `848fff6c99671b05e2574d460ce5985cfc1e072f`，其完整补丁 SHA-256 为 `fac051e0acf78910eaeb7eb59ad6c30cad3ac11b9f22c7eaeb767076848f10b0`。会话策略见 [ADR 0125](../decisions/0125-compiler-session.md)。
+本阶段直接对比[第二阶段工作树](COMPILER-V2-STAGE2.md)，两者均基于 `6e48502`。第二阶段树为 `848fff6c99671b05e2574d460ce5985cfc1e072f`，其完整补丁 SHA-256 为 `fac051e0acf78910eaeb7eb59ad6c30cad3ac11b9f22c7eaeb767076848f10b0`。会话策略见 [ADR 0126](../decisions/0126-compiler-session.md)。
 
 ## 热编辑与回收
 

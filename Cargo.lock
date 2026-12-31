@@ -4965,6 +4965,7 @@ dependencies = [
  "arc-swap",
  "criterion",
  "fancy-regex",
+ "glob",
  "rustc-hash 2.1.4",
  "serde",
  "serde_json",

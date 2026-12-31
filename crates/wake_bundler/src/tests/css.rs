@@ -1150,3 +1150,130 @@ fn p1_css_rule_dedup_keeps_last_cascade_position_and_at_rules() {
     assert!(text.starts_with(".x{color:blue}.x{color:red}"), "{text}");
     assert_eq!(text.matches("@layer").count(), 2);
 }
+
+#[test]
+fn module_styles_share_and_shake() {
+    for effects in ["false", r#"["**/*.css"]"#] {
+        let manifest = format!(r#"{{"name":"@crab-dev/rc-spin","sideEffects":{effects}}}"#);
+        for (entry, expected) in [
+            ("console.log(1)", false),
+            (
+                "import Spin from './pkg/esm/_wake/src/Spin.mjs';console.log(1)",
+                false,
+            ),
+            (
+                "import Spin from './pkg/esm/_wake/src/Spin.mjs'; console.log(Spin())",
+                true,
+            ),
+        ] {
+            let fs = MemoryFileSystem::from_files([
+                ("app.tsx", entry),
+                ("pkg/package.json", manifest.as_str()),
+                (
+                    "pkg/esm/_wake/src/Spin.mjs",
+                    "export default function Spin(){return 'SPIN_MARK'}",
+                ),
+                ("pkg/css/_wake/src/Spin.css", ".spinner{color:red}"),
+            ]);
+            let mut b = IncrementalBundler::new(Arc::new(fs));
+            b.enable_tree_shaking()
+                .enable_dead_module_elimination()
+                .enable_css_extraction();
+            let out = b.build(Path::new("app.tsx"));
+            assert!(!out.has_errors(), "{:?}", out.diagnostics);
+            assert_eq!(out.module_count > 1, expected, "{entry}: {}", out.bundle);
+            assert_eq!(
+                out.assets.iter().filter(|a| a.is_css).count(),
+                usize::from(expected),
+                "{entry}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_module_styles_use_resolved_identity_and_dependency_order() {
+    for extra in ["", "import './pkg/css/_wake/src/Spin.css';"] {
+        let entry = format!(
+            "{extra} import {{ Button, Select }} from './pkg/esm/index.mjs'; console.log(Button(), Select())"
+        );
+        let fs = MemoryFileSystem::from_files([
+            ("index.js", entry.as_str()),
+            (
+                "pkg/package.json",
+                r#"{"name":"@crab-dev/rc-controls","sideEffects":["**/*.css"]}"#,
+            ),
+            (
+                "pkg/esm/index.mjs",
+                "export {Button} from './Button.mjs'; export {Select} from './Select.mjs'; export {Tree} from './Tree.mjs';",
+            ),
+            (
+                "pkg/esm/Button.mjs",
+                "import {spin} from './_wake/src/Spin.mjs'; export function Button(){return spin()}",
+            ),
+            (
+                "pkg/esm/Select.mjs",
+                "import {spin} from './_wake/src/Spin.mjs'; export function Select(){return spin()}",
+            ),
+            ("pkg/esm/Tree.mjs", "export function Tree(){return 'TREE'}"),
+            (
+                "pkg/esm/_wake/src/Spin.mjs",
+                "export function spin(){return 'SPIN'}",
+            ),
+            ("pkg/css/_wake/src/Spin.css", ".spin{display:block}"),
+            ("pkg/css/Button.css", ".button{display:flex}"),
+            ("pkg/css/Select.css", ".select{display:flex}"),
+            ("pkg/css/Tree.css", ".tree{display:flex}"),
+        ]);
+        let mut b = IncrementalBundler::new(Arc::new(fs));
+        b.enable_tree_shaking()
+            .enable_minify()
+            .enable_dead_module_elimination()
+            .enable_css_extraction();
+        for _ in 0..2 {
+            let out = b.build(Path::new("index.js"));
+            assert!(!out.has_errors(), "{:?}", out.diagnostics);
+            let css = out
+                .assets
+                .iter()
+                .filter(|a| a.is_css)
+                .map(|a| String::from_utf8_lossy(&a.bytes))
+                .collect::<String>();
+            assert_eq!(css.matches(".spin").count(), 1, "{css}");
+            assert!(
+                css.contains(".button") && css.contains(".select") && !css.contains(".tree"),
+                "{css}"
+            );
+            assert!(css.find(".spin") < css.find(".button"), "{css}");
+        }
+    }
+}
+
+#[test]
+fn lazy_module_styles_stay_off_the_entry() {
+    let fs = MemoryFileSystem::from_files([
+        (
+            "index.js",
+            "export function load() { return import('./pkg/esm/Tree.mjs'); }",
+        ),
+        (
+            "pkg/package.json",
+            r#"{"name":"@crab-dev/rc-tree","sideEffects":false}"#,
+        ),
+        ("pkg/esm/Tree.mjs", "export const Tree = 'tree';"),
+        ("pkg/css/Tree.css", ".tree{display:flex}"),
+    ]);
+    let mut b = IncrementalBundler::new(Arc::new(fs));
+    b.enable_code_splitting()
+        .enable_css_extraction()
+        .enable_tree_shaking()
+        .enable_dead_module_elimination();
+    let out = b.build(Path::new("index.js"));
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(out.chunks.iter().any(|c| c.is_entry && c.styles.is_empty()));
+    assert!(
+        out.chunks
+            .iter()
+            .any(|c| !c.is_entry && c.styles.len() == 1)
+    );
+}

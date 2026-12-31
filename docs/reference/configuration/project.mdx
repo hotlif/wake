@@ -315,15 +315,15 @@ const module = await loadPage();
 
 ## 组件样式自动引入
 
-Wake 默认启用 AOT DOM。无需配置，导入 `@crab-dev/rc-*` 组件入口时，Wake 会将同包的
-`css/index.css` 追加到已有依赖之后。子组件样式先于父组件样式加载。样式文件不存在时跳过。
+默认对 `@crab-dev/rc-*` 包的每个模块，将 `esm/{path}.mjs` 和 `cjs/{path}.cjs` 关联到同一份 `css/{path}.css`。纯转导入口无需聚合样式。子模块样式先于父模块，缺失的样式跳过。生产构建按模块裁剪，未使用的静态导入可通过包的 `sideEffects: false` 或 `sideEffects: ["**/*.css"]` 声明消除。
 
 显式配置会替换默认规则。以下配置保留原规则，同时支持另一套组件库。
 
 ```toml
 [[transform.auto_import_style]]
 package = "@crab-dev/rc-*"
-style = "css/index.css"
+from = ["esm", "cjs"]
+to = "css"
 
 [[transform.auto_import_style]]
 package = "@example/ui-*"
@@ -332,7 +332,7 @@ style = "dist/theme.css"
 
 按顺序使用首条匹配规则。`package` 匹配 `package.json` 的包名，可以是完整名称，也可以在末尾使用
 `*` 匹配一个或多个字母、数字、连字符或下划线。`style` 为包内相对路径，不能包含 `..` 路径段。
-仅处理包根、`esm/`、`cjs/` 下的 `index.js`、`index.mjs`、`index.cjs`。
+使用 `from` 和 `to` 时按模块相对路径映射。固定文件 `style` 仅处理包根、`esm/`、`cjs/` 下的 `index.js`、`index.mjs`、`index.cjs`。
 
 如需自行管理样式，单独使用以下配置。AOT DOM 仍然开启。
 

@@ -823,3 +823,30 @@ fn library_css_variables_follow_deep_subpath_with_renamed_exports() {
         bundle.code
     );
 }
+
+#[test]
+fn module_styles_follow_the_declaring_file() {
+    let fixture = Fixture::new();
+    fixture.write("package.json", r#"{"name":"@crab-dev/rc-spin"}"#);
+    fixture.write("src/index.ts", "export { style } from './Indicator';");
+    fixture.write(
+        "src/Indicator.ts",
+        "import { css } from '@crab-dev/css'; export const style: string = css`color: red;`;",
+    );
+    let result = fixture.build_library().unwrap();
+    assert!(result.css_entry.is_none());
+    assert!(!fixture.path("css/index.css").exists());
+    let css = fs::read_to_string(fixture.path("css/_wake/src/Indicator.css")).unwrap();
+    for js in ["esm/_wake/src/Indicator.mjs", "cjs/_wake/src/Indicator.cjs"] {
+        let code = fs::read_to_string(fixture.path(js)).unwrap();
+        assert!(
+            code.contains(
+                css.trim_start_matches('.')
+                    .split('{')
+                    .next()
+                    .unwrap()
+                    .trim()
+            )
+        );
+    }
+}

@@ -55,6 +55,7 @@ toml = "1.2.3"
 # 组件扫描 include/exclude 正则（仅 wake_scan 使用，CLI 侧，非编译核心）。
 regex = "1.13.2"
 fancy-regex = "0.21.0"
+glob = "0.3.4"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 # MDX syntax trees stay in the docs edge layer; Wake still compiles JavaScript/TSX.
 markdown = "1.0.0"

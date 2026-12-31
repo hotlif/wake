@@ -681,28 +681,22 @@ pub fn build_library(
             &mut files,
         )?;
     }
-    let css_entry = esm
-        .css
-        .as_ref()
-        .filter(|css| !css.trim().is_empty())
-        .map(|css| {
-            let relative = PathBuf::from("css/index.css");
-            write_library_file(
-                staging.path(),
-                relative,
-                css.as_bytes(),
-                OutputFileKind::Css,
-                &root,
-                &mut files,
-            )?;
-            Ok::<String, WakeError>(
-                root.join("css")
-                    .join("index.css")
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        })
-        .transpose()?;
+    let mut css_entry = None;
+    for module in &esm.modules {
+        let Some(css) = &module.css else { continue };
+        let relative = wake_bundler::library::style_path(Path::new(&module.file_name));
+        if module.file_name == esm.entry {
+            css_entry = Some(root.join(&relative).to_string_lossy().into_owned());
+        }
+        write_library_file(
+            staging.path(),
+            relative,
+            css.as_bytes(),
+            OutputFileKind::Css,
+            &root,
+            &mut files,
+        )?;
+    }
     cancellation.check()?;
     cancellation.commit(|| commit_library_outputs(&root, staging.path()))?;
 

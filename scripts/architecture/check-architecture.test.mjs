@@ -2951,7 +2951,9 @@ test('Crab legacy CSS compatibility is a parser-owned resolution target', () => 
   )
   const styles = readWorkspace('crates/wake_transform_auto_import_style/src/lib.rs')
   assert.match(styles, /pub fn crab_component_package_dir[^{}]*\{\s*let \(root, name\) = entry\(fs, path\)\?;\s*matches_package\(CRAB, &name\)\.then_some\(root\)/)
-  assert.match(styles, /pub fn transform[^{}]*\{[\s\S]*?let Some\(\(root, name\)\) = entry\(fs, path\)/)
+  assert.match(styles, /pub fn resolve_with[\s\S]*?let \(root, name\) = entry\(fs, path\)\?;/)
+  assert.match(loader, /associated_style: match[\s\S]*?\.resolve_with\(fs, path,/)
+  assert.doesNotMatch(styles, /source\.push_str\(/, 'style discovery must leave JavaScript source intact')
   assert.match(
     incremental,
     /fn crab_component_dependency_resolution_target[\s\S]*?DependencyKind::Import[\s\S]*?DependencyKind::ExportFrom[\s\S]*?DependencyKind::Require/,

@@ -93,7 +93,7 @@ fn crab_component_entry_auto_imports_its_style() {
     )
     .expect("load");
     assert!(
-        loaded.source.ends_with("import \"../css/index.css\";\n"),
+        loaded.associated_style.as_deref() == Some("../css/index.css"),
         "{}",
         loaded.source
     );
@@ -132,8 +132,8 @@ module.exports = cx('alert', bait);"#;
         let loaded = load_source(&fs, Path::new(path), &LoadOptions::default()).expect("load");
         assert_eq!(
             loaded.source.as_ref(),
-            format!("{original}\nimport \"../css/index.css\";\n"),
-            "loader may only append the existing style dependency for {path}"
+            original,
+            "loader preserves the original bytes for {path}"
         );
     }
 
@@ -183,7 +183,7 @@ fn crab_component_workspace_pnp_virtual_and_zip_entries_auto_import_their_styles
         );
         let loaded = load_source(&fs, Path::new(&entry), &LoadOptions::default()).expect("load");
         assert!(
-            loaded.source.ends_with("import \"../css/index.css\";\n"),
+            loaded.associated_style.as_deref() == Some("../css/index.css"),
             "{root}: {}",
             loaded.source
         );
@@ -222,9 +222,7 @@ fn crab_component_only_accepts_supported_public_entry_shapes() {
         )
         .expect("load");
         assert!(
-            loaded
-                .source
-                .ends_with(&format!("import \"{expected_style}\";\n")),
+            loaded.associated_style.as_deref() == Some(expected_style),
             "{entry}: {}",
             loaded.source
         );
@@ -247,7 +245,7 @@ fn crab_component_only_accepts_supported_public_entry_shapes() {
         &LoadOptions::default(),
     )
     .expect("load");
-    assert!(!loaded.source.contains("css/index.css"));
+    assert!(loaded.associated_style.is_none());
 }
 
 #[test]
@@ -272,11 +270,7 @@ fn auto_style_rejects_workspace_package_with_non_crab_manifest() {
         &LoadOptions::default(),
     )
     .expect("load");
-    assert!(
-        !loaded.source.contains("css/index.css"),
-        "{}",
-        loaded.source
-    );
+    assert!(loaded.associated_style.is_none(), "{}", loaded.source);
 }
 
 #[test]
@@ -308,7 +302,7 @@ fn auto_style_ignores_non_entry_and_missing_css() {
         "node_modules/@crab-dev/rc-button/esm/index.mjs",
     ] {
         let loaded = load_source(&fs, Path::new(path), &LoadOptions::default()).expect("load");
-        assert!(!loaded.source.contains("css/index.css"), "{path}");
+        assert!(loaded.associated_style.is_none(), "{path}");
     }
 }
 

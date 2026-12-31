@@ -59,6 +59,7 @@
 - [ADR 0118: Rust 单模块转换与借用边界](0118-rust-transforms.md) — `proposed`
 - [ADR 0119: 共享浏览器目标和 ECMAScript 能力数据](0119-browser-targets.md) — `proposed`
 - [ADR 0120: 按模块使用情况加载 ECMAScript 补丁](0120-usage-polyfills.md) — `proposed`
+- [ADR 0125: 组件样式跟随模块](0125-component-module-styles.md) — `proposed`
 
 ### build
 
@@ -94,7 +95,7 @@
 - [ADR 0122: 递归车间与事件驱动的时间预算](0122-recursive-pipeline.md) — `proposed`
 - [ADR 0123: 统一数据流执行器与独立读写任务](0123-unified-dataflow-engine.md) — `proposed`
 - [ADR 0124: 组件库导出的 CSS 变量元数据](0124-library-css-variables.md) — `proposed`
-- [ADR 0125: 编译会话的输入验证、语义复用与发布](0125-compiler-session.md) — `proposed`
+- [ADR 0126: 编译会话的输入验证、语义复用与发布](0126-compiler-session.md) — `proposed`
 
 ### css-editor
 

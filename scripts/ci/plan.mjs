@@ -188,7 +188,10 @@ function select(args) {
   const parents = execFileSync('git', ['rev-list', '--parents', '-1', 'HEAD'], { encoding: 'utf8' }).trim().split(' ')
   if (parents.length !== 3 || parents[1] !== event.pull_request.base.sha ||
       parents[2] !== event.pull_request.head.sha) return complete('Unverified merge parents')
-  return plan(changedPaths('HEAD^1', 'HEAD'))
+  const paths = changedPaths('HEAD^1', 'HEAD')
+  const selection = plan(paths)
+  if (!paths.length || selection.jobs.every(job => ['content', 'perf-tests'].includes(job))) return selection
+  return { ...selection, jobs: ['fast', 'js'], reason: 'Fast PR checks. Use [full ci] for the full matrix.' }
 }
 
 if (import.meta.main) {
