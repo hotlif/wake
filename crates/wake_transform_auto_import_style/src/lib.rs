@@ -80,11 +80,15 @@ fn matches_package(pattern: &str, name: &str) -> bool {
 }
 
 // Use the manifest rather than physical directory names for workspaces and Yarn PnP.
+fn is_entry_name(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("index.js" | "index.mjs" | "index.cjs")
+    )
+}
+
 fn entry<'a>(fs: &dyn FileSystem, path: &'a Path) -> Option<(&'a Path, String)> {
-    if !matches!(
-        path.file_name()?.to_str()?,
-        "index.js" | "index.mjs" | "index.cjs"
-    ) {
+    if !is_entry_name(path) {
         return None;
     }
     let parent = path.parent()?;
@@ -111,6 +115,11 @@ pub fn crab_component_package_dir<'a>(fs: &dyn FileSystem, path: &'a Path) -> Op
 }
 
 impl AutoImportStyle {
+    /// Whether this path can require a mutable source buffer for style injection.
+    pub fn may_transform(&self, path: &Path) -> bool {
+        !self.0.is_empty() && is_entry_name(path)
+    }
+
     pub fn disabled() -> Self {
         Self(Arc::default())
     }

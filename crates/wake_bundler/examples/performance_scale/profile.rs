@@ -41,6 +41,10 @@ const STAGES: &[&str] = &[
 ];
 #[derive(Default)]
 struct Counts {
+    jobs: AtomicU64,
+    queue_ns: AtomicU64,
+    run_ns: AtomicU64,
+    max_queue_ns: AtomicU64,
     entries: AtomicU64,
     cpu: AtomicU64,
     wall: AtomicU64,
@@ -50,6 +54,10 @@ struct Counts {
 }
 static COUNTS: [Counts; STAGES.len()] = [const {
     Counts {
+        jobs: AtomicU64::new(0),
+        queue_ns: AtomicU64::new(0),
+        run_ns: AtomicU64::new(0),
+        max_queue_ns: AtomicU64::new(0),
         entries: AtomicU64::new(0),
         cpu: AtomicU64::new(0),
         wall: AtomicU64::new(0),
@@ -107,6 +115,19 @@ pub fn release(bytes: usize) {
 }
 
 pub fn install() {
+    wake_common::progress::profile::install_jobs(|stage, wait, run| {
+        let index = STAGES
+            .iter()
+            .position(|&s| Some(s) == stage)
+            .unwrap_or(STAGES.len() - 1);
+        let counts = &COUNTS[index];
+        counts.jobs.fetch_add(1, Relaxed);
+        counts.queue_ns.fetch_add(wait.as_nanos() as u64, Relaxed);
+        counts
+            .max_queue_ns
+            .fetch_max(wait.as_nanos() as u64, Relaxed);
+        counts.run_ns.fetch_add(run.as_nanos() as u64, Relaxed);
+    });
     wake_common::progress::profile::install(|name, entering| {
         let time = clock_gettime(ClockId::ThreadCPUTime);
         let now = time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64;
@@ -163,6 +184,15 @@ pub fn report(case: &str, revision: usize) {
         eprintln!("folded {case} {revision} overflow {lost}");
     }
     for (name, counts) in STAGES.iter().zip(&COUNTS) {
+        let jobs = counts.jobs.swap(0, Relaxed);
+        let queue_ns = counts.queue_ns.swap(0, Relaxed);
+        let max_queue_ns = counts.max_queue_ns.swap(0, Relaxed);
+        let run_ns = counts.run_ns.swap(0, Relaxed);
+        if jobs != 0 {
+            eprintln!(
+                "jobs case={case} iteration={revision} stage={name} count={jobs} queue_ns={queue_ns} max_queue_ns={max_queue_ns} run_ns={run_ns}"
+            );
+        }
         let entries = counts.entries.swap(0, Relaxed);
         let wall = counts.wall.swap(0, Relaxed);
         let cpu = counts.cpu.swap(0, Relaxed);

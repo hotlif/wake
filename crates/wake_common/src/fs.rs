@@ -22,6 +22,11 @@ pub trait FileSystem: Send + Sync {
     /// 读文件为 UTF-8 字符串。
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
 
+    /// Read immutable UTF-8 source. Respect overlays and virtual paths by default.
+    fn read_source(&self, path: &Path) -> io::Result<Arc<str>> {
+        self.read_to_string(path).map(Arc::from)
+    }
+
     /// 读文件为字节。
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
 
@@ -434,6 +439,19 @@ impl FileSystem for OwnedOverlayFileSystem {
         };
         let bytes = self.read_owned(path, &relative)?;
         String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    fn read_source(&self, path: &Path) -> io::Result<Arc<str>> {
+        let normalized = normalize(path);
+        let Some(relative) = self.owned_relative(&normalized) else {
+            return self.base.read_source(path);
+        };
+        if let Some(bytes) = self.tree.find_file(&relative) {
+            return std::str::from_utf8(bytes)
+                .map(Arc::from)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        self.read_to_string(path).map(Arc::from)
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -875,6 +893,16 @@ impl FileSystem for ProjectedFileSystem {
         }
     }
 
+    fn read_source(&self, path: &Path) -> io::Result<Arc<str>> {
+        if let Some((_, physical)) = self.projected(path) {
+            self.inner.read_source(&physical)
+        } else if self.is_hidden(path) {
+            Err(Self::hidden_error(path))
+        } else {
+            self.inner.read_source(path)
+        }
+    }
+
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         if let Some((_, physical)) = self.projected(path) {
             self.inner.read(&physical)
@@ -964,6 +992,129 @@ impl FileSystem for ProjectedFileSystem {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsFileSystem;
 
+// Reuse a small worker-local buffer. A large source spills once and never
+// raises the next build's retained capacity. Avoid stat on small files.
+fn read_utf8_source(mut reader: impl io::Read, scratch: &mut Vec<u8>) -> io::Result<Arc<str>> {
+    let decode = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .map(Arc::from)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    };
+    let mut used = 0;
+    // One byte beyond each threshold lets an exact-size read observe EOF
+    // without promotion. Readers of small files keep only the first tier.
+    const SMALL: usize = 8192 + 1;
+    const LIMIT: usize = 32768 + 1;
+    loop {
+        if used == scratch.len() {
+            if used == LIMIT {
+                break;
+            }
+            scratch.resize(if used == 0 { SMALL } else { LIMIT }, 0);
+        }
+        match reader.read(&mut scratch[used..]) {
+            Ok(0) => return decode(&scratch[..used]),
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut bytes = scratch.to_vec();
+    reader.read_to_end(&mut bytes)?;
+    decode(&bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn source_reads_handle_short_reads_spills_and_reuse() {
+    struct Short(bool, &'static [u8]);
+    impl io::Read for Short {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.0) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = dst.len().min(2);
+            self.1.read(&mut dst[..n])
+        }
+    }
+    let mut buf = Vec::new();
+    for text in ["abc中文", "abcd", "abc", ""] {
+        assert_eq!(
+            &*read_utf8_source(Short(true, text.as_bytes()), &mut buf).unwrap(),
+            text
+        );
+    }
+    assert_eq!(buf.len(), 8193);
+    for size in [8192, 8193, 32768, 32769] {
+        let text = "a".repeat(size);
+        assert_eq!(&*read_utf8_source(text.as_bytes(), &mut buf).unwrap(), text);
+        assert_eq!(buf.len(), if size <= 8192 { 8193 } else { 32769 });
+        let split = format!("{}界", "x".repeat(size - 1));
+        assert_eq!(
+            &*read_utf8_source(split.as_bytes(), &mut buf).unwrap(),
+            split
+        );
+    }
+    let mut invalid = vec![b'x'; 33000];
+    invalid.push(0xff);
+    assert_eq!(
+        read_utf8_source(invalid.as_slice(), &mut buf)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    for bad in [&b"ab\xff"[..], &b"abcd\xff"[..]] {
+        assert_eq!(
+            read_utf8_source(bad, &mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn retry_without_noatime(error: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    matches!(error, Errno::PERM | Errno::INVAL | Errno::OPNOTSUPP)
+}
+
+// Source scans never need access timestamps. Non-owners and filesystems
+// without O_NOATIME must still be able to read the same files.
+#[cfg(target_os = "linux")]
+fn open_source(path: &Path) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOATIME;
+    match open(path, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd.into()),
+        Err(e) if retry_without_noatime(e) => std::fs::File::open(path),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_source(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0800_0000); // FILE_FLAG_SEQUENTIAL_SCAN
+    }
+    options.read(true).open(path)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_source_open_retries_only_unsupported_hints() {
+    for error in [
+        rustix::io::Errno::PERM,
+        rustix::io::Errno::INVAL,
+        rustix::io::Errno::OPNOTSUPP,
+    ] {
+        assert!(retry_without_noatime(error));
+    }
+    assert!(!retry_without_noatime(rustix::io::Errno::NOENT));
+    assert!(!retry_without_noatime(rustix::io::Errno::ACCESS));
+}
+
 impl FileSystem for OsFileSystem {
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         std::fs::canonicalize(path).map(|path| normalize(&path))
@@ -971,6 +1122,14 @@ impl FileSystem for OsFileSystem {
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         std::fs::read_to_string(path)
+    }
+
+    fn read_source(&self, path: &Path) -> io::Result<Arc<str>> {
+        thread_local! {
+            static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let file = open_source(path)?;
+        BUFFER.with_borrow_mut(|buf| read_utf8_source(file, buf))
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -1039,6 +1198,23 @@ impl MemoryFileSystem {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn shared_source_is_a_snapshot_across_file_replacements() {
+    let fs = MemoryFileSystem::new();
+    let path = Path::new("src/module.js");
+    fs.insert(path, "export default '初始';");
+    let old = fs.read_source(path).unwrap();
+    fs.insert(path, vec![0xff]);
+    assert_eq!(
+        fs.read_source(path).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs.insert(path, "export default 2;");
+    assert_eq!(&*old, "export default '初始';");
+    assert_eq!(&*fs.read_source(path).unwrap(), "export default 2;");
+}
+
 impl FileSystem for MemoryFileSystem {
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         let normalized = normalize(path);
@@ -1054,10 +1230,21 @@ impl FileSystem for MemoryFileSystem {
         String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    fn read_source(&self, path: &Path) -> io::Result<Arc<str>> {
+        let key = normalized_key(path);
+        let slot = self.files.get(key.as_ref()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("{}", path.display()))
+        })?;
+        let bytes = slot.load();
+        std::str::from_utf8(&bytes)
+            .map(Arc::from)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        let key = normalize(path);
+        let key = normalized_key(path);
         self.files
-            .get(&key)
+            .get(key.as_ref())
             .map(|slot| slot.load().as_ref().clone())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{}", path.display())))
     }
@@ -1067,8 +1254,8 @@ impl FileSystem for MemoryFileSystem {
     }
 
     fn is_file(&self, path: &Path) -> bool {
-        let key = normalize(path);
-        self.files.get(&key).is_some()
+        let key = normalized_key(path);
+        self.files.get(key.as_ref()).is_some()
     }
 
     fn is_dir(&self, path: &Path) -> bool {
@@ -1115,11 +1302,36 @@ impl FileSystem for MemoryFileSystem {
     }
 }
 
+// A normal Unix path needs no component reconstruction. Inspect bytes
+// without requiring UTF-8, preserving the exact spelling of dotfiles.
+#[cfg(unix)]
+fn canonical_spelling(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes == b"/" || bytes.is_empty() {
+        return true;
+    }
+    let rest = bytes.strip_prefix(b"/").unwrap_or(bytes);
+    rest.split(|&b| b == b'/')
+        .all(|part| !matches!(part, b"" | b"." | b".."))
+}
+
+fn normalized_key(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(unix)]
+    if canonical_spelling(path) {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    std::borrow::Cow::Owned(normalize_slow(path))
+}
+
 /// 轻量路径规范化：折叠 `.`、消解 `..`、统一分隔符为 `/`。
 ///
 /// **不** 触碰文件系统（不解析 symlink，不判大小写）——真正的规范化在 resolver
 /// （DESIGN §5.1）里做，这里只为内存 FS 的键稳定。
 pub fn normalize(path: &Path) -> PathBuf {
+    normalized_key(path).into_owned()
+}
+
+fn normalize_slow(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(disk) = normalize_disk_path(path) {
         return disk;
@@ -1174,7 +1386,7 @@ fn normalize_disk_path(path: &Path) -> Option<PathBuf> {
 
 fn normalize_components(path: &Path) -> PathBuf {
     use std::path::Component;
-    let mut out = PathBuf::new();
+    let mut out = PathBuf::with_capacity(path.as_os_str().len());
     for comp in path.components() {
         match comp {
             #[cfg(windows)]

@@ -7,6 +7,25 @@
 第 8–14 节包含特定提交和环境下的优化记录；其中的耗时、工具版本和“尚未实现”描述均属于记录时点，
 不能直接作为当前能力或性能承诺。后续工作见 [ROADMAP.md](ROADMAP.md)，持续门禁见 [TESTING.md](TESTING.md#5-benchmark-门禁)。
 
+[编译器 V2 对照实验](performance/COMPILER-V2.md)覆盖真实入口、增量编辑、类型检查、物理布局与发布的成本。
+[第二阶段复测](performance/COMPILER-V2-STAGE2.md)覆盖类型依赖传播、长期会话内存与中小规模开发构建。
+[第三阶段复测](performance/COMPILER-V2-STAGE3.md)分别测量大型模块图的热编辑、缓存回收和下一次重建的尾延迟。
+[第四阶段复测](performance/COMPILER-V2-STAGE4.md)对照第三阶段的整层依赖替换、回收后重建和独立进程冷构建，记录 P99 及其波动范围。
+[第五阶段复测](performance/COMPILER-V2-STAGE5.md)对照第四阶段的任务排队、缓存析构、并行汇合和端到端延迟。
+[第七阶段复测](performance/COMPILER-V2-STAGE7.md)对照第六阶段的析构并行度、依赖发现批次和内存占用，分别记录两种分配器的长尾与慢样本。
+[第八阶段复测](performance/COMPILER-V2-STAGE8.md)对照第七阶段的队首等待、跨线程释放和共享模块编辑，按分配器和可用逻辑 CPU 数分别报告 P99。
+[第十四阶段复测](performance/COMPILER-V2-STAGE14.md)记录 BFS 有序窗口、宽层调度和冷构建峰值内存。
+
+[第十三阶段复测](performance/COMPILER-V2-STAGE13.md)对照阻塞任务、并行扫描的主线程等待与重建尾延迟。
+
+[第十二阶段复测](performance/COMPILER-V2-STAGE12.md)记录纯副作用导入的内存复用、冷构建和队列等待。
+
+[第十一阶段复测](performance/COMPILER-V2-STAGE11.md)对照 mimalloc 下的小项目启动、冷构建和整层替换，区分分配请求量与进程峰值。
+
+[第十阶段复测](performance/COMPILER-V2-STAGE10.md)对照实际包入口的首次构建时间和峰值内存，记录 Linux 读取策略和内存压力下的任务限制。
+[第九阶段复测](performance/COMPILER-V2-STAGE9.md)分开测量系统文件读取、热页缓存下的首次构建、整层替换和大型模块图。
+[第六阶段复测](performance/COMPILER-V2-STAGE6.md)在系统分配器和 mimalloc 下对照第五阶段的整层替换、回收、重建和冷构建，另测依赖发现的队首等待。
+
 ## 1. 测量纪律
 
 每份结果至少记录：

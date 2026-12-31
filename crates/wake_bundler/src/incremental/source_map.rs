@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 mod dev;
 
-use wake_common::FxHashMap;
+use wake_common::{FxHashMap, source::advance_ecma_utf16};
 use wake_ecma_codegen::{Mapping, ModuleMappings, SourceMap};
 
 /// Only module-local positions survive a generation. The exact original and
@@ -261,19 +261,13 @@ fn serialize_map(
             };
             requested.sort_unstable();
             requested.dedup();
-            let (mut byte, mut line, mut column) = (0, 0, 0);
+            let mut byte = 0;
+            let mut position = (0, 0);
             for offset in requested {
-                let target = (offset as usize).min(source.len());
-                for ch in source[byte..target].chars() {
-                    if ch == '\n' {
-                        line += 1;
-                        column = 0;
-                    } else {
-                        column += ch.len_utf16() as u32;
-                    }
-                }
+                let target = source.floor_char_boundary(offset as usize);
+                position = advance_segment(position, source, byte, target);
                 byte = target;
-                locations.insert(offset, (line, column));
+                locations.insert(offset, position);
             }
             locations
         })
@@ -297,8 +291,53 @@ mod source_map_serialization_tests {
     use super::*;
 
     #[test]
+    fn a08_utf16_positions_handle_all_ecmascript_line_endings() {
+        let code = "a\rb\nc\r\nd\u{2028}e\u{2029}𝒳+f";
+        let placements = ["f", "\nd", "a", "c", "d", "e", "𝒳", "b"].map(|label| BodyPlacement {
+            module_id: 0,
+            generated_offset: code.find(label).unwrap(),
+            len: label.len(),
+        });
+        assert_eq!(
+            generated_positions(code, &placements),
+            [
+                (5, 3),
+                (2, 2),
+                (0, 0),
+                (2, 0),
+                (3, 0),
+                (4, 0),
+                (5, 0),
+                (1, 0)
+            ]
+        );
+        assert_eq!(advance_generated_position((2, 9), code), (7, 4));
+        let tokens = generated_tokens(code);
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|t| (t.text, t.line, t.col))
+                .collect::<Vec<_>>(),
+            [
+                ("a", 0, 0),
+                ("b", 1, 0),
+                ("c", 2, 0),
+                ("d", 3, 0),
+                ("e", 4, 0),
+                ("𝒳", 5, 0),
+                ("+", 5, 2),
+                ("f", 5, 3)
+            ]
+        );
+    }
+
+    #[test]
     fn source_coordinates_preserve_unicode_crlf_reordering_and_clamping() {
-        let source = format!("{}𝒳中文\r\n{}😀\n", "x;".repeat(4_000), "y;".repeat(2_000));
+        let source = format!(
+            "{}𝒳中文\r\n{}😀\n\rA\u{2028}𝒳\u{2029}终",
+            "x;".repeat(4_000),
+            "y;".repeat(2_000)
+        );
         let mut offsets = source
             .char_indices()
             .map(|(offset, _)| offset as u32)
@@ -329,7 +368,7 @@ mod source_map_serialization_tests {
         });
         sm.mappings.push(Mapping::unmapped(final_line + 1, 0));
         let sources = FxHashMap::from_iter([(0, ("input.js".into(), Some(source.clone())))]);
-        let file = wake_common::SourceFile::new("input.js", source);
+        let file = wake_common::source::EcmaPositions::new(&source);
         let reference = sm.to_json(|index, offset| {
             if index == 0 {
                 file.location0_utf16(offset)
@@ -353,29 +392,23 @@ struct GeneratedToken<'a> {
 /// are grouped, and punctuation is a single token. The alignment is deliberately conservative.
 fn generated_tokens(code: &str) -> Vec<GeneratedToken<'_>> {
     fn is_word(c: char) -> bool {
-        c == '_' || c == '$' || c.is_alphanumeric() || !c.is_ascii()
+        c == '_' || c == '$' || c.is_alphanumeric() || (!c.is_ascii() && !c.is_whitespace())
     }
 
     let mut tokens = Vec::new();
     let mut byte = 0;
-    let mut line = 0u32;
-    let mut col = 0u32;
+    let mut position = (0, 0);
     while byte < code.len() {
         let ch = code[byte..].chars().next().expect("valid UTF-8 suffix");
         if ch.is_whitespace() {
-            if ch == '\n' {
-                line += 1;
-                col = 0;
-            } else if ch != '\r' {
-                col += ch.len_utf16() as u32;
-            }
-            byte += ch.len_utf8();
+            let end = byte + ch.len_utf8();
+            position = advance_segment(position, code, byte, end);
+            byte = end;
             continue;
         }
 
         let start = byte;
-        let start_line = line;
-        let start_col = col;
+        let (start_line, start_col) = position;
         let end = if is_word(ch) {
             let mut end = byte + ch.len_utf8();
             let rest_start = end;
@@ -411,14 +444,7 @@ fn generated_tokens(code: &str) -> Vec<GeneratedToken<'_>> {
             line: start_line,
             col: start_col,
         });
-        for emitted in text.chars() {
-            if emitted == '\n' {
-                line += 1;
-                col = 0;
-            } else if emitted != '\r' {
-                col += emitted.len_utf16() as u32;
-            }
-        }
+        position = advance_segment(position, code, start, end);
         byte = end;
     }
     tokens
@@ -517,38 +543,29 @@ fn generated_positions(code: &str, placements: &[BodyPlacement]) -> Vec<(u32, u3
     order.sort_unstable_by_key(|index| placements[*index].generated_offset);
     let mut positions = vec![(0, 0); placements.len()];
     let mut byte = 0usize;
-    let mut line = 0u32;
-    let mut col = 0u32;
+    let mut position = (0, 0);
     for index in order {
         let target = placements[index].generated_offset.min(code.len());
-        debug_assert!(
-            target >= byte,
-            "placements must point at ordered UTF-8 boundaries"
-        );
-        for ch in code[byte..target].chars() {
-            if ch == '\n' {
-                line += 1;
-                col = 0;
-            } else if ch != '\r' {
-                col += ch.len_utf16() as u32;
-            }
-        }
+        position = advance_segment(position, code, byte, target);
         byte = target;
-        positions[index] = (line, col);
+        positions[index] = position;
     }
     positions
 }
 
-fn advance_generated_position((mut line, mut col): (u32, u32), generated: &str) -> (u32, u32) {
-    for ch in generated.chars() {
-        if ch == '\n' {
-            line += 1;
-            col = 0;
-        } else if ch != '\r' {
-            col += ch.len_utf16() as u32;
-        }
-    }
-    (line, col)
+// Scan consecutive byte intervals only once. A placement can split CR from
+// LF, so the last CR of an interval must use the next byte as lookahead.
+#[inline]
+fn advance_segment(position: (u32, u32), code: &str, start: usize, end: usize) -> (u32, u32) {
+    advance_ecma_utf16(
+        position,
+        &code[start..end],
+        code.as_bytes().get(end) == Some(&b'\n'),
+    )
+}
+
+fn advance_generated_position(position: (u32, u32), generated: &str) -> (u32, u32) {
+    advance_ecma_utf16(position, generated, false)
 }
 
 struct MappingTokenIndex {

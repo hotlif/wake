@@ -8,13 +8,13 @@ pub(crate) use templates::Templates;
 use std::collections::BTreeSet;
 use std::error::Error as _;
 
-use wake_common::{Interner, Span};
+use wake_common::{FxHashMap, FxHashSet, Interner, Span};
 use wake_ecma_ast::{ExportDefaultKind, ModuleExportName, Pattern, Program, Statement};
 use wake_ecma_semantic::{SemanticModel, SymbolId, analyze};
 
 use crate::typed_edits::{
-    TypedDefineValue, TypedEditDependency, TypedEditInput, TypedRemovalKind,
-    TypedTrustedExpressionEdit, TypedTrustedRemoval, TypedValidatedDefine,
+    LINEAR_RETENTION_LIMIT, OriginKey, TypedDefineValue, TypedEditDependency, TypedEditInput,
+    TypedRemovalKind, TypedTrustedExpressionEdit, TypedTrustedRemoval, TypedValidatedDefine,
 };
 use crate::typed_ir::{
     DerivedOriginKind, IrNodeData, IrOrigin, SyntheticOriginKind, TypedLoweringPlan, TypedProgram,
@@ -22,7 +22,7 @@ use crate::typed_ir::{
 };
 use crate::typed_modules::{
     TypedLinkerLiveness, TypedModuleError, TypedModuleId, TypedModuleMode, TypedModuleOptions,
-    TypedModulePlan,
+    TypedModulePlan, TypedModuleRequestEdge,
 };
 use crate::typed_pipeline::{
     TypedPipelineOptions, TypedPipelineReport, run_typed_pipeline_with_modules,
@@ -669,7 +669,11 @@ pub(crate) fn optimize_with_templates(
                 pipeline_error_message(&error),
             )
         })?;
-    let retained_dependencies = retained_dependencies(input, &report, &module_plan);
+    let retained_dependencies = retained_dependencies(
+        &input.dependencies,
+        &report.retained_dependencies,
+        module_plan.requests(),
+    );
 
     Ok(OwnedOptimizationResult {
         program: owned,
@@ -706,19 +710,84 @@ fn is_unsupported_transform_source(source: &(dyn std::error::Error + 'static)) -
             .is_some_and(|source| matches!(source, TypedModuleError::Unsupported { .. }))
 }
 
+#[cfg(test)]
+thread_local! {
+    static LINEAR_EDGE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn retained_dependencies(
-    input: &OptimizeInput<'_>,
-    report: &TypedPipelineReport,
-    module_plan: &TypedModulePlan,
+    dependencies: &[OptimizeDependency],
+    retained: &[TypedEditDependency],
+    requests: &[TypedModuleRequestEdge],
 ) -> Vec<OptimizeDependency> {
-    input
-        .dependencies
+    if dependencies.len() <= LINEAR_RETENTION_LIMIT
+        || retained.len().max(requests.len()) <= LINEAR_RETENTION_LIMIT
+    {
+        return scan_retained_dependencies(dependencies, retained, requests);
+    }
+
+    // Unchanged imports usually have a matching request in source order.
+    // Prove all edges survive before allocating either index.
+    if dependencies.len() == requests.len()
+        && dependencies
+            .iter()
+            .zip(requests)
+            .all(|(dependency, request)| {
+                request.specifier == dependency.specifier
+                    && request.kind == dependency.kind
+                    && origins_share_source_lineage(request.origin, typed_origin(dependency.origin))
+            })
+    {
+        return dependencies.to_vec();
+    }
+
+    // The edit report has exact origins and no request kind. Only module
+    // requests match by source containment, and only within the same kind.
+    let exact: FxHashSet<_> = retained
+        .iter()
+        .map(|edge| (edge.specifier.as_str(), OriginKey(edge.origin)))
+        .collect();
+    let mut by_request =
+        FxHashMap::<_, RequestSpans>::with_capacity_and_hasher(requests.len(), Default::default());
+    for request in requests {
+        by_request
+            .entry((request.specifier.as_str(), request.kind))
+            .or_default()
+            .add(request.origin);
+    }
+    for group in by_request.values_mut() {
+        group.prepare();
+    }
+    dependencies
+        .iter()
+        .filter(|dependency| {
+            let name = dependency.specifier.as_str();
+            let origin = typed_origin(dependency.origin);
+            exact.contains(&(name, OriginKey(origin)))
+                || by_request
+                    .get(&(name, dependency.kind))
+                    .is_some_and(|group| group.matches(origin))
+        })
+        .cloned()
+        .collect()
+}
+
+fn scan_retained_dependencies(
+    dependencies: &[OptimizeDependency],
+    retained: &[TypedEditDependency],
+    requests: &[TypedModuleRequestEdge],
+) -> Vec<OptimizeDependency> {
+    dependencies
         .iter()
         .filter(|dependency| {
             let origin = typed_origin(dependency.origin);
-            report.retained_dependencies.iter().any(|retained| {
+            retained.iter().any(|retained| {
+                #[cfg(test)]
+                LINEAR_EDGE_PROBES.set(LINEAR_EDGE_PROBES.get() + 1);
                 retained.specifier == dependency.specifier && retained.origin == origin
-            }) || module_plan.requests().iter().any(|request| {
+            }) || requests.iter().any(|request| {
+                #[cfg(test)]
+                LINEAR_EDGE_PROBES.set(LINEAR_EDGE_PROBES.get() + 1);
                 request.specifier == dependency.specifier
                     && request.kind == dependency.kind
                     && origins_share_source_lineage(request.origin, origin)
@@ -729,19 +798,77 @@ fn retained_dependencies(
 }
 
 fn origins_share_source_lineage(live: IrOrigin, dependency: IrOrigin) -> bool {
-    let Some(dependency_anchor) = origin_anchor(dependency) else {
+    let Some(dependency_anchor) = dependency.anchor() else {
         return true;
     };
-    let Some(live_anchor) = origin_anchor(live) else {
+    let Some(live_anchor) = live.anchor() else {
         return false;
     };
     live_anchor.contains(dependency_anchor) || dependency_anchor.contains(live_anchor)
 }
 
-const fn origin_anchor(origin: IrOrigin) -> Option<wake_common::Span> {
-    match origin {
-        IrOrigin::Source(span) => Some(span),
-        IrOrigin::Derived { anchor, .. } | IrOrigin::Synthetic { anchor, .. } => anchor,
+#[derive(Default)]
+struct RequestSpans {
+    // Most names occur once. Keep the first span inline.
+    first: Option<Span>,
+    repeated: Vec<SpanBounds>,
+}
+
+struct SpanBounds {
+    lo: u32,
+    prefix_max_hi: u32,
+    suffix_min_hi: u32,
+}
+
+impl RequestSpans {
+    fn add(&mut self, origin: IrOrigin) {
+        if let Some(span) = origin.anchor() {
+            if self.first.is_none() {
+                self.first = Some(span);
+            } else {
+                self.repeated.push(SpanBounds {
+                    lo: span.lo,
+                    prefix_max_hi: span.hi,
+                    suffix_min_hi: span.hi,
+                });
+            }
+        }
+    }
+
+    fn prepare(&mut self) {
+        self.repeated.sort_unstable_by_key(|entry| entry.lo);
+        let mut max_hi = 0;
+        for entry in &mut self.repeated {
+            max_hi = max_hi.max(entry.prefix_max_hi);
+            entry.prefix_max_hi = max_hi;
+        }
+        let mut min_hi = u32::MAX;
+        for entry in self.repeated.iter_mut().rev() {
+            min_hi = min_hi.min(entry.suffix_min_hi);
+            entry.suffix_min_hi = min_hi;
+        }
+    }
+
+    fn matches(&self, origin: IrOrigin) -> bool {
+        // An unanchored dependency matches any request in the group, even
+        // if none of those requests has a source anchor.
+        let Some(span) = origin.anchor() else {
+            return true;
+        };
+        if self
+            .first
+            .is_some_and(|first| first.contains(span) || span.contains(first))
+        {
+            return true;
+        }
+        // Earlier starts can contain this span, later starts can be
+        // contained by it. Equal starts always satisfy one direction.
+        let split = self.repeated.partition_point(|entry| entry.lo < span.lo);
+        (split > 0 && self.repeated[split - 1].prefix_max_hi >= span.hi)
+            || self
+                .repeated
+                .get(split)
+                .is_some_and(|entry| entry.lo == span.lo || entry.suffix_min_hi <= span.hi)
     }
 }
 

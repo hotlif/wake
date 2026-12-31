@@ -46,6 +46,7 @@ fn parameter_contains_expression(pattern: &Pattern<'_>) -> bool {
 mod annex_b;
 mod call_execution;
 mod control_flow;
+mod lookup;
 mod source_bindings;
 mod source_exports;
 mod source_queries;
@@ -413,6 +414,7 @@ fn analyze_with_exports(
         annex_b_copies: Vec::new(),
         annex_b_targets: FxHashMap::default(),
         stack: Vec::new(),
+        lookup: lookup::Lookup::default(),
         exports,
         queries,
         regions,
@@ -457,6 +459,7 @@ struct Resolver<'r> {
     annex_b_copies: Vec<AnnexBCopy>,
     annex_b_targets: FxHashMap<Span, (ScopeId, Option<SymbolId>)>,
     stack: Vec<ScopeId>,
+    lookup: lookup::Lookup,
     exports: Option<ExportCollector>,
     queries: Option<QueryCollector>,
     strict: bool,
@@ -486,7 +489,8 @@ impl Resolver<'_> {
     }
 
     fn exit(&mut self) {
-        self.stack.pop();
+        let scope = self.stack.pop().expect("open scope");
+        self.lookup.exit(scope);
     }
 
     fn source_region(&mut self, span: Span) {
@@ -527,6 +531,11 @@ impl Resolver<'_> {
         self.stack[0]
     }
 
+    fn insert_binding(&mut self, scope: ScopeId, name: Atom, symbol: SymbolId) {
+        self.scopes[scope as usize].bindings.insert(name, symbol);
+        self.lookup.bind(self.cur_scope(), scope, name, symbol);
+    }
+
     fn declare(&mut self, scope: ScopeId, name: Atom, decl_kind: DeclKind, span: Span) -> SymbolId {
         // 已存在同名绑定（如 var 重复声明）时复用，避免重复。
         let symbol = if let Some(&existing) = self.scopes[scope as usize].bindings.get(&name)
@@ -547,7 +556,7 @@ impl Resolver<'_> {
                 scope,
                 span,
             });
-            self.scopes[scope as usize].bindings.insert(name, id);
+            self.insert_binding(scope, name, id);
             id
         };
         if self
@@ -576,7 +585,9 @@ impl Resolver<'_> {
         {
             exports.record(Ident::new(span, name), scope, SourceExportUseKind::Named);
         }
-        let resolved = SemanticModel::resolve_in_impl(&self.scopes, scope, name);
+        let resolved = self
+            .lookup
+            .resolve(&self.scopes, &self.stack, self.symbols.len(), name);
         self.references.push(Reference {
             access,
             name,
@@ -628,7 +639,7 @@ impl Resolver<'_> {
                     scope,
                     span: Span::DUMMY,
                 });
-                self.scopes[scope as usize].bindings.insert(id.name, symbol);
+                self.insert_binding(scope, id.name, symbol);
                 Some(symbol)
             };
             self.annex_b_targets.insert(id.span, (scope, outer));
@@ -1193,9 +1204,7 @@ impl Resolver<'_> {
                 scope: fscope,
                 span: Span::DUMMY,
             });
-            self.scopes[fscope as usize]
-                .bindings
-                .insert(arguments_name, symbol);
+            self.insert_binding(fscope, arguments_name, symbol);
         }
         for p in f.params.iter() {
             self.visit_pattern_defaults(p);
@@ -1521,17 +1530,6 @@ impl Resolver<'_> {
             // Invalid/recovered assignment shapes retain the old traversal, without inventing
             // writes to expression operands that are only evaluated.
             _ => self.visit_expression(target),
-        }
-    }
-}
-
-impl SemanticModel {
-    fn resolve_in_impl(scopes: &[Scope], mut scope: ScopeId, name: Atom) -> Option<SymbolId> {
-        loop {
-            if let Some(&sym) = scopes[scope as usize].bindings.get(&name) {
-                return Some(sym);
-            }
-            scope = scopes[scope as usize].parent?;
         }
     }
 }

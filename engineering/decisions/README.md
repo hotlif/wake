@@ -94,6 +94,7 @@
 - [ADR 0122: 递归车间与事件驱动的时间预算](0122-recursive-pipeline.md) — `proposed`
 - [ADR 0123: 统一数据流执行器与独立读写任务](0123-unified-dataflow-engine.md) — `proposed`
 - [ADR 0124: 组件库导出的 CSS 变量元数据](0124-library-css-variables.md) — `proposed`
+- [ADR 0125: 编译会话的输入验证、语义复用与发布](0125-compiler-session.md) — `proposed`
 
 ### css-editor
 

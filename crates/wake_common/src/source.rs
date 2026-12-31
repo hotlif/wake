@@ -9,13 +9,165 @@ pub struct LineCol {
     pub column: u32,
 }
 
-/// 一个源文件：名字 + 内容 + 预算的换行偏移表。
+/// Advance a zero-based JS source position without materializing a line index.
+/// The point between CR and LF belongs to the preceding line. When a segment
+/// ends in CR, pass whether the next segment begins with LF.
+pub fn advance_ecma_utf16(
+    (mut line, mut column): (u32, u32),
+    segment: &str,
+    followed_by_lf: bool,
+) -> (u32, u32) {
+    for (byte, ch) in segment.char_indices() {
+        if ecma_line_break(segment, byte, ch, followed_by_lf) {
+            line += 1;
+            column = 0;
+        } else {
+            column += ch.len_utf16() as u32;
+        }
+    }
+    (line, column)
+}
+
+#[inline]
+fn ecma_line_break(source: &str, byte: usize, ch: char, followed_by_lf: bool) -> bool {
+    match ch {
+        '\n' | '\u{2028}' | '\u{2029}' => true,
+        '\r' => source
+            .as_bytes()
+            .get(byte + 1)
+            .map_or(!followed_by_lf, |&b| b != b'\n'),
+        _ => false,
+    }
+}
+
+/// The source borrow ties the index to a single immutable ECMAScript snapshot.
+/// A parser needs no owned copy or file name to report JSX locations.
+pub struct EcmaPositions<'s> {
+    src: &'s str,
+    index: PositionIndex,
+}
+
+impl<'s> EcmaPositions<'s> {
+    pub fn new(src: &'s str) -> Self {
+        Self {
+            src,
+            index: PositionIndex::ecmascript(src),
+        }
+    }
+
+    /// Zero-based line and UTF-16 column.
+    pub fn location0_utf16(&self, offset: u32) -> (u32, u32) {
+        self.index.location0_utf16(self.src, offset)
+    }
+}
+
+#[derive(Default)]
+struct PositionIndex {
+    starts: Vec<u32>,
+    // Most files never need this. Build once on the first long-line query.
+    checkpoints: std::sync::OnceLock<Vec<Checkpoint>>,
+}
+
+const STRIDE: usize = 128;
+
+#[derive(Clone, Copy, Default)]
+struct Checkpoint {
+    byte: u32,
+    utf16: u32,
+    scalars: u32,
+}
+
+impl PositionIndex {
+    fn ecmascript(src: &str) -> Self {
+        let mut starts = vec![0];
+        for (byte, ch) in src.char_indices() {
+            if ecma_line_break(src, byte, ch, false) {
+                starts.push((byte + ch.len_utf8()) as u32);
+            }
+        }
+        Self {
+            starts,
+            ..Self::default()
+        }
+    }
+
+    fn line(&self, offset: u32) -> usize {
+        self.starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1)
+    }
+
+    fn range(&self, src: &str, line: usize) -> std::ops::Range<usize> {
+        self.starts[line] as usize..self.starts.get(line + 1).map_or(src.len(), |&n| n as usize)
+    }
+
+    // Short lines cost at most STRIDE bytes to decode. Long ASCII lines
+    // need no storage. Every other long line gets an entry at its start
+    // and at UTF-8 boundaries roughly STRIDE bytes apart.
+    fn checkpoints(&self, src: &str) -> &[Checkpoint] {
+        self.checkpoints.get_or_init(|| {
+            let mut entries = Vec::new();
+            for line in 0..self.starts.len() {
+                let range = self.range(src, line);
+                if range.len() <= STRIDE || src[range.clone()].is_ascii() {
+                    continue;
+                }
+                let mut point = Checkpoint {
+                    byte: range.start as u32,
+                    ..Checkpoint::default()
+                };
+                entries.push(point);
+                for (pos, ch) in src[range.clone()].char_indices() {
+                    let byte = range.start + pos;
+                    if byte - point.byte as usize + ch.len_utf8() > STRIDE {
+                        point.byte = byte as u32;
+                        entries.push(point);
+                    }
+                    point.scalars += 1;
+                    point.utf16 += ch.len_utf16() as u32;
+                }
+            }
+            entries
+        })
+    }
+
+    /// Return the cumulative columns and only the remaining bytes to decode.
+    fn prefix<'s>(&self, src: &'s str, line: usize, offset: usize) -> (Checkpoint, &'s str) {
+        let start = self.starts[line] as usize;
+        if offset - start <= STRIDE {
+            return (Checkpoint::default(), &src[start..offset]);
+        }
+        let points = self.checkpoints(src);
+        let end = points.partition_point(|point| point.byte as usize <= offset);
+        if let Some(&point) = points[..end].last().filter(|p| p.byte >= self.starts[line]) {
+            return (point, &src[point.byte as usize..offset]);
+        }
+        let column = (offset - start) as u32;
+        (
+            Checkpoint {
+                byte: offset as u32,
+                utf16: column,
+                scalars: column,
+            },
+            "",
+        )
+    }
+
+    fn location0_utf16(&self, src: &str, offset: u32) -> (u32, u32) {
+        let offset = src.floor_char_boundary(offset as usize);
+        let line = self.line(offset as u32);
+        let (base, tail) = self.prefix(src, line, offset);
+        (line as u32, base.utf16 + tail.encode_utf16().count() as u32)
+    }
+}
+
+/// 源文件与该版本对应的位置索引。
 ///
-/// `line_starts[i]` 是第 `i`（0 基）行首字节偏移；`line_starts[0] == 0`。
+/// `index.starts[i]` 是第 `i`（0 基）行首字节偏移；`index.starts[0] == 0`。
 pub struct SourceFile {
     name: String,
     src: String,
-    line_starts: Vec<u32>,
+    index: PositionIndex,
     ecmascript_lines: bool,
 }
 
@@ -27,7 +179,10 @@ impl SourceFile {
         SourceFile {
             name,
             src,
-            line_starts,
+            index: PositionIndex {
+                starts: line_starts,
+                ..PositionIndex::default()
+            },
             ecmascript_lines: false,
         }
     }
@@ -36,22 +191,10 @@ impl SourceFile {
     /// Ordinary `new` retains its existing LF line model for other languages and protocols.
     pub fn new_ecmascript(name: impl Into<String>, src: impl Into<String>) -> SourceFile {
         let src = src.into();
-        let mut line_starts = vec![0];
-        let mut chars = src.char_indices().peekable();
-        while let Some((index, ch)) = chars.next() {
-            let end = match ch {
-                '\r' if chars.peek().is_some_and(|(_, ch)| *ch == '\n') => {
-                    chars.next().unwrap().0 + 1
-                }
-                '\r' | '\n' | '\u{2028}' | '\u{2029}' => index + ch.len_utf8(),
-                _ => continue,
-            };
-            line_starts.push(end as u32);
-        }
         SourceFile {
             name: name.into(),
+            index: PositionIndex::ecmascript(&src),
             src,
-            line_starts,
             ecmascript_lines: true,
         }
     }
@@ -79,25 +222,20 @@ impl SourceFile {
     /// 行数（至少 1）。
     #[inline]
     pub fn line_count(&self) -> u32 {
-        self.line_starts.len() as u32
+        self.index.starts.len() as u32
     }
 
     /// 字节偏移 → 0 基行号。二分查找，O(log n)。
     fn line_index(&self, offset: u32) -> usize {
-        // partition_point 返回第一个 start > offset 的位置；其前一行即所在行。
-        self.line_starts
-            .partition_point(|&start| start <= offset)
-            .saturating_sub(1)
+        self.index.line(offset)
     }
 
     /// 字节偏移 → 1 基行列（column 按字符计）。越界 offset 被夹取到文件末尾。
     pub fn location(&self, offset: u32) -> LineCol {
-        let offset = offset.min(self.len());
-        let line_idx = self.line_index(offset);
-        let line_start = self.line_starts[line_idx];
-        // column：行首到 offset 的字符数 + 1
-        let prefix = &self.src[line_start as usize..offset as usize];
-        let column = prefix.chars().count() as u32 + 1;
+        let offset = self.src.floor_char_boundary(offset as usize);
+        let line_idx = self.line_index(offset as u32);
+        let (base, tail) = self.index.prefix(&self.src, line_idx, offset);
+        let column = base.scalars + tail.chars().count() as u32 + 1;
         LineCol {
             line: line_idx as u32 + 1,
             column,
@@ -110,15 +248,7 @@ impl SourceFile {
     /// 而 sourcemap 规范要求 0 基且列按 **UTF-16 码元**计——BMP 外字符（emoji、部分 CJK 扩展）
     /// 占 2 个码元，若按字符计会与浏览器的解码结果差位。
     pub fn location0_utf16(&self, offset: u32) -> (u32, u32) {
-        let offset = offset.min(self.len());
-        let line_idx = self.line_index(offset);
-        let line_start = self.line_starts[line_idx];
-        // 行首到 offset 的 UTF-16 码元数（`len_utf16` 对 BMP 外字符返回 2）。
-        let column: usize = self.src[line_start as usize..offset as usize]
-            .chars()
-            .map(char::len_utf16)
-            .sum();
-        (line_idx as u32, column as u32)
+        self.index.location0_utf16(&self.src, offset)
     }
 
     /// Zero-based UTF-16 line/column to a byte offset, clamped to the selected line.
@@ -126,16 +256,27 @@ impl SourceFile {
     /// This is the inverse needed by LSP incremental edits. A column that falls in the middle of a
     /// surrogate pair is clamped to the start of that scalar value rather than splitting UTF-8.
     pub fn offset0_utf16(&self, line: u32, column: u32) -> u32 {
-        let line_index = (line as usize).min(self.line_starts.len().saturating_sub(1));
-        let line_start = self.line_starts[line_index] as usize;
-        let line_end = if line_index + 1 < self.line_starts.len() {
-            self.line_starts[line_index + 1] as usize
-        } else {
-            self.src.len()
-        };
-        let mut units = 0_u32;
-        let mut offset = line_start;
-        for ch in self.src[line_start..line_end].chars() {
+        let line_index = (line as usize).min(self.index.starts.len().saturating_sub(1));
+        let range = self.index.range(&self.src, line_index);
+        let line_end = range.end;
+        let mut units = 0;
+        let mut offset = range.start;
+        if range.len() > STRIDE {
+            let points = self.index.checkpoints(&self.src);
+            let end = points.partition_point(|p| {
+                (p.byte as usize) < range.start
+                    || ((p.byte as usize) < line_end && p.utf16 <= column)
+            });
+            let Some(point) = points[..end]
+                .last()
+                .filter(|p| (p.byte as usize) >= range.start)
+            else {
+                return range.start as u32 + column.min(range.len() as u32);
+            };
+            offset = point.byte as usize;
+            units = point.utf16;
+        }
+        for ch in self.src[offset..line_end].chars() {
             let next = units + ch.len_utf16() as u32;
             if next > column {
                 break;
@@ -148,9 +289,9 @@ impl SourceFile {
 
     /// 取某一行（0 基）的文本，不含行尾换行符。
     pub fn line_text(&self, line_index: usize) -> &str {
-        let start = self.line_starts[line_index] as usize;
-        let end = if line_index + 1 < self.line_starts.len() {
-            self.line_starts[line_index + 1] as usize
+        let start = self.index.starts[line_index] as usize;
+        let end = if line_index + 1 < self.index.starts.len() {
+            self.index.starts[line_index + 1] as usize
         } else {
             self.src.len()
         };
@@ -164,7 +305,7 @@ impl SourceFile {
     /// 某一行（0 基）行首的字节偏移。
     #[inline]
     pub fn line_start(&self, line_index: usize) -> u32 {
-        self.line_starts[line_index]
+        self.index.starts[line_index]
     }
 
     /// 取一个 span 覆盖的行区间（0 基，闭区间）。
@@ -189,6 +330,93 @@ fn compute_line_starts(src: &str) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_and_indexed_coordinates_agree_at_every_byte_boundary() {
+        let src = "😀a\r\nβ\r日\n😀\u{2028}x\u{2029}a\r";
+        let index = EcmaPositions::new(src);
+        let mut pos = (0, 0);
+        for (byte, ch) in src.char_indices() {
+            let end = byte + ch.len_utf8();
+            pos = advance_ecma_utf16(pos, &src[byte..end], src[end..].starts_with('\n'));
+            assert_eq!(index.location0_utf16(end as u32), pos);
+        }
+        assert_eq!(pos, (6, 0));
+    }
+
+    #[test]
+    fn indexed_long_lines_match_scalar_and_utf16_reference() {
+        let lines = [
+            "abc😀中".repeat(127),
+            "x".repeat(2048),
+            "🦀".repeat(256),
+            format!("{}é", "a".repeat(127)),
+            "a😀b".to_string(),
+            "".to_string(),
+        ];
+        let endings = ["\r", "\r\n", "\n", "\u{2028}", "\u{2029}", ""];
+        let src = lines
+            .iter()
+            .zip(endings)
+            .map(|(s, end)| format!("{s}{end}"))
+            .collect::<String>();
+        let file = SourceFile::new_ecmascript("input.tsx", &src);
+        let borrowed = EcmaPositions::new(&src);
+        let mut start = 0;
+        assert_eq!(file.line_count() as usize, lines.len());
+        for (line, (text, end)) in lines.iter().zip(endings).enumerate() {
+            assert_eq!(file.line_text(line), text);
+            let mut column = 0;
+            for (idx, (byte, ch)) in text.char_indices().enumerate() {
+                let offset = (start + byte) as u32;
+                let expected = (line as u32, column);
+                assert_eq!(file.location0_utf16(offset), expected);
+                assert_eq!(borrowed.location0_utf16(offset), expected);
+                assert_eq!(file.location(offset).column, idx as u32 + 1);
+                assert_eq!(file.offset0_utf16(line as u32, column), offset);
+                if ch.len_utf16() == 2 {
+                    assert_eq!(file.offset0_utf16(line as u32, column + 1), offset);
+                }
+                column += ch.len_utf16() as u32;
+            }
+            assert_eq!(
+                file.location0_utf16((start + text.len()) as u32),
+                (line as u32, column)
+            );
+            start += text.len() + end.len();
+        }
+        // Generic diagnostics keep the LF-only protocol.
+        assert_eq!(SourceFile::new("input.txt", &src).line_count(), 3);
+        assert_eq!(borrowed.location0_utf16(u32::MAX), (5, 0));
+    }
+
+    #[test]
+    fn indexed_columns_bound_repeated_single_line_work() {
+        for count in [1024, 2048, 4096] {
+            let src = "😀<i/>".repeat(count);
+            let positions = EcmaPositions::new(&src);
+            let mut rescanned = 0;
+            let mut baseline = 0;
+            for i in (0..count).rev() {
+                let offset = i * 8 + 4;
+                let (_, suffix) = positions.index.prefix(&src, 0, offset);
+                assert!(suffix.len() <= STRIDE);
+                rescanned += suffix.len();
+                baseline += offset;
+                assert_eq!(
+                    positions.location0_utf16(offset as u32),
+                    (0, (i * 6 + 2) as u32)
+                );
+            }
+            assert_eq!(baseline, 4 * count * count);
+            assert!(positions.index.checkpoints(&src).len() <= src.len() / (STRIDE - 3) + 1);
+            assert!(rescanned <= STRIDE * count);
+            let ascii = "<i/>".repeat(count);
+            let positions = EcmaPositions::new(&ascii);
+            assert!(positions.index.checkpoints(&ascii).is_empty());
+            assert!(positions.index.prefix(&ascii, 0, ascii.len()).1.is_empty());
+        }
+    }
 
     #[test]
     fn single_line() {

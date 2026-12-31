@@ -736,3 +736,183 @@ fn wide_star_plan_does_not_resolve_unique_forwarders_twice() {
     }
     assert_eq!(lookups.get(), count);
 }
+
+#[test]
+fn export_star_tracks_the_named_import_behind_a_local_export() {
+    let interner = Interner::new();
+    let [x, y, default] = ["x", "y", "default"].map(|n| interner.intern(n));
+    let source = ModuleLiveness {
+        exports: vec![(x, Some(x))],
+        ..Default::default()
+    };
+    let alias = ModuleLiveness {
+        named_imports: vec![named(y, "0", x)],
+        exports: vec![(x, Some(y))],
+        ..Default::default()
+    };
+    let barrel = ModuleLiveness {
+        reexport_star: vec!["0".into(), "1".into()],
+        ..Default::default()
+    };
+    let reader = ModuleLiveness {
+        named_imports: vec![named(x, "2", x)],
+        ..Default::default()
+    };
+    let mods = FxHashMap::from_iter([(0, &source), (1, &alias), (2, &barrel), (3, &reader)]);
+    let resolve = |_: u32, spec: &str| spec.parse().ok();
+    let plans = checked_export_star_plans(
+        &mods,
+        &resolve,
+        &mods.keys().copied().collect(),
+        default,
+        |_, _, _, _| panic!("alias of the same imported binding is not ambiguous"),
+    );
+    assert_eq!(
+        plans[&2][0].resolution,
+        ExportStarResolution::Exact(vec![x])
+    );
+    assert_eq!(plans[&2][1].resolution, ExportStarResolution::Exact(vec![]));
+    let live = compute_live_keep(&mods, &resolve, 3, &FxHashSet::default());
+    assert!(matches!(&live[&2], LiveResult::Names { retained, .. } if retained.contains(&x)));
+}
+
+#[test]
+fn export_star_getters_leave_a_cycle_even_with_two_exits() {
+    let interner = Interner::new();
+    let x = interner.intern("x");
+    let source = ModuleLiveness {
+        exports: vec![(x, Some(x))],
+        ..Default::default()
+    };
+    let a = ModuleLiveness {
+        reexport_star: vec!["1".into(), "2".into()],
+        ..Default::default()
+    };
+    for two_exits in [false, true] {
+        let mut b = ModuleLiveness {
+            reexport_star: vec!["0".into()],
+            ..Default::default()
+        };
+        if two_exits {
+            b.reexport_star.push("2".into());
+        }
+        let mods = FxHashMap::from_iter([(0, &a), (1, &b), (2, &source)]);
+        let plans = compute_export_star_plans(
+            &mods,
+            &|_, s| s.parse().ok(),
+            &mods.keys().copied().collect(),
+            interner.intern("default"),
+        );
+        // Walk the actual generated getter edges, from both possible entry points.
+        for mut id in [0, 1] {
+            let mut seen = FxHashSet::default();
+            while id != 2 {
+                assert!(seen.insert(id), "recursive getter for x in {plans:?}");
+                let mut owners = plans[&id]
+                    .iter()
+                    .filter(|plan| plan.resolution == ExportStarResolution::Exact(vec![x]));
+                id = owners
+                    .next()
+                    .expect("missing getter")
+                    .specifier
+                    .parse()
+                    .unwrap();
+                assert!(owners.next().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn export_star_preserves_a_named_import_from_an_opaque_module() {
+    let interner = Interner::new();
+    let x = interner.intern("x");
+    let commonjs = ModuleLiveness::default();
+    let alias = ModuleLiveness {
+        named_imports: vec![named(x, "0", x)],
+        exports: vec![(x, Some(x))],
+        ..Default::default()
+    };
+    let barrel = ModuleLiveness {
+        reexport_star: vec!["1".into()],
+        ..Default::default()
+    };
+    let mods = FxHashMap::from_iter([(0, &commonjs), (1, &alias), (2, &barrel)]);
+    let plans = compute_export_star_plans(
+        &mods,
+        &|_, s| s.parse().ok(),
+        &FxHashSet::from_iter([1, 2]),
+        interner.intern("default"),
+    );
+    assert_eq!(
+        plans[&2][0].resolution,
+        ExportStarResolution::Exact(vec![x])
+    );
+}
+
+#[test]
+fn export_star_diamonds_propagate_a_late_conflict_with_bounded_lookups() {
+    let interner = Interner::new();
+    let x = interner.intern("x");
+    let mut modules = vec![ModuleLiveness {
+        reexport_named: vec![(x, "external".into(), x)],
+        ..Default::default()
+    }];
+    for layer in 1..=64 {
+        // Two edges to the same origin at every layer: 2^64 paths.
+        modules.push(ModuleLiveness {
+            reexport_star: vec![(layer - 1).to_string(); 2],
+            ..Default::default()
+        });
+    }
+    modules.push(ModuleLiveness {
+        exports: vec![(x, Some(x))],
+        ..Default::default()
+    });
+    modules.push(ModuleLiveness {
+        reexport_star: vec!["65".into(), "64".into()],
+        ..Default::default()
+    });
+    modules.push(ModuleLiveness {
+        reexport_star: vec!["66".into()],
+        ..Default::default()
+    });
+    modules.push(ModuleLiveness {
+        named_imports: vec![named(x, "67", x)],
+        ..Default::default()
+    });
+    let mods: FxHashMap<_, _> = modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (i as u32, m))
+        .collect();
+    let calls = std::cell::Cell::new(0);
+    let mut conflicts = Vec::new();
+    let plans = checked_export_star_plans(
+        &mods,
+        &|_, s| {
+            calls.set(calls.get() + 1);
+            s.parse().ok()
+        },
+        &mods.keys().copied().collect(),
+        interner.intern("default"),
+        |id, _, name, issue| {
+            assert_eq!(issue, StarImportError::Ambiguous);
+            conflicts.push((id, name));
+        },
+    );
+    assert_eq!(conflicts, [(68, x)]);
+    assert_eq!(
+        plans[&67][0].resolution,
+        ExportStarResolution::Exact(vec![])
+    );
+    assert_eq!(
+        plans[&64][0].resolution,
+        ExportStarResolution::Exact(vec![x])
+    );
+    assert_eq!(
+        plans[&64][1].resolution,
+        ExportStarResolution::Exact(vec![])
+    );
+    assert!(calls.get() <= 2 * modules.len());
+}

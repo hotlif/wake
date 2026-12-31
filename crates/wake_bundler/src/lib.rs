@@ -30,13 +30,16 @@ pub mod library;
 mod loader;
 mod resource_refs;
 mod session;
+#[cfg(feature = "stage-profile")]
+pub mod work;
+
 mod timer;
 mod worker_inputs;
 pub use generation::BuildGeneration;
 pub(crate) use incremental::IncrementalBundler;
 pub use session::{
-    BuildOptions, BuildRequest, BuildSession, FederationBuildPlan, FederationEntryExport,
-    JsxOptions,
+    BuildOptions, BuildRequest, BuildSession, ExecutionMode, ExecutionReport, FederationBuildPlan,
+    FederationEntryExport, JsxOptions, PlanReason,
 };
 pub use wake_transform_auto_import_style::AutoImportStyle;
 // 供 CLI 组装别名而无需直接依赖 wake_resolver。

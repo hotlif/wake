@@ -21,6 +21,9 @@ fn headroom(len: usize) -> usize {
 }
 
 fn eager_copy(text: &str) -> String {
+    #[cfg(feature = "stage-profile")]
+    crate::work::copied_bytes(text.len());
+
     let mut copy = String::with_capacity(text.len() + headroom(text.len()));
     copy.push_str(text);
     copy
@@ -36,6 +39,16 @@ pub(super) struct FactoryPage {
     pub(super) token_input: String,
     positions: Vec<(u32, u32)>,
     lines: u32,
+}
+
+// Each factory and the bootstrap end at a full newline. Preserve the
+// byte-counting fast path for outputs without CR, LS or PS.
+fn line_breaks(text: &str) -> u32 {
+    if text.as_bytes().contains(&b'\r') || text.as_bytes().contains(&0xe2) {
+        wake_common::source::advance_ecma_utf16((0, 0), text, false).0
+    } else {
+        text.bytes().filter(|&b| b == b'\n').count() as u32
+    }
 }
 
 impl FactoryPage {
@@ -64,12 +77,11 @@ impl FactoryPage {
                 runtime.unwrap_or(&DEFAULT_NAMES),
                 Some(&mut placements),
             );
-            lines += text.as_bytes()[start..]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count() as u32;
+            lines += line_breaks(&text[start..]);
             append_token_input(&mut token_input, *id, body);
         }
+        #[cfg(feature = "stage-profile")]
+        crate::work::factory_bytes(text.len());
         Arc::new(Self {
             inputs: if canonical { group } else { Vec::new() },
             text,
@@ -78,6 +90,73 @@ impl FactoryPage {
             positions,
             lines,
         })
+    }
+
+    /// A dense, canonical edit retains the wrappers and all unedited bodies.
+    /// Allocate fresh buffers so readers can continue using the old generation.
+    fn replace_one(
+        &self,
+        group: &[(u32, Arc<String>)],
+        names: &Names,
+        index: usize,
+    ) -> Option<Arc<Self>> {
+        let (id, body) = group.get(index)?;
+        if self.inputs.len() != group.len()
+            || self.inputs.iter().zip(group).enumerate().any(
+                |(i, ((old_id, old), (next_id, new)))| {
+                    old_id != next_id
+                        || (i != index && !Arc::ptr_eq(old, new))
+                        || names.get(next_id).is_some_and(|n| !n.is_canonical())
+                },
+            )
+        {
+            return None;
+        }
+        // The placement excludes both wrapper lines. Only this body needs
+        // indentation, line counting and a new content digest.
+        let start = self.placements[index].generated_offset;
+        let old_end = start + self.placements[index].len;
+        let mut text = String::with_capacity(
+            self.text.len() + body.len().saturating_sub(self.inputs[index].1.len()),
+        );
+        text.push_str(&self.text[..start]);
+        super::append_factory_body(&mut text, body);
+        let end = text.len();
+        let lines = line_breaks(&text[start..]);
+        text.push_str(&self.text[old_end..]);
+
+        let mut placements = self.placements.clone();
+        placements[index].len = end - start;
+        for p in &mut placements[index + 1..] {
+            p.generated_offset = p.generated_offset - old_end + end;
+        }
+        let mut positions = self.positions.clone();
+        let header = positions.get(index + 1).map_or(self.lines, |p| p.0 - 1);
+        let next_header = positions[index].0 + lines + 1;
+        for p in &mut positions[index + 1..] {
+            p.0 = p.0 - header + next_header;
+        }
+        // Token records start with '#' and contain only an ID and a hex digest.
+        let mut records = self.token_input.match_indices('#');
+        let offset = records.nth(index)?.0;
+        let tail = records.next().map_or(self.token_input.len(), |p| p.0);
+        let mut token_input = String::with_capacity(self.token_input.len());
+        token_input.push_str(&self.token_input[..offset]);
+        append_token_input(&mut token_input, *id, body);
+        token_input.push_str(&self.token_input[tail..]);
+        #[cfg(feature = "stage-profile")]
+        {
+            crate::work::factory_bytes(end - start);
+            crate::work::copied_bytes(self.text.len() - self.placements[index].len);
+        }
+        Some(Arc::new(Self {
+            inputs: group.to_vec(),
+            text,
+            placements,
+            token_input,
+            positions,
+            lines: self.lines - header + next_header,
+        }))
     }
 
     fn bytes(&self) -> usize {
@@ -103,6 +182,8 @@ pub(super) fn batch_size(count: usize, workers: usize, minimum: usize) -> usize 
 pub(super) struct DensePages {
     bytes: usize,
     changed: Option<usize>,
+    // Only replace_one proves that all other bytes in the page are unchanged.
+    changed_body: Option<usize>,
     pub(super) resized: bool,
     publication: Option<Arc<()>>,
     token_hash: super::block_hash::BlockHash,
@@ -124,6 +205,7 @@ impl DensePages {
             .and_then(|ids| ids.first())
             .map_or(0, |id| *id as usize / PAGE_SIZE);
         self.changed = None;
+        self.changed_body = None;
         self.resized = false;
         if let Some(ids) = edits
             && ids.len() <= PAGE_SIZE
@@ -139,7 +221,16 @@ impl DensePages {
             if group.iter().map(|(_, body)| body.len() + 80).sum::<usize>()
                 <= MAX_CACHED_BYTES - self.bytes
             {
-                let page = FactoryPage::render(group.to_vec(), names);
+                let page = match ids {
+                    [id] => {
+                        let index = *id as usize % PAGE_SIZE;
+                        pages[first]
+                            .replace_one(group, names, index)
+                            .inspect(|_| self.changed_body = Some(index))
+                    }
+                    _ => None,
+                }
+                .unwrap_or_else(|| FactoryPage::render(group.to_vec(), names));
                 self.resized = page.text.len() != pages[first].text.len();
                 pages[first] = page;
                 self.bytes += pages[first].bytes();
@@ -218,6 +309,7 @@ impl DensePages {
             pending.patch_site = Some(PatchSite {
                 prior,
                 page,
+                body: self.changed_body,
                 start,
                 suffix,
             });
@@ -540,6 +632,7 @@ pub struct DeferredChunk {
 struct PatchSite {
     prior: Arc<()>,
     page: usize,
+    body: Option<usize>,
     start: usize,
     suffix: usize,
 }
@@ -627,6 +720,9 @@ impl DeferredChunk {
 
     fn render(&self) -> String {
         let size = self.byte_len();
+        #[cfg(feature = "stage-profile")]
+        crate::work::assembled_bytes(size);
+
         let mut text = String::with_capacity(size + headroom(size));
         for part in self.parts() {
             text.push_str(part);
@@ -651,13 +747,24 @@ impl DeferredChunk {
             if self.prefix.len() != old.prefix.len()
                 || self.suffix.len() != old.suffix.len()
                 || before.len() != after.len()
-                || self.prefix.len() + after.len() + self.suffix.len() > 128 * 1024
             {
+                return None;
+            }
+            // The previous publication is exact and this page did not resize.
+            // A single body splice therefore has identical UTF-8 boundaries in both.
+            let (start, patch) = if let Some(index) = site.body {
+                let body = &self.pages[site.page].placements[index];
+                let offset = body.generated_offset;
+                (site.start + offset, &after[offset..offset + body.len])
+            } else {
+                (site.start, after.as_str())
+            };
+            if self.prefix.len() + patch.len() + self.suffix.len() > 128 * 1024 {
                 return None;
             }
             return Some(vec![
                 (0, &self.prefix),
-                (site.start, after),
+                (start, patch),
                 (site.suffix, &self.suffix),
             ]);
         }
@@ -747,7 +854,7 @@ impl DeferredChunk {
     }
 
     pub(super) fn fragments(&self) -> impl Iterator<Item = ((u32, u32), &str)> {
-        let mut line = self.prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+        let mut line = line_breaks(&self.prefix);
         self.pages.iter().flat_map(move |page| {
             let base = line;
             line += page.lines;
@@ -765,6 +872,71 @@ impl DeferredChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_factory_edit_matches_render_including_offsets_and_token_bytes() {
+        let names = Names::default();
+        let original: Inputs = (0..64)
+            .map(|i| (i, Arc::new(format!("let a={i};\nlet b='🚀';\r\n"))))
+            .collect();
+        let old = FactoryPage::render(original.clone(), &names);
+        let snapshot = old.text.clone();
+        for index in [0, 1, 31, 63] {
+            for replacement in [
+                "",
+                "let c=2;",
+                "let x=0;\r\n/*🚀\u{2028}\r*/\nlet y=1;\u{2029}",
+            ] {
+                let mut group = original.clone();
+                group[index].1 = Arc::new(replacement.to_owned());
+                let next = old.replace_one(&group, &names, index).unwrap();
+                let full = FactoryPage::render(group.clone(), &names);
+                assert_eq!(next.text, full.text);
+                assert_eq!(next.lines, full.lines);
+                assert_eq!(next.positions, full.positions);
+                assert_eq!(next.token_input, full.token_input);
+                let offsets = |p: &FactoryPage| {
+                    p.placements
+                        .iter()
+                        .map(|x| (x.module_id, x.generated_offset, x.len))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(offsets(&next), offsets(&full));
+                assert_eq!(snapshot, old.text);
+                let mut renamed = GeneratedModuleRuntimeNames::canonical();
+                renamed.require = "other".into();
+                assert!(
+                    old.replace_one(&group, &Names::from_iter([(0, renamed)]), index)
+                        .is_none()
+                );
+                group[(index + 1) % 64].1 = Arc::new("other();".to_string());
+                assert!(old.replace_one(&group, &names, index).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a08_deferred_fragment_positions_match_materialized_js() {
+        let page = FactoryPage::render(
+            vec![
+                (
+                    0,
+                    Arc::new("let a=1;\r\n\r\n\u{2028}\u{2029}\rlet b=2;".into()),
+                ),
+                (1, Arc::new("let c = '𝒳';".into())),
+            ],
+            &Names::default(),
+        );
+        let prefix = "/*\r\u{2028}*/\n";
+        let chunk = DeferredChunk::new(0, prefix.into(), prefix.len(), &[page]);
+        let program = chunk.render();
+        let expected = wake_common::source::EcmaPositions::new(&program);
+        for (actual, body) in chunk.fragments() {
+            let offset = program.find(body).unwrap() as u32;
+            assert_eq!(actual, expected.location0_utf16(offset));
+        }
+        assert!(!chunk.is_materialized());
+    }
 
     #[test]
     fn parallel_hash_reuses_and_truncates_tiles_in_byte_order() {
@@ -796,6 +968,56 @@ mod tests {
             assert_eq!(bytes.len(), pending.byte_len());
             assert!(!pending.is_materialized());
             assert_eq!(actual, xxhash_rust::xxh3::xxh3_64(&bytes));
+        }
+    }
+
+    #[test]
+    fn indexed_edits_patch_only_proven_equal_width_bodies() {
+        let exec = Executor::new(1);
+        let names = Names::default();
+        let mut dense = DensePages::default();
+        let mut bodies: Inputs = (0..256)
+            .map(|id| (id, Arc::new("log('你好');".to_owned())))
+            .collect();
+        let mut pages = dense.refresh(vec![], &bodies, &names, &exec, None);
+        let publish = |dense: &mut DensePages, pages: &[Arc<FactoryPage>], tag: &str| {
+            let mut pending = DeferredChunk::new(0, format!("{tag}\n尾"), tag.len() + 1, pages);
+            dense.hash_entry(&mut pending);
+            pending
+        };
+        let mut old = publish(&mut dense, &pages, "a");
+        for (ids, replacement, tag) in [
+            (&[63][..], "log('🙂ab');", "b"),
+            (&[64][..], "log('世界');", "c"),
+            (&[65, 66][..], "log('甲乙');", "d"),
+            (&[127, 128][..], "log('丙丁');", "e"),
+            (&[255][..], "log('尾行已增长');", "f"),
+            (&[255][..], "log('更新已完成');", "g"),
+        ] {
+            for &id in ids {
+                bodies[id as usize].1 = Arc::new(replacement.to_owned());
+            }
+            pages = dense.refresh(pages, &bodies, &names, &exec, Some(ids));
+            let next = publish(&mut dense, &pages, tag);
+            let mut patched = old.render();
+            if let Some(changes) = next.equal_width_changes(&old) {
+                if ids.len() == 1 {
+                    let body = format!("  {replacement}\n");
+                    assert!(changes.iter().any(|(_, text)| *text == body));
+                    assert!(
+                        changes.iter().map(|(_, text)| text.len()).sum::<usize>()
+                            <= next.prefix.len() + body.len() + next.suffix.len()
+                    );
+                }
+                for (offset, text) in changes {
+                    patched.replace_range(offset..offset + text.len(), text);
+                }
+            } else {
+                assert_ne!(old.byte_len(), next.byte_len());
+                patched = next.patch(&old, patched);
+            }
+            assert_eq!(patched, next.render());
+            old = next;
         }
     }
 

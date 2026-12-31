@@ -235,6 +235,80 @@ fn node_modules_main_and_module() {
 }
 
 #[test]
+fn standard_profiles_and_their_clones_use_the_same_compact_cache_keys() {
+    let profiles = [
+        (
+            ResolutionProfile::browser_import(),
+            ProfileKey::BrowserImport,
+        ),
+        (
+            ResolutionProfile::browser_require(),
+            ProfileKey::BrowserRequire,
+        ),
+        (ResolutionProfile::node_import(), ProfileKey::NodeImport),
+        (ResolutionProfile::node_require(), ProfileKey::NodeRequire),
+    ];
+    for (profile, key) in profiles {
+        assert_eq!(profile.cache_key(), key);
+        assert_eq!(profile.clone().cache_key(), key);
+    }
+    let options = ResolveOptions::default();
+    let default = ResolutionProfile {
+        conditions: options.conditions,
+        main_fields: options.main_fields,
+    };
+    assert_eq!(default.cache_key(), ProfileKey::BrowserDefault);
+    assert_eq!(
+        ResolutionProfile::browser_import(),
+        &browser_import_profile()
+    );
+}
+
+#[test]
+fn path_cache_preserves_profile_order_without_two_vectors_in_every_key() {
+    let r = resolver(&[
+        (
+            "node_modules/dual/package.json",
+            r#"{"main":"main.js","module":"module.js"}"#,
+        ),
+        ("node_modules/dual/main.js", ""),
+        ("node_modules/dual/module.js", ""),
+    ]);
+    let browser = browser_import_profile();
+    let mut reordered = browser.clone();
+    reordered.conditions.swap(0, 1);
+    let mut main_first = browser.clone();
+    main_first.main_fields.reverse();
+    for (profile, expected) in [
+        (&browser, "module.js"),
+        (&reordered, "module.js"),
+        (&main_first, "main.js"),
+        (ResolutionProfile::browser_import(), "module.js"),
+    ] {
+        let path = r
+            .resolve_with_profile("dual", Path::new("src"), profile)
+            .unwrap();
+        assert_eq!(path, Path::new("node_modules/dual").join(expected));
+    }
+    assert_eq!(r.cache.load().paths.iter().count(), 3);
+    assert_eq!(
+        r.cache
+            .load()
+            .paths
+            .iter()
+            .filter(|((_, key), _)| matches!(key.profile, ProfileKey::Custom(_)))
+            .count(),
+        2
+    );
+    // The specifier plus a discriminant and at most one profile pointer.
+    let size = size_of::<ResolutionKey>();
+    assert!(
+        size <= size_of::<String>() + 2 * size_of::<usize>(),
+        "key size {size}"
+    );
+}
+
+#[test]
 fn module_identity_flattens_same_name_and_version_across_install_paths() {
     let r = resolver(&[
         (
@@ -651,6 +725,18 @@ fn conditional_exports_cache_isolated_by_platform_and_edge_kind() {
             .unwrap(),
         PathBuf::from("node_modules/dual/browser-require.js")
     );
+    for (profile, file) in [
+        (ResolutionProfile::browser_import(), "browser-import.js"),
+        (ResolutionProfile::browser_require(), "browser-require.js"),
+        (ResolutionProfile::node_import(), "node-import.js"),
+        (ResolutionProfile::node_require(), "node-require.js"),
+    ] {
+        assert_eq!(
+            r.resolve_with_profile("dual", Path::new("src"), profile)
+                .unwrap(),
+            Path::new("node_modules/dual").join(file)
+        );
+    }
 }
 
 #[test]

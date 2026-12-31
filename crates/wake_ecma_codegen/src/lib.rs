@@ -11,7 +11,7 @@
 //! 入口：[`codegen`]（默认 dev 可读风格）。往返 `parse → codegen → parse` 语义等价（见测试）。
 
 /// Stable emitter implementation identity for caller-owned cache keys.
-pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v7";
+pub const PIPELINE_VERSION: &str = "wake-ecma-codegen-v8";
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -297,6 +297,23 @@ pub fn try_codegen_preserved_optimized(
     validate_preserved_module_mode(optimized, format)?;
     let facts = preserved_module_facts(optimized, rewriter);
     Ok(try_emit_finalized_typed(optimized, &facts, false)?.0)
+}
+
+/// Terminal emission of an exclusively owned ESM or CommonJS program.
+/// Validate the rewrites before moving the IR and its sealed plan together.
+#[doc(hidden)]
+pub fn try_codegen_owned_preserved(
+    optimized: OptimizedProgram,
+    format: PreserveModuleFormat,
+    rewriter: &dyn ModuleSpecifierRewriter,
+    want_map: bool,
+) -> Result<(String, Option<ModuleMappings>), CodegenError> {
+    validate_preserved_module_mode(&optimized, format)?;
+    let facts = preserved_module_facts(&optimized, rewriter);
+    let minify = optimized.minify();
+    let (program, plan) = optimized.into_typed_parts();
+    let (finalized, _) = finalize_owned_typed_modules(program, plan, &facts)?;
+    Ok(render_finalized(&finalized, minify, want_map))
 }
 
 /// Mapped counterpart of [`codegen_preserved_optimized`]. Trusted edits, defines, and renames are
@@ -587,11 +604,19 @@ fn try_emit_finalized_typed(
         facts,
     )
     .map_err(CodegenError::ModuleFinalization)?;
+    Ok(render_finalized(&program, optimized.minify(), want_map))
+}
+
+fn render_finalized(
+    program: &FinalizedTypedProgram,
+    minify: bool,
+    want_map: bool,
+) -> (String, Option<ModuleMappings>) {
     if want_map {
-        let (code, mappings) = codegen_finalized_typed_with_map(&program, optimized.minify());
-        Ok((code, Some(mappings)))
+        let (code, mappings) = codegen_finalized_typed_with_map(program, minify);
+        (code, Some(mappings))
     } else {
-        Ok((codegen_finalized_typed(&program, optimized.minify()), None))
+        (codegen_finalized_typed(program, minify), None)
     }
 }
 
@@ -700,6 +725,7 @@ struct Codegen<'i> {
 
 /// codegen 期的产物位置游标 + 映射累积（仅在启用 sourcemap 时存在）。
 struct SmapState {
+    ends_in_cr: bool,
     /// 当前产物行（0 基）。
     line: u32,
     /// 当前产物列（0 基，UTF-16 码元）。
@@ -713,18 +739,32 @@ struct SmapState {
     last_src: Option<(u32, Option<u32>)>,
 }
 
+// Generated text is emitted incrementally. Count standalone CR immediately
+// and absorb a following LF even when the two came from different writes.
+#[inline]
+fn advance_map_cursor((line, column): (u32, u32), ends_in_cr: &mut bool, text: &str) -> (u32, u32) {
+    if text.is_empty() {
+        return (line, column);
+    }
+    let text = if *ends_in_cr {
+        text.strip_prefix('\n').unwrap_or(text)
+    } else {
+        text
+    };
+    *ends_in_cr = text.ends_with('\r');
+    if text.is_ascii() && !text.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+        return (line, column + text.len() as u32);
+    }
+    wake_common::source::advance_ecma_utf16((line, column), text, false)
+}
+
 impl SmapState {
-    /// 把一段已写入产物的文本计入行列游标（列按 UTF-16 码元）。
-    fn advance(&mut self, s: &str) {
-        // 按行拆分：最后一个换行之后的部分决定新列。
-        match s.rfind('\n') {
-            Some(nl) => {
-                self.line += s.as_bytes().iter().filter(|&&b| b == b'\n').count() as u32;
-                self.col = s[nl + 1..].chars().map(char::len_utf16).sum::<usize>() as u32;
-            }
-            None => {
-                self.col += s.chars().map(char::len_utf16).sum::<usize>() as u32;
-            }
+    fn advance(&mut self, text: &str) {
+        let previous = self.line;
+        (self.line, self.col) =
+            advance_map_cursor((self.line, self.col), &mut self.ends_in_cr, text);
+        if self.line != previous {
+            self.last_src = None;
         }
     }
 }
@@ -771,9 +811,8 @@ impl<'i> Codegen<'i> {
         interner.with_resolved(atom, |s| {
             // 与 push 相同的 token 边界守卫：关键字/标识符紧邻标识符时补空格（`return`+`x`）。
             out.push_str(s);
-            // 名字不含换行，直接按 UTF-16 码元累加列。
             if let Some(sm) = smap {
-                sm.col += s.chars().map(char::len_utf16).sum::<usize>() as u32;
+                sm.advance(s);
             }
         });
     }
@@ -882,6 +921,7 @@ impl<'i> Codegen<'i> {
     fn sp(&mut self) {
         self.out.push(' ');
         if let Some(sm) = &mut self.smap {
+            sm.ends_in_cr = false;
             sm.col += 1;
         }
     }
@@ -903,7 +943,7 @@ impl<'i> Codegen<'i> {
             self.out.push_str("  ");
         }
         if let Some(sm) = &mut self.smap {
-            sm.line += 1;
+            sm.advance("\n");
             sm.col = self.indent as u32 * 2;
             // 换行后允许同一源位置再记一条映射（新行需要自己的段）。
             sm.last_src = None;
@@ -2207,16 +2247,7 @@ impl<'i> Codegen<'i> {
         let Some(state) = &mut self.smap else {
             return;
         };
-        let tail = &self.out[from..];
-        if let Some(last_newline) = tail.rfind('\n') {
-            state.line += tail.bytes().filter(|byte| *byte == b'\n').count() as u32;
-            state.col = tail[last_newline + 1..]
-                .chars()
-                .map(char::len_utf16)
-                .sum::<usize>() as u32;
-        } else {
-            state.col += tail.chars().map(char::len_utf16).sum::<usize>() as u32;
-        }
+        state.advance(&self.out[from..]);
     }
 
     // ==================================================================
@@ -2320,6 +2351,7 @@ impl<'i> Codegen<'i> {
                 // JavaScript such as `0 n`.
                 self.out.push('n');
                 if let Some(sm) = &mut self.smap {
+                    sm.ends_in_cr = false;
                     sm.col += 1;
                 }
             }

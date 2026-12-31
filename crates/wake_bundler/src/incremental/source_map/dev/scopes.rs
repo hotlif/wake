@@ -2,7 +2,7 @@
 //! resolver and final token placements. Missing metadata falls back to V8 scopes.
 use super::{FxHashMap, SourceMap};
 use crate::incremental::ParsedModule;
-use wake_common::{Atom, Interner, SourceFile, Span};
+use wake_common::{Atom, Interner, Span, source::EcmaPositions};
 use wake_ecma_ast::Program;
 use wake_ecma_codegen::sourcemap::{unsigned_vlq, vlq};
 use wake_ecma_semantic::{DeclKind, ScopeKind, analyze_with_regions};
@@ -195,7 +195,7 @@ impl Encoder {
         {
             return;
         }
-        let source = SourceFile::new("", parsed.source.as_ref());
+        let source = EcmaPositions::new(&parsed.source);
         let mut tree = String::new();
         self.name = 0;
         self.variable = 0;
@@ -208,7 +208,7 @@ impl Encoder {
     fn original(
         &mut self,
         out: &mut String,
-        source: &SourceFile,
+        source: &EcmaPositions<'_>,
         scopes: &[Scope],
         id: usize,
         pos: &mut Position,

@@ -780,3 +780,104 @@ fn readable_effect_modules_match_bound_lowering_without_rebinding() {
         assert_eq!(actual.typed_module_plan(), expected.typed_module_plan());
     }
 }
+
+#[test]
+fn wide_dependency_retention_does_not_rescan_requests_or_live_nodes() {
+    use crate::typed_edits::LINEAR_ORIGIN_CANDIDATES;
+    let source: String = (0..256).map(|i| format!("import './m{i}.js';")).collect();
+    let interner = Interner::new();
+    let parsed = parse(&source, &interner, SourceType::Module);
+    let mut input = OptimizeInput::new(&source);
+    input.set_bundled_commonjs(true);
+    input.minify = false;
+    input.dependencies = parsed
+        .dependencies
+        .iter()
+        .map(|dependency| OptimizeDependency {
+            specifier: dependency.specifier.as_str().unwrap().to_owned(),
+            kind: dependency.kind.into(),
+            origin: NodeOrigin::Source(dependency.span),
+        })
+        .collect();
+    assert_eq!(input.dependencies.len(), 256);
+    LINEAR_EDGE_PROBES.set(0);
+    LINEAR_ORIGIN_CANDIDATES.set(0);
+    let actual = crate::optimize_one_shot(parsed.module, &interner, &input).unwrap();
+    assert!(actual.sealed_effect_sites().is_some());
+    assert_eq!(actual.retained_dependencies(), input.dependencies);
+    assert_eq!(
+        (LINEAR_EDGE_PROBES.get(), LINEAR_ORIGIN_CANDIDATES.get()),
+        (0, 0)
+    );
+}
+
+#[test]
+fn indexed_retention_matches_scan_for_reordered_overlapping_and_synthetic_edges() {
+    use crate::ModuleRequestKind::{DynamicImport, Require, StaticImport};
+
+    let mut requests = Vec::new();
+    // Unsorted intervals include equal starts, nesting, points and partial overlap.
+    for (lo, hi) in [
+        (19, 21),
+        (7, 9),
+        (3, 8),
+        (1, 10),
+        (3, 6),
+        (17, 17),
+        (15, 23),
+        (27, 29),
+        (20, 26),
+    ] {
+        requests.push(TypedModuleRequestEdge {
+            specifier: "same".into(),
+            kind: StaticImport,
+            origin: IrOrigin::Source(Span::new(lo, hi)),
+        });
+    }
+    requests.push(TypedModuleRequestEdge {
+        specifier: "same".into(),
+        kind: DynamicImport,
+        origin: IrOrigin::Synthetic {
+            anchor: None,
+            kind: SyntheticOriginKind::External,
+        },
+    });
+    let exact = NodeOrigin::Synthetic {
+        anchor: Some(Span::new(7, 9)),
+        reason: SyntheticReason::TrustedReplacement,
+    };
+    let retained = [TypedEditDependency {
+        specifier: "other".into(),
+        origin: typed_origin(exact),
+    }];
+    let mut dependencies = Vec::new();
+    for kind in [Require, StaticImport, DynamicImport] {
+        for name in ["other", "same"] {
+            let mut push = |origin| {
+                dependencies.push(OptimizeDependency {
+                    specifier: name.into(),
+                    kind,
+                    origin,
+                })
+            };
+            for lo in (0..=30).rev() {
+                for hi in lo..=30 {
+                    push(NodeOrigin::Source(Span::new(lo, hi)));
+                }
+            }
+            push(exact);
+            push(NodeOrigin::Synthetic {
+                anchor: None,
+                reason: SyntheticReason::LoweringGenerated,
+            });
+            push(exact);
+        }
+    }
+    let expected = scan_retained_dependencies(&dependencies, &retained, &requests);
+    LINEAR_EDGE_PROBES.set(0);
+    assert_eq!(
+        retained_dependencies(&dependencies, &retained, &requests),
+        expected
+    );
+    assert_eq!(LINEAR_EDGE_PROBES.get(), 0);
+}

@@ -90,6 +90,9 @@ pub(crate) fn load_source(
     let _progress = wake_common::progress::task("read", || path.display().to_string());
     if is_asset_path(path) {
         let bytes = fs.read(path)?;
+        #[cfg(feature = "stage-profile")]
+        crate::work::read_bytes(bytes.len());
+
         if bytes.len() > opts.asset_inline_limit {
             // 超阈值：独立产物 + 模块导出 URL（`publicPath` + hash 文件名）。
             let name = group_asset(
@@ -128,7 +131,10 @@ pub(crate) fn load_source(
             ),
         ))
     } else {
-        let text = fs.read_to_string(path)?;
+        let text = fs.read_source(path)?;
+        #[cfg(feature = "stage-profile")]
+        crate::work::read_bytes(text.len());
+
         if is_css_path(path) {
             // CSS 里的 `url()`（`@font-face` 的字体、`background-image` 的图片）先落地为真实
             // 产物并改写 URL——dev/prod、普通 CSS/CSS Modules 四条路径统一处理。
@@ -198,7 +204,23 @@ pub(crate) fn load_source(
                 local_classes: None,
             })
         } else {
-            let mut source = text;
+            let polyfill = opts.browser_polyfills.is_some()
+                && path
+                    .parent()
+                    .is_some_and(|dir| dir.ends_with("wake-polyfill/modules"));
+            let dependencies = opts.dependency_resolver.is_some()
+                && crate::incremental::dependency_center::may_lower(&text);
+            if !polyfill && !dependencies && !opts.auto_import_style.may_transform(path) {
+                return Ok(Loaded {
+                    css_warnings: Default::default(),
+                    source: text,
+                    source_type: source_type_for(path),
+                    assets: Vec::new(),
+                    css: None,
+                    local_classes: None,
+                });
+            }
+            let mut source = text.to_string();
             if let Some(split) = opts.browser_polyfills
                 && let Some(dir) = path.parent()
                 && dir.ends_with("wake-polyfill/modules")

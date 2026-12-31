@@ -68,6 +68,11 @@ pub struct Signal {
 }
 
 impl Signal {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sleepers(&self) -> usize {
+        self.sleepers.load(std::sync::atomic::Ordering::Relaxed) as usize
+    }
+
     pub fn observe(&self) -> u32 {
         self.epoch.load(SeqCst)
     }

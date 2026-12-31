@@ -162,29 +162,29 @@ struct BundleState {
     entry_style: Option<String>,
     runtime_style: Option<String>,
     /// 最近一次成功构建的**入口** chunk（服务于 `/bundle.js`）。
-    js: String,
+    js: web::Bytes,
     /// 非入口 chunk：`文件名 → 源码`。代码分割后由运行时以
     /// `<script src=publicPath+file>` 拉取，dev 必须能按文件名提供。
-    chunks: std::collections::HashMap<String, String>,
+    chunks: HashMap<String, web::Bytes>,
     /// 带外资源产物：`文件名 → 字节`（超阈值的图片/字体等）。
-    assets: std::collections::HashMap<String, Vec<u8>>,
+    assets: HashMap<String, web::Bytes>,
     /// 最近一次构建的 Source Map V3 JSON（`None` = 未产出）。WAKE-COMPATIBILITY §M4d。
-    map: Option<String>,
+    map: Option<web::Bytes>,
     /// 非入口 chunk 的 map：`<chunk file>.map → Source Map V3 JSON`。
-    chunk_maps: std::collections::HashMap<String, String>,
+    chunk_maps: HashMap<String, web::Bytes>,
     /// 若最近一次构建失败，格式化后的诊断文本；否则 `None`。
     error: Option<String>,
 }
 
 impl BundleState {
-    fn entry_source(&self) -> &str {
+    fn entry_source(&self) -> &[u8] {
         self.deferred
             .as_deref()
             .filter(|pending| pending.id() == 0)
-            .map_or(self.js.as_str(), |pending| pending.code())
+            .map_or(self.js.as_ref(), |pending| pending.code().as_bytes())
     }
 
-    fn chunk_source(&self, file: &str) -> Option<&str> {
+    fn chunk_source(&self, file: &str) -> Option<&[u8]> {
         let code = self.chunks.get(file)?;
         if let Some(pending) = &self.deferred
             && self
@@ -192,7 +192,7 @@ impl BundleState {
                 .get(&pending.id())
                 .is_some_and(|name| name == file)
         {
-            return Some(pending.code());
+            return Some(pending.code().as_bytes());
         }
         Some(code)
     }
@@ -3855,52 +3855,66 @@ fn is_watched_ext(e: &str) -> bool {
     )
 }
 
-fn bundle_state_from_output(output: &wake_bundler::BuildOutput) -> BundleState {
-    // JavaScript bytes remain exactly as emitted by the bundler. Source maps are served through
-    // response headers rather than mutating those bytes with sourceMappingURL comments.
-    let map = output.chunks[output.entry_chunk].source_map.clone();
-    BundleState {
-        deferred: None,
-        hot: output.hot.clone(),
-        hot_files: output
-            .chunks
-            .iter()
-            .filter(|c| output.hot.is_some() && !c.is_entry)
-            .map(|c| (c.chunk_id, c.file_name.clone()))
-            .collect(),
-        patch: None,
-        entry_style: None,
-        runtime_style: None,
-        js: output.bundle.clone(),
-        // Non-entry chunks are keyed by their emitted file name because the runtime requests
-        // `publicPath + file` directly.
-        chunks: output
-            .chunks
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != output.entry_chunk)
-            .map(|(_, chunk)| (chunk.file_name.clone(), chunk.code.clone()))
-            .collect(),
-        assets: output
-            .assets
-            .iter()
-            .map(|asset| (asset.file_name.clone(), asset.bytes.clone()))
-            .collect(),
-        map,
-        chunk_maps: output
-            .chunks
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != output.entry_chunk)
-            .filter_map(|(_, chunk)| {
-                chunk
-                    .source_map
-                    .clone()
-                    .map(|map| (format!("{}.map", chunk.file_name), map))
-            })
-            .collect(),
-        error: None,
+// The HTTP index owns inexpensive views into one immutable compilation. A response
+// can outlive the session and the next mount installation without copying its body.
+enum OutputPart {
+    Entry,
+    Chunk(usize),
+    Map(usize),
+    Asset(usize),
+}
+
+struct PublishedFile(Arc<wake_bundler::BuildOutput>, OutputPart);
+
+impl AsRef<[u8]> for PublishedFile {
+    fn as_ref(&self) -> &[u8] {
+        match self.1 {
+            OutputPart::Entry => self.0.bundle.as_bytes(),
+            OutputPart::Chunk(i) => self.0.chunks[i].code.as_bytes(),
+            OutputPart::Map(i) => self.0.chunks[i]
+                .source_map
+                .as_deref()
+                .expect("indexed source map")
+                .as_bytes(),
+            OutputPart::Asset(i) => &self.0.assets[i].bytes,
+        }
     }
+}
+
+fn bundle_state_from_output(output: &Arc<wake_bundler::BuildOutput>) -> BundleState {
+    let view = |part| web::Bytes::from_owner(PublishedFile(Arc::clone(output), part));
+    let mut bundle = BundleState {
+        hot: output.hot.clone(),
+        js: view(OutputPart::Entry),
+        ..BundleState::default()
+    };
+    for (i, chunk) in output.chunks.iter().enumerate() {
+        if i == output.entry_chunk {
+            if chunk.source_map.is_some() {
+                bundle.map = Some(view(OutputPart::Map(i)));
+            }
+            continue;
+        }
+        if output.hot.is_some() {
+            bundle
+                .hot_files
+                .insert(chunk.chunk_id, chunk.file_name.clone());
+        }
+        bundle
+            .chunks
+            .insert(chunk.file_name.clone(), view(OutputPart::Chunk(i)));
+        if chunk.source_map.is_some() {
+            bundle
+                .chunk_maps
+                .insert(format!("{}.map", chunk.file_name), view(OutputPart::Map(i)));
+        }
+    }
+    for (i, asset) in output.assets.iter().enumerate() {
+        bundle
+            .assets
+            .insert(asset.file_name.clone(), view(OutputPart::Asset(i)));
+    }
+    bundle
 }
 
 enum MountRebuildOutcome {
@@ -3943,7 +3957,7 @@ fn rebuild_mount(
     let generation_fs = session.session.file_system_view();
     let (out, deferred) = session
         .session
-        .build_for_dev_server(BuildRequest::new(entry));
+        .build_for_dev_server_shared(BuildRequest::new(entry));
     // Cache diagnostics refer to a binary snapshot, so there is no source frame to capture.
     // Publish them at the same commit point as the build that observed the problem.
     let cache_warnings: Vec<_> = out
@@ -4076,7 +4090,7 @@ fn rebuild_mount(
                 .cloned();
             match federation::FederationSnapshot::assemble(
                 &spec.federation,
-                out,
+                &out,
                 generation_fs,
                 &spec.base_path,
                 &spec.federation_updates_url,
@@ -4133,7 +4147,7 @@ fn rebuild_mount(
             duration: dur.clone(),
             duration_ms: elapsed.as_secs_f64() * 1000.0,
         };
-        let mut bundle = bundle_state_from_output(out);
+        let mut bundle = bundle_state_from_output(&out);
         bundle.deferred = deferred;
         if spec.hot_css {
             if let [style] = styles {
@@ -4977,8 +4991,8 @@ fn style_update(
     if runtime {
         if previous.html != html
             || !single_change(
-                old.entry_source(),
-                next.entry_source(),
+                std::str::from_utf8(old.entry_source()).ok()?,
+                std::str::from_utf8(next.entry_source()).ok()?,
                 &serde_json::to_string(from).ok()?,
                 &serde_json::to_string(to).ok()?,
             )

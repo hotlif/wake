@@ -43,6 +43,10 @@ impl Executor {
     pub fn num_threads(&self) -> usize {
         1
     }
+    /// There are no background workers in the sequential backend.
+    pub fn idle_threads(&self) -> usize {
+        0
+    }
     pub fn parallel_produced<T, F>(&self, produce: impl FnOnce(&mut dyn FnMut(F))) -> Vec<T>
     where
         T: Send + 'static,

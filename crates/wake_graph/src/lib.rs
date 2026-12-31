@@ -866,88 +866,183 @@ enum ExportResolution {
     Ambiguous,
 }
 
+type ExportKey = (u32, Atom);
+
+enum Origin {
+    Binding(ResolvedBinding),
+    Alias(ExportKey),
+}
+
+/// A named import exposed via a local export is an indirect export. Namespace
+/// imports, in contrast, retain their own local binding identity.
+fn explicit_origin(
+    info: &LiveIdx<'_>,
+    resolve: &dyn Fn(u32, &str) -> Option<u32>,
+    (module, name): ExportKey,
+) -> Option<Origin> {
+    let forward = |(specifier, imported): (&str, Atom)| {
+        resolve(module, specifier).map_or(
+            Origin::Binding(ResolvedBinding::OpaqueExplicit(module, name)),
+            |target| Origin::Alias((target, imported)),
+        )
+    };
+    if let Some(local) = info.local_exports.get(&name).copied() {
+        return Some(
+            if let Some(import) = local.and_then(|local| info.named.get(&local)) {
+                forward(*import)
+            } else {
+                Origin::Binding(ResolvedBinding::Local(module, local.unwrap_or(name)))
+            },
+        );
+    }
+    if let Some(import) = info.reexport_named.get(&name).copied() {
+        return Some(forward(import));
+    }
+    info.ns_reexports.get(&name).map(|specifier| {
+        Origin::Binding(resolve(module, specifier).map_or(
+            ResolvedBinding::OpaqueExplicit(module, name),
+            ResolvedBinding::Namespace,
+        ))
+    })
+}
+
 fn resolve_export_binding(
     idx: &FxHashMap<u32, LiveIdx<'_>>,
     resolve: &dyn Fn(u32, &str) -> Option<u32>,
     module: u32,
     name: Atom,
-    resolve_set: &mut FxHashSet<(u32, Atom)>,
 ) -> ExportResolution {
-    if !resolve_set.insert((module, name)) {
-        return ExportResolution::Missing;
-    }
-    let Some(info) = idx.get(&module) else {
-        resolve_set.remove(&(module, name));
-        return ExportResolution::Missing;
-    };
-
-    let direct = if let Some(local) = info.local_exports.get(&name).copied() {
-        Some(ExportResolution::Resolved(ResolvedBinding::Local(
-            module,
-            local.unwrap_or(name),
-        )))
-    } else if let Some((specifier, imported)) = info.reexport_named.get(&name).copied() {
-        Some(resolve(module, specifier).map_or(
-            ExportResolution::Resolved(ResolvedBinding::OpaqueExplicit(module, name)),
-            |target| resolve_export_binding(idx, resolve, target, imported, resolve_set),
-        ))
-    } else {
-        info.ns_reexports.get(&name).copied().map(|specifier| {
-            ExportResolution::Resolved(resolve(module, specifier).map_or(
-                ResolvedBinding::OpaqueExplicit(module, name),
-                ResolvedBinding::Namespace,
-            ))
-        })
-    };
-    if let Some(direct) = direct {
-        resolve_set.remove(&(module, name));
-        return direct;
-    }
-
+    // One visited set per query, not per path through the same diamond.
+    let mut visited = FxHashSet::default();
+    let mut pending = vec![(module, name)];
     let mut found = None;
-    for &target in &info.splat_targets {
-        match resolve_export_binding(idx, resolve, target, name, resolve_set) {
-            ExportResolution::Missing => {}
-            ExportResolution::Ambiguous => {
-                resolve_set.remove(&(module, name));
-                return ExportResolution::Ambiguous;
-            }
-            ExportResolution::Resolved(binding) => match found {
+    while let Some(key @ (module, name)) = pending.pop() {
+        if !visited.insert(key) {
+            continue;
+        }
+        let Some(info) = idx.get(&module) else {
+            continue;
+        };
+        match explicit_origin(info, resolve, key) {
+            Some(Origin::Binding(binding)) => match found {
                 None => found = Some(binding),
                 Some(previous) if previous == binding => {}
-                Some(_) => {
-                    resolve_set.remove(&(module, name));
-                    return ExportResolution::Ambiguous;
-                }
+                Some(_) => return ExportResolution::Ambiguous,
             },
+            Some(Origin::Alias(target)) => pending.push(target),
+            None => pending.extend(info.splat_targets.iter().map(|&id| (id, name))),
         }
     }
-    resolve_set.remove(&(module, name));
     found.map_or(ExportResolution::Missing, ExportResolution::Resolved)
 }
 
-fn collect_exported_names(
+/// Multi-source BFS from declarations to consumers. A binding can only become
+/// known once and ambiguous once. Equal origins use the shortest route, with
+/// source order as a tie breaker. Every emitted getter therefore decreases
+/// distance to a declaration, even if two barrels share a cycle and an exit.
+struct Route {
+    result: ExportResolution,
+    distance: usize,
+    edge: Option<usize>,
+}
+
+fn star_routes(
     idx: &FxHashMap<u32, LiveIdx<'_>>,
-    module: u32,
+    resolve: &dyn Fn(u32, &str) -> Option<u32>,
+    parents: &FxHashMap<u32, Vec<(u32, usize)>>,
+    closed: &FxHashSet<u32>,
     default_export: Atom,
-    visited: &mut FxHashSet<u32>,
-    names: &mut FxHashSet<Atom>,
-) {
-    if !visited.insert(module) {
-        return;
+) -> FxHashMap<ExportKey, Route> {
+    let mut routes = FxHashMap::default();
+    let mut aliases: FxHashMap<ExportKey, Vec<ExportKey>> = FxHashMap::default();
+    let mut queue = std::collections::VecDeque::new();
+
+    // Only follow explicit aliases needed by a star, avoiding unrelated
+    // modules and repeated lookups of the same imported name.
+    let mut needed = Vec::new();
+    for &module in parents.keys() {
+        if let Some(info) = idx.get(&module) {
+            needed.extend(info.provides.iter().map(|&name| (module, name)));
+        }
     }
-    let Some(info) = idx.get(&module) else {
-        return;
-    };
-    names.extend(
-        info.provides
-            .iter()
-            .copied()
-            .filter(|name| *name != default_export),
-    );
-    for &target in &info.splat_targets {
-        collect_exported_names(idx, target, default_export, visited, names);
+    while let Some(key @ (module, _)) = needed.pop() {
+        let Some(info) = idx.get(&module) else {
+            continue;
+        };
+        let binding = match explicit_origin(info, resolve, key) {
+            Some(Origin::Binding(origin)) => origin,
+            // A CommonJS module has no static declaration to seed the queue.
+            // The explicit export still exists, even if its value is opaque.
+            Some(Origin::Alias((target, imported)))
+                if !closed.contains(&target)
+                    && !idx
+                        .get(&target)
+                        .is_some_and(|i| i.provides.contains(&imported)) =>
+            {
+                ResolvedBinding::OpaqueExplicit(target, imported)
+            }
+            Some(Origin::Alias(target)) => {
+                let uses = aliases.entry(target).or_default();
+                if uses.is_empty() && !parents.contains_key(&target.0) {
+                    needed.push(target);
+                }
+                uses.push(key);
+                continue;
+            }
+            None => continue,
+        };
+        routes.insert(
+            key,
+            Route {
+                result: ExportResolution::Resolved(binding),
+                distance: 0,
+                edge: None,
+            },
+        );
+        queue.push_back(key);
     }
+
+    while let Some(key @ (module, name)) = queue.pop_front() {
+        let result = routes[&key].result;
+        let distance = routes[&key].distance + 1;
+        let mut send = |target, edge| {
+            use std::collections::hash_map::Entry;
+            match routes.entry(target) {
+                Entry::Vacant(slot) => {
+                    slot.insert(Route {
+                        result,
+                        distance,
+                        edge,
+                    });
+                    queue.push_back(target);
+                }
+                Entry::Occupied(mut slot) => {
+                    let old = slot.get_mut();
+                    if old.result != result && old.result != ExportResolution::Ambiguous {
+                        old.result = ExportResolution::Ambiguous;
+                        queue.push_back(target);
+                    } else if old.distance == distance && edge < old.edge {
+                        old.edge = edge;
+                    }
+                }
+            }
+        };
+        if let Some(uses) = aliases.get(&key) {
+            for &target in uses {
+                send(target, None);
+            }
+        }
+        if name != default_export
+            && let Some(edges) = parents.get(&module)
+        {
+            for &(parent, edge) in edges {
+                if !idx[&parent].provides.contains(&name) {
+                    send((parent, name), Some(edge));
+                }
+            }
+        }
+    }
+    routes
 }
 
 fn liveness_index<'a>(
@@ -1014,12 +1109,54 @@ fn liveness_index<'a>(
 
 /// Resolve every plain `export *` to the exact names it owns whenever its complete transitive ESM
 /// surface is available. The returned vectors follow source order, and each exact name is assigned
-/// to the earliest star edge that resolves to the module's unique final binding.
+/// to the earliest shortest forwarding path to the unique binding.
 pub fn compute_export_star_plans(
     mods: &FxHashMap<u32, &ModuleLiveness>,
     resolve: &dyn Fn(u32, &str) -> Option<u32>,
     statically_analyzable_esm: &FxHashSet<u32>,
     default_export: Atom,
+) -> FxHashMap<u32, Vec<ExportStarPlan>> {
+    plan_export_stars(
+        mods,
+        resolve,
+        statically_analyzable_esm,
+        default_export,
+        None,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StarImportError {
+    Missing,
+    Ambiguous,
+}
+
+/// Ambiguity is observable through a named import/re-export, not a namespace read.
+/// A closed barrel depends on *all* its star sources, including absent names.
+pub fn checked_export_star_plans(
+    mods: &FxHashMap<u32, &ModuleLiveness>,
+    resolve: &dyn Fn(u32, &str) -> Option<u32>,
+    statically_analyzable_esm: &FxHashSet<u32>,
+    default_export: Atom,
+    mut conflict: impl FnMut(u32, &str, Atom, StarImportError),
+) -> FxHashMap<u32, Vec<ExportStarPlan>> {
+    plan_export_stars(
+        mods,
+        resolve,
+        statically_analyzable_esm,
+        default_export,
+        Some(&mut conflict),
+    )
+}
+
+type ReportStarError<'a> = &'a mut dyn FnMut(u32, &str, Atom, StarImportError);
+
+fn plan_export_stars(
+    mods: &FxHashMap<u32, &ModuleLiveness>,
+    resolve: &dyn Fn(u32, &str) -> Option<u32>,
+    statically_analyzable_esm: &FxHashSet<u32>,
+    default_export: Atom,
+    report: Option<ReportStarError<'_>>,
 ) -> FxHashMap<u32, Vec<ExportStarPlan>> {
     let idx = liveness_index(mods, resolve);
     let mut closed: FxHashSet<u32> = statically_analyzable_esm
@@ -1027,96 +1164,97 @@ pub fn compute_export_star_plans(
         .copied()
         .filter(|module| idx.contains_key(module))
         .collect();
-    loop {
-        let rejected: Vec<u32> = closed
-            .iter()
-            .copied()
-            .filter(|module| {
-                mods.get(module).is_some_and(|liveness| {
-                    liveness.reexport_star.iter().any(|specifier| {
-                        resolve(*module, specifier).is_none_or(|target| !closed.contains(&target))
-                    })
-                })
-            })
-            .collect();
-        if rejected.is_empty() {
-            break;
+    // Propagate opacity backwards once per edge, including across cycles.
+    let mut parents: FxHashMap<u32, Vec<(u32, usize)>> = FxHashMap::default();
+    let mut pending = Vec::new();
+    for (&module, info) in &idx {
+        if info.splat_targets.len() != mods[&module].reexport_star.len() {
+            pending.push(module);
         }
-        for module in rejected {
-            closed.remove(&module);
+        for (edge, &target) in info.splat_targets.iter().enumerate() {
+            parents.entry(target).or_default().push((module, edge));
+            if !closed.contains(&target) {
+                pending.push(module);
+            }
         }
     }
-
+    while let Some(id) = pending.pop() {
+        if closed.remove(&id)
+            && let Some(dependents) = parents.get(&id)
+        {
+            pending.extend(dependents.iter().map(|&(parent, _)| parent));
+        }
+    }
     let mut output = FxHashMap::default();
     for (&module, &liveness) in mods {
-        let info = &idx[&module];
-        let explicit = &info.provides;
         let mut plans = Vec::with_capacity(liveness.reexport_star.len());
-        if !closed.contains(&module) {
-            for specifier in &liveness.reexport_star {
-                plans.push(ExportStarPlan {
-                    specifier: specifier.clone(),
-                    resolution: ExportStarResolution::Runtime {
-                        excluded: explicit.iter().copied().collect(),
-                    },
-                });
-            }
-            output.insert(module, plans);
-            continue;
-        }
-
-        // Closed modules have one resolved target per star, in source order.
-        // Most names have only one possible source. Resolving them from the
-        // barrel would traverse every unrelated sibling for every name.
-        let mut owners = FxHashSet::default();
-        let mut contested = FxHashSet::default();
-        let mut visited = FxHashSet::default();
-        for (edge, &target) in info.splat_targets.iter().enumerate() {
-            visited.clear();
-            let mut candidates = FxHashSet::default();
-            collect_exported_names(&idx, target, default_export, &mut visited, &mut candidates);
-            let mut names = Vec::new();
-            for &name in &candidates {
-                if explicit.contains(&name) {
-                    continue;
+        for specifier in &liveness.reexport_star {
+            let resolution = if closed.contains(&module) {
+                ExportStarResolution::Exact(Vec::new())
+            } else {
+                ExportStarResolution::Runtime {
+                    excluded: idx[&module].provides.iter().copied().collect(),
                 }
-                if !owners.insert(name) {
-                    contested.insert(name);
-                }
-                names.push(name);
-            }
-            plans.push(ExportStarPlan {
-                specifier: liveness.reexport_star[edge].clone(),
-                resolution: ExportStarResolution::Exact(names),
-            });
-        }
-
-        let mut claimed = FxHashSet::default();
-        let mut path = FxHashSet::default();
-        for (plan, &target) in plans.iter_mut().zip(&info.splat_targets) {
-            let ExportStarResolution::Exact(names) = &mut plan.resolution else {
-                unreachable!()
             };
-            names.retain(|&name| {
-                if claimed.contains(&name) {
-                    return false;
-                }
-                let edge = resolve_export_binding(&idx, resolve, target, name, &mut path);
-                if !matches!(edge, ExportResolution::Resolved(_)) {
-                    return false;
-                }
-                if !contested.contains(&name) {
-                    return true;
-                }
-                // Diamonds and cycles still require exact binding identity.
-                if resolve_export_binding(&idx, resolve, module, name, &mut path) == edge {
-                    claimed.insert(name);
-                    return true;
-                }
-                false
+            plans.push(ExportStarPlan {
+                specifier: specifier.clone(),
+                resolution,
             });
         }
         output.insert(module, plans);
+    }
+    // Runtime stars own no static forwarding edges.
+    parents.retain(|_, edges| {
+        edges.retain(|&(parent, _)| closed.contains(&parent));
+        !edges.is_empty()
+    });
+    let routes = star_routes(&idx, resolve, &parents, &closed, default_export);
+    if let Some(conflict) = report {
+        // Only diagnose a named request whose entire star surface is known.
+        // Sort the (usually few) errors rather than all modules on successful links.
+        let mut errors = Vec::new();
+        for (&id, facts) in mods {
+            let requests = facts
+                .named_imports
+                .iter()
+                .map(|i| (&i.spec, i.imported))
+                .chain(
+                    facts
+                        .reexport_named
+                        .iter()
+                        .map(|(_, spec, name)| (spec, *name)),
+                );
+            for (ordinal, (spec, name)) in requests.enumerate() {
+                let Some(target) = resolve(id, spec) else {
+                    continue;
+                };
+                if !closed.contains(&target)
+                    || idx[&target].splat_targets.is_empty()
+                    || idx[&target].provides.contains(&name)
+                {
+                    continue;
+                }
+                let issue = match routes.get(&(target, name)).map(|r| r.result) {
+                    Some(ExportResolution::Resolved(_)) => continue,
+                    Some(ExportResolution::Ambiguous) => StarImportError::Ambiguous,
+                    _ => StarImportError::Missing,
+                };
+                errors.push((id, ordinal, spec, name, issue));
+            }
+        }
+        errors.sort_unstable_by_key(|&(id, ordinal, ..)| (id, ordinal));
+        for (id, _, spec, name, issue) in errors {
+            conflict(id, spec, name, issue);
+        }
+    }
+    for ((module, name), route) in routes {
+        let Some(edge) = route.edge else { continue };
+        if route.result != ExportResolution::Ambiguous
+            && let ExportStarResolution::Exact(names) =
+                &mut output.get_mut(&module).unwrap()[edge].resolution
+        {
+            names.push(name);
+        }
     }
     output
 }
@@ -1257,16 +1395,11 @@ pub fn compute_live_keep_with_exports(
                     let targets = mi.splat_targets.clone();
                     let mut any = false;
                     if let ExportResolution::Resolved(root) =
-                        resolve_export_binding(&idx, resolve, m, name, &mut FxHashSet::default())
+                        resolve_export_binding(&idx, resolve, m, name)
                     {
                         for t in targets {
-                            if resolve_export_binding(
-                                &idx,
-                                resolve,
-                                t,
-                                name,
-                                &mut FxHashSet::default(),
-                            ) == ExportResolution::Resolved(root)
+                            if resolve_export_binding(&idx, resolve, t, name)
+                                == ExportResolution::Resolved(root)
                             {
                                 wl.push(Ev::Export(t, name));
                                 any = true;
@@ -1353,15 +1486,10 @@ pub fn compute_live_keep_with_exports(
                     continue;
                 }
                 if let ExportResolution::Resolved(root) =
-                    resolve_export_binding(&idx, resolve, m, name, &mut FxHashSet::default())
+                    resolve_export_binding(&idx, resolve, m, name)
                     && mi.splat_targets.iter().copied().any(|target| {
-                        resolve_export_binding(
-                            &idx,
-                            resolve,
-                            target,
-                            name,
-                            &mut FxHashSet::default(),
-                        ) == ExportResolution::Resolved(root)
+                        resolve_export_binding(&idx, resolve, target, name)
+                            == ExportResolution::Resolved(root)
                     })
                 {
                     names.insert(name);

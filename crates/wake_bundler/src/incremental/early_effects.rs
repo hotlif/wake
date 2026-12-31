@@ -6,7 +6,7 @@ use std::time::Duration;
 struct Candidate {
     id: u32,
     parsed: Arc<ParsedModule>,
-    deps: DepIds,
+    deps: Arc<DepIds>,
 }
 
 struct Output {
@@ -20,6 +20,7 @@ pub(super) struct Window {
     pending: flow::Completions<Vec<Output>>,
     ready: Vec<Output>,
     kernel: Kernel,
+    #[cfg(test)]
     refresh: bool,
 }
 
@@ -31,6 +32,15 @@ struct Kernel {
     timing: bool,
 }
 
+// A short publication should not consume the entire speculative window.
+// Keep enough work per dispatch while bounding the time before a worker
+// checks for the next foreground continuation.
+fn effect_width(items: usize, workers: usize, scan_pressure: bool) -> usize {
+    items
+        .div_ceil(workers)
+        .clamp(8, if scan_pressure { 16 } else { 32 })
+}
+
 impl Window {
     pub(super) fn new(
         driver: &IncrementalBundler,
@@ -38,7 +48,8 @@ impl Window {
         timing: bool,
         refresh_batches: Option<usize>,
     ) -> Option<Self> {
-        if driver.minify
+        if driver.optimizer_budget.is_some()
+            || driver.minify
             || driver.drop_console
             || driver.drop_debugger
             || driver.dead_module_elimination
@@ -53,6 +64,7 @@ impl Window {
                 refresh_batches.unwrap_or_else(|| driver.exec.num_threads() * 4),
             ),
             ready: Vec::new(),
+            #[cfg(test)]
             refresh: refresh_batches.is_some(),
             kernel: Kernel {
                 compiler: driver.compiler.clone(),
@@ -83,6 +95,50 @@ impl Window {
         }
     }
 
+    /// A dependency-free module already has its final linker inputs
+    /// when its read/parse batch arrives. Do not wait for slower siblings.
+    /// As with regular scan work, only install() can accept these bodies.
+    pub(super) fn submit_leaves(
+        &mut self,
+        exec: &Executor,
+        batch: &[(usize, LoadedResult)],
+    ) -> bool {
+        self.ready.extend(self.pending.ready().flatten());
+        if self.pending.available() == 0 {
+            return false;
+        }
+        // A large read batch must not occupy a worker for the whole layer.
+        let mut candidates = batch.iter().filter_map(|(_, (id, _, loaded, _, fresh))| {
+            let parsed = fresh.as_ref()?.2.as_deref()?;
+            if loaded.as_ref().ok()?.source_type != SourceType::Module
+                || !parsed.deps.is_empty()
+                || !parsed.block_info.binding_free_effects
+                || !eligible_source(&parsed.parsed)
+            {
+                return None;
+            }
+            Some(Candidate {
+                id: *id,
+                parsed: parsed.parsed.clone(),
+                deps: EMPTY_RETAINED.with(Arc::clone),
+            })
+        });
+        let mut submitted = false;
+        while self.pending.available() > 0 {
+            let jobs = candidates.by_ref().take(64).collect::<Vec<_>>();
+            if jobs.is_empty() {
+                break;
+            }
+            let kernel = self.kernel.clone();
+            #[cfg(test)]
+            SCAN_OPTIMIZE.set(SCAN_OPTIMIZE.get() + jobs.len());
+            self.pending
+                .push(exec.start_background(move || kernel.run(jobs)));
+            submitted = true;
+        }
+        submitted
+    }
+
     pub(super) fn submit(
         &mut self,
         driver: &IncrementalBundler,
@@ -93,17 +149,14 @@ impl Window {
         self.ready.extend(self.pending.ready().flatten());
         // Saturation leaves the remaining IDs for the normal ready queue.
         // Never wait for capacity or keep typed arenas between stages.
-        // Leave half the speculation window free while scan has little
-        // completed work. The normal optimizer owns any skipped candidates.
+        // When the driver is short of scan results, keep at most one
+        // speculative job per worker. Skipped candidates take the normal path.
         let workers = driver.exec.num_threads().max(1);
         let available =
             self.pending
                 .available()
-                .saturating_sub(if scan_pressure { workers * 2 } else { 0 });
-        let width = ids
-            .len()
-            .div_ceil(workers * 4)
-            .clamp(1, if scan_pressure { 16 } else { 32 });
+                .saturating_sub(if scan_pressure { workers * 3 } else { 0 });
+        let width = effect_width(ids.len(), workers, scan_pressure);
         for group in ids.chunks(width).take(available) {
             let jobs: Vec<_> = group
                 .iter()
@@ -139,16 +192,10 @@ impl Window {
         let mut count = 0;
         let mut counts = [0u64; CODEGEN_COUNTER_SHARDS];
         let mut work = Duration::ZERO;
-        // Refresh owns one edge per parse batch. Consume late outputs here
-        // instead of draining them on drop and scheduling the same work twice.
-        // Discovery remains opportunistic and takes only available results.
-        let batches = std::iter::from_fn(|| {
-            if self.refresh {
-                self.pending.next_finished()
-            } else {
-                self.pending.ready().next()
-            }
-        });
+        // Both discovery and refresh already own these jobs. Join at the
+        // existing barrier so late results can suppress duplicate optimization
+        // instead of waiting for the same work again when the window drops.
+        let batches = std::iter::from_fn(|| self.pending.next_finished());
         for output in self.ready.drain(..).chain(batches.flatten()) {
             // BFS plans are dense. Refresh plans contain sorted changed IDs
             // and may also include layout boundaries without a candidate.
@@ -181,12 +228,14 @@ impl Window {
         #[cfg(test)]
         if self.refresh {
             SCAN_OPTIMIZE.set(SCAN_OPTIMIZE.get() + count);
+        } else {
+            SCAN_INSTALLED.set(SCAN_INSTALLED.get() + count);
         }
         (count, work)
     }
 }
 
-fn static_dependencies(module: &ModuleRec) -> Option<DepIds> {
+fn static_dependencies(module: &ModuleRec) -> Option<Arc<DepIds>> {
     (module.source_type == SourceType::Module
         && module.external_deps.is_empty()
         && static_factory(module))
@@ -293,4 +342,12 @@ impl Candidate {
             elapsed,
         })
     }
+}
+
+#[test]
+fn small_publications_use_bounded_background_groups() {
+    assert_eq!(effect_width(8, 4, true), 8);
+    assert_eq!(effect_width(40, 4, false), 10);
+    assert_eq!(effect_width(512, 4, true), 16);
+    assert_eq!(effect_width(512, 4, false), 32);
 }

@@ -1,3 +1,6 @@
+mod planner;
+pub use planner::{ExecutionMode, ExecutionReport, PlanReason};
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -188,6 +191,7 @@ pub struct BuildSession {
     lifetime: SessionLifetime,
     generation: u64,
     committed: Option<CommittedBuild>,
+    planner: planner::Planner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +210,7 @@ enum Publication {
 
 struct CommittedBuild {
     http: bool,
+    clean_hit: bool,
     generation: u64,
     entry: PathBuf,
     output: Arc<BuildOutput>,
@@ -228,6 +233,7 @@ impl BuildSession {
             lifetime: SessionLifetime::Retained,
             generation: 0,
             committed: None,
+            planner: Default::default(),
         }
     }
 
@@ -245,6 +251,7 @@ impl BuildSession {
             lifetime: SessionLifetime::OneShot,
             generation: 0,
             committed: None,
+            planner: Default::default(),
         }
     }
 
@@ -384,8 +391,29 @@ impl BuildSession {
         (&committed.output, committed.deferred.clone())
     }
 
+    /// Publish immutable HTTP bytes. Active readers keep their generation alive.
+    pub fn build_for_dev_server_shared(
+        &mut self,
+        request: BuildRequest,
+    ) -> (Arc<BuildOutput>, Option<Arc<crate::DeferredChunk>>) {
+        self.ensure_current(request, Publication::Http);
+        let committed = self.committed.as_ref().unwrap();
+        (Arc::clone(&committed.output), committed.deferred.clone())
+    }
+
     fn ensure_current(&mut self, request: BuildRequest, publication: Publication) {
         self.assert_retained_api();
+        if let Some(c) = &mut self.committed {
+            c.clean_hit = c.generation == self.generation
+                && c.entry == request.entry
+                && c.files_only == (publication == Publication::Files)
+                && c.http == (publication == Publication::Http);
+            if c.clean_hit {
+                // Do not touch the cold counters unless a caller requests them.
+                return;
+            }
+        }
+        self.prepare_report();
         if let Some(committed) = &mut self.committed
             && let Some(check) = committed.recheck.take()
             && committed.entry == request.entry
@@ -407,6 +435,8 @@ impl BuildSession {
         });
         if needs_build {
             self.commit_output(request, None, publication);
+        } else {
+            self.finish_report(false);
         }
     }
 
@@ -415,7 +445,30 @@ impl BuildSession {
         request: BuildRequest,
         linked: Option<&mut Vec<crate::LinkedModule>>,
     ) -> &BuildOutput {
+        self.prepare_report();
         self.commit_output(request, linked, Publication::Eager)
+    }
+
+    fn prepare_report(&mut self) {
+        let has_inputs = self.committed.is_some() || self.planner.inherited;
+        self.planner.inherited = false;
+        let (selected, reason) = self.planner.choose(has_inputs);
+        if selected == ExecutionMode::Dense && !self.planner.rescan && has_inputs {
+            self.bundler.invalidate_filesystem();
+            if let Some(committed) = &mut self.committed {
+                committed.recheck = None;
+            }
+        }
+        self.planner.last = ExecutionReport {
+            selected,
+            reason,
+            generation: self.generation,
+            events: self.planner.events,
+            loads: self.load_exec_count(),
+            resolutions: self.resolve_exec_count(),
+            tasks: self.task_exec_count(),
+            ..Default::default()
+        };
     }
 
     fn commit_output(
@@ -424,6 +477,11 @@ impl BuildSession {
         linked: Option<&mut Vec<crate::LinkedModule>>,
         publication: Publication,
     ) -> &BuildOutput {
+        let topology = self.topology_reuse_count();
+        #[cfg(feature = "stage-profile")]
+        let compile = std::time::Instant::now();
+
+        let link = self.link_plan_reuse_count();
         let files_only = publication == Publication::Files;
         let defer = matches!(publication, Publication::Http | Publication::Deferred);
         let http = publication == Publication::Http;
@@ -452,6 +510,12 @@ impl BuildSession {
             (!files_only || !self.bundler.module_hot).then_some(&mut chunks),
             files_only,
         );
+        #[cfg(feature = "stage-profile")]
+        let publish = {
+            crate::work::compile_ns(compile.elapsed().as_nanos() as usize);
+            std::time::Instant::now()
+        };
+
         let (deferred, eager_layout) = if defer {
             (chunks.layout, None)
         } else {
@@ -459,6 +523,7 @@ impl BuildSession {
         };
         self.committed = Some(CommittedBuild {
             http,
+            clean_hit: false,
             generation: self.generation,
             entry: request.entry,
             output: Arc::new(output),
@@ -467,6 +532,12 @@ impl BuildSession {
             eager_layout,
             recheck: None,
         });
+        self.planner.last.reused_topology = self.topology_reuse_count() != topology;
+        self.planner.last.reused_link_plan = self.link_plan_reuse_count() != link;
+        self.finish_report(true);
+        #[cfg(feature = "stage-profile")]
+        crate::work::publish_ns(publish.elapsed().as_nanos() as usize);
+
         &self.committed.as_ref().expect("build committed").output
     }
 
@@ -477,6 +548,7 @@ impl BuildSession {
         if let Some(committed) = &mut self.committed {
             committed.recheck = None;
         }
+        self.planner.rescan = true;
         self.bundler.invalidate_filesystem();
         self.generation
     }
@@ -487,6 +559,8 @@ impl BuildSession {
     /// 单纯 modify 只失效对应 loader 快照。
     pub fn invalidate_paths(&mut self, paths: &[PathBuf], structural: bool) -> u64 {
         self.assert_retained_api();
+        self.planner.events = self.planner.events.saturating_add(paths.len());
+        self.planner.structural |= structural;
         let check = self.bundler.invalidate_and_check(paths, structural);
         if let Some(committed) = &mut self.committed {
             // Coalesced batches cannot certify an earlier pending change.
@@ -528,12 +602,24 @@ impl BuildSession {
     ) -> Self {
         self.assert_retained_api();
         let mut candidate = Self::new(fs, options);
+        candidate.set_execution_mode(self.planner.mode);
+        candidate.set_memory_budget(self.planner.memory_budget);
+        candidate.set_optimizer_budget(self.bundler.optimizer_budget);
         if candidate.options == self.options
             && candidate.bundler.inherit_compilation(&mut self.bundler)
         {
+            candidate.planner.inherited = self.committed.is_some() || self.planner.inherited;
+            candidate.planner.pressure = self.planner.pressure;
             match changes {
-                None => candidate.bundler.invalidate_filesystem(),
-                Some((paths, structural)) => candidate.bundler.invalidate_paths(paths, structural),
+                None => {
+                    candidate.planner.rescan = true;
+                    candidate.bundler.invalidate_filesystem();
+                }
+                Some((paths, structural)) => {
+                    candidate.planner.events = paths.len();
+                    candidate.planner.structural = structural;
+                    candidate.bundler.invalidate_paths(paths, structural);
+                }
             }
         }
         candidate

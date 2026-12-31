@@ -34,11 +34,18 @@ use crate::Program;
 /// program 析构时的 use-after-free。
 struct ArenaOwner(NonNull<Bump>);
 
+#[cfg(test)]
+thread_local! {
+    static ARENA_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Drop for ArenaOwner {
     fn drop(&mut self) {
         // SAFETY: `self.0` 来自 `Box::into_raw`，此前从未被释放；此刻 program 字段已析构完毕
         //（ModuleAst 无 Drop impl，字段按声明顺序 drop，program 在 arena 之前），无悬垂访问。
         unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+        #[cfg(test)]
+        ARENA_DROPS.set(ARENA_DROPS.get() + 1);
     }
 }
 
@@ -89,6 +96,8 @@ impl ModuleAst {
     {
         // 堆分配 arena，转为裸指针持有——绝不再以 `Box`/`&mut` 断言唯一性（不变量 2）。
         let ptr = NonNull::new(Box::into_raw(Box::new(Bump::new()))).expect("Box 指针非空");
+        // Install the owner before calling user code so unwinding releases all arena pages.
+        let owner = ArenaOwner(ptr);
         // SAFETY: `ptr` 指向刚分配、当前唯一持有的 Bump；以 **共享** 引用构建 program
         //（bumpalo 的 alloc 走 `&self` 内部可变，共享引用足够）。此共享 tag 在结构体存活期内
         // 不会被任何 Unique retag 弹出（我们此后只经共享引用只读访问 arena）。
@@ -107,7 +116,7 @@ impl ModuleAst {
             source: None,
             interner_identity: None,
             parser_had_errors: None,
-            _arena: ArenaOwner(ptr),
+            _arena: owner,
             structure_hash,
         }
     }
@@ -119,26 +128,7 @@ impl ModuleAst {
     where
         F: for<'a> FnOnce(&'a Bump) -> Program<'a>,
     {
-        // 堆分配 arena，转为裸指针持有——绝不再以 `Box`/`&mut` 断言唯一性（不变量 2）。
-        let ptr = NonNull::new(Box::into_raw(Box::new(Bump::new()))).expect("Box 指针非空");
-        // SAFETY: `ptr` 指向刚分配、当前唯一持有的 Bump；以共享引用构建 program。
-        // bumpalo 的 alloc 走内部可变；构建完成后只经共享引用只读访问 arena。
-        let arena_ref: &Bump = unsafe { ptr.as_ref() };
-        let program: Program<'_> = build(arena_ref);
-
-        // SAFETY: `program` 只引用 `*ptr` 内的分配；arena 与 program 一并封入返回值，
-        // 由 ArenaOwner 保证在 program 之后释放，对外只经 with_ast 缩短生命周期。
-        let program: Program<'static> =
-            unsafe { std::mem::transmute::<Program<'_>, Program<'static>>(program) };
-
-        ModuleAst {
-            program,
-            source: None,
-            interner_identity: None,
-            parser_had_errors: None,
-            _arena: ArenaOwner(ptr),
-            structure_hash,
-        }
+        Self::from_builder_with_hash(|arena| (build(arena), structure_hash))
     }
 
     /// Build a parser-owned AST while retaining the exact source bytes that define every span.
@@ -226,7 +216,7 @@ unsafe impl Send for ModuleAst {}
 unsafe impl Sync for ModuleAst {}
 
 // 让 `ModuleAst` 可直接作 wake_dataflow_engine 任务输出（`TaskOutput` 对 `T: Hash` 有 blanket 实现）。
-// 指纹用构建时算好的结构 hash（不含指针地址，跨实例/重启稳定，不变量 4）。
+// 指纹用构建时算好的结构 hash（不含指针地址，仅在同一字符串表内比较，不变量 4）。
 impl std::hash::Hash for ModuleAst {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         state.write_u64(self.structure_hash);
@@ -240,6 +230,75 @@ mod tests {
         Expression, ExpressionStatement, Ident, ObjectExpression, ObjectMember, ObjectProperty,
         Pattern, PropertyKey, PropertyKind, SourceType, Statement,
     };
+
+    #[test]
+    fn panic_during_build_releases_arena() {
+        let before = ARENA_DROPS.get();
+        for prehashed in [false, true] {
+            let err = std::panic::catch_unwind(|| {
+                fn fail(arena: &Bump) -> Program<'_> {
+                    arena.alloc_slice_fill_copy(4096, 0u8);
+                    panic!("aborted AST construction")
+                }
+                if prehashed {
+                    ModuleAst::from_builder_prehashed(0, fail)
+                } else {
+                    ModuleAst::from_builder(fail)
+                }
+            });
+            assert!(err.is_err());
+        }
+        assert_eq!(ARENA_DROPS.get() - before, 2);
+    }
+
+    #[test]
+    fn structural_fields_discriminate_operator_and_optional_flags() {
+        use crate::{
+            BinaryExpression, BinaryOperator, CallExpression, MemberExpression, MemberProperty,
+        };
+        use wake_common::Span;
+
+        let interner = Interner::new();
+        let binding = Ident::new(Span::DUMMY, interner.intern("obj"));
+        let mut hashes = std::collections::HashSet::new();
+        for op in [BinaryOperator::Add, BinaryOperator::Sub] {
+            for optional_member in [false, true] {
+                for optional_call in [false, true] {
+                    let module = ModuleAst::from_builder(|arena| {
+                        let span = Span::DUMMY;
+                        let mut program = Program::new_in(arena, SourceType::Module);
+                        let object = Expression::Identifier(arena.alloc(binding));
+                        let callee = Expression::Member(arena.alloc(MemberExpression {
+                            span,
+                            object,
+                            property: MemberProperty::Ident(binding),
+                            optional: optional_member,
+                        }));
+                        let left = Expression::Call(arena.alloc(CallExpression {
+                            span,
+                            callee,
+                            arguments: crate::AVec::new_in(arena),
+                            optional: optional_call,
+                        }));
+                        let expression = Expression::Binary(arena.alloc(BinaryExpression {
+                            span,
+                            operator: op,
+                            left,
+                            right: object,
+                        }));
+                        program.body.push(Statement::Expression(
+                            arena.alloc(ExpressionStatement { span, expression }),
+                        ));
+                        program
+                    });
+                    assert!(
+                        hashes.insert(module.structure_hash()),
+                        "{op:?}, member {optional_member}, call {optional_call}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn build_and_borrow() {

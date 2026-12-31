@@ -362,3 +362,30 @@ fn one_shot_release_propagates_drop_panic_without_stranding_executor() {
         "a contained Drop panic must not terminate the only worker"
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "uses the crossbeam work-stealing executor")]
+fn retained_release_joins_other_partitions_before_propagating_drop_panic() {
+    use wake_dataflow_engine::worker::flow::Completions;
+
+    let executor = Executor::new(3);
+    let engine = Arc::new(Engine::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    engine.enter(|| {
+        for partition in [0, 32, 63] {
+            let count = drops.clone();
+            query(TaskId(partition << 32), move || PanicDropCounted {
+                value: partition as i64,
+                drops: count.clone(),
+                panic_on_drop: partition == 32,
+            });
+        }
+    });
+    let released = catch_unwind(AssertUnwindSafe(|| {
+        let mut pending = Completions::new(4);
+        engine.retire(&executor, &mut pending);
+    }));
+    assert!(released.is_err());
+    assert_eq!(drops.load(Ordering::Relaxed), 3);
+    assert_eq!(executor.parallel(vec![|| 42]), vec![42]);
+}

@@ -102,7 +102,7 @@ pub fn parse_source(
     let mut capture = SourceCapture::new(true);
     let parsed = if !options.transform_features.needs_scope_lowering() {
         parse_with_mode::<false>(
-            source,
+            source.into(),
             interner,
             source_type,
             options,
@@ -112,7 +112,7 @@ pub fn parse_source(
         )
     } else {
         parse_with_mode::<true>(
-            source,
+            source.into(),
             interner,
             source_type,
             options,

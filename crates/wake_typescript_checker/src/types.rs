@@ -15,6 +15,7 @@ pub(crate) enum Ty {
     // unknown requires narrowing before it can flow into a concrete type.
     Unknown,
     ExplicitUnknown,
+    Recursive,
     Primitive(u8),
     Literal(Arc<str>),
     Union(Arc<[Ty]>),
@@ -24,6 +25,22 @@ pub(crate) enum Ty {
 }
 
 impl Ty {
+    // A small local declaration can embed the previous component result
+    // multiple times. Limit the *expanded* tree before comparing it or using
+    // it as another iteration's input, even when children share storage.
+    pub(super) fn bounded(&self, depth: usize, work: &mut usize) -> bool {
+        if depth > 128 || *work == 0 {
+            return false;
+        }
+        *work -= 1;
+        match self {
+            Self::Union(items) => items.iter().all(|t| t.bounded(depth + 1, work)),
+            Self::Object(fields) => fields.iter().all(|f| f.ty.bounded(depth + 1, work)),
+            Self::Array(t) => t.bounded(depth + 1, work),
+            _ => true,
+        }
+    }
+
     pub const NUMBER: Self = Self::Primitive(1);
     pub const STRING: Self = Self::Primitive(2);
     pub const BOOLEAN: Self = Self::Primitive(4);
@@ -76,6 +93,7 @@ impl Ty {
     }
     pub fn name(&self) -> String {
         match self {
+            Self::Recursive => "recursive type".into(),
             Self::Unknown | Self::ExplicitUnknown => "unknown".into(),
             Self::Literal(s) => format!("'{s}'"),
             Self::Union(types) => types.iter().map(Self::name).collect::<Vec<_>>().join(" | "),
@@ -114,6 +132,7 @@ impl Ty {
             return true;
         }
         match (self, actual) {
+            (Recursive, _) | (_, Recursive) => true,
             (Unknown, _) | (_, Unknown) | (Param(_), _) | (_, Param(_)) => true,
             (ExplicitUnknown, _) => true,
             (_, ExplicitUnknown) => false,
@@ -123,17 +142,28 @@ impl Ty {
             (Literal(_), Primitive(2)) => true,
             (Primitive(mask), Literal(_)) => mask & 2 != 0,
             (Primitive(e), Primitive(a)) => a & !(if strict { *e } else { *e | 48 }) == 0,
-            (Array(e), Array(a)) => e.accepts(a, strict),
+            (Array(e), Array(a)) => self.member_accepts(e, a, strict),
             (Object(fields), _) => fields.iter().all(|f| match actual.field(&f.name) {
                 Some(a) => {
                     (f.optional || !a.optional)
-                        && (f.ty.accepts(&a.ty, strict) || f.optional && a.ty == Ty::UNDEFINED)
+                        && (self.member_accepts(&f.ty, &a.ty, strict)
+                            || f.optional && a.ty == Ty::UNDEFINED)
                 }
                 None => f.optional,
             }),
             _ => false,
         }
     }
+    // A guarded self reference unfolds only when the value actually has a
+    // child to compare. Every recursive step consumes one actual field.
+    fn member_accepts(&self, member: &Ty, actual: &Ty, strict: bool) -> bool {
+        if matches!(member, Ty::Recursive) {
+            self.accepts(actual, strict)
+        } else {
+            member.accepts(actual, strict)
+        }
+    }
+
     pub fn bind(&self, actual: &Ty, args: &mut Bindings) {
         match (self, actual) {
             (Self::Param(key), _) => {
@@ -202,7 +232,7 @@ pub(crate) fn parts<'a>(s: &'a str, separators: &'static str) -> impl Iterator<I
     .filter(|s| !s.is_empty())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Origin {
     module: Arc<()>,
     binding: wake_common::Atom,
@@ -217,13 +247,20 @@ impl Eq for Origin {}
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Template {
     origin: Origin,
+    // Guarded constructors reached through named imports. The same constructor
+    // under itself is a finite back-reference, not another copy of its body.
+    guards: Vec<Origin>,
     keys: Vec<String>,
-    body: Ty,
+    pub(super) body: Ty,
 }
 
 impl Template {
     pub fn same_origin(&self, other: &Self) -> bool {
         self.origin == other.origin
+    }
+
+    pub fn same_shape(&self, other: &Self) -> bool {
+        self.keys == other.keys && self.body == other.body
     }
 }
 
@@ -235,8 +272,20 @@ pub(crate) struct Definitions<'a> {
     // One resolution environment per check. Never cache an open type parameter
     // by its spelling or share this table across import revisions.
     resolved: std::cell::RefCell<FxHashMap<Box<str>, Ty>>,
+    active: std::cell::RefCell<Vec<&'a str>>,
+    guards: std::cell::RefCell<Option<Vec<Origin>>>,
+    guarded: std::cell::Cell<bool>,
+    cyclic: bool,
+    pub exhausted: std::cell::Cell<bool>,
 }
 impl<'a> Definitions<'a> {
+    pub fn for_component(cyclic: bool) -> Self {
+        Self {
+            cyclic,
+            ..Self::default()
+        }
+    }
+
     pub fn declare(&mut self, s: &'a str) -> Option<&'a str> {
         let (head, body) = if let Some(s) = s.strip_prefix("interface") {
             let pos = s.find('{')?;
@@ -261,7 +310,22 @@ impl<'a> Definitions<'a> {
         module: &Arc<()>,
         interner: &wake_common::Interner,
     ) -> Option<Arc<Template>> {
-        let (params, _) = self.aliases.get(key)?;
+        let (params, definition) = self.aliases.get(key)?;
+        let origin = Origin {
+            module: module.clone(),
+            binding: interner.intern(key),
+        };
+        if self.cyclic {
+            let mut guards = Vec::new();
+            let guarded = parts(definition, "|").any(|part| {
+                part.starts_with('{') || part.ends_with("[]") || part.starts_with("Array<")
+            });
+            if guarded {
+                guards.push(origin.clone());
+            }
+            self.guarded.set(guarded);
+            self.guards.replace(Some(guards));
+        }
         let keys: Vec<String> = parts(params, ",").map(str::to_owned).collect();
         let body = if keys.is_empty() {
             self.parse(key, &Bindings::default())
@@ -273,10 +337,8 @@ impl<'a> Definitions<'a> {
             self.parse(&format!("{key}<{params}>"), &bindings)
         };
         Some(Arc::new(Template {
-            origin: Origin {
-                module: module.clone(),
-                binding: interner.intern(key),
-            },
+            origin,
+            guards: self.guards.take().unwrap_or_default(),
             keys,
             body,
         }))
@@ -284,7 +346,7 @@ impl<'a> Definitions<'a> {
 
     pub fn parse(&self, s: &str, params: &Bindings) -> Ty {
         let s = s.trim();
-        if !params.is_empty() {
+        if !params.is_empty() || self.guards.borrow().is_some() {
             return self.resolve(s, params, 0, &mut 512);
         }
         if let Some(primitive) = Ty::primitive(s) {
@@ -310,6 +372,7 @@ impl<'a> Definitions<'a> {
             return Ty::ExplicitUnknown;
         }
         if depth > 24 || *budget == 0 {
+            self.exhausted.set(true);
             return Ty::Unknown;
         }
         *budget -= 1;
@@ -365,6 +428,20 @@ impl<'a> Definitions<'a> {
         }
         let (name, args) = s.split_once('<').unwrap_or((s, ""));
         if let Some(template) = self.imported.get(name.trim()) {
+            if let Some(guards) = self.guards.borrow_mut().as_mut() {
+                let cycle = self.guarded.get()
+                    && guards
+                        .first()
+                        .is_some_and(|own| template.guards.contains(own));
+                for guard in &template.guards {
+                    if !guards.contains(guard) {
+                        guards.push(guard.clone());
+                    }
+                }
+                if cycle {
+                    return Ty::Recursive;
+                }
+            }
             let mut bindings = Bindings::default();
             for (key, arg) in template
                 .keys
@@ -375,15 +452,20 @@ impl<'a> Definitions<'a> {
             }
             return template.body.substitute(&bindings);
         }
-        let Some(&(keys, body)) = self.aliases.get(name.trim()) else {
+        let Some((&local, &(keys, body))) = self.aliases.get_key_value(name.trim()) else {
             return Ty::Unknown;
         };
+        if self.active.borrow().contains(&local) {
+            return Ty::Recursive;
+        }
         let mut bindings = Bindings::default();
         for (key, value) in parts(keys, ",").zip(parts(args.strip_suffix('>').unwrap_or(args), ","))
         {
             bindings.insert(key.into(), self.resolve(value, params, depth + 1, budget));
         }
+        self.active.borrow_mut().push(local);
         let own = self.resolve(body, &bindings, depth + 1, budget);
+        self.active.borrow_mut().pop();
         let Some(bases) = self.bases.get(name.trim()) else {
             return own;
         };

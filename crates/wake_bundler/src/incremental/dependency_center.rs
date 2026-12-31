@@ -38,6 +38,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+pub(crate) fn may_lower(source: &str) -> bool {
+    source.contains(MODULE)
+}
+
 pub(crate) fn lower(
     source: &mut String,
     path: &Path,
@@ -45,7 +49,7 @@ pub(crate) fn lower(
     resolver: &Resolver,
     platform: crate::BuildPlatform,
 ) -> io::Result<()> {
-    if !source.contains(MODULE) {
+    if !may_lower(source) {
         return Ok(());
     }
     let interner = Interner::new();
@@ -110,7 +114,7 @@ pub(crate) fn lower(
                 resolver,
                 path.parent().unwrap_or(Path::new(".")),
                 request.name,
-                &profile,
+                profile,
             )
             .ok_or_else(|| invalid(format!("cannot resolve dependency {key}")))?;
             if request.version.is_some_and(|v| version != v) {
@@ -158,7 +162,7 @@ pub fn dependency_versions(
             }
             Some((
                 name.clone(),
-                resolved_version(resolver, issuer, name, &profile)?,
+                resolved_version(resolver, issuer, name, profile)?,
             ))
         })
         .collect()

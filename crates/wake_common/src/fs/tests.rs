@@ -425,6 +425,16 @@ fn physical_root_mutation_cannot_change_sealed_overlay_bytes() {
     .unwrap();
     std::fs::write(logical_root.join("entry.txt"), "host-after").unwrap();
     std::fs::write(logical_root.join("rogue.txt"), "rogue").unwrap();
+    assert_eq!(
+        &*fs.read_source(&logical_root.join("entry.txt")).unwrap(),
+        "sealed"
+    );
+    assert_eq!(
+        fs.read_source(&logical_root.join("rogue.txt"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
 
     assert_eq!(
         fs.read_to_string(&logical_root.join("entry.txt")).unwrap(),
@@ -624,6 +634,15 @@ fn projected_fs_keeps_physical_generation_paths_out_of_identity() {
     )
     .unwrap();
 
+    assert_eq!(
+        &*fs.read_source(Path::new("project/.wake/docs/generated/pages/a.tsx"))
+            .unwrap(),
+        "export default 1"
+    );
+    assert_eq!(
+        &*fs.read_source(Path::new("project/src/index.ts")).unwrap(),
+        "source"
+    );
     assert_eq!(
         fs.read_to_string(Path::new("project/.wake/docs/generated/pages/a.tsx"))
             .unwrap(),
@@ -837,4 +856,33 @@ fn normalize_cases() {
             normalize(Path::new(r"\\server\share\src\index.js"))
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_source_keys_match_component_spelling() {
+    use std::os::unix::ffi::OsStrExt;
+    for prefix in ["", "/", "//", "./", "../", "/../", "a/", "a//", "a/../"] {
+        for tail in [
+            "",
+            ".",
+            "..",
+            "a",
+            ".env",
+            "a/b/",
+            "./a",
+            "b/../c",
+            "测试.js",
+            r"b\c",
+        ] {
+            let path = PathBuf::from(format!("{prefix}{tail}"));
+            assert_eq!(
+                normalize(&path).as_os_str(),
+                normalize_components(&path).as_os_str()
+            );
+        }
+    }
+    let raw = Path::new(std::ffi::OsStr::from_bytes(b"/src/\xff.ts"));
+    assert!(matches!(normalized_key(raw), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(normalize(raw).as_os_str(), raw.as_os_str());
 }

@@ -27,7 +27,7 @@ impl EmitLinkerData {
     ) -> Self {
         Self {
             resource_urls,
-            deps: rec.dep_ids.clone(),
+            deps: rec.dep_ids.as_ref().clone(),
             dyn_chunks: Vec::new(),
             runtime_imports: rec.runtime_imports.clone(),
             runtime_import_expose: None,

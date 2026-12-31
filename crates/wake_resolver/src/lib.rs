@@ -10,7 +10,7 @@
 
 use arc_swap::ArcSwap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use wake_common::index::AppendIndex;
 
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -82,8 +82,19 @@ pub struct ResolvedModule {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ResolutionKey {
     specifier: String,
-    conditions: Vec<String>,
-    main_fields: Vec<String>,
+    profile: ProfileKey,
+}
+
+// Standard profiles recur on every edge. Custom keys still own both
+// ordered vectors and remain independent of the caller's configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ProfileKey {
+    BrowserImport,
+    BrowserRequire,
+    NodeImport,
+    NodeRequire,
+    BrowserDefault,
+    Custom(Box<ResolutionProfile>),
 }
 
 /// 一次解析的完整包入口语义。条件是活动集合；条件对象自身的声明顺序决定优先级。
@@ -91,6 +102,65 @@ struct ResolutionKey {
 pub struct ResolutionProfile {
     pub conditions: Vec<String>,
     pub main_fields: Vec<String>,
+}
+
+impl ResolutionProfile {
+    fn standard<const N: usize>(conditions: [&str; N], main_fields: [&str; 2]) -> Self {
+        Self {
+            conditions: conditions.map(str::to_owned).into(),
+            main_fields: main_fields.map(str::to_owned).into(),
+        }
+    }
+
+    /// Browser static and dynamic imports prefer the module entry.
+    pub fn browser_import() -> &'static Self {
+        static PROFILE: LazyLock<ResolutionProfile> = LazyLock::new(|| {
+            ResolutionProfile::standard(["browser", "import", "module"], ["module", "main"])
+        });
+        &PROFILE
+    }
+
+    /// Browser require requests use the require condition and prefer module.
+    pub fn browser_require() -> &'static Self {
+        static PROFILE: LazyLock<ResolutionProfile> = LazyLock::new(|| {
+            ResolutionProfile::standard(["browser", "require"], ["module", "main"])
+        });
+        &PROFILE
+    }
+
+    /// Node static and dynamic imports prefer the main entry.
+    pub fn node_import() -> &'static Self {
+        static PROFILE: LazyLock<ResolutionProfile> =
+            LazyLock::new(|| ResolutionProfile::standard(["node", "import"], ["main", "module"]));
+        &PROFILE
+    }
+
+    /// Node require requests use the require condition and prefer main.
+    pub fn node_require() -> &'static Self {
+        static PROFILE: LazyLock<ResolutionProfile> =
+            LazyLock::new(|| ResolutionProfile::standard(["node", "require"], ["main", "module"]));
+        &PROFILE
+    }
+
+    fn cache_key(&self) -> ProfileKey {
+        // A separately constructed, equal profile must hit the same key.
+        let matches = |known: &Self| std::ptr::eq(self, known) || self == known;
+        if matches(Self::browser_import()) {
+            ProfileKey::BrowserImport
+        } else if matches(Self::browser_require()) {
+            ProfileKey::BrowserRequire
+        } else if matches(Self::node_import()) {
+            ProfileKey::NodeImport
+        } else if matches(Self::node_require()) {
+            ProfileKey::NodeRequire
+        } else if self.conditions == ["browser", "import", "module", "default"]
+            && self.main_fields == ["module", "main"]
+        {
+            ProfileKey::BrowserDefault
+        } else {
+            ProfileKey::Custom(Box::new(self.clone()))
+        }
+    }
 }
 
 // A request publishes into the exact generation that it consulted. Clearing
@@ -437,8 +507,7 @@ impl Resolver {
         });
         let key = ResolutionKey {
             specifier: specifier.to_string(),
-            conditions: profile.conditions.clone(),
-            main_fields: profile.main_fields.clone(),
+            profile: profile.cache_key(),
         };
         let generation = self.cache.load();
         let key = (from_dir.to_path_buf(), key);
@@ -1317,7 +1386,8 @@ fn ts_twin_candidates(path: &Path) -> Option<impl Iterator<Item = PathBuf> + '_>
 
 /// 追加扩展名（`src/foo` + `.js` → `src/foo.js`）。
 fn append_ext(path: &Path, ext: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
+    let mut s = std::ffi::OsString::with_capacity(path.as_os_str().len() + ext.len());
+    s.push(path);
     s.push(ext);
     PathBuf::from(s)
 }

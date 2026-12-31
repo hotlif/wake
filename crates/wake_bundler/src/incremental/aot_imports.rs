@@ -216,7 +216,7 @@ mod tests {
         assert!(!output.has_errors(), "{:?}", output.diagnostics);
         let modules = &bundler.stable_graph.as_ref().unwrap().modules;
         let lookup = static_import_resolver(modules);
-        let stars = bundler.compute_export_star_lowering(modules, &lookup);
+        let stars = bundler.compute_export_star_lowering(modules, &lookup, &mut Vec::new());
         let mut facts = resolve(modules, &lookup, &bundler.interner, &stars);
         let id = modules.iter().find(|(_, m)| m.path == entry).unwrap().0;
         facts.remove(id).unwrap_or_default()

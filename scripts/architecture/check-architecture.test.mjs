@@ -196,11 +196,11 @@ function beforeCfgTestModule(source, repositoryPath) {
   return source.slice(0, marker.index)
 }
 
-test('parser cache identity covers scoped polyfill imports', () => {
+test('parser cache identity covers scoped polyfill imports and ECMAScript JSX locations', () => {
   assert.match(
     readWorkspace('crates/wake_ecma_parser/src/lib.rs'),
-    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-ecma-parser-v68"/,
-    'scoped polyfill imports must invalidate parsed modules',
+    /pub const PIPELINE_VERSION:\s*&str\s*=\s*"wake-ecma-parser-v69"/,
+    'scoped polyfill imports and corrected JSX locations must invalidate parsed modules',
   )
 })
 
@@ -554,12 +554,12 @@ test('wake_dev_server generation owns Federation and diagnostic source views', (
   assert.ok(rebuild, 'the development mount must retain its rebuild boundary')
   assert.match(
     rebuild,
-    /let generation_fs = session\.session\.file_system_view\(\);\s*let \(out, deferred\) = session\s*\.session\s*\.build_for_dev_server\(BuildRequest::new\(entry\)\);/,
+    /let generation_fs = session\.session\.file_system_view\(\);\s*let \(out, deferred\) = session\s*\.session\s*\.build_for_dev_server_shared\(BuildRequest::new\(entry\)\);/,
     'the HTTP build must capture its generation view before producing output and deferred chunks',
   )
   assert.match(
     rebuild,
-    /federation::FederationSnapshot::assemble\(\s*&spec\.federation,\s*out,\s*generation_fs,/,
+    /federation::FederationSnapshot::assemble\(\s*&spec\.federation,\s*&out,\s*generation_fs,/,
     'Federation assembly must receive the same generation view paired with the runtime build',
   )
   assert.match(

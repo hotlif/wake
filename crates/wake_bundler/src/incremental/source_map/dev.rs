@@ -139,7 +139,10 @@ impl<'a> Visit<'a> for Events<'_> {
                     },
                 };
                 let before = &self.source[..entry as usize];
-                let start = before.rfind('\n').map_or(0, |i| i + 1);
+                let start = before
+                    .rmatch_indices(['\n', '\r', '\u{2028}', '\u{2029}'])
+                    .next()
+                    .map_or(0, |(i, separator)| i + separator.len());
                 if let Some(prefix) = before.get(start..prop.span.lo as usize) {
                     let prefix = prefix.trim_start();
                     if prefix.starts_with('<') || prefix.is_empty() {
