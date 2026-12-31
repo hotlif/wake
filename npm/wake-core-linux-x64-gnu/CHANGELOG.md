@@ -1,5 +1,9 @@
 # @crab-dev/wake-core-linux-x64-gnu
 
+## 0.9.0
+
+No changes in this release.
+
 ## 0.8.0
 
 No changes in this release.

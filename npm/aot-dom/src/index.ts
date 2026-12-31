@@ -1,4 +1,4 @@
-export const version = '0.8.0'
+export const version = '0.9.0'
 export {
   bind, createContext, flushSync, useCell, useCell as useState, useList, useContext,
   useContextReader, useEffect, useId, useImperativeHandle, useLayoutEffect,

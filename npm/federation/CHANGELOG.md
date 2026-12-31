@@ -1,5 +1,11 @@
 # @crab-dev/federation
 
+## 0.9.0
+
+### Patch Changes
+
+- @crab-dev/dependencies@0.9.0
+
 ## 0.8.0
 
 ### Patch Changes

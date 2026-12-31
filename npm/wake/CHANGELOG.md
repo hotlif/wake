@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0
+
+### Minor Changes
+
+- 9c3043f: **Breaking change for component tests.** Wake replaces Happy DOM with Chrome for Testing. Move imports from `@crab-dev/wake/test/dom` to `@crab-dev/wake/test/browser`. Rename component test files to `*.browser.test.tsx` or pass `--environment browser`. The old `dom` environment has been removed.
+  
+  Use `const { document, window, keyboard, mouse } = await render(<Login />)` and native DOM selectors. Wake downloads and caches the pinned browser on first use. To run one or more exact versions, set `browser` under `[test]` in `wake.config.toml`. Logic tests continue to run once in V8 without starting a browser.
+  
+  This release also includes eligible files from the project's `public/` directory in the browser cache and tracks component styles per module for ESM and CommonJS builds.
+
+### Patch Changes
+
+- c3cd6b2: Wake now reuses unchanged modules and source maps across edits, batches file notifications before rebuilding, and releases inactive source text under memory pressure. Deep import graphs no longer exhaust the JavaScript stack during module evaluation, and circular imports preserve live bindings and evaluation failures.
+  
+  Incremental builds also refresh component style associations when stylesheets are added or removed, package names change, or style rules are updated.
+- @crab-dev/aot-dom@0.9.0
+  - @crab-dev/css@0.9.0
+
 ## 0.8.0
 
 ### Minor Changes
