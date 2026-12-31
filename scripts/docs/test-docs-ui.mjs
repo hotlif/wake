@@ -10,6 +10,9 @@ for (const [root, ...files] of [
   ['crates/wake_docs/runtime/tests'],
   ['docs/site', 'Counter.test.tsx', 'Benchmark.test.tsx', 'Navigation.test.tsx', '--environment', 'browser'],
 ]) {
+  if (process.env.CHROME_BIN) {
+    files.push('--browser-path', process.env.CHROME_BIN)
+  }
   execFileSync(process.execPath, ['npm/wake/dist/bin/wake.mjs', 'test', '--root', root, ...files, '--serial'], {
     cwd, stdio: 'inherit',
   })

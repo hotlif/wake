@@ -25,7 +25,10 @@ JavaScript 和 expose 入口。浏览器内置加载器在各启动资源的 HEA
 默认预检通过 `HEAD` 检查 MIME 和 `Content-Length`。如果静态托管的 `HEAD` 响应省略
 `Content-Length`，可在浏览器注册生产 remote 时为已锁定的同源 HTTPS 资源启用直接校验。
 
+以下片段假设 `runtime` 已初始化，`lock` 来自宿主审核过的发布清单。如果锁中没有记录地址，请由宿主提供原清单的 HTTPS 地址。
+
 ```ts
+if (!lock.manifestUrl) throw new Error("锁中缺少清单地址");
 runtime.registerRemote({
   name: "catalog",
   manifestUrl: lock.manifestUrl,

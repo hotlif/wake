@@ -10,11 +10,27 @@ import { DomBenchmarkTimes, DomScriptBenchmark } from "../site/DomRecords.tsx"
 
 # 框架交互 Benchmark
 
+## AOT DOM 0.8.0 实测
+
+在同一个页面依次创建 1,000 行、修改每十行中的一行、交换第 2 与第 999 行，再清空。每步都在计时后检查结果，包括交换前后是否复用了两个原节点。
+
+| 操作 | 创建 | 修改 100 行 | 交换 | 清空 |
+| --- | --- | --- | --- | --- |
+| 中位数 | 14.7 ms | 0.3 ms | 0.5 ms | 1.2 ms |
+
+使用仓库的 keyed 表格样例和生产构建，不降速。从脚本触发 `click()` 计到下一次微任务恢复，覆盖本例的 DOM 更新，不包含浏览器后续布局、绘制与呈现。亚毫秒数据受浏览器计时精度影响。
+
+2026 年 12 月 30 日在 Linux x64、AMD EPYC 9V74、Node.js 24.22.3 和 Chromium 156 上预热 1 轮，采样 7 轮。当时的逐轮记录见 `scripts/docs/examples/results-0.8.0.json`。在仓库根运行 `node scripts/docs/run-examples.mjs --measure` 可用当前示例锁定的版本测量同一场景。
+
+## 历史对比 · 0.2.0
+
+以下跨工具数据来自另一组测试，输入、环境和计时边界与上面的 0.8.0 样例不同，不能直接换算版本提升。
+
 用户点击按钮后，浏览器要多久才能提交更新后的表格？先比较七种实现操作 1,000 行表格的耗时中位数，再查看每轮耗时，并单独比较[数据量扩大十倍](#数据量扩大十倍)后的表现。要比较打包速度和产物体积，请看[构建器 Benchmark](/start/benchmark)。
 
 表中将 [Vue 3](https://github.com/krausest/js-framework-benchmark/tree/e18468299ade0fee7724ca2bc807faf7a191084e/frameworks/keyed/vue) 和 [Vue Vapor Mode](https://github.com/krausest/js-framework-benchmark/tree/e18468299ade0fee7724ca2bc807faf7a191084e/frameworks/keyed/vue-vapor) 分开列出。前者使用 Vue 3.5.39 的 `createApp`，后者使用 Vue 3.6.0-rc.5 的 `createVaporApp` 和 `<script setup vapor>`。局部更新时，前者修改标签后浅复制行数组，后者直接写入每个标签的 `shallowRef`。两行数据也受版本和样例写法影响，不能把差距完全归因于渲染模式。
 
-## 交互耗时汇总
+## 交互耗时汇总 · 0.2.0
 
 2026 年 12 月 14 日测量，AOT DOM 版本为 0.2.0。每项独立预热，测 14 轮。后三项使用 4 倍 CPU 降速。粗体标出每列最低的中位数。
 

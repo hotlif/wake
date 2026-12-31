@@ -1,72 +1,64 @@
 +++
 title = "什么是 Wake"
-description = "Wake 是一套面向 JavaScript 和 TypeScript 项目的前端工具链，涵盖本地开发、组件测试、生产构建和文档发布。"
+description = "了解 Wake 如何从 TypeScript 入口生成浏览器应用，如何在本地验证和发布构建结果。"
 kind = "guide"
 status = "stable"
 +++
 
 # 什么是 Wake
 
-你可以用 Wake 创建浏览器应用，也可以在现有项目中单独打包一个脚本、测试一个函数，或为组件库建立文档站。Wake 的编译和构建核心用 Rust 编写。安装 `@crab-dev/wake` 后，就可以通过命令行或 [Node.js API](/integration/overview) 使用它，无需另装 Rust。
+Wake 是用 Rust 编写的前端构建工具。安装 `@crab-dev/wake` 后，可以通过命令行或 [Node.js API](/integration/overview) 运行开发服务器、打包脚本和构建应用。
 
-## 从组件到应用
+## 从入口到产物
 
-以首页的计数器为例。开发时，点击按钮就能看到数字增加。提交代码前，可以让测试自动验证这次点击。发布时，浏览器需要一份可以直接加载的 HTML、JavaScript 和 CSS。
+| 阶段 | Wake 做什么 |
+| --- | --- |
+| 解析入口 | 沿导入关系找到脚本、样式和[静态资源](/app/assets) |
+| 编译模块 | 按依赖调度任务，输入就绪的任务可以并行执行 |
+| 本地开发 | 保存文件后重建受影响的模块，成功后尝试热替换，必要时刷新页面 |
+| 生产构建 | 生成 HTML、脚本、样式和分包，供静态服务器部署 |
 
-| 阶段 | 你要做的事 | Wake 做什么 |
-| --- | --- | --- |
-| 写界面 | 用 [AOT DOM](/app/aot-dom-intro) 写出按钮和计数状态 | 将 TSX 编译成创建和更新 DOM 的代码 |
-| 本地开发 | 用 [开发服务器](/app/dev-server) 查看页面，修改样式 | 沿导入关系重建受影响的模块，成功后通知浏览器刷新 |
-| 验证交互 | 用 [Wake Test](/testing/overview) 点击按钮并检查文字 | 运行测试，报告未通过的断言和位置 |
-| 发布应用 | 执行[生产构建](/app/production-build)，检查输出 | 从入口生成可部署的静态文件 |
+## 创建浏览器入口
 
-**Wake 和 AOT DOM 各自负责什么？** Wake 在开发机或 CI 中编译项目。使用 AOT DOM 时，浏览器还会加载组件需要的运行时代码，处理事件和状态变化。只打包普通 JavaScript 或 TypeScript 模块时，无需创建组件。
-
-## 从入口开始
-
-`wake.config.toml` 描述项目。应用通过 `[html].entry` 指定浏览器入口，入口再导入组件、样式和资源。Wake 根据这些真实导入建立模块依赖关系；没有被入口引用的业务文件不会因为放在 `src` 中就自动执行。
+[安装 Wake](/start/install) 后，在项目根目录创建以下两个文件。入口模块向页面写入一行文字。
 
 ```toml title="wake.config.toml"
 [html]
-entry = "src/entry.tsx"
-
-[aot_dom]
-enabled = true
+entry = "src/main.ts"
 ```
 
-依赖由 npm 或 Yarn 安装。Wake 读取已有依赖，处理模块、[样式](/styles/overview)和[静态资源](/app/assets)。Wake 默认检查基础类型、常见对象结构和泛型调用。应用打包时还会检查已解析的 TypeScript 模块之间的类型。可在 `tsconfig.json` 中设置 `compilerOptions.noCheck` 为 `true` 关闭检查。完整项目的类型检查请运行 `tsc --noEmit`。
+```ts title="src/main.ts"
+const greeting: string = "Hello, Wake";
+document.body.textContent = greeting;
+```
 
-## 验证完整流程
+Wake 默认检查基础类型、常见对象结构和泛型调用。应用打包时还会检查已解析的 TypeScript 模块之间的类型。可在 `tsconfig.json` 中设置 `compilerOptions.noCheck` 为 `true` 关闭检查。完整项目的类型检查请运行 `tsc --noEmit`。
 
-完成[应用入门](/start/create-aot-dom-app)并按[组件测试](/testing/dom)创建测试文件后，可以在项目根目录执行以下命令。
+## 验证开发与构建
 
 ```bash
 npx wake dev .
 ```
 
-`wake dev .` 启动持续运行的服务，监听参与构建的文件。成功修改触发整页 Live Reload，页面内存状态会重建。构建失败时展示错误，修复后恢复。
+打开终端显示的地址，页面应显示 `Hello, Wake`。修改入口中的文字并保存。构建成功后，[Live Reload](/app/live-reload) 会刷新页面。
 
-在另一个终端先检查类型，再运行测试。两项都通过后，生成发布文件。
+在另一个终端生成发布文件。
 
 ```bash
-npx tsc --noEmit
-npx wake test src/Counter.test.tsx --environment browser
 npx wake build --outdir dist
 ```
 
-测试从组件文件导入 `Counter`，可以独立运行。构建从应用入口出发，未被应用导入的测试文件不会进入页面。最后用静态服务器打开 `dist`，再点击一次按钮确认交互正常。部署平台负责 HTTPS、路由回退和 API 转发，线上无需运行 Wake。
+用 HTTP 静态服务器打开 `dist`，确认页面内容与开发时一致。检查浏览器网络面板，确认脚本和样式请求成功。接下来按[生产构建教程](/app/production-build)预览并发布。
 
 ## 根据产物选择命令
 
 | 目标 | 入口 | 产物或结果 |
 | --- | --- | --- |
-| 浏览器应用 | `wake build` | HTML、JavaScript、CSS、资源清单 |
+| 浏览器应用 | `wake build` | HTML、JavaScript、CSS 和静态资源 |
 | [单个脚本](/reference/cli/bundle) | `wake bundle` | 独立 bundle，可选 Source Map |
 | [组件或工具包](/app/library) | `wake library build` | 模块、声明与可选样式目录 |
-| [技术文档站](/wake-docs/overview) | `wake docs build` | 文档页面、搜索数据和示例资源 |
-| [验证代码](/testing/overview) | `wake test` | 测试结果与按需生成的报告 |
 
-Wake 整体处于 Beta 阶段。Wake Test、库构建和部分样式能力仍处于实验阶段，接入现有项目时请先核对[支持范围](/start/support)。
+Wake 整体处于 Beta 阶段。库构建和部分样式能力仍处于实验阶段，接入现有项目时请先核对[支持范围](/start/support)。
 
 需要比较构建器时，可查看[构建器 Benchmark](/start/benchmark)，了解同一组 JavaScript 模块的打包时间和文件大小。
 

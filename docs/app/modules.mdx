@@ -31,12 +31,12 @@ import { Message } from "@/Message";
 
 ```ts title="按需加载功能"
 export async function showReport() {
-  const { renderReport } = await import("./report");
-  return renderReport();
+  const { reportText } = await import("./report");
+  return reportText();
 }
 ```
 
-动态导入适合真正延后执行的功能，不保证每次构建都生成某个固定名字的 chunk。[生产优化](/app/performance)说明如何检查实际请求。
+`./report` 使用[代码分割示例](/app/performance)的 `src/report.ts`。动态导入适合真正延后执行的功能，不保证每次构建都生成某个固定名字的 chunk。[生产优化](/app/performance)说明如何检查实际请求。
 
 ## 验证方式
 

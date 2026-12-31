@@ -15,7 +15,14 @@ import { ResultPanel } from "../site/components.tsx"
 
 ## 快速开始与创建项目
 
-先[安装 Wake](/start/install)。所有命令都在项目根目录运行。
+在包含 `package.json` 的项目根目录安装构建工具和 UI 包。已有 [Wake](/start/install) 和 TypeScript 的项目只需执行第二行。
+
+```bash
+npm install --save-dev --save-exact @crab-dev/wake typescript
+npm install --save-exact @crab-dev/aot-dom
+```
+
+请使用同一发行版的 Wake 和 AOT DOM。
 
 在根目录新建 `wake.config.toml`，再建 `src` 目录，放入 `entry.tsx` 和 `style.css`。
 
@@ -62,7 +69,7 @@ button:focus-visible { outline: 3px solid #7c3aed; outline-offset: 3px; }
 npx wake dev .
 ```
 
-打开终端显示的地址。点击“点击次数：0”，按钮应显示“点击次数：1”。修改标题并保存，页面会整页刷新，计数恢复为 0。想了解状态更新的过程，可以阅读 [AOT DOM 入门](/app/aot-dom-intro)。
+打开终端显示的地址。点击“点击次数：0”，按钮应显示“点击次数：1”。修改 `src/entry.tsx` 中的标题并保存。这个入口没有接受热更新，页面会整页刷新，计数恢复为 0。想了解状态更新的过程，可以阅读 [AOT DOM 入门](/app/aot-dom-intro)。
 
 ## 添加类型检查
 

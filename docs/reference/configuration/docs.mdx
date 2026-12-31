@@ -24,14 +24,14 @@ service_worker = true
 
 ```js
 const channel = new MessageChannel()
-channel.port1.onmessage = ({ data }) => {
-  console.table(data)
+channel.port1.onmessage = /** @param {MessageEvent} event */ (event) => {
+  console.table(event.data)
   channel.port1.close()
 }
 navigator.serviceWorker.controller?.postMessage('wake:table-stats', [channel.port2])
 ```
 
-计数只覆盖当前 Worker 生命周期内的分片表请求。页面内存中已复用的表不会触发 Worker。Worker 重启后计数归零，磁盘缓存仍可复用。容量和作用域见[项目配置](/reference/configuration/project)。
+计数只覆盖当前 Worker 生命周期内的分片表请求。页面内存中已复用的表不会触发 Worker。Worker 重启后计数归零，磁盘缓存仍可复用。应用版本切换见[浏览器缓存指南](/app/browser-cache)，容量和作用域见[项目配置](/reference/configuration/project)。
 
 ## 字段
 

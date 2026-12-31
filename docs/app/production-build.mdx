@@ -10,26 +10,27 @@ import { ResultPanel } from "../site/components.tsx"
 # 构建并预览 dist
 
 <ResultPanel>
-你会得到一份可交给静态服务器的 `dist`。以下步骤以[应用入门](/start/create-aot-dom-app)的项目和脚本为基础。
+你会得到一份可交给静态服务器的 `dist`。先按[浏览器入口](/start/how-it-works)创建 `src/main.ts` 和 `wake.config.toml`，或完成 [AOT DOM 计数器](/start/create-aot-dom-app)。
 </ResultPanel>
 
 ## 执行构建
 
-在项目根执行。没有配置 npm 脚本时，直接运行下面两条命令。
+**纯 TypeScript 网页** 在项目根执行构建。此时还没有 `tsconfig.json`，无需运行 `tsc`。
 
 ```bash
-npx tsc --noEmit
 npx wake build --outdir dist
 ```
 
-已按教程添加 `scripts` 的项目也可以用下面这组等价命令。两组选一即可。
+**AOT DOM 计数器** 已有类型配置和 npm 脚本，改用下面这组命令。
 
 ```bash
 npm run typecheck
 npm run build
 ```
 
-`build` 脚本执行 `wake build --outdir dist`。Wake 分析入口依赖，生成并优化 JavaScript，抽取 CSS，处理资源，输出 HTML 和应用资源。默认同源构建将资源写入 `assets/`，并在应用根生成 `wake-sw.js`。需要排查压缩后的错误时使用 `npx wake build --outdir dist --sourcemap`。
+`build` 脚本执行 `wake build --outdir dist`。Wake 分析入口依赖，生成并优化 JavaScript，抽取 CSS，处理资源，输出 HTML 和应用资源。默认同源构建将资源写入 `assets/`，并在应用根生成 `wake-sw.js`。
+
+排查压缩错误时，另用 `npx wake build --outdir debug-dist --sourcemap`。默认配置下这会关闭 V8.4，入口使用哈希文件名，不生成 `wake-sw.js`，`public/guide.pdf` 的地址也变为 `/guide.pdf`。请用[实际发布模式验证链接](/app/assets)。
 
 ## 输出目录
 
@@ -45,7 +46,7 @@ npm run build
 python -m http.server 8080 --bind 127.0.0.1 --directory dist
 ```
 
-打开 `http://127.0.0.1:8080/`，点击计数器确认 0 变为 1，刷新后恢复为 0，再核对样式和图片。该简单服务器用于首页和真实文件检查，不提供 SPA 回退；应用子路由的直接访问需要[部署配置](/app/deployment)。不要用 `file://` 打开 HTML 来替代 HTTP 验证。
+打开 `http://127.0.0.1:8080/`。纯 TypeScript 页面应显示 `Hello, Wake`。计数器项目请点击按钮，确认 0 变为 1，刷新后恢复为 0，再核对样式和图片。该简单服务器用于首页和真实文件检查，不提供 SPA 回退；应用子路由的直接访问需要[部署配置](/app/deployment)。不要用 `file://` 打开 HTML 来替代 HTTP 验证。
 
 检查 Network 面板中的资源返回成功，Console 没有异常，页面没有尝试连接开发 WebSocket。再比较[输出清单](/app/output)中的实际文件。
 

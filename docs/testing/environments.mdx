@@ -13,9 +13,13 @@ status = "experimental"
 npx wake test src/Counter.browser.test.tsx
 ```
 
+`--environment` 只接受 `auto`、`v8` 和 `browser`。默认的 `auto` 用 [`browser_include`](/testing/configuration) 选择浏览器测试，其余测试在 V8 中运行。Node.js 可用于启动 CLI 或调用 API。
+
+从旧版升级到 0.9.0 时，组件测试需要迁移到真实浏览器。把渲染工具的导入改为 `@crab-dev/wake/test/browser`，用 `render` 返回的 `document` 查询元素，通过 `mouse` 和 `keyboard` 操作页面。原有文件名可以保留，运行时用 `--environment browser` 指定环境，或将这些文件加入 `browser_include`。
+
 ## 固定浏览器版本
 
-无需配置时，Wake 使用随工具版本固定的 Chrome for Testing `159.0.8154.112`。只运行 V8 测试时不会启动或下载浏览器。
+Wake 0.9.0 默认使用 Chrome for Testing `159.0.8154.112`。只运行 V8 测试时不会启动或下载浏览器。
 
 ```toml title="wake.config.toml"
 [test]

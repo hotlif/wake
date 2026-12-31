@@ -39,6 +39,26 @@ Wake 从命令目标向上寻找 `wake.config.toml`。配置使用静态 TOML，
 | `transform.auto_import_style` | 组件包的样式自动引入规则 |
 | `transforms` | 显式启用或禁用语法转换 |
 
+## 按需补齐内置方法
+
+以 Wake 0.9.0 为例，在应用工作区执行 `npm install @crab-dev/wake-polyfill@0.9.0`。Yarn PnP 项目在同一个工作区执行 `yarn add @crab-dev/wake-polyfill@0.9.0`。旧的 `wake-polyfill` 无法满足带作用域的导入。
+
+```toml title="wake.config.toml"
+browserslist = ["chrome 70"]
+
+[env]
+polyfill = "usage"
+
+[html]
+entry = "src/main.js"
+```
+
+```js title="src/main.js"
+console.log([2, 1].toSorted())
+```
+
+执行 `npx wake build --outdir dist`，通过 HTTP 打开产物，控制台应显示 `[1, 2]`。构建器按目标与用法补齐受支持的内置方法，其他 Web API 仍需单独检查。
+
 ## Service Worker 资源缓存
 
 普通浏览器应用执行 `wake build` 时默认启用 V8.4，根目录部署无需配置。部署在子目录时，将 `public_path` 设为应用所在的同源目录。使用 HTTPS 或 localhost。
@@ -284,7 +304,7 @@ const module = await loadPage();
 （`generate_source = true` 时为完整源码字符串，否则为 `null`）。例如：
 
 ```ts
-{
+const page = {
   name: '___src_pages_Login_page_tsx',
   path: '/src/pages/Login.page.tsx',
   frontmatter: { path: '/user/login', layout: 'emptyLayout' },

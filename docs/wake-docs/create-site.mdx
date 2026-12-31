@@ -13,6 +13,8 @@ import { ResultPanel } from "../site/components.tsx"
 本地出现一个带默认导航、搜索和主题切换的站点，并能够生成静态目录。先按[安装](/start/install)准备 Wake 和 `@crab-dev/aot-dom`。站点和示例使用 AOT DOM 挂载，工作台使用原生表单控件。
 </ResultPanel>
 
+使用 npm 时，在文档站的项目根目录执行 `npm install -D @crab-dev/wake@0.9.0 @crab-dev/aot-dom@0.9.0`。使用 Yarn PnP 时也要在文档工作区直接声明这两项依赖。
+
 ## 创建三个入口
 
 按代码框标题创建三个文件，只复制框内内容，不复制围栏或文件名。已有 `wake.config.toml` 时合并 `[docs]` 字段，避免重复声明表。已有文档站也要保留原导航与页面。

@@ -25,6 +25,8 @@ const progress = createVar(0);
 
 const meter = css`
   color: ${accent};
+  height: 8px;
+  background: currentColor;
   transform: scaleX(${progress});
   transform-origin: left;
 `;
@@ -51,7 +53,7 @@ export function Meter({ color, value }: { color: string; value: number }) {
 
 主题容器也可以一次分配多个颜色变量，让后代规则使用这些引用。变量遵循 CSS 继承：Portal 不在主题容器下时，需要自己的赋值节点或受控挂载位置。文档站自定义 UI 同样遵循此原则。
 
-演示中 Meter 若要直观看见长度，还需设置高度和背景，例如 `height: 8px; background: currentColor;`，再改变 value 验证缩放，而不是只观察空 div。
+在容器内渲染 `<Meter color="#2563eb" value={0.5} />`。蓝色进度条应占容器宽度的一半，高度为 8px。
 
 ## 验证方式
 

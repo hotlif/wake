@@ -11,11 +11,11 @@ export const meta = {
 
 const card = css`
   display: grid;
-  gap: 10px;
+  gap: 12px;
   width: min(100%, 420px);
-  padding: 18px;
+  padding: 16px;
   color: #1e293b;
-  border: 1px solid #cbd5e1;
+  border: 1px solid transparent;
   border-radius: 14px;
   background: #fff;
   transition: border-color 140ms ease, transform 140ms ease;
@@ -25,18 +25,18 @@ const card = css`
     transform: translateY(-2px);
   }
 
-  & > h3 { margin: 0; }
+  & > h2 { margin: 0; }
   & > p { margin: 0; color: #64748b; }
 
   @media (width < 640px) {
-    padding: 13px;
+    padding: 12px;
   }
 `;
 
 export default function LocalStylesDemo() {
   return (
     <article className={card}>
-      <h3>构建产物</h3>
+      <h2>构建产物</h2>
       <p>将鼠标移到卡片上，再切换到手机视口。</p>
     </article>
   );

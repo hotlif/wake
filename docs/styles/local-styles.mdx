@@ -21,11 +21,21 @@ import { css } from "@crab-dev/css";
 const card = css`
   display: grid;
   gap: 12px;
+  width: min(100%, 420px);
   padding: 16px;
+  color: #1e293b;
   border: 1px solid transparent;
+  border-radius: 14px;
+  background: #fff;
+  transition: border-color 140ms ease, transform 140ms ease;
 
-  &:hover { border-color: #7c3aed; }
+  &:hover {
+    border-color: #7c3aed;
+    transform: translateY(-2px);
+  }
+
   & > h2 { margin: 0; }
+  & > p { margin: 0; color: #64748b; }
 
   @media (width < 640px) {
     padding: 12px;
@@ -33,7 +43,12 @@ const card = css`
 `;
 
 export function Card() {
-  return <article className={card}><h2>标题</h2></article>;
+  return (
+    <article className={card}>
+      <h2>构建产物</h2>
+      <p>将鼠标移到卡片上，再切换到手机视口。</p>
+    </article>
+  );
 }
 ```
 

@@ -21,6 +21,7 @@
 
 /* Shared by the reading area and the isolated header and navigation slots. */
 :root {
+  --wake-site-width: 1400px;
   --wake-site-sans: "Inter Text", "Source Han Sans SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   --wake-site-mono: "JetBrains Mono", Consolas, var(--wake-site-sans);
   --wake-site-ink: #11181b;
@@ -65,7 +66,6 @@
   --wake-site-on-action: #000;
   --wake-site-shadow: 0 12px 32px -10px #0008;
 }
-:root[data-theme="dark"] .wake-mark { filter: brightness(1.35); }
 :root[data-theme="dark"], :root[data-theme="dark"] body { background: var(--wake-site-paper); }
 @scope (:root[data-theme="dark"]) to ([data-wake-demo]) {
   ::selection { background: var(--wake-site-action); color: var(--wake-site-on-action); }

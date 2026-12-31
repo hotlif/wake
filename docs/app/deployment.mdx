@@ -15,6 +15,8 @@ import { ResultPanel } from "../site/components.tsx"
 
 ## 构建可发布目录
 
+已有 `package-lock.json` 和[计数器教程](/start/create-aot-dom-app)的脚本时，在干净的环境中运行以下命令。纯 TypeScript 网页只需 `npm ci` 和 `npx wake build --outdir dist`。
+
 ```bash
 npm ci
 npm run typecheck
@@ -31,12 +33,12 @@ npm run build
 | --- | --- |
 | HTML | 短缓存或重新验证 |
 | `wake-sw.js` | 与 HTML 同级，允许浏览器重新验证 |
-| `assets/` 下携带 `wake`、`shard` 或 `release` 的 URL | 按完整查询参数区分版本，保留旧版本响应 |
+| `assets/` 下携带 `wake`、`shard` 或 `release` 的 URL | 按完整查询参数区分版本，保留旧版本响应。公开资源如需 Worker 持久化，避免 `no-store`、`no-cache` 和 `private` |
 | 内容哈希资源 | 长缓存，可使用 immutable |
 | 固定名称公开文件 | 根据更新要求设置缓存 |
 | `/api` 请求 | 交给生产网关，不依赖开发代理 |
 
-新 HTML 与它引用的全部资源应来自同一份构建。保留完整上一版发布集合便于回退，不只备份 HTML。
+先按[浏览器缓存验收流程](/app/browser-cache)确认版本查询参数能穿过 CDN，再切换流量。新 HTML 与它引用的全部资源应来自同一份构建。保留完整上一版发布集合便于回退，不只备份 HTML。
 
 ## 验证方式
 

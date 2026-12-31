@@ -48,11 +48,15 @@ console.log(result.outputDir, result.files);
 ```js
 import { prepareFederationDelivery, selectFederationResponse } from "@crab-dev/wake/federation/delivery";
 
+if (!result.outputDir) throw new Error("缺少容器输出目录");
 const files = await prepareFederationDelivery(result.outputDir);
+/** @param {import("node:http").IncomingMessage} req
+ *  @param {import("node:http").ServerResponse} res */
 function serve(req, res) {
-  const file = files.get(new URL(req.url, "https://localhost").pathname);
+  const file = files.get(new URL(req.url ?? "/", "https://localhost").pathname);
   if (!file) return res.writeHead(404).end();
-  const response = selectFederationResponse(file, req.headers["accept-encoding"]);
+  const encoding = req.headers["accept-encoding"];
+  const response = selectFederationResponse(file, Array.isArray(encoding) ? encoding.join(",") : encoding);
   if (!response) return res.writeHead(406, { Vary: "Accept-Encoding" }).end();
   res.writeHead(200, response.headers);
   res.end(req.method === "HEAD" ? undefined : response.body);
@@ -81,6 +85,8 @@ console.log(result.declarationPath, result.declaration);
 `WAKE_FED_INIT_CONFIG` 与 `WAKE_FED_INIT_IO`。
 
 ## `generateFederationLock(options)`
+
+在宿主项目根目录执行。先按[生产交付步骤](/integration/remote-delivery)配置至少一个可访问的 HTTPS remote。只有 `exposes` 的发布方项目没有可锁定的 remote，直接执行会得到 `FED_CONFIG_INVALID`。
 
 ```ts
 import { generateFederationLock } from "@crab-dev/wake";

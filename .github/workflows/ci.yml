@@ -829,6 +829,9 @@ jobs:
           chmod +x "$RUNNER_TEMP/docs-cli/wake"
           "$RUNNER_TEMP/docs-cli/wake" docs build .
           corepack yarn node scripts/docs/check-docs-runtime.mjs docs-dist
+      - name: Verify published-package examples and rendered docs
+        run: node scripts/docs/run-examples.mjs docs-dist
+        timeout-minutes: 10
 
   css:
     needs: [plan, yarn-pnp]

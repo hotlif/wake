@@ -1,0 +1,141 @@
++++
+title = "组件编译演示"
+description = "从 TSX 源码到按钮更新，跟踪一个计数器的编译结果。"
+kind = "overview"
+status = "beta"
++++
+
+import { PageActions } from "../site/components.tsx"
+import { CompileDemo, Workflow, LearnLink } from "../site/component-tour.ts"
+
+# 组件编译演示
+
+<section className="wake-topics">
+
+## 计数器的编译与更新
+
+<PageActions primaryHref="/app/aot-dom-intro" primaryLabel="组件指南" secondaryHref="/app/aot-dom-api" secondaryLabel="组件 API" />
+
+</section>
+
+<section className="wake-showcase">
+
+## 用 AOT DOM 构建界面
+
+试着点击计数器。数字在变，组件函数始终只执行一次。`Counter.js` 展示简化的编译结果，省略运行时导入。项目中请使用 `Counter.tsx`。
+
+<CompileDemo>
+
+```tsx title="Counter.tsx"
+import { useState } from "@crab-dev/aot-dom";
+
+export function Counter() {
+  const [count, setCount] = useState(0);
+  return (
+    <button onClick={() => setCount(count + 1)}>
+      点击次数：{count}
+    </button>
+  );
+}
+```
+
+```js title="Counter.js"
+function Counter() {
+  const [count, setCount] = useState(0);
+  return jsxs("button", {
+    onClick: () => setCount(count() + 1),
+    children: ["点击次数：", count]
+  });
+}
+```
+
+</CompileDemo>
+
+<LearnLink href="/app/aot-dom-intro">了解 AOT DOM 的工作原理</LearnLink>
+
+</section>
+
+<section className="wake-chapter">
+<div>
+
+## 验证按钮交互
+
+把刚才的点击写成测试。点击一次后，计数从 0 变成 1，按钮仍是同一个 DOM 节点。
+
+这个测试通过 `--environment browser` 在 Chrome for Testing 中运行。用页面原生的 `querySelector` 找到按钮，再用 `mouse.click` 点击它。
+
+<LearnLink href="/testing/dom">给计数器写交互测试</LearnLink>
+
+</div>
+
+```tsx title="Counter.test.tsx"
+import { expect, test } from "@crab-dev/wake/test";
+import { render } from "@crab-dev/wake/test/browser";
+import { Counter } from "./Counter";
+
+test("点击一次，更新原按钮上的计数", async () => {
+  const { document, mouse } = await render(<Counter />);
+  const button = document.querySelector("button")!;
+  await mouse.click(button);
+  const updated = document.querySelector("button")!;
+  expect(updated).toBe(button);
+  expect(updated.textContent).toBe("点击次数：1");
+});
+```
+
+</section>
+
+<section className="wake-chapter wake-release">
+<div>
+
+## 从本地开发到生产发布
+
+在[入门项目](/start/create-aot-dom-app)里，把 `Counter.tsx` 和 `Counter.test.tsx` 放进 `src`，从[应用入口](/app/project-structure)导入计数器。启动开发服务后，仅修改计数器文案，验证[热替换](/app/live-reload)保留计数。修改入口触发整页刷新时，计数会重置。
+
+在另一个终端检查类型、运行测试，再构建出可部署的 `dist` 目录。
+
+<LearnLink href="/app/production-build">构建并部署应用</LearnLink>
+
+</div>
+
+<Workflow>
+
+```tsx title="src/Counter.tsx"
+import { useState } from "@crab-dev/aot-dom";
+
+export function Counter() {
+  const [count, setCount] = useState(0);
+  return (
+    <button onClick={() => setCount(count + 1)}>
+      点击次数：{count}
+    </button>
+  );
+}
+```
+
+```tsx title="src/Counter.test.tsx"
+import { expect, test } from "@crab-dev/wake/test";
+import { render } from "@crab-dev/wake/test/browser";
+import { Counter } from "./Counter";
+
+test("点击一次，更新原按钮上的计数", async () => {
+  const { document, mouse } = await render(<Counter />);
+  const button = document.querySelector("button")!;
+  await mouse.click(button);
+  const updated = document.querySelector("button")!;
+  expect(updated).toBe(button);
+  expect(updated.textContent).toBe("点击次数：1");
+});
+```
+
+```toml title="wake.config.toml"
+[html]
+entry = "src/entry.tsx"
+
+[aot_dom]
+enabled = true
+```
+
+</Workflow>
+
+</section>

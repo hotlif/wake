@@ -3,7 +3,7 @@ import { render, waitFor } from "@crab-dev/wake/test/browser";
 import { Counter } from "./Counter";
 import { CompileDemo } from "./CompileDemo";
 
-function named(selector: string, name: string) {
+function named(selector: "button", name: string) {
   const match = Array.from(document.querySelectorAll(selector)).find(node =>
     (node.getAttribute("aria-label") ?? node.textContent?.trim()) === name);
   if (!match) throw new Error("Missing " + selector + " " + name);
@@ -69,7 +69,7 @@ test("切换讲解和重播时，绑定值仍与真实计数器一致", async ()
   expect(binding.textContent).toBe("count = 0");
 });
 
-test("首页可逐步查看编译和运行，回放保留计数器，重置才重新挂载", async () => {
+test("组件演示可逐步查看编译和运行，回放保留计数器，重置才重新挂载", async () => {
   const { mouse } = await render(<CompileDemo><div>Counter.tsx</div><div>Counter.js</div></CompileDemo>);
   const button = (name: string) => named("button", name);
   const demo = document.querySelector(`[aria-label="${"AOT DOM 编译与更新"}"]`)!;

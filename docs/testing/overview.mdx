@@ -15,7 +15,7 @@ Wake Test 是 Wake 内置的测试工具。把测试写在源码旁边，用 `wa
 
 ## 从一次点击开始
 
-[首页](/)的计数器第一次被点击时，按钮上的数字从 0 变成 1。下面的测试模拟这次点击，再检查更新后的按钮。
+[组件演示](/start/tour)中的计数器第一次被点击时，按钮上的数字从 0 变成 1。下面的测试模拟这次点击，再检查更新后的按钮。
 
 ```tsx title="src/Counter.test.tsx"
 import { expect, test } from "@crab-dev/wake/test";
@@ -44,14 +44,14 @@ npx wake test src/Counter.test.tsx --environment browser --serial
 | 想验证什么 | 从哪里开始 |
 | --- | --- |
 | 计算结果、异常和异步返回值 | 在 `v8` 环境中直接[测试函数](/testing/first-test)，无需挂载界面 |
-| 输入、点击和条件显示 | 用 `render` 挂载组件，通过原生 DOM API[查询页面](/testing/dom) |
+| 输入、点击和条件显示 | 在 `browser` 环境中用 `render` 挂载组件，通过原生 DOM API [查询页面](/testing/dom) |
 | 焦点、布局、样式和截图 | 选择 [`browser` 环境](/testing/environments)，用 Chrome for Testing 验证 |
 
 测试用的 `test`、`expect` 和 `describe` 需要从 `@crab-dev/wake/test` 显式导入。组件辅助函数来自 `@crab-dev/wake/test/browser`。迁移其他测试框架时，先核对[配置](/testing/configuration)、[模拟依赖](/testing/mocks)和[断言](/testing/assertions)的支持范围。
 
 ## 开发时监听，发布前检查
 
-本地可以启动监听模式，修改组件或测试后查看新结果。
+把上面的测试文件改名为 `src/Counter.browser.test.tsx`，让默认的 `auto` 模式为它选择浏览器。这样，启动监听或在 CI 中运行所有测试时，普通函数测试仍会在 V8 中执行。
 
 ```bash
 npx wake test --watch
@@ -66,6 +66,6 @@ npx wake test --watch
   <TaskCard href="/testing/dom" title="测试组件交互" description="点击一个按钮，验证用户能看到的变化。" />
   <TaskCard href="/testing/mocks" title="替换依赖" description="记录回调，固定依赖返回值，让测试只关注当前行为。" />
   <TaskCard href="/testing/time-and-network" title="控制时间与请求" description="主动推进定时器，模拟接口成功和失败。" />
-  <TaskCard href="/testing/environments" title="检查真实界面" description="需要布局、焦点和截图时，使用系统浏览器。" />
+  <TaskCard href="/testing/environments" title="检查真实界面" description="固定 Chrome 版本，验证布局、焦点和截图。" />
   <TaskCard href="/testing/ci" title="每次提交自动运行" description="配置测试选择、失败报告和 CI 退出行为。" />
 </TaskGrid>

@@ -18,11 +18,9 @@ import { PageActions } from "../site/components.tsx"
 | 任务 | CLI | Node.js API |
 | --- | --- | --- |
 | 启动开发服务器 | [`wake dev`](/reference/cli/dev) | [开发服务器](/reference/node-api/dev-server#启动与关闭) |
-| 运行测试 | [`wake test`](/reference/cli/test) | [测试和监听](/reference/node-api/test#runtests-与-testcontext) |
 | 构建应用 | [`wake build`](/reference/cli/build) | [build](/reference/node-api/build#build-options) |
 | 打包脚本 | [`wake bundle`](/reference/cli/bundle) | [bundle](/reference/node-api/build#bundle-options) |
 | 构建组件库 | [`wake library build`](/reference/cli/library) | [buildLibrary](/reference/node-api/build#buildlibrary-options) |
-| 生成文档站 | [`wake docs`](/reference/cli/docs) | [buildDocs](/reference/node-api/docs#builddocs-options) |
 | 接入远程组件 | [`wake federation`](/reference/cli/federation) | [buildFederation](/reference/node-api/federation#buildfederation-options) |
 | 检查源码 | [`wake lint`](/reference/cli/lint) | [lint](/reference/node-api/lint#lint-options) |
 
@@ -32,20 +30,12 @@ import { PageActions } from "../site/components.tsx"
 
 - [项目配置](/reference/configuration/project)涵盖入口、模块别名、资源、TypeScript 与 AOT DOM。
 - [开发服务器](/reference/configuration/dev-server)控制端口、主机、代理和是否自动打开浏览器。
-- [测试配置](/reference/configuration/test)决定测试发现范围、运行环境、并发和报告。
-- [文档配置](/reference/configuration/docs)指定内容目录、主题和展示组件。
-
 - [Lint 配置](/reference/configuration/lint)设置规则和覆盖范围。
 - [Federation 配置](/reference/configuration/federation)定义远程模块和共享依赖。
 
-## 组件、样式与测试
+## 远程模块
 
 - [远程加载 API](/reference/federation-runtime)说明资源校验、预热与批量加载。
-
-- [AOT DOM 组件与 Hook](/app/aot-dom#usestate)介绍状态、派生值、副作用和组件迁移。
-- [CSS API](/reference/css-api)列出组件样式、变量和动画接口。
-- [测试 API](/reference/test-api)列出断言、模拟依赖和 DOM 交互工具。
-- [Docs UI API](/reference/docs-ui)列出可替换的站点组件与参数。
 
 ## 兼容性与排错
 

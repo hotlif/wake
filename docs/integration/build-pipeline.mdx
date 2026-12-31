@@ -11,11 +11,13 @@ status = "stable"
 
 ## 测试成功后再构建
 
+先在应用中加入[一个测试](/testing/first-test)。省略 `patterns` 时使用项目的测试发现规则。直接传入目录会把普通入口也当成测试文件，可能在加载阶段失败。
+
 ```js title="tools/verify.mjs"
 import { build, runTests } from "@crab-dev/wake";
 
 try {
-  const tests = await runTests({ root: process.cwd(), patterns: ["src"] });
+  const tests = await runTests({ root: process.cwd() });
   if (!tests.success) {
     console.error("测试未通过", tests.counts);
     process.exitCode = 1;

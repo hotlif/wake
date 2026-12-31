@@ -11,16 +11,40 @@ status = "experimental"
 
 ## `runTests()` 与 `TestContext`
 
-```ts
-import { createTestContext, runTests } from "@crab-dev/wake";
+先在项目中[创建测试](/testing/first-test)。以下两种脚本任选其一，从项目根运行。断言失败时要设置退出码，否则 CI 仍会把脚本当作成功。
 
-const result = await runTests({ root: process.cwd(), patterns: ["src"] });
-if (!result.success) console.error(result.suites);
+### 单次执行
 
-await using context = await createTestContext({ root: process.cwd() });
-context.on("testCaseResult", ({ result }) => console.log(result.name));
-await context.run();
+运行 `node tools/test.mjs`。测试失败时输出失败套件，进程以状态码 1 结束。
+
+```js title="tools/test.mjs"
+import { runTests } from "@crab-dev/wake";
+
+const result = await runTests({ root: process.cwd() });
+if (!result.success) {
+  console.error(JSON.stringify(result.suites.filter(suite => suite.status === "failed"), null, 2));
+  process.exitCode = 1;
+}
 ```
+
+### 订阅测试事件
+
+需要逐条查看用例结果时，运行 `node tools/test-context.mjs`。在 `finally` 中关闭上下文，即使执行出错也会释放资源。
+
+```js title="tools/test-context.mjs"
+import { createTestContext } from "@crab-dev/wake";
+
+const context = await createTestContext({ root: process.cwd() });
+try {
+  context.on("testCaseResult", ({ result }) => console.log(result.name, result.status));
+  const result = await context.run();
+  if (!result.success) process.exitCode = 1;
+} finally {
+  await context.close();
+}
+```
+
+### 返回值与生命周期
 
 `runTests()` 的断言失败会 resolve `TestRunResult` 且 `success === false`；只有配置、host、协议或
 内部错误才 reject `WakeError`。只有一次性 `runTests()` wrapper 接受 `AbortSignal`；context 的

@@ -1,0 +1,75 @@
++++
+title = "组件 API"
+description = "按任务查找 AOT DOM 的绑定、属性合并、列表更新、生命周期和同步提交接口。"
+kind = "reference"
+status = "experimental"
++++
+
+# 组件 API
+
+以下接口从 `@crab-dev/aot-dom` 导入。示例使用 0.9.0，沿用[计数器项目](/start/create-aot-dom-app)的配置。首次使用请先读[状态与 Hook](/app/aot-dom)。
+
+## useCell 与 bind
+
+- `useState(initial)` 通过 Wake 编译器把读取改写成响应式访问。需要传递读取函数时，用 `useCell(initial)` 显式获得读取器与写入器。
+- `bind(read)` 将读取函数标记为绑定，适合传给支持绑定的属性。读函数应只计算值，不要写回它的依赖。`createTextCell(text)` 返回可读取、可用 `.set(text)` 更新的文本单元。
+
+## mergeProps 与 useBeforeUpdate
+
+`mergeProps(...sources)` 按顺序合并来源，同名属性以后者为准。来源可以是对象或返回对象的函数。让 getter 直接读取信号，避免提前解构成快照。读取条件改变后，绑定会跟踪本次实际读取的依赖。
+
+将以下文件替换到入门项目中。点击一次应当只提交一次新的标题。回调在提交前读取原 DOM，方便核对更新顺序。
+
+```tsx title="src/entry.tsx"
+import { mergeProps, mount, useBeforeUpdate, useCell } from "@crab-dev/aot-dom"
+
+function Counter() {
+  const [count, setCount] = useCell(0)
+  const props = mergeProps({ title: "默认" }, {
+    get title() { return "次数 " + count() }
+  })
+  useBeforeUpdate(() => {
+    console.log("提交前", document.querySelector("button")?.title)
+  }, () => [count()])
+  return <button {...props} onClick={() => setCount(n => n + 1)}>增加</button>
+}
+
+mount(document.getElementById("root")!, <Counter />)
+```
+
+第一次点击时，控制台应记录旧标题“次数 0”，按钮的 `title` 更新为“次数 1”。再次点击后应变为“次数 2”。测试时比较提交前后的属性和节点身份，getter 的读取次数可能受优化影响。也可以用 `bind(() => "次数 " + count())` 构造显式绑定。
+
+## useList、keyed 与 memo
+
+`useList(initial)` 返回读取器、写入器和交换函数。用新数组替换列表，交换同一位置或越界时不会修改列表。`keyed` 需要稳定且唯一的键，排序时不要用数组下标。
+
+```tsx title="src/Rows.tsx"
+import { keyed, useList } from "@crab-dev/aot-dom"
+
+export function Rows() {
+  const [rows, , swap] = useList([{ id: 1 }, { id: 2 }])
+  const list = keyed(rows, {
+    key: row => row.id,
+    render: row => <li>{row.id}</li>
+  })
+  return <div><button onClick={() => swap(0, 1)}>交换</button><ul>{list}</ul></div>
+}
+```
+
+在入口导入 `Rows` 并挂载 `<Rows />`。点击后原来的第一项移动到第二位，节点身份保持不变。`memo(Component, equal)` 需要显式比较函数，只有前后属性对输出等价时才返回 `true`。不要忽略影响行为的事件回调。
+
+## flushSync 与提交时序
+
+状态写入后，DOM 通常在微任务中批量更新。必须立刻测量更新后的元素时，用 `flushSync(() => setCount(n => n + 1))`，返回后再读取布局。`flushSync()` 提交待处理更新。常规点击处理无需强制同步。
+
+| 任务 | 接口与边界 |
+| --- | --- |
+| 挂载与卸载 | `mount(container, child)` 返回清理函数。`Fragment` 组合子项，`createPortal` 指定另一个挂载容器 |
+| 组件和元素 | `isMountable` 判断可挂载值，`mapElement` 映射元素属性，`ErrorBoundary` 提供错误回退 |
+| 观察更新 | `useBeforeUpdate` 读取更新前的 DOM，`useLayoutEffect` 读取提交后的 DOM，`useEffect` 管理副作用并返回清理函数 |
+| 引用和标识 | `useRef` 保存引用，`mergeRefs` 合并多个目标，`useImperativeHandle` 暴露受控操作，`useId` 生成实例标识 |
+| 共享数据 | `createContext` 配合 `useContext` 或 `useContextReader`，外部订阅使用 `useSyncExternalStore` 或 `useExternalStoreReader` |
+
+## 下一步
+
+通过[组件测试](/testing/dom)验证点击、节点复用和清理。需要跨浏览器版本检查布局时，可以[固定多个 Chrome 版本](/testing/environments)。

@@ -21,6 +21,7 @@
 | `/app/assets` | 开发应用 | 保留 URL，重写或补全内容 |
 | `/app/aot-dom-intro` | AOT DOM 与样式 | 新增编译、挂载与更新示例 |
 | `/app/aot-dom-typescript` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
+| `/app/aot-dom-api` | AOT DOM 与样式 | 组件 API 索引与绑定、列表用例 |
 | `/app/aot-dom` | AOT DOM 与样式 | 保留组件与加载成本指南 |
 | `/app/aot-dom-scope` | AOT DOM 与样式 | 保留 Context 与组件作用域指南 |
 | `/styles/overview` | AOT DOM 与样式 | 保留 URL，重写或补全内容 |
@@ -43,6 +44,7 @@
 | `/app/production-build` | 构建与发布 | 保留 URL，重写或补全内容 |
 | `/app/library` | 构建与发布 | 新增 |
 | `/app/output` | 构建与发布 | 新增 |
+| `/app/browser-cache` | 构建与发布 | 缓存与版本切换验收 |
 | `/app/performance` | 构建与发布 | 保留 URL，重写或补全内容 |
 | `/app/deployment` | 构建与发布 | 保留 URL，重写或补全内容 |
 | `/app/ci` | 构建与发布 | 新增 |
@@ -103,8 +105,8 @@
 
 ## 本轮阅读体验调整
 
-保留已有页面 URL。顶栏提供指南、AOT DOM、测试、集成、Wake Docs 和参考六个栏目，侧栏只显示当前栏目的内容。
-首页先介绍工具链，再用一个计数器串联组件开发和测试。首页保留两组测量的版本和日期，汇总表与逐轮记录放到对应的基准页。
-新读者可以从 AOT DOM 入门理解一次点击，从 Wake Test 入门验证交互。参考手册按任务关联命令与 API。
-本站通过 `site/ui.tsx` 定制顶栏与分栏目录，首页和正文分别使用 `site/home.css` 与 `site/reading.css`。
+保留已有页面 URL。顶栏九宫格按 npm 包名和导出子路径切换五个空间，侧栏和搜索跟随当前产品。
+Wake 首页集中介绍构建工具，提供快速开始、本地开发、生产构建和性能实测入口。
+计数器的编译演示位于 AOT DOM 的 `/start/tour`，测试用例见 `/testing/dom`。构建和 DOM 基准分别归入对应空间。
+本站通过 `site/ui.tsx` 定制导航与搜索。产品首页使用 `site/products.css`，正文使用 `site/reading.css`。
 阅读样式覆盖桌面、手机和明暗主题，并排除自定义 UI 与 Demo 边界。

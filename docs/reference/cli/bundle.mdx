@@ -60,7 +60,9 @@ bundle 已读取的入口、传递依赖、配置、package/PnP 元数据或它�
 `--minify` 使用 Wake 集中式的 Closure 风格有序 pass/固定点管线；它不等同于 Closure
 `ADVANCED`，也不接受 externs 或 whole-world 配置。
 
+Node 平台默认生成 CommonJS。使用 `.cjs` 后缀，即使项目声明了 `"type": "module"`，Node 也能按 CommonJS 加载。
+
 ```sh
-wake bundle src/extension.ts --outfile dist/extension.js \
+wake bundle src/extension.ts --outfile dist/extension.cjs \
   --platform node --external vscode --minify --sourcemap
 ```

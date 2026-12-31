@@ -47,7 +47,7 @@ Node/CommonJS bundle 可指定宿主 external：
 ```ts
 const result = await bundle({
   entry: "src/extension.ts",
-  outfile: "dist/extension.js",
+  outfile: "dist/extension.cjs",
   platform: "node",
   format: "cjs",
   target: "node20",
