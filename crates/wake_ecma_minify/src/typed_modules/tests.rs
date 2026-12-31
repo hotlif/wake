@@ -86,6 +86,57 @@ fn wide_import_lowering_keeps_directive_validation_linear() {
 }
 
 #[test]
+fn wide_namespace_requests_use_one_index_and_one_spelling_walk() {
+    use super::finalize::{INDEXED_REQUESTS, LINEAR_COMPARISONS, SPELLING_WALKS};
+    for n in [4, 128] {
+        let mut source = String::new();
+        let mut facts = TypedFinalModuleFacts::default();
+        for i in 0..n {
+            source.push_str(&format!(
+                "import d{i}, * as ns{i} from 'mod{i}';use(d{i},ns{i});"
+            ));
+            facts.modules.push(TypedResolvedModule {
+                specifier: format!("mod{i}"),
+                request_kind: TypedModuleRequestKind::StaticImport,
+                target: TypedFinalModuleTarget::Internal {
+                    module_id: TypedModuleId(i as u32),
+                    is_esm: i % 2 == 0,
+                    async_dependency: false,
+                    dynamic_chunk: None,
+                },
+            });
+        }
+        let mut program = lower(&source, SourceType::Module);
+        let mut plan = plan(&mut program, &cjs_options());
+        assert_eq!(plan.namespace_requests.len(), n);
+        seal_typed_module_plan(&program, &mut plan).unwrap();
+        INDEXED_REQUESTS.set(0);
+        LINEAR_COMPARISONS.set(0);
+        SPELLING_WALKS.set(0);
+        let report = finalize_typed_modules(&mut program, &mut plan, &facts).unwrap();
+        assert_eq!(report.lowered_default_reads, n);
+        assert_eq!(report.lowered_static_requests, n);
+        // Each CJS target produces a default read and a namespace wrapper.
+        assert_eq!(
+            count_nodes(&program, |node| matches!(
+                node,
+                IrNodeData::ConditionalExpression { .. }
+            )),
+            n
+        );
+        validate_no_pending_module_requests(&program, &plan).unwrap();
+        if n == 4 {
+            assert_eq!(INDEXED_REQUESTS.get(), 0);
+            assert!(LINEAR_COMPARISONS.get() > 0);
+        } else {
+            assert_eq!(INDEXED_REQUESTS.get(), 3 * n);
+            assert_eq!(LINEAR_COMPARISONS.get(), 0);
+            assert_eq!(SPELLING_WALKS.get(), 1);
+        }
+    }
+}
+
+#[test]
 fn directive_after_expanded_imports_is_still_rejected() {
     let mut program = lower(
         "'use strict'; import 'a'; import 'b'; 'late';",

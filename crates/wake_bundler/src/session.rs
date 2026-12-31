@@ -477,6 +477,7 @@ impl BuildSession {
     }
 
     fn prepare_report(&mut self) {
+        self.verify_reported_siblings();
         let has_inputs = self.committed.is_some() || self.planner.inherited;
         self.planner.inherited = false;
         let (selected, reason) = self.planner.choose(has_inputs);
@@ -582,12 +583,28 @@ impl BuildSession {
     pub fn invalidate_filesystem(&mut self) -> u64 {
         self.assert_retained_api();
         self.generation = self.generation.wrapping_add(1);
+        self.planner.reported.pending.clear();
+        self.mark_rescan();
+        self.generation
+    }
+
+    fn mark_rescan(&mut self) {
         if let Some(committed) = &mut self.committed {
             committed.recheck = None;
         }
         self.planner.rescan = true;
         self.bundler.invalidate_filesystem();
-        self.generation
+    }
+
+    fn verify_reported_siblings(&mut self) {
+        if !self
+            .bundler
+            .verify_reported_siblings(&mut self.planner.reported)
+        {
+            self.planner.reported.rescans += 1;
+            // The report already advanced our generation.
+            self.mark_rescan();
+        }
     }
 
     /// 提交 watcher 合并后的一批具体变更。
@@ -612,6 +629,8 @@ impl BuildSession {
     /// Application context only. Reports have no create/modify tags. A single
     /// path must be an ordinary file at its physical project path. Batches
     /// remain structural even if each script has a known loader snapshot.
+    /// Alias verification runs against the next observed generation, before
+    /// either rebuilding or copying loader snapshots into a candidate.
     #[doc(hidden)]
     pub fn invalidate_reported_paths(&mut self, paths: &[PathBuf]) -> u64 {
         use crate::incremental::ReportedFile;
@@ -645,6 +664,7 @@ impl BuildSession {
         changes: Option<(&[PathBuf], bool)>,
     ) -> Self {
         self.assert_retained_api();
+        self.verify_reported_siblings();
         let mut candidate = Self::new(fs, options);
         candidate.set_execution_mode(self.planner.mode);
         candidate.set_memory_budget(self.planner.memory_budget);

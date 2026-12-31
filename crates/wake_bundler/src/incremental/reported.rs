@@ -1,7 +1,8 @@
 //! Untagged application notifications. Only this path builds the reverse
 //! index. Exact watcher events never pay to index all source text.
-//! A fully reported source needs no sibling scan. Removing a spelling must
-//! not revisit every other spelling of the same source.
+//! Invalidate paths immediately, but verify equal-content siblings only at
+//! the next build or fork. Reports that fill a bucket across unobserved
+//! generations do not need any checks against the discarded generations.
 use super::{
     Arc, FxHashMap, FxHashSet, IncrementalBundler, Loaded, Path, PathBuf, ReportedFile,
     is_script_path, normalize,
@@ -90,8 +91,7 @@ impl IncrementalBundler {
         work: &mut super::ReportedWork,
     ) -> ReportedFile {
         let cache = &mut self.load_cache;
-        let mut reported = FxHashSet::default();
-        let mut sources = FxHashMap::default();
+        let mut first = None;
         for path in paths {
             if !is_script_path(path)
                 || path.file_name().is_some_and(|file| file == ".pnp.cjs")
@@ -103,55 +103,27 @@ impl IncrementalBundler {
             let Some((key, old)) = cache.entries.get_key_value(&normalize(path)) else {
                 return ReportedFile::Ambiguous;
             };
-            if reported.insert(key.as_path()) {
-                *sources.entry(old.source.as_ref()).or_insert(0usize) += 1;
+            first.get_or_insert(key.as_path());
+            let entries = &cache.entries;
+            let index = cache.reported.0.get_or_insert_with(|| {
+                let mut table = BySource::default();
+                table.reserve(entries.len());
+                for (path, loaded) in entries.iter() {
+                    index_source(&mut table, &loaded.source, path);
+                }
+                table
+            });
+            match index.get(&old.source) {
+                Some(Spellings::Shared(_)) => {
+                    work.pending.insert(old.source.clone());
+                }
+                Some(Spellings::Single(_)) => {}
+                None => return ReportedFile::Ambiguous,
             }
         }
-        let Some(&name) = reported.iter().next() else {
+        let Some(name) = first else {
             return ReportedFile::Structural;
         };
-        let entries = &cache.entries;
-        let index = cache.reported.0.get_or_insert_with(|| {
-            let mut table = BySource::default();
-            table.reserve(entries.len());
-            for (path, loaded) in entries.iter() {
-                index_source(&mut table, &loaded.source, path);
-            }
-            table
-        });
-        // Equal old text is only a candidate for an alias. Check the OTHER
-        // spellings against the new generation. This covers hard links as
-        // well as symlinks and virtual files without assuming OS identity.
-        // An unreadable or changed sibling still requires a global rescan.
-        for (text, count) in sources {
-            let Some(bucket) = index.get(text) else {
-                return ReportedFile::Ambiguous;
-            };
-            let Spellings::Shared(candidates) = bucket else {
-                continue;
-            };
-            if count == candidates.len() {
-                continue;
-            }
-            for other in candidates.iter() {
-                #[cfg(test)]
-                VISITS.set(VISITS.get() + 1);
-                if reported.contains(other.as_path()) {
-                    continue;
-                }
-                if !is_script_path(other) {
-                    return ReportedFile::Ambiguous;
-                }
-                work.reads += 1;
-                let Ok(current) = self.fs.read_source(other) else {
-                    return ReportedFile::Ambiguous;
-                };
-                work.bytes = work.bytes.saturating_add(current.len());
-                if current.as_ref() != text {
-                    return ReportedFile::Ambiguous;
-                }
-            }
-        }
         if paths.len() == 1
             && !self
                 .topology_invalidated
@@ -170,6 +142,46 @@ impl IncrementalBundler {
         } else {
             ReportedFile::Structural
         }
+    }
+
+    pub(crate) fn verify_reported_siblings(&self, work: &mut super::ReportedWork) -> bool {
+        if work.pending.is_empty() {
+            return true;
+        }
+        let pending = std::mem::take(&mut work.pending);
+        let Some(index) = &self.load_cache.reported.0 else {
+            // Another invalidation may have discarded the index (e.g. CSS).
+            return false;
+        };
+        // invalidate_and_check has removed every reported spelling, including
+        // exact events interleaved with reports. Only survivors can be stale.
+        // Equal contents do not imply identity, even for canonical paths.
+        for source in pending {
+            let Some(bucket) = index.get(&source) else {
+                continue;
+            };
+            let mut check = |path: &Path| {
+                #[cfg(test)]
+                VISITS.set(VISITS.get() + 1);
+                if !is_script_path(path) {
+                    return false;
+                }
+                work.reads += 1;
+                let Ok(current) = self.fs.read_source(path) else {
+                    return false;
+                };
+                work.bytes = work.bytes.saturating_add(current.len());
+                current == source
+            };
+            let valid = match bucket {
+                Spellings::Single(path) => check(path),
+                Spellings::Shared(files) => files.iter().all(|path| check(path)),
+            };
+            if !valid {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -252,8 +264,9 @@ mod tests {
             2
         );
         let report = s.last_execution();
-        assert_eq!(report.reported_file_reads, 3);
-        assert_eq!(report.reported_file_bytes, 3 * old.len());
+        // Both reports preceded the build. Only c.js was still cached.
+        assert_eq!(report.reported_file_reads, 1);
+        assert_eq!(report.reported_file_bytes, old.len());
         assert_eq!(report.reported_rescans, 0);
         assert_eq!(report.loads, 2);
 
@@ -272,6 +285,111 @@ mod tests {
         assert_eq!(report.reported_file_reads, 1);
         assert_eq!(report.reported_file_bytes, 0);
         assert_eq!(report.reported_rescans, 1);
+    }
+
+    #[test]
+    fn staggered_reports_validate_only_siblings_still_live_at_consumption() {
+        use crate::BuildGeneration;
+
+        let fs = Arc::new(MemoryFileSystem::default());
+        let mut entry = String::new();
+        let mut paths = Vec::new();
+        for i in 0..256 {
+            let name = format!("m{i}.js");
+            fs.insert(&name, "console.log('old');");
+            entry.push_str(&format!("import './{name}';"));
+            paths.push(PathBuf::from(name));
+        }
+        fs.insert("index.js", entry);
+        let mut owner = BuildGeneration::new(fs.clone());
+        let mut s = owner.retained_session(Default::default());
+        let req = BuildRequest::new("index.js");
+        assert!(!s.build_files(req.clone()).has_errors());
+        for (text, count) in [("first", paths.len()), ("second", paths.len() - 3)] {
+            VISITS.set(0);
+            for path in &paths[..count] {
+                fs.insert(path, format!("console.log('{text}');"));
+                owner.advance_generation();
+                s.invalidate_reported_paths(std::slice::from_ref(path));
+            }
+            let hot = s.build_files(req.clone());
+            let report = s.last_execution();
+            assert_eq!(report.events, count);
+            assert_eq!(report.loads as usize, count);
+            assert_eq!(report.reported_file_reads, paths.len() - count);
+            assert_eq!(VISITS.get(), paths.len() - count);
+            let mut cold = BuildGeneration::new(fs.clone()).retained_session(Default::default());
+            assert_eq!(hot.entry().code, cold.build_files(req.clone()).entry().code);
+        }
+        // A consumer observes every intermediate edit. Only exact watcher
+        // notifications promise that there are no unreported aliases.
+        for path in &paths[..4] {
+            fs.insert(path, "console.log('watch');");
+            owner.advance_generation();
+            s.invalidate_paths(std::slice::from_ref(path), false);
+            let hot = s.build_files(req.clone());
+            let mut cold = BuildGeneration::new(fs.clone()).retained_session(Default::default());
+            assert_eq!(hot.entry().code, cold.build_files(req.clone()).entry().code);
+            assert_eq!(s.last_execution().reported_file_reads, 0);
+        }
+    }
+
+    #[test]
+    fn pending_sibling_validation_precedes_fork_and_unchanged_checks() {
+        let old = "console.log('before');";
+        let fs = Arc::new(MemoryFileSystem::from_files([
+            (
+                "index.js",
+                "import './a.js';import './b.js';import './c.js';",
+            ),
+            ("a.js", old),
+            ("b.js", old),
+            ("c.js", old),
+        ]));
+        let req = BuildRequest::new("index.js");
+        let mut s = BuildSession::new(fs.clone(), Default::default());
+        let previous = s.build_files(req.clone());
+        // An unchanged reported path must not mask a changed sibling.
+        fs.insert("b.js", "console.log('after');");
+        s.invalidate_reported_paths(&["a.js".into()]);
+        let mut other = s.fork(fs.clone(), Default::default(), Some((&[], false)));
+        let cold = BuildSession::new(fs.clone(), Default::default()).build_files(req.clone());
+        assert_eq!(
+            other.build_files(req.clone()).entry().code,
+            cold.entry().code
+        );
+        assert_eq!(s.build_files(req).entry().code, cold.entry().code);
+        assert_eq!(s.last_execution().reported_rescans, 1);
+        assert_eq!(previous.entry().code.matches("before").count(), 3);
+    }
+
+    #[test]
+    fn partial_reports_still_validate_aliases_in_each_observed_generation() {
+        let old = "console.log('old');";
+        let fs = Arc::new(MemoryFileSystem::from_files([
+            (
+                "index.js",
+                "import './a.js';import './b.js';import './c.js';",
+            ),
+            ("a.js", old),
+            ("b.js", old),
+            ("c.js", old),
+        ]));
+        let req = BuildRequest::new("index.js");
+        let mut s = BuildSession::new(fs.clone(), Default::default());
+        assert!(!s.build_current(req.clone()).has_errors());
+        s.invalidate_reported_paths(&["a.js".into()]);
+        assert!(!s.build_current(req.clone()).has_errors());
+        assert_eq!(s.last_execution().reported_file_reads, 2);
+        s.invalidate_reported_paths(&["a.js".into()]);
+        fs.insert("b.js", "console.log('edited');");
+        fs.insert("c.js", "console.log('alias');");
+        s.invalidate_reported_paths(&["b.js".into()]);
+        let hot = s.build_current(req.clone());
+        let cold = BuildSession::new(fs, Default::default()).build_current(req);
+        assert_eq!(hot.bundle, cold.bundle);
+        assert_eq!(s.last_execution().reported_rescans, 1);
+        assert_eq!(s.last_execution().reported_file_reads, 1);
     }
 
     #[test]

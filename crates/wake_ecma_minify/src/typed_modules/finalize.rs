@@ -155,6 +155,102 @@ fn apply_external_rewrite(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static INDEXED_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LINEAR_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SPELLING_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Scratch for a single finalization. Plans may be cloned, rebound or
+// replayed, so keep the derived index out of their identity and lifetime.
+struct NamespaceIndex {
+    positions: Option<HashMap<SymbolId, usize>>,
+    spellings: Option<HashMap<SymbolId, Option<super::NameId>>>,
+}
+
+impl NamespaceIndex {
+    fn new(plan: &TypedModulePlan) -> Self {
+        let requests = &plan.namespace_requests;
+        let positions = (requests.len() > 16).then(|| {
+            let mut positions = HashMap::with_capacity(requests.len());
+            for (i, request) in requests.iter().enumerate() {
+                // Preserve the first matching request as in the small table.
+                positions.entry(request.symbol).or_insert(i);
+            }
+            positions
+        });
+        Self {
+            positions,
+            spellings: None,
+        }
+    }
+
+    fn get<'p>(
+        &self,
+        plan: &'p TypedModulePlan,
+        symbol: SymbolId,
+    ) -> Option<&'p super::NamespaceRequest> {
+        if let Some(positions) = &self.positions {
+            #[cfg(test)]
+            INDEXED_REQUESTS.set(INDEXED_REQUESTS.get() + 1);
+            return positions.get(&symbol).map(|&i| &plan.namespace_requests[i]);
+        }
+        plan.namespace_requests.iter().find(|request| {
+            #[cfg(test)]
+            LINEAR_COMPARISONS.set(LINEAR_COMPARISONS.get() + 1);
+            request.symbol == symbol
+        })
+    }
+
+    // Namespace reads must preserve the post-mangle spelling. These
+    // rewrites can copy references but never rename the sealed bindings.
+    // Only build this second index if a namespace read actually survives.
+    fn spelling<'p>(
+        &mut self,
+        program: &'p TypedProgram,
+        symbol: SymbolId,
+    ) -> Result<Option<&'p str>, TypedModuleError> {
+        let Some(positions) = &self.positions else {
+            return Ok(None);
+        };
+        if self.spellings.is_none() {
+            #[cfg(test)]
+            SPELLING_WALKS.set(SPELLING_WALKS.get() + 1);
+            // Name occurrences use stable arena indices. Keep the first name
+            // only when all occurrences agree. Conflicts and missing names
+            // fall back to the regular diagnostic with the complete set.
+            let mut names = HashMap::with_capacity(positions.len());
+            for node in program.preorder_validated()? {
+                let Some(IrNodeData::Name { name }) = program.node(node).map(IrNode::data) else {
+                    continue;
+                };
+                let Some(record) = program.name(*name) else {
+                    continue;
+                };
+                let Some(id) = record.symbol().filter(|id| positions.contains_key(id)) else {
+                    continue;
+                };
+                let first = names.entry(id).or_insert(Some(*name));
+                if let Some(previous) = first.and_then(|name| program.name(name))
+                    && previous.emitted() != record.emitted()
+                {
+                    *first = None;
+                }
+            }
+            self.spellings = Some(names);
+        }
+        Ok(self
+            .spellings
+            .as_ref()
+            .and_then(|names| names.get(&symbol))
+            .copied()
+            .flatten()
+            .and_then(|name| program.name(name))
+            .map(|record| record.emitted()))
+    }
+}
+
 pub(super) fn finalize_requests(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
@@ -163,6 +259,7 @@ pub(super) fn finalize_requests(
     report: &mut TypedFinalModuleReport,
     generated_module_requests: &mut Vec<TypedGeneratedModuleRequest>,
 ) -> Result<Option<NodeId>, TypedModuleError> {
+    let mut namespaces = NamespaceIndex::new(plan);
     // The caller checked the sealed revision before any finalization edits.
     // Consume nested calls first, as in the full walk for unindexed plans.
     let nodes = if let Some(sites) = plan.request_sites.take() {
@@ -247,7 +344,16 @@ pub(super) fn finalize_requests(
             .as_ref()
             .is_some_and(|b| symbol == b.symbol)
         {
-            finalize_default_read(program, plan, node, *arguments, resolved, facts, report)?;
+            finalize_default_read(
+                program,
+                plan,
+                node,
+                *arguments,
+                resolved,
+                facts,
+                &namespaces,
+            )?;
+            report.lowered_default_reads += 1;
             continue;
         }
         if plan
@@ -255,7 +361,15 @@ pub(super) fn finalize_requests(
             .as_ref()
             .is_some_and(|b| symbol == b.symbol)
         {
-            finalize_namespace_read(program, plan, node, *arguments, resolved, facts)?;
+            finalize_namespace_read(
+                program,
+                plan,
+                node,
+                *arguments,
+                resolved,
+                facts,
+                &mut namespaces,
+            )?;
             continue;
         }
         let Some(kind) = kind else { continue };
@@ -338,7 +452,9 @@ pub(super) fn finalize_requests(
                     bindings.insert(decl.parent());
                 }
                 let namespace_interop = namespace.is_some_and(|symbol| {
-                    plan.namespace_requires_interop(symbol)
+                    namespaces
+                        .get(plan, symbol)
+                        .is_some_and(|request| request.requires_namespace_interop)
                         && !matches!(
                             target,
                             TypedFinalModuleTarget::Internal { is_esm: true, .. }
@@ -871,6 +987,7 @@ fn finalize_namespace_read(
     arguments: ListId,
     resolved: &Resolved<'_>,
     facts: &TypedFinalModuleFacts,
+    namespaces: &mut NamespaceIndex,
 ) -> Result<(), TypedModuleError> {
     let arguments = program
         .list(arguments)
@@ -891,8 +1008,9 @@ fn finalize_namespace_read(
             "namespace-read argument has no owned SymbolId",
         )
     })?;
-    let specifier = plan
-        .namespace_specifier(raw_symbol)
+    let specifier = namespaces
+        .get(plan, raw_symbol)
+        .map(|r| r.specifier.as_str())
         .ok_or_else(|| {
             module_error(
                 TypedModulePhase::Finalize,
@@ -913,7 +1031,7 @@ fn finalize_namespace_read(
             .to_owned(),
         });
     let origin = program.node(request).expect("namespace read").origin();
-    let raw = binding_for_symbol_current(program, raw_symbol)?;
+    let raw = binding_for_symbol_current(program, raw_symbol, namespaces)?;
     let factory = SyntheticFactory::new(program);
     let raw = current_binding_reference(&factory, &raw)?;
     let replacement = match target {
@@ -941,7 +1059,7 @@ fn finalize_default_read(
     arguments: ListId,
     resolved: &Resolved<'_>,
     facts: &TypedFinalModuleFacts,
-    report: &mut TypedFinalModuleReport,
+    namespaces: &NamespaceIndex,
 ) -> Result<(), TypedModuleError> {
     let arguments = program
         .list(arguments)
@@ -962,13 +1080,16 @@ fn finalize_default_read(
             "default-read namespace has no owned SymbolId",
         )
     })?;
-    let specifier = plan.namespace_specifier(namespace_symbol).ok_or_else(|| {
-        module_error(
-            TypedModulePhase::Finalize,
-            Some(request),
-            format!("namespace symbol {namespace_symbol} has no module request"),
-        )
-    })?;
+    let specifier = namespaces
+        .get(plan, namespace_symbol)
+        .map(|r| r.specifier.as_str())
+        .ok_or_else(|| {
+            module_error(
+                TypedModulePhase::Finalize,
+                Some(request),
+                format!("namespace symbol {namespace_symbol} has no module request"),
+            )
+        })?;
     let target = resolved_target(resolved, specifier, TypedModuleRequestKind::StaticImport)
         .cloned()
         .unwrap_or_else(|| TypedFinalModuleTarget::External {
@@ -1027,13 +1148,13 @@ fn finalize_default_read(
         .program
         .borrow_mut()
         .replace_node(request, replacement)?;
-    report.lowered_default_reads += 1;
     Ok(())
 }
 
 fn binding_for_symbol_current(
     program: &TypedProgram,
     symbol: SymbolId,
+    namespaces: &mut NamespaceIndex,
 ) -> Result<CurrentBinding, TypedModuleError> {
     let original_name = program
         .symbol(symbol)
@@ -1046,6 +1167,13 @@ fn binding_for_symbol_current(
         })?
         .original_name()
         .to_owned();
+    if let Some(spelling) = namespaces.spelling(program, symbol)? {
+        return Ok(CurrentBinding {
+            original_name,
+            emitted_name: spelling.to_owned(),
+            symbol,
+        });
+    }
     let emitted = program
         .preorder_validated()?
         .into_iter()

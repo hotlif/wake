@@ -1975,6 +1975,37 @@ mod exact_relative_prefetch_tests {
     }
 
     #[test]
+    fn coalesced_reports_charge_physical_reads_only_for_surviving_siblings() {
+        use crate::{BuildGeneration, BuildRequest};
+        let fs = Arc::new(CountingFileSystem::default());
+        let mut entry = String::new();
+        for i in 0..64 {
+            fs.insert(format!("m{i}.js"), "console.log('old');");
+            entry.push_str(&format!("import './m{i}.js';"));
+        }
+        fs.insert("index.js", entry);
+        let mut generation = BuildGeneration::new(fs.clone());
+        let mut session = generation.retained_session(Default::default());
+        let req = BuildRequest::new("index.js");
+        assert!(!session.build_files(req.clone()).has_errors());
+        fs.reads.lock().unwrap().clear();
+        for i in 0..60 {
+            let name = format!("m{i}.js");
+            fs.insert(&name, "console.log('changed');");
+            generation.advance_generation();
+            session.invalidate_reported_paths(&[name.into()]);
+        }
+        assert!(fs.reads.lock().unwrap().is_empty());
+        assert!(!session.build_files(req).has_errors());
+        let report = session.last_execution();
+        assert_eq!(report.reported_file_reads, 4);
+        assert_eq!(report.loads, 60);
+        for i in 0..64 {
+            assert_eq!(fs.reads(&format!("m{i}.js")), 1);
+        }
+    }
+
+    #[test]
     fn reported_edit_checks_equal_text_siblings_before_invalidating_all() {
         use crate::{BuildRequest, BuildSession};
         let fs = Arc::new(MemoryFileSystem::default());
@@ -3739,6 +3770,8 @@ pub(super) enum Recheck {
 
 #[derive(Default)]
 pub(super) struct ReportedWork {
+    // One key per touched duplicate bucket until its next consumer.
+    pub pending: FxHashSet<Arc<str>>,
     pub reads: usize,
     pub bytes: usize,
     pub rescans: usize,

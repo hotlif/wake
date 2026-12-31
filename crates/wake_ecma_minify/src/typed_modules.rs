@@ -356,20 +356,6 @@ impl TypedModulePlan {
             Some(&self.runtime.external_require),
         ]
     }
-
-    fn namespace_specifier(&self, symbol: SymbolId) -> Option<&str> {
-        self.namespace_requests
-            .iter()
-            .find(|namespace| namespace.symbol == symbol)
-            .map(|namespace| namespace.specifier.as_str())
-    }
-
-    fn namespace_requires_interop(&self, symbol: SymbolId) -> bool {
-        self.namespace_requests
-            .iter()
-            .find(|namespace| namespace.symbol == symbol)
-            .is_some_and(|namespace| namespace.requires_namespace_interop)
-    }
 }
 
 /// Final target for one original module specifier.
