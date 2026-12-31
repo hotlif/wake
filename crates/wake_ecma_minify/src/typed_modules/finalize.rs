@@ -162,7 +162,7 @@ pub(super) fn finalize_requests(
     facts: &TypedFinalModuleFacts,
     report: &mut TypedFinalModuleReport,
     generated_module_requests: &mut Vec<TypedGeneratedModuleRequest>,
-) -> Result<(), TypedModuleError> {
+) -> Result<Option<NodeId>, TypedModuleError> {
     // The caller checked the sealed revision before any finalization edits.
     // Consume nested calls first, as in the full walk for unindexed plans.
     let nodes = if let Some(sites) = plan.request_sites.take() {
@@ -414,8 +414,15 @@ pub(super) fn finalize_requests(
             });
         }
     }
-    if let Some(origin) = first_static {
-        let gate = enter_static_dependencies(program, plan, origin, &dependencies)?;
+    if facts.ordered_async_evaluation {
+        let origin = first_static.unwrap_or_else(|| program.node(program.root()).unwrap().origin());
+        let native = plan.has_top_level_await && super::prepare_module_awaits(program)?;
+        let gate = enter_static_dependencies(program, plan, origin, &dependencies, native)?;
+        if native {
+            // An async generator would add a microtask at its first yield.
+            // Register the dependencies on the wrapper and start it once ready.
+            return Ok(Some(gate));
+        }
         let body = super::program_body(program)?;
         let prefix = super::directive_prefix_len(program, body);
         if bindings.is_empty() {
@@ -431,7 +438,7 @@ pub(super) fn finalize_requests(
             program.splice_list(body, 0..0, &statements)?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Static imports are module-top-level syntax. Statement merging may place their generated request
@@ -527,6 +534,7 @@ fn enter_static_dependencies(
     plan: &TypedModulePlan,
     origin: IrOrigin,
     deps: &[u32],
+    native: bool,
 ) -> Result<NodeId, TypedModuleError> {
     let f = SyntheticFactory::new(program);
     let require = binding_reference(&f, &plan.runtime.internal_require)?;
@@ -536,7 +544,14 @@ fn enter_static_dependencies(
         .map(|id| f.number(f64::from(*id)))
         .collect::<Result<Vec<_>, _>>()?;
     let module = || binding_reference(&f, &plan.runtime.module);
-    let test = f.call(enter, vec![module()?, f.array(ids)?])?;
+    let mut args = vec![module()?, f.array(ids)?];
+    if plan.has_top_level_await {
+        args.push(f.boolean(true)?);
+    }
+    let test = f.call(enter, args)?;
+    if native {
+        return Ok(f.expression_statement(test)?);
+    }
     let wait = f
         .program
         .borrow_mut()

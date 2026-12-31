@@ -33,7 +33,7 @@ impl EmitLinkerData {
             runtime_import_expose: None,
             shared_imports: rec.shared_imports.clone(),
             async_deps: Vec::new(),
-            own_await: rec.has_top_level_await,
+            ordered_evaluation: rec.has_top_level_await,
             no_esmodule,
         }
     }

@@ -3544,6 +3544,7 @@ struct RetainedAssembly {
     // Conservative reverse reachability over *parsed* static imports.
     // Stable retained edges and an unchanged TLA seed set certify the old wrappers.
     async_candidates: FxHashSet<u32>,
+    esm_cycle: bool,
 }
 
 #[derive(Clone)]
@@ -4019,7 +4020,7 @@ struct EmitLinkerData {
     /// 本模块依赖里属于 **async 子图**（顶层 await 传染）的模块 id（升序去重）。
     /// Used to select the ordered static gate and to invalidate its body on graph edits.
     async_deps: Vec<u32>,
-    own_await: bool,
+    ordered_evaluation: bool,
     /// 单包 minify 可省略 ESM marker；代码分割 runtime 必须保留 marker，才能可靠区分
     /// 转译 ESM 与含 `default` 自有字段的纯 CJS。字段进入 linker/body 缓存身份。
     no_esmodule: bool,
@@ -4423,6 +4424,53 @@ struct ModuleRec {
     /// the owned result. On a summary hit both may be absent until a body miss.
     parse_vc: Option<Vc<ParsedModule>>,
     parsed: Option<Arc<ParsedModule>>,
+}
+
+// A synchronous ESM dependency may close a cycle or supply a hoisted
+// function before its body runs. Keep ordinary CommonJS on the direct path.
+fn ordered_esm(rec: &ModuleRec) -> bool {
+    rec.block_info.is_some_and(|info| info.is_esm)
+}
+
+// Most discovery orders have only forward edges. A backwards edge
+// is necessary but not sufficient for a cycle (shared modules are common).
+fn has_esm_cycle(modules: &ModuleTable) -> bool {
+    if !modules.iter().any(|(&id, rec)| {
+        rec.dep_ids
+            .iter()
+            .any(|dep| dep.module_id <= id && dep.request.kind == ModuleRequestKind::StaticImport)
+    }) {
+        return false;
+    }
+    let mut active = FxHashSet::default();
+    let mut seen = FxHashSet::default();
+    let mut frames = Vec::new();
+    for (&id, rec) in modules.iter() {
+        if !seen.insert(id) {
+            continue;
+        }
+        active.insert(id);
+        frames.push((id, rec.dep_ids.iter()));
+        while let Some((current, deps)) = frames.last_mut() {
+            let Some(dep) = deps.find(|dep| dep.request.kind == ModuleRequestKind::StaticImport)
+            else {
+                active.remove(current);
+                frames.pop();
+                continue;
+            };
+            let next = dep.module_id;
+            if active.contains(&next) {
+                return true;
+            }
+            if seen.insert(next)
+                && let Some(child) = modules.get(&next)
+            {
+                active.insert(next);
+                frames.push((next, child.dep_ids.iter()));
+            }
+        }
+    }
+    false
 }
 
 fn static_factory(rec: &ModuleRec) -> bool {
@@ -8180,14 +8228,26 @@ impl IncrementalBundler {
             });
         let sparse = retained.is_some();
         let (mut edits, mut assembly) = retained.unwrap_or_default();
-        let has_tla = scan.as_ref().is_some_and(|s| s.tla_count != 0);
+        let has_tla = scan.as_ref().map_or_else(
+            || modules.values().any(|m| m.has_top_level_await),
+            |s| s.tla_count != 0,
+        );
+        if !sparse {
+            assembly.esm_cycle =
+                self.module_format != ModuleFormat::Esm && !has_tla && has_esm_cycle(&modules);
+        }
+        let cycle_runtime = assembly.esm_cycle;
         // Optimisation may prune an import today and restore it tomorrow.
         // Only code outside this closure has an invariant empty async input.
         if !sparse && has_tla && static_graph {
             assembly.async_candidates = async_module_ids_with_edges(&modules, None);
         }
         let fixed_inputs = |id: u32, rec: &ModuleRec| {
-            (!has_tla || (static_graph && !assembly.async_candidates.contains(&id)))
+            !cycle_runtime
+                && (!has_tla
+                    || (static_graph
+                        && !assembly.async_candidates.contains(&id)
+                        && !ordered_esm(rec)))
                 && static_factory(rec)
         };
         if timing {
@@ -8429,17 +8489,16 @@ impl IncrementalBundler {
         // A synchronous single file has a fixed final layout. Limit the number of
         // live optimized arenas while leaving enough independent tasks for stealing.
         let window = self.exec.num_threads().max(1).saturating_mul(128);
-        let stream = cold_single_file
-            && optimize_miss.len() > window
-            && !modules.values().any(|module| module.has_top_level_await);
+        let stream = cold_single_file && optimize_miss.len() > window && !has_tla && !cycle_runtime;
         // A static factory has its final linker inputs before optimization.
         // Keep only its reusable output, without a second task or a retained optimizer arena.
         // Once paths leave the active graph, avoid retaining an optimizer arena
         // and a second memo per replacement. This changes only the batch cutoff,
         // not layout retention or the proof that a factory has fixed inputs.
         let inactive_paths = plain_session && self.content_cells.len() > next_id as usize;
-        let fuse_static = (fixed_file_session
-            || (self.module_hot && !self.minify && !self.dead_module_elimination))
+        let fuse_static = !cycle_runtime
+            && (fixed_file_session
+                || (self.module_hot && !self.minify && !self.dead_module_elimination))
             && self.load_cache_enabled
             && self.cache.is_none()
             && !self.component_factories
@@ -8757,6 +8816,7 @@ impl IncrementalBundler {
         // Only a full pass can establish this proof. Sparse refreshes have
         // already checked dependency shape and ruled out top-level await.
         let direct_static = static_graph
+            && !cycle_runtime
             && !has_tla
             && allow_direct
             && ((stream_static && total_misses == ordered.len())
@@ -9056,6 +9116,7 @@ impl IncrementalBundler {
         // inputs on both generations before bypassing the engine query.
         let sparse_names =
             static_pipeline && !self.minify && !self.component_factories && !portable;
+        let ordered_runtime = cycle_runtime || !async_ids.is_empty();
         let static_session = self.load_cache_enabled
             && self.cache.is_none()
             && !portable
@@ -9109,6 +9170,7 @@ impl IncrementalBundler {
                 resource_urls.get(&plan.id).cloned().unwrap_or_default(),
                 no_esmodule,
             );
+            emit_data.ordered_evaluation |= ordered_runtime && ordered_esm(rec);
             if !direct_static {
                 let edges = &final_edges[&plan.id];
                 let mut async_deps: Vec<u32> = edges
@@ -9685,14 +9747,14 @@ impl IncrementalBundler {
         // The typed runtime flag covers same-file import(). Cross-file
         // imports use the chunk loader instead. Keep static builds off the
         // retained-edge walk, including sparse HMR publications.
-        let sync_imports = if async_ids.is_empty()
-            && layout.is_none()
+        let sync_imports = if layout.is_none()
             && startup.is_none()
             && !self.component_factories
-            && (runtime_capabilities.promise_resolve
+            && (ordered_runtime
+                || runtime_capabilities.promise_resolve
                 || chunk_graph.is_some_and(|g| g.chunks.len() > 1))
         {
-            sync_import_retries(&modules, &final_edges)
+            sync_import_retries(&modules, &final_edges, ordered_runtime)
         } else {
             None
         };
@@ -9719,6 +9781,7 @@ impl IncrementalBundler {
                 let mut bundle = emit(
                     &bodies,
                     &final_edges,
+                    ordered_runtime,
                     sync_imports.as_deref(),
                     startup.unwrap_or(entry_id),
                     self.minify,
@@ -9940,6 +10003,7 @@ impl IncrementalBundler {
                     };
                 let (mut chunks, entry_chunk, mut delivery) = emit_chunks(
                     self.browser_delivery.sharded,
+                    ordered_runtime,
                     sync_imports.as_deref(),
                     &self.exec,
                     &bodies,
@@ -13874,6 +13938,7 @@ fn retryable_commonjs(dep: &ResolvedModuleRequest, modules: &ModuleTable) -> boo
 fn sync_import_retries(
     modules: &ModuleTable,
     edges: &FxHashMap<u32, ModuleEdges>,
+    ordered: bool,
 ) -> Option<String> {
     use std::fmt::Write;
     let mut retry = BTreeSet::new();
@@ -13886,7 +13951,7 @@ fn sync_import_retries(
             }
         }
     }
-    dynamic.then(|| {
+    (if ordered { !retry.is_empty() } else { dynamic }).then(|| {
         let mut table = String::from("({__proto__:null");
         for id in retry {
             write!(table, ",{id}:1").unwrap();
@@ -13899,8 +13964,15 @@ fn sync_import_retries(
 /// Installed only in layouts that can run asynchronous factories. Synthetic
 /// static requests are ordered by the typed plan. The cache, not a second
 /// registry, owns evaluation state for the lifetime of this runtime.
-fn append_async_evaluator(out: &mut String, loader: &str, lookup: &str) {
+fn append_async_evaluator(out: &mut String, loader: &str, lookup: &str, retry: Option<&str>) {
     use std::fmt::Write;
+    if let Some(retry) = retry {
+        writeln!(
+            out,
+            "{loader}.forget = function(id){{if({retry}[id])delete {lookup};}};"
+        )
+        .unwrap();
+    }
     out.push_str(include_str!("incremental/evaluate.js"));
     writeln!(out, "({loader},function(id){{return {lookup}}});").unwrap();
 }
@@ -13932,6 +14004,7 @@ struct RelativeBodyPlacement {
 fn emit(
     bodies: &[(u32, Arc<String>)],
     retained_edges: &FxHashMap<u32, ModuleEdges>,
+    ordered: bool,
     sync_imports: Option<&str>,
     entry_id: u32,
     minify: bool,
@@ -13984,7 +14057,7 @@ fn emit(
         let exports = |id: &u32| modules.get(id).and_then(concat_export_names);
         let mut concat_fragments = Vec::new();
         let mut concat_id = None;
-        if async_ids.is_empty() {
+        if !ordered {
             // —— 模块合并：将所有非 hoist 模块体拼接到一个闭包，避免命名冲突 ——
             // 被合并模块是否全为 ESM（恒 strict-safe）→ 给 concat 函数加 `"use strict"`，使**块级函数声明
             // 变块作用域**，从而可用裸 `{}` 块替代 IIFE 包裹（省 `(function(){`+`})();` 开销）而不发生
@@ -14163,7 +14236,7 @@ fn emit(
         // 取之得 `undefined`。非 ESM 的 block fact 会让它保留独立 factory 所有权；简化
         // interop 会让 `import pkg from 'cjs-pkg'` 直接拿到 undefined。
         // async 变体：async 模块的包装器返回 Promise → 缓存并返回它，导入方 `await` 得到最终 exports。
-        if module_format == ModuleFormat::Esm || async_ids.is_empty() {
+        if module_format == ModuleFormat::Esm || !ordered {
             out.push_str("(function(g){var c={};function r(i){var x=c[i];if(x)return x.exports;var m={exports:{}};c[i]=m;var f=t[i];");
             if sync_imports.is_some() {
                 out.push_str("try{");
@@ -14173,7 +14246,7 @@ fn emit(
             } else {
                 "f&&f.call(m.exports,m,m.exports,r);"
             });
-            if let Some(retry) = sync_imports {
+            if !ordered && let Some(retry) = sync_imports {
                 out.push_str("}catch(e){if(");
                 out.push_str(retry);
                 out.push_str("[i])delete c[i];else c[i]={get exports(){throw e}};throw e}");
@@ -14183,8 +14256,8 @@ fn emit(
             out.push_str("(function(g){var c={};function r(i,a){var x=c[i];if(x)return r.value(x,a);var m=c[i]={exports:{}};return r.evaluate(i,m,t[i],r,a)}");
         }
 
-        if !async_ids.is_empty() {
-            append_async_evaluator(&mut out, "r", "c[id]");
+        if ordered {
+            append_async_evaluator(&mut out, "r", "c[id]", sync_imports);
         }
         // A closed export set for every original body can rule out default
         // snapshots. Unknown names (including star re-exports) stay conservative.
@@ -14309,7 +14382,7 @@ fn emit(
         if module_format == ModuleFormat::Esm {
             out.push_str("const __wake_esm_entry__ = ");
         }
-        if let Some(retry) = sync_imports {
+        if !ordered && let Some(retry) = sync_imports {
             let receiver = if module_format == ModuleFormat::Esm {
                 "void 0"
             } else {
@@ -14323,14 +14396,19 @@ fn emit(
         } else {
             out.push_str(if module_format == ModuleFormat::Esm {
                 crate::esm_bundle::PRELUDE
-            } else if async_ids.is_empty() {
+            } else if !ordered {
                 PRELUDE
             } else {
                 PRELUDE_ASYNC
             });
         }
-        if !async_ids.is_empty() {
-            append_async_evaluator(&mut out, "__wake_require__", "__wake_cache__[id]");
+        if ordered {
+            append_async_evaluator(
+                &mut out,
+                "__wake_require__",
+                "__wake_cache__[id]",
+                sync_imports,
+            );
         }
         append_typed_runtime_services(
             &mut out,
@@ -14791,6 +14869,7 @@ impl SplitRuntime<'_> {
 /// 多产物 emit：先渲染并 hash 非 entry chunk（体内无文件名 → hash 无环），再渲染内嵌 f/d 映射的 entry。
 fn emit_chunks(
     sharded: bool,
+    ordered: bool,
     sync_imports: Option<&str>,
     exec: &Executor,
     bodies: &[(u32, Arc<String>)],
@@ -15046,7 +15125,7 @@ fn emit_chunks(
         federation_factories::registration(0, entry_id, &entries)
     } else {
         render_entry_chunk(
-            !async_ids.is_empty(),
+            ordered,
             sync_imports,
             sharded,
             module_hot,
@@ -15469,7 +15548,11 @@ fn render_entry_chunk(
             SplitRuntime::Global(_) => "__wake__.c[id]",
             SplitRuntime::Isolated(_) => "__wake__.lookup(id)",
         };
-        append_async_evaluator(&mut out, "__wake_require__", lookup);
+        let retry = match runtime {
+            SplitRuntime::Global(_) => sync_imports,
+            SplitRuntime::Isolated(_) => None, // isolated registry owns CJS retry
+        };
+        append_async_evaluator(&mut out, "__wake_require__", lookup, retry);
     }
     append_typed_runtime_services(
         &mut out,

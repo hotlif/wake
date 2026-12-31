@@ -1,6 +1,6 @@
 (function (load, lookup) {
   var stack = [], index = 0, order = 0;
-  var reserved = Object.create(null);
+  var reserved = Object.create(null), linking, linkOnly = {};
 
   // A re-export may be read through a cycle while its importer is suspended.
   // Allocate the namespace once, before traversing dependencies. The factory
@@ -8,12 +8,15 @@
   load.namespace = function (id) {
     var target = lookup(id);
     if (target) return target.exports;
+    if (linking && !reserved[id]) linking.push(id);
     return reserved[id] || (reserved[id] = {});
   };
 
   // Static edges never project a namespace into a Promise. Such projection
   // would call an exported "then" and introduce extra reaction jobs.
   load.value = function (module, internal) {
+    if (internal === linkOnly) return;
+    if (module.ids && !module.active) visit(module);
     if (internal) {
       if (module.failed) throw module.error;
       return module.exports;
@@ -44,7 +47,7 @@
       m.error = error;
       if (m.reject) m.reject(error);
       if (m.parents) for (var j = 0; j < m.parents.length; j++) queue.push(m.parents[j]);
-      m.parents = m.resume = m.discover = m.resolve = m.reject = m.iterator = null;
+      m.parents = m.ids = m.discover = m.resolve = m.reject = m.iterator = null;
     }
   }
 
@@ -55,7 +58,7 @@
     // executing any. Sibling branches converge in evaluation (post)order.
     for (var i = 0; i < ready.length; i++) {
       var m = ready[i];
-      if (m.resume || !m.parents) continue;
+      if ((m.tla && m.iterator) || !m.parents) continue;
       for (var j = 0; j < m.parents.length; j++) {
         var parent = m.parents[j];
         if (!parent.failed && !--parent.pending) ready.push(parent);
@@ -65,9 +68,8 @@
     for (var k = 0; k < ready.length; k++) {
       var current = ready[k];
       if (current.failed) continue;
-      if (current.resume) {
-        current.resume();
-        current.resume = null;
+      if (current.tla && current.iterator) {
+        runAsync(current);
         continue;
       }
       try {
@@ -83,11 +85,41 @@
     }
   }
 
-  load.enter = function (module, ids) {
+  // The compiler emits a single gate after the getters and import bindings.
+  // Never execute the body while another module is still being linked.
+  load.enter = function (module, ids, tla) {
+    module.ids = ids;
+    module.tla = tla;
+    return true;
+  };
+
+  // Only actual top-level awaits suspend. Pass a rejected await back into
+  // the lexical try/catch of the module, not to the entire graph.
+  async function drive(iterator) {
+    var step = iterator.next();
+    while (!step.done) {
+      var value;
+      try { value = await step.value; }
+      catch (error) { step = iterator.throw(error); continue; }
+      step = iterator.next(value);
+    }
+  }
+
+  function runAsync(module) {
+    var result = module.nativeAsync ? module.iterator.next() : drive(module.iterator);
+    result.then(function () {
+      module.iterator = null;
+      finish(module);
+    }, function (error) { fail(module, error); });
+  }
+
+  function visit(module) {
     module.low = module.index = ++index;
-    module.active = true;
     stack.push(module);
+    module.active = true;
     module.pending = 0;
+    var ids = module.ids;
+    module.ids = null;
     try {
       for (var i = 0; i < ids.length; i++) {
         var id = ids[i];
@@ -96,14 +128,15 @@
         if (child.active && child.low < module.low) module.low = child.low;
         var owner = child.cycle || child;
         if (owner.failed) throw owner.error;
-        // An ancestor that is still visiting children is a DFS back edge.
         if (!owner.started || owner.done) continue;
         module.pending++;
         (owner.parents || (owner.parents = [])).push(module);
       }
+      module.order = ++order;
+      module.started = true;
+      if (!module.pending) finish(module);
     } catch (error) {
       fail(module, error);
-      throw error;
     } finally {
       if (module.low === module.index) {
         var member;
@@ -114,17 +147,24 @@
         } while (member !== module);
       }
     }
-    return module.pending !== 0;
-  };
+  }
 
-  // An async parent starts in the same job that released its last dependency.
-  // Waiting on an extra Promise here would let a later rejection win the race.
-  function observe(module, step) {
-    step.then(function (result) {
-      if (!result.done) return;
-      module.iterator = module.resume = null;
-      finish(module);
-    }, function (error) { fail(module, error); });
+  function instantiate(module) {
+    var pending = linking;
+    if (!pending) linking = [];
+    try {
+      module.iterator = module.steps.call(module.exports);
+      module.steps = null;
+      // A native for-await factory registers its dependencies before
+      // creating the iterator. Its synchronous prefix starts at evaluation.
+      module.nativeAsync = !!module.ids;
+      if (!module.nativeAsync) module.iterator.next();
+      if (!pending) {
+        for (var i = 0; i < linking.length; i++) load(linking[i], linkOnly);
+      }
+    } finally {
+      linking = pending;
+    }
   }
 
   load.evaluate = function (id, module, factory, local, internal, discover) {
@@ -134,31 +174,23 @@
     }
     try {
       var result = factory && factory.call(module.exports, module, module.exports, local);
-      if (result && typeof result.then === "function") {
-        module.async = true;
-        module.discover = discover;
-        if (module.steps) {
-          module.iterator = module.steps.call(module.exports);
-          module.steps = null;
-          var step = module.iterator.next();
-          if (step.then) {
-            if (module.pending && !module.failed) {
-              module.resume = function () { observe(module, module.iterator.next()); };
-            }
-            observe(module, step);
-          } else if (step.done) finish(module);
-        } else {
-          result.then(function () { finish(module); }, function (error) { fail(module, error); });
-        }
+      module.async = !!(result && typeof result.then === "function");
+      module.discover = discover;
+      if (module.steps) {
+        instantiate(module);
       } else {
-        if (discover) discover();
-        module.done = true;
+        module.started = true;
+        module.order = ++order;
+        if (module.async) {
+          result.then(function () { finish(module); }, function (error) { fail(module, error); });
+        } else {
+          finish(module);
+        }
       }
     } catch (error) {
+      if (load.forget) load.forget(id);
       fail(module, error);
     }
-    module.started = true;
-    module.order = ++order;
     return load.value(module, internal);
   };
 })

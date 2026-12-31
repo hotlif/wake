@@ -59,7 +59,7 @@ pub(super) fn compiler_finalize_facts(
     retained_requests: &[wake_compiler_core::ModuleRequest],
 ) -> ModuleFinalizeFacts {
     let mut facts = ModuleFinalizeFacts::default();
-    if data.own_await || !data.async_deps.is_empty() {
+    if data.ordered_evaluation || !data.async_deps.is_empty() {
         facts.enable_ordered_async_evaluation();
     }
     for (span, source, url) in &data.resource_urls {

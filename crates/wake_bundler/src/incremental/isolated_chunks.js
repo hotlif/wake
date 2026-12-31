@@ -22,8 +22,8 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     function local(slot) { return require(target(slot)[0]); }
     Object.assign(local, require);
     if (require.enter) {
-      local.enter = function (module, ids) {
-        return require.enter(module, ids.map(function (slot) { return target(slot)[0]; }));
+      local.enter = function (module, ids, tla) {
+        return require.enter(module, ids.map(function (slot) { return target(slot)[0]; }), tla);
       };
       local.namespace = function (slot) { return require.namespace(target(slot)[0]); };
     }

@@ -1564,6 +1564,29 @@ impl TypedProgram {
         Ok(root)
     }
 
+    /// A suspended module uses the same operand, including any recorded
+    /// module request sites. Preserve node IDs and update both sides of its edge.
+    pub(crate) fn suspend_await(&mut self, id: NodeId) -> Result<(), TypedIrError> {
+        self.ensure_live(id)?;
+        let IrNodeData::AwaitExpression { argument } = self.nodes[id.index()].data else {
+            return Err(error(
+                Some(id),
+                "module suspension requires an await expression",
+            ));
+        };
+        self.nodes[id.index()].data = IrNodeData::YieldExpression {
+            argument: Some(argument),
+            delegate: false,
+        };
+        self.nodes[argument.index()]
+            .parent
+            .as_mut()
+            .expect("attached await operand")
+            .role = ChildRole::YieldArgument;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
     /// Replace an attached node by a detached node ID and tombstone the removed subtree.
     pub fn replace_node(
         &mut self,

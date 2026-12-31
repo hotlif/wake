@@ -487,7 +487,10 @@ fn emit_bundled_with_requests<T: std::borrow::Borrow<OptimizedProgram>>(
 ) {
     let optimized = input.borrow();
     assert_bundled_module_mode(optimized);
-    if optimized.can_emit_sealed_without_finalization(no_esmodule) {
+    // Sealed effect lists know request IDs but cannot install module
+    // records, live bindings, or suspension points for ordered evaluation.
+    let ordered = linker.ordered_async_evaluation();
+    if !ordered && optimized.can_emit_sealed_without_finalization(no_esmodule) {
         let (code, mappings) = if want_map {
             codegen_sealed_trivial_typed_with_map(optimized.typed_program(), optimized.minify())
         } else {
@@ -504,7 +507,8 @@ fn emit_bundled_with_requests<T: std::borrow::Borrow<OptimizedProgram>>(
     }
     // Resolve short effect-only lists into a stack buffer before creating
     // owned facts. Do not emit any bytes until every site is proven safe.
-    if let Some(sites) = optimized.sealed_effect_sites()
+    if !ordered
+        && let Some(sites) = optimized.sealed_effect_sites()
         && !sites.is_empty()
         && sites.len() <= 8
     {
@@ -530,11 +534,12 @@ fn emit_bundled_with_requests<T: std::borrow::Borrow<OptimizedProgram>>(
         }
     }
     let facts = bundled_module_facts(optimized, linker, no_esmodule);
-    if let Some(output) = typed::emit_effects(optimized, &facts, want_map) {
+    if !ordered && let Some(output) = typed::emit_effects(optimized, &facts, want_map) {
         return output;
     }
     let minify = optimized.minify();
-    if let Some(batch) = batch
+    if !ordered
+        && let Some(batch) = batch
         && let Some(ids) = optimized.emission_parameters(&facts)
         && let Some(output) = batch.try_emit(optimized.typed_program(), minify, &ids, want_map)
     {
@@ -589,7 +594,9 @@ fn try_emit_finalized_typed(
     facts: &TypedFinalModuleFacts,
     want_map: bool,
 ) -> Result<(String, Option<ModuleMappings>), CodegenError> {
-    if optimized.can_emit_sealed_without_finalization(facts.no_esmodule) {
+    if !facts.ordered_async_evaluation
+        && optimized.can_emit_sealed_without_finalization(facts.no_esmodule)
+    {
         if want_map {
             let (code, mappings) = codegen_sealed_trivial_typed_with_map(
                 optimized.typed_program(),

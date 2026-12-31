@@ -1323,7 +1323,7 @@ fn finalize_typed_modules_in_place(
         ..TypedFinalModuleReport::default()
     };
 
-    finalize_requests(
+    let native_gate = finalize_requests(
         program,
         plan,
         &resolved,
@@ -1335,7 +1335,7 @@ fn finalize_typed_modules_in_place(
     rewrite_resource_urls(program, facts)?;
     insert_esmodule_marker(program, plan, facts.no_esmodule)?;
     finalize_runtime_sentinels(program, plan, facts.ordered_async_evaluation)?;
-    if facts.ordered_async_evaluation && report.lowered_static_requests > 0 {
+    if facts.ordered_async_evaluation {
         // Keep the whole lexical environment, including export getters and TDZ
         // bindings, alive across the single dependency suspension. A generator
         // lets the runtime resume synchronous ancestors without a Promise job.
@@ -1351,13 +1351,17 @@ fn finalize_typed_modules_in_place(
         } = &mut data
         {
             *is_generator = true;
-            *is_async = plan.has_top_level_await;
+            *is_async = native_gate.is_some();
         }
         f.program.borrow_mut().replace_node_data(function, data)?;
         let module = binding_reference(&f, &plan.runtime.module)?;
         let steps = f.member(module, "steps")?;
         let install = f.expression_statement(f.assignment(steps, function)?)?;
-        program.splice_list(list, 0..0, &[install])?;
+        if let Some(gate) = native_gate {
+            program.splice_list(list, 0..0, &[gate, install])?;
+        } else {
+            program.splice_list(list, 0..0, &[install])?;
+        }
     }
     validate_no_pending_module_requests(program, plan)?;
     plan.finalized = true;
@@ -1753,6 +1757,41 @@ fn allocate_namespace_binding(
     Ok(Binding::from(&runtime))
 }
 
+// The first generator suspension must install live bindings synchronously.
+// Drive subsequent module awaits with promise reactions. Native for-await
+// needs the host async iterator protocol, including abrupt iterator closing.
+fn prepare_module_awaits(program: &mut TypedProgram) -> Result<bool, TypedModuleError> {
+    let mut sites = Vec::new();
+    for node in program.preorder_validated()? {
+        match program.node(node).unwrap().data() {
+            IrNodeData::ForOfStatement { is_await: true, .. } if at_module_level(program, node) => {
+                return Ok(true);
+            }
+            IrNodeData::AwaitExpression { .. } if at_module_level(program, node) => {
+                sites.push(node)
+            }
+            _ => {}
+        }
+    }
+    for node in sites {
+        program.suspend_await(node)?;
+    }
+    Ok(false)
+}
+
+fn at_module_level(program: &TypedProgram, mut node: NodeId) -> bool {
+    while let Some(parent) = program.node(node).and_then(|node| node.parent()) {
+        node = parent.parent();
+        if matches!(
+            program.node(node).expect("validated parent").data(),
+            IrNodeData::Function { .. } | IrNodeData::ArrowFunction { .. }
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 fn contains_top_level_await(program: &TypedProgram) -> Result<bool, TypedModuleError> {
     // Arena order cannot establish reachability, but absence proves that no
     // live node can match. Only walk from the root when there is a candidate.
@@ -1771,19 +1810,7 @@ fn contains_top_level_await(program: &TypedProgram) -> Result<bool, TypedModuleE
         ) {
             continue;
         }
-        let mut cursor = node;
-        let mut nested = false;
-        while let Some(parent) = program.node(cursor).and_then(|node| node.parent()) {
-            cursor = parent.parent();
-            if matches!(
-                program.node(cursor).expect("validated parent").data(),
-                IrNodeData::Function { .. } | IrNodeData::ArrowFunction { .. }
-            ) {
-                nested = true;
-                break;
-            }
-        }
-        if !nested {
+        if at_module_level(program, node) {
             return Ok(true);
         }
     }
