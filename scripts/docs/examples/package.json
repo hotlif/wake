@@ -1,0 +1,23 @@
+{
+  "name": "wake-docs-examples",
+  "private": true,
+  "dependencies": {
+    "@crab-dev/aot-dom": "0.9.0",
+    "@crab-dev/css": "0.9.0",
+    "@crab-dev/dependencies": "0.9.0",
+    "@crab-dev/federation": "0.9.0",
+    "@crab-dev/wake": "0.9.0",
+    "@crab-dev/wake-polyfill": "0.9.0",
+    "@types/node": "22.14.0",
+    "@typescript/native": "npm:typescript@7.0.2",
+    "playwright-core": "1.62.1",
+    "shell-quote": "1.8.3",
+    "smol-toml": "1.4.2",
+    "typescript": "6.0.3",
+    "yaml": "2.8.3"
+  },
+  "optionalDependencies": {
+    "node-linux-arm64": "22.14.0",
+    "node-linux-x64": "22.14.0"
+  }
+}

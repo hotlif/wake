@@ -437,6 +437,11 @@ cargo test -p wake_docs
 codec/search 测试；checker 与浏览器必须直接共享 `runtime/routes.mjs`，不能复制 slug 规则。`docs:build`
 验证 MDX 和 AOT DOM 的实际打包结果。
 
+官网示例或提取逻辑改变时，在 Linux 上完成站点构建后运行 `corepack yarn docs:examples`。
+它使用独立的 npm 锁文件安装发行版，并验证当前文档中的示例和 `docs-dist` 站点。
+例如，运行 `node scripts/docs/run-examples.mjs docs-dist testApi` 可单独复测测试失败时的退出码。
+验证范围和新增示例的流程见[官网本地验证](../docs/README.md#本地验证)。
+
 ADR 0071 的 Docs Demo 视觉回归在 CI `browser-conformance` 的 Linux x64 目标上运行：先确认受审系统
 Chrome 的 CDP 身份，再构建当前 `wake_test_host` 与 CLI，显式执行
 `cargo test -p wake_cli --test docs_test docs_demo_matrix_uses_real_css_preview_and_reviewed_baselines -- --ignored --exact --nocapture --test-threads=1`。
