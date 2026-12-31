@@ -18,7 +18,7 @@ const landings: Record<SpaceId, Landing> = {
     summary: "Rust 编译引擎按依赖调度任务，修改代码时复用未变更的编译结果。",
     primary: ["快速开始", "/start/next-steps"],
     topics: [
-      ["本地开发", "启动开发服务器，保存后自动更新，必要时刷新页面。", "/app/dev-server"],
+      ["本地开发", "保存后优先热替换，无法安全替换时由 Live Reload 刷新整页。", "/app/dev-server"],
       ["生产构建", "从入口生成脚本、样式和按需加载的分包。", "/app/production-build"],
       ["性能实测", "对照冷构建、增量构建和产物体积，查看复现命令。", "/start/benchmark"],
     ],
