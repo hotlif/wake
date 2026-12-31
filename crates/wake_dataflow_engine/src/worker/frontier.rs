@@ -76,6 +76,7 @@ struct Delivery<B> {
 }
 #[derive(Default)]
 struct Pressure {
+    duplicates: AtomicUsize,
     buffered: AtomicUsize,
     cancelled: AtomicBool,
 }
@@ -144,8 +145,39 @@ impl<B: Send + 'static> Frontier<B> {
         for key in known {
             states[owner(&key, policy.shards)].seen.insert(key);
         }
-        for key in roots {
-            seeds[owner(&key, policy.shards)].push(key);
+        let roots = roots.into_iter();
+        let width = policy.width(0);
+        let mut first_wave: Vec<Vec<K>> = Vec::new();
+        if policy.shards > 1
+            && roots.size_hint().0 >= width.saturating_mul(policy.shards).saturating_mul(2)
+        {
+            // All roots are known before dispatch. Their hash owner reserves
+            // identity, while contiguous runs rotate across execution lanes.
+            // Isolate the first root so neither a slow head nor a slow
+            // sibling can hold the other's entire batch.
+            let mut position = 0usize;
+            for key in roots {
+                if !states[owner(&key, policy.shards)].seen.insert(key.clone()) {
+                    pressure.duplicates.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let batch = position.div_ceil(width);
+                position += 1;
+                let state = &mut states[batch % policy.shards];
+                if batch / policy.shards < policy.per_shard {
+                    if batch == first_wave.len() {
+                        first_wave.push(Vec::with_capacity(if batch == 0 { 1 } else { width }));
+                        state.active += 1;
+                    }
+                    first_wave[batch].push(key);
+                } else {
+                    state.queue.push_back((key, Chain::default()));
+                }
+            }
+        } else {
+            for key in roots {
+                seeds[owner(&key, policy.shards)].push(key);
+            }
         }
         let shards = states
             .into_iter()
@@ -155,7 +187,9 @@ impl<B: Send + 'static> Frontier<B> {
                 Shard {
                     state: slot,
                     messages: SegQueue::new(),
-                    pending: AtomicUsize::new(0),
+                    // Reserve the mailbox turn until all initial batches
+                    // are submitted, even when a flow completes inline.
+                    pending: AtomicUsize::new(usize::from(!first_wave.is_empty())),
                 }
             })
             .collect();
@@ -174,6 +208,9 @@ impl<B: Send + 'static> Frontier<B> {
             policy,
             stats: Stats::default(),
         };
+        if !first_wave.is_empty() {
+            run.start_roots(first_wave);
+        }
         for (i, children) in seeds.into_iter().enumerate() {
             if !children.is_empty() {
                 run.post(
@@ -205,6 +242,16 @@ impl<B: Send + 'static> Frontier<B> {
         }
         item.batch
     }
+    /// Keys rejected by their owner since the previous call. A bounded
+    /// producer may reclaim these reservations without admitting more work
+    /// for any key that is still in the queue or awaiting publication.
+    pub fn take_duplicates(&mut self) -> usize {
+        if self.pressure.duplicates.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        self.pressure.duplicates.swap(0, Ordering::Relaxed)
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats
     }
@@ -270,6 +317,11 @@ impl<K: Hash + Eq + Clone + Send + 'static, B: Send + 'static> Run<K, B> {
         if shard.pending.fetch_add(1, Ordering::AcqRel) != 0 {
             return;
         }
+        self.drain(index);
+    }
+
+    fn drain(self: &Arc<Self>, index: usize) {
+        let shard = &self.shards[index];
         let result = catch_unwind(AssertUnwindSafe(|| {
             let _scope = context::Scope::enter();
             let _progress = self.progress.enter();
@@ -279,6 +331,7 @@ impl<K: Hash + Eq + Clone + Send + 'static, B: Send + 'static> Run<K, B> {
                 }
                 let mut state = shard.state.pop().expect("one state per active shard");
                 let count = shard.pending.load(Ordering::Acquire);
+                let mut duplicates = 0;
                 for _ in 0..count {
                     let event = shard.messages.pop().expect("published before notification");
                     if let Some(cost) = event.cost {
@@ -289,8 +342,15 @@ impl<K: Hash + Eq + Clone + Send + 'static, B: Send + 'static> Run<K, B> {
                         if !state.seen.contains(&child) {
                             state.seen.insert(child.clone());
                             state.queue.push_back((child, event.parent));
+                        } else {
+                            duplicates += 1;
                         }
                     }
+                }
+                if duplicates != 0 {
+                    self.pressure
+                        .duplicates
+                        .fetch_add(duplicates, Ordering::Relaxed);
                 }
                 while state.active < self.policy.per_shard
                     && !state.queue.is_empty()
@@ -315,30 +375,7 @@ impl<K: Hash + Eq + Clone + Send + 'static, B: Send + 'static> Run<K, B> {
                         })
                         .collect();
                     state.active += 1;
-                    let start = self.policy.trace.then(Instant::now);
-                    let run = self.clone();
-                    (self.launch)(keys).deliver(move |out| {
-                        match catch_unwind(AssertUnwindSafe(|| {
-                            let _scope = context::Scope::enter();
-                            let batch = out.unwrap_or_else(|p| resume_unwind(p));
-                            if run.pressure.cancelled.load(Ordering::Acquire) {
-                                return;
-                            }
-                            let mut children = vec![Vec::new(); run.policy.shards];
-                            let bytes = (run.expand)(&batch, &mut |key| {
-                                children[owner(key, run.policy.shards)].push(key.clone());
-                            });
-                            let chain = Chain {
-                                depth: parent.depth + 1,
-                                elapsed: parent.elapsed
-                                    + start.map_or(Duration::ZERO, |t| t.elapsed()),
-                            };
-                            run.publish(index, batch, n, bytes, chain, children);
-                        })) {
-                            Ok(()) => {}
-                            Err(p) => run.fail(p),
-                        }
-                    });
+                    self.launch_batch(index, keys, parent);
                 }
                 assert!(shard.state.push(state).is_ok());
                 if shard.pending.fetch_sub(count, Ordering::AcqRel) == count {
@@ -349,6 +386,58 @@ impl<K: Hash + Eq + Clone + Send + 'static, B: Send + 'static> Run<K, B> {
         if let Err(p) = result {
             self.fail(p)
         }
+    }
+
+    // Credits are reserved before dispatch. Deliveries can already reach
+    // the host but cannot refill a lane ahead of the rest of the wave.
+    fn start_roots(self: &Arc<Self>, batches: Vec<Vec<K>>) {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _scope = context::Scope::enter();
+            let _progress = self.progress.enter();
+            for (batch, keys) in batches.into_iter().enumerate() {
+                if self.pressure.cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                self.launch_batch(batch % self.policy.shards, keys, Chain::default());
+            }
+        }));
+        if let Err(p) = result {
+            self.fail(p);
+        }
+        for (index, shard) in self.shards.iter().enumerate() {
+            // Give up the initial turn. A racing post either observes
+            // zero and takes over or has already queued work for us.
+            if shard.pending.fetch_sub(1, Ordering::AcqRel) > 1 {
+                self.drain(index);
+            }
+        }
+    }
+
+    fn launch_batch(self: &Arc<Self>, index: usize, keys: Vec<K>, parent: Chain) {
+        let n = keys.len();
+        let start = self.policy.trace.then(Instant::now);
+        let run = self.clone();
+        (self.launch)(keys).deliver(move |out| {
+            match catch_unwind(AssertUnwindSafe(|| {
+                let _scope = context::Scope::enter();
+                let batch = out.unwrap_or_else(|p| resume_unwind(p));
+                if run.pressure.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut children = vec![Vec::new(); run.policy.shards];
+                let bytes = (run.expand)(&batch, &mut |key| {
+                    children[owner(key, run.policy.shards)].push(key.clone());
+                });
+                let chain = Chain {
+                    depth: parent.depth + 1,
+                    elapsed: parent.elapsed + start.map_or(Duration::ZERO, |t| t.elapsed()),
+                };
+                run.publish(index, batch, n, bytes, chain, children);
+            })) {
+                Ok(()) => {}
+                Err(p) => run.fail(p),
+            }
+        });
     }
 
     fn publish(
@@ -415,6 +504,79 @@ mod tests {
     use super::*;
     use crate::Executor;
     use std::time::Duration;
+
+    #[test]
+    fn inline_completions_cannot_overtake_the_initial_wave() {
+        let mut policy = Policy::new(2);
+        policy.per_shard = 2;
+        policy.max_items = 4;
+        let mut stream = Frontier::start(
+            policy,
+            0..64usize,
+            [],
+            |keys| {
+                let (producer, job) = Flow::pending(Vec::new);
+                producer.complete(keys);
+                job
+            },
+            |keys, _| keys.len(),
+        );
+        let mut seen = Vec::new();
+        while let Some(batch) = stream.next_finished() {
+            seen.extend(batch);
+        }
+        assert!(seen[..13].iter().copied().eq(0..13));
+        seen.sort_unstable();
+        assert!(seen.into_iter().eq(0..64));
+    }
+
+    #[test]
+    fn wide_roots_admit_the_head_alone_and_keep_siblings_contiguous() {
+        const N: usize = 1024;
+        let mut policy = Policy::new(2);
+        policy.per_shard = 6;
+        policy.buffer_bytes = 1;
+        let (record, launches) = mpsc::channel();
+        let (hold, blocked) = mpsc::channel();
+        let mut stream = Frontier::start(
+            policy,
+            [N, 0, 0].into_iter().chain(1..N),
+            [N],
+            move |keys| {
+                let (producer, job) = Flow::pending(Vec::new);
+                record.send(keys.clone()).unwrap();
+                if keys.contains(&0) {
+                    hold.send((producer, keys)).unwrap();
+                } else {
+                    producer.complete(keys);
+                }
+                job
+            },
+            |batch, emit| {
+                if batch.contains(&1) {
+                    for child in [0, 2, N - 1, N, N + 1] {
+                        emit(&child);
+                    }
+                }
+                batch.len()
+            },
+        );
+        let initial: Vec<_> = launches.try_iter().collect();
+        let (producer, head) = blocked.recv().unwrap();
+        let first = stream.ready().next();
+        producer.complete(head);
+        let mut all = first.clone().unwrap_or_default();
+        while let Some(batch) = stream.next_finished() {
+            all.extend(batch);
+        }
+        assert_eq!(initial[0], [0]);
+        assert_eq!(initial[1], (1..=policy.max_items).collect::<Vec<_>>());
+        assert_eq!(first.as_ref(), Some(&initial[1]));
+        assert_eq!(initial.len(), policy.shards * policy.per_shard);
+        assert!(stream.stats().deferred > 0);
+        all.sort_unstable();
+        assert!(all.into_iter().eq((0..N).chain([N + 1])));
+    }
 
     #[test]
     fn descendants_run_before_host_poll_and_cycles_terminate() {

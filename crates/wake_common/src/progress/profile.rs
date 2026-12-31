@@ -40,3 +40,29 @@ impl Drop for Scope {
         }
     }
 }
+
+type JobObserver = fn(Option<&'static str>, std::time::Duration, std::time::Duration);
+static JOBS: OnceLock<JobObserver> = OnceLock::new();
+
+/// Record submission stage, time until pickup and elapsed execution per job.
+/// The observer runs on the worker and must not unwind or submit work.
+pub fn install_jobs(observer: JobObserver) {
+    JOBS.set(observer).expect("job observer already installed");
+}
+
+/// Capture only the submitting operation. Continuations can run on a
+/// different pool, after the original progress span has gone away.
+pub fn timed_job(job: impl FnOnce()) -> impl FnOnce() {
+    let timing = JOBS
+        .get()
+        .map(|observe| (observe, current(), std::time::Instant::now()));
+    move || {
+        if let Some((observe, stage, submitted)) = timing {
+            let start = std::time::Instant::now();
+            job();
+            observe(stage, start.duration_since(submitted), start.elapsed());
+        } else {
+            job();
+        }
+    }
+}

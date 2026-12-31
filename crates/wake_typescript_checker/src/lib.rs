@@ -2,7 +2,7 @@
 mod flow;
 mod modules;
 mod types;
-pub use modules::{Exports, Imports};
+pub use modules::{Exports, ImportUses, Imports};
 use std::sync::Arc;
 use types::{Bindings, Definitions, Field, Ty, parts};
 use wake_common::{Diagnostic, FxHashMap, Interner, Span};
@@ -88,6 +88,7 @@ pub fn check_module(
         },
         imports,
         &index,
+        false,
     )
 }
 
@@ -128,12 +129,17 @@ impl BindingIndex {
 pub struct PreparedModule {
     bound: wake_ecma_semantic::BoundModule,
     index: BindingIndex,
+    aliases: std::sync::OnceLock<Vec<(wake_common::Atom, wake_common::Atom, Span)>>,
 }
 impl PreparedModule {
     pub fn new(ast: &Arc<ModuleAst>, interner: &Interner) -> Self {
         let bound = wake_ecma_semantic::BoundModule::bind(ast, interner);
         let index = BindingIndex::new(bound.model_for(ast, interner).expect("just bound"));
-        Self { bound, index }
+        Self {
+            bound,
+            index,
+            aliases: Default::default(),
+        }
     }
     pub fn bindings(&self) -> &wake_ecma_semantic::BoundModule {
         &self.bound
@@ -166,6 +172,20 @@ impl PreparedModule {
         options: CheckOptions,
         imports: &Imports,
     ) -> (Vec<Diagnostic>, Exports) {
+        self.check_in_component(ast, interner, facts, options, imports, false)
+    }
+
+    /// Within an SCC recursive structural aliases can cross module boundaries.
+    /// Outside it their provenance need not be retained.
+    pub fn check_in_component(
+        &self,
+        ast: &ModuleAst,
+        interner: &Interner,
+        facts: &[TypeFact],
+        options: CheckOptions,
+        imports: &Imports,
+        cyclic: bool,
+    ) -> (Vec<Diagnostic>, Exports) {
         assert!(self.bound.model_for(ast, interner).is_some());
         let source = ast.source().expect("parser owned source");
         ast.with_ast(|program| {
@@ -177,11 +197,13 @@ impl PreparedModule {
                 options,
                 imports,
                 &self.index,
+                cyclic,
             )
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_bound(
     program: &Program<'_>,
     interner: &Interner,
@@ -190,13 +212,14 @@ fn check_bound(
     options: CheckOptions,
     imports: &Imports,
     index: &BindingIndex,
+    cyclic: bool,
 ) -> (Vec<Diagnostic>, Exports) {
     let mut c = Checker {
         source,
         interner,
         strict_null: options.strict_null,
         options,
-        definitions: Definitions::default(),
+        definitions: Definitions::for_component(cyclic),
         annotations: FxHashMap::default(),
         assertions: FxHashMap::default(),
         satisfies: FxHashMap::default(),
@@ -288,6 +311,13 @@ fn check_bound(
     }
     c.visit_program(program);
     let exports = c.exports(program, imports, facts);
+    if c.definitions.exhausted.get() || cyclic && !exports.bounded() {
+        c.error(
+            program.span,
+            "TS2589",
+            "Type instantiation is excessively deep and possibly infinite.".into(),
+        );
+    }
     (c.errors, exports)
 }
 

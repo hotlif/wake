@@ -252,7 +252,7 @@ impl<'a> SyntheticFactory<'a> {
         role: NameRole,
         symbol: Option<SymbolId>,
     ) -> Result<NodeId, TypedIrError> {
-        self.program.borrow_mut().append_detached_name(
+        self.program.borrow_mut().append_generated_name(
             spelling,
             role,
             NameSyntax::Identifier,

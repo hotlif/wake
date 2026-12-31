@@ -58,9 +58,9 @@ impl BodyPages {
 pub struct HotSnapshot {
     pub token: String,
     graph: (u64, u64),
-    asynchronous: FxHashSet<u32>,
-    direct_await: FxHashSet<u32>,
-    pub(crate) components: Vec<u32>,
+    asynchronous: Arc<FxHashSet<u32>>,
+    direct_await: Arc<FxHashSet<u32>>,
+    components: Arc<str>,
     bodies: BodyPages,
     names: Arc<FxHashMap<u32, GeneratedModuleRuntimeNames>>,
 }
@@ -71,9 +71,9 @@ impl HotSnapshot {
         graph: (u64, u64),
         bodies: BodyPages,
         names: Arc<FxHashMap<u32, GeneratedModuleRuntimeNames>>,
-        asynchronous: FxHashSet<u32>,
-        direct_await: FxHashSet<u32>,
-        components: Vec<u32>,
+        asynchronous: Arc<FxHashSet<u32>>,
+        direct_await: Arc<FxHashSet<u32>>,
+        components: Arc<str>,
     ) -> Self {
         Self {
             token,
@@ -91,9 +91,12 @@ impl HotSnapshot {
     pub fn replacement(&self, old: &Self) -> Option<(u32, String)> {
         if self.graph != old.graph
             || self.token == old.token
-            || self.asynchronous != old.asynchronous
-            || self.direct_await != old.direct_await
-            || self.components != old.components
+            || (!Arc::ptr_eq(&self.asynchronous, &old.asynchronous)
+                && self.asynchronous != old.asynchronous)
+            || (!Arc::ptr_eq(&self.direct_await, &old.direct_await)
+                && self.direct_await != old.direct_await)
+            || (!Arc::ptr_eq(&self.components, &old.components)
+                && self.components != old.components)
             || (!Arc::ptr_eq(&self.names, &old.names) && self.names != old.names)
             || self.bodies.len() != old.bodies.len()
         {
@@ -138,6 +141,39 @@ mod tests {
     use super::*;
     use crate::{BuildOptions, BuildRequest, BuildSession};
     use wake_common::MemoryFileSystem;
+
+    #[test]
+    fn component_table_follows_the_current_graph_and_preserves_old_snapshots() {
+        let fs = Arc::new(MemoryFileSystem::from_files([
+            ("index.js", "import './button.jsx';"),
+            ("button.jsx", "console.log('button');"),
+            ("plain.js", "console.log('plain');"),
+        ]));
+        let options = BuildOptions {
+            module_hot: true,
+            code_splitting: true,
+            tree_shaking: true,
+            ..Default::default()
+        };
+        let req = BuildRequest::new("index.js");
+        let mut session = BuildSession::new(fs.clone(), options.clone());
+        let first = session.build_current(req.clone());
+        let old = first.hot.as_ref().unwrap();
+        assert_eq!(old.components.as_ref(), "  var hotComponents = {1:1};\n");
+        assert!(first.bundle.contains(old.components.as_ref()));
+
+        fs.insert("index.js", "import './plain.js';");
+        session.invalidate_paths(&["index.js".into()], false);
+        let changed = session.build_current(req.clone());
+        let next = changed.hot.as_ref().unwrap();
+        assert_eq!(next.components.as_ref(), "  var hotComponents = {};\n");
+        assert!(next.replacement(old).is_none());
+        assert_eq!(
+            changed.bundle,
+            BuildSession::new(fs, options).build_current(req).bundle
+        );
+        assert_eq!(old.components.as_ref(), "  var hotComponents = {1:1};\n");
+    }
 
     #[test]
     fn unchanged_runtime_bindings_share_storage_across_edits() {

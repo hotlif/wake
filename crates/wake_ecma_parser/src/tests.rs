@@ -50,6 +50,19 @@ fn with_program(src: &str, f: impl FnOnce(&Program<'_>)) {
 }
 
 #[test]
+fn small_module_fits_in_one_arena_chunk() {
+    for source in [
+        "import './a'; report('loaded');",
+        "import './a'; import './b'; import './c'; console.log('loaded');",
+    ] {
+        with_program(source, |program| {
+            let bytes = program.body.bump().allocated_bytes_including_metadata();
+            assert!(bytes <= 512, "small module reserved {bytes} bytes");
+        });
+    }
+}
+
+#[test]
 fn empty_and_literals() {
     with_program("1; 'x'; true; null; 3.14;", |p| {
         assert_eq!(p.body.len(), 5);
@@ -1312,39 +1325,43 @@ fn automatic_jsx_development_runtime_preserves_unicode_source_location() {
 }
 
 #[test]
-fn automatic_jsx_development_columns_use_utf16_across_crlf() {
+fn automatic_jsx_development_columns_use_utf16_across_js_line_endings() {
     let interner = Interner::new();
-    let source = "const first = 1;\r\nconst emoji = '😀'; const view = <Box />;";
-    let output = parse_with(
-        source,
-        &interner,
-        SourceType::Tsx,
-        ParseOptions {
-            jsx_dev: true,
-            file_name: "src/view.tsx",
-            ..ParseOptions::default()
-        },
-    );
-    assert!(!output.has_errors(), "{:?}", output.diagnostics);
-    output.module.with_ast(|program| {
-        let view = call_expression(variable_initializer(program, &interner, "view"));
-        let source_object = view.arguments[4];
-        let Expression::NumberLiteral(line) =
-            object_property(source_object, &interner, "lineNumber")
-        else {
-            panic!("lineNumber must be numeric")
-        };
-        let Expression::NumberLiteral(column) =
-            object_property(source_object, &interner, "columnNumber")
-        else {
-            panic!("columnNumber must be numeric")
-        };
-        let opening = source.find("<Box").unwrap();
-        let line_start = source[..opening].rfind('\n').map_or(0, |index| index + 1);
-        let expected_column = source[line_start..opening].encode_utf16().count() as f64 + 1.0;
-        assert_eq!(line.value, 2.0);
-        assert_eq!(column.value, expected_column);
-    });
+    for separator in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+        let source = format!(
+            "const first = 1;{separator}const emoji = '{}'; const view = <Box />;",
+            "😀".repeat(200)
+        );
+        let output = parse_with(
+            &source,
+            &interner,
+            SourceType::Tsx,
+            ParseOptions {
+                jsx_dev: true,
+                file_name: "src/view.tsx",
+                ..ParseOptions::default()
+            },
+        );
+        assert!(!output.has_errors(), "{:?}", output.diagnostics);
+        output.module.with_ast(|program| {
+            let view = call_expression(variable_initializer(program, &interner, "view"));
+            let source_object = view.arguments[4];
+            let Expression::NumberLiteral(line) =
+                object_property(source_object, &interner, "lineNumber")
+            else {
+                panic!("lineNumber must be numeric")
+            };
+            let Expression::NumberLiteral(column) =
+                object_property(source_object, &interner, "columnNumber")
+            else {
+                panic!("columnNumber must be numeric")
+            };
+            // 200 supplementary characters occupy 400 UTF-16 code units.
+            let expected_column = "const emoji = ''; const view = ".len() as f64 + 400.0 + 1.0;
+            assert_eq!(line.value, 2.0, "separator {separator:?}");
+            assert_eq!(column.value, expected_column);
+        });
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
-use wake_common::Span;
+use wake_common::{FxHashSet, Span};
 use wake_ecma_ast::{UnaryOperator, VarKind};
 
 use crate::ConstVal;
@@ -1748,12 +1748,57 @@ fn descendant_is_deferred(program: &TypedProgram, mut node: NodeId, ancestor: No
     false
 }
 
+// Linear scans avoid building an index when either side of a lookup is small.
+pub(crate) const LINEAR_RETENTION_LIMIT: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OriginKey(pub(crate) IrOrigin);
+
+impl std::hash::Hash for OriginKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Only a bounded number of origin kinds can share an anchor. Equality
+        // still checks the complete origin, including its derivation or synthesis.
+        std::hash::Hash::hash(&self.0.anchor(), state);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Upper bound on candidates examined by repeated linear contains calls.
+    pub(crate) static LINEAR_ORIGIN_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn retain_live_dependencies(
     program: &TypedProgram,
     dependencies: &[TypedEditDependency],
 ) -> Result<Vec<TypedEditDependency>, TypedEditError> {
     if dependencies.is_empty() {
         return Ok(Vec::new());
+    }
+    if dependencies.len() > LINEAR_RETENTION_LIMIT && program.nodes().len() > LINEAR_RETENTION_LIMIT
+    {
+        // Index just the requested origins. Arena slots can outlive their
+        // syntax, so only a visit from the current root proves liveness.
+        let mut missing =
+            FxHashSet::with_capacity_and_hasher(dependencies.len(), Default::default());
+        for dependency in dependencies {
+            if dependency.origin.anchor().is_some() {
+                missing.insert(OriginKey(dependency.origin));
+            }
+        }
+        program.collect_subtree(
+            program.root(),
+            |_| true,
+            |node| {
+                missing.remove(&OriginKey(program.node(node)?.origin()));
+                None::<()>
+            },
+        )?;
+        return Ok(dependencies
+            .iter()
+            .filter(|dependency| !missing.contains(&OriginKey(dependency.origin)))
+            .cloned()
+            .collect());
     }
     let live_origins = program.collect_subtree(
         program.root(),
@@ -1763,17 +1808,12 @@ fn retain_live_dependencies(
     Ok(dependencies
         .iter()
         .filter(|dependency| {
-            origin_anchor(dependency.origin).is_none() || live_origins.contains(&dependency.origin)
+            #[cfg(test)]
+            LINEAR_ORIGIN_CANDIDATES.set(LINEAR_ORIGIN_CANDIDATES.get() + live_origins.len());
+            dependency.origin.anchor().is_none() || live_origins.contains(&dependency.origin)
         })
         .cloned()
         .collect())
-}
-
-const fn origin_anchor(origin: IrOrigin) -> Option<Span> {
-    match origin {
-        IrOrigin::Source(span) => Some(span),
-        IrOrigin::Derived { anchor, .. } | IrOrigin::Synthetic { anchor, .. } => anchor,
-    }
 }
 
 #[cfg(test)]

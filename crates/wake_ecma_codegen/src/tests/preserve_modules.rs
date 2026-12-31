@@ -69,7 +69,9 @@ fn preserved_commonjs_retains_import_and_require_edge_kinds_for_one_specifier() 
             "{generated}"
         );
         assert!(
-            generated.contains("Promise.resolve(require(\"import:dual\"))"),
+            generated.contains("Promise.resolve().then(function()")
+                && generated.contains("return require(\"import:dual\")")
+                && generated.matches("require(\"import:dual\")").count() == 2,
             "{generated}"
         );
         assert!(

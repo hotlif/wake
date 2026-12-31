@@ -1,6 +1,7 @@
 //! Owned, single-consumer edges for graphs whose shape is discovered at run time.
 use super::{Executor, context};
 use crossbeam_queue::ArrayQueue;
+use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, OnceLock, mpsc};
 use wake_common::progress::ProgressContext;
@@ -48,6 +49,14 @@ impl<T> Edge<T> {
 }
 
 pub struct Flow<T>(Arc<Edge<T>>);
+
+impl<T> Flow<T> {
+    /// The unique consumer still owns this handle, so only the producer
+    /// can have deposited its half. Readiness includes a captured panic.
+    pub fn is_ready(&self) -> bool {
+        !self.0.slot.is_empty()
+    }
+}
 
 /// Single-use producer for a result supplied by an external event loop.
 /// Abandoning the event must resolve the edge as well.
@@ -201,6 +210,28 @@ impl<T: Send + 'static> Flow<T> {
     }
 }
 
+impl<T: Send + 'static, U: Send + 'static> Flow<ControlFlow<T, U>> {
+    /// A producer can return the final value directly or request work on
+    /// another lane. Only the latter needs to enqueue a continuation.
+    pub fn then_pending(
+        self,
+        pool: Arc<Executor>,
+        job: impl FnOnce(U) -> T + Send + 'static,
+    ) -> Flow<T> {
+        let output = Flow::new();
+        let edge = output.0.clone();
+        let context = ProgressContext::capture();
+        self.deliver(move |r| match r {
+            Ok(ControlFlow::Break(value)) => edge.arrive(Half::Value(Ok(value))),
+            Ok(ControlFlow::Continue(work)) => {
+                schedule(&pool, false, context, edge, move || job(work))
+            }
+            Err(panic) => edge.arrive(Half::Value(Err(panic))),
+        });
+        output
+    }
+}
+
 /// The host owns the admission window. Finished jobs never depend on a
 /// consumer draining the queue. Dropping a run drains its in-flight effects.
 pub struct Completions<T> {
@@ -345,6 +376,38 @@ mod event_tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
+    fn conditional_handoff_forwards_ready_results_and_panics() {
+        use std::ops::ControlFlow::{self, Break, Continue};
+        use std::sync::Arc;
+        let pool = Arc::new(super::Executor::new(1));
+        let ready = pool
+            .start(|| Break(42))
+            .then_pending(pool.clone(), |_: ()| unreachable!());
+        assert_eq!(ready.finish(), 42);
+        let work = pool
+            .start(|| Continue(21))
+            .then_pending(pool.clone(), |n| n * 2);
+        assert_eq!(work.finish(), 42);
+        for upstream in [true, false] {
+            let failure = pool
+                .start(move || -> ControlFlow<(), ()> {
+                    if upstream {
+                        panic!("before")
+                    }
+                    Continue(())
+                })
+                .then_pending(pool.clone(), |_| panic!("after"));
+            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| failure.finish()))
+                .expect_err("worker panic must reach the original consumer");
+            assert_eq!(
+                error.downcast_ref::<&str>(),
+                Some(&if upstream { "before" } else { "after" })
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn worker_hands_off_reserved_output_without_waiting() {
         use std::sync::Arc;
         let pool = Arc::new(super::Executor::new(1));
@@ -354,6 +417,16 @@ mod event_tests {
         pool.start(move || producer.schedule_background(&exec, || 21))
             .finish();
         assert_eq!(doubled.finish(), 42);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn readiness_preserves_the_single_consumer() {
+        let (producer, result) = Flow::pending(|| 0);
+        assert!(!result.is_ready());
+        producer.complete(42);
+        assert!(result.is_ready());
+        assert_eq!(result.finish(), 42);
     }
 
     #[test]
@@ -390,7 +463,7 @@ mod event_tests {
                 background
             })
             .finish();
-        assert!((1..=32).contains(&background.finish()));
+        assert!((1..=8).contains(&background.finish()));
     }
 
     #[test]

@@ -1145,11 +1145,8 @@ fn test_federation_options(container_name: &str) -> FederationBuildOptions {
     }
 }
 
-fn publication_snapshot(
-    bundle: &str,
-    previous: Option<&federation::FederationSnapshot>,
-) -> federation::FederationSnapshot {
-    let output = BuildOutput {
+fn publication_output(bundle: &str) -> BuildOutput {
+    BuildOutput {
         bundle: bundle.to_owned(),
         module_count: 1,
         updated_module_count: 1,
@@ -1173,7 +1170,14 @@ fn publication_snapshot(
         }],
         entry_chunk: 0,
         assets: Vec::new(),
-    };
+    }
+}
+
+fn publication_snapshot(
+    bundle: &str,
+    previous: Option<&federation::FederationSnapshot>,
+) -> federation::FederationSnapshot {
+    let output = publication_output(bundle);
     federation::FederationSnapshot::assemble(
         &FederationBuildOptions {
             enabled: true,
@@ -1196,6 +1200,113 @@ fn publication_snapshot(
 }
 
 #[test]
+fn published_files_share_compiler_storage_and_pin_their_generation() {
+    let mut output = publication_output("const entry = '🍃';");
+    output.chunks[0].source_map = Some("entry map".into());
+    output.chunks.push(OutputChunk {
+        file_name: "lazy.js".into(),
+        code: "const lazy = true;".into(),
+        chunk_id: 1,
+        is_entry: false,
+        source_map: Some("lazy map".into()),
+        ..output.chunks[0].clone()
+    });
+    output.assets.push(wake_bundler::OutputAsset {
+        file_name: "blob.bin".into(),
+        bytes: vec![17; 1 << 20],
+        is_css: false,
+        owner_module_ids: vec![0],
+        unscoped_css_owner_module_ids: vec![],
+    });
+    let output = Arc::new(output);
+    let bundle = bundle_state_from_output(&output);
+    let files = [
+        (
+            bundle.js.as_ptr(),
+            output.bundle.as_ptr(),
+            output.bundle.len(),
+        ),
+        (
+            bundle.maps["bundle.js.map"].ready().as_ptr(),
+            output.entry().source_map.as_ref().unwrap().as_ptr(),
+            9,
+        ),
+        (
+            bundle.chunks["lazy.js"].as_ptr(),
+            output.chunks[1].code.as_ptr(),
+            output.chunks[1].code.len(),
+        ),
+        (
+            bundle.maps["lazy.js.map"].ready().as_ptr(),
+            output.chunks[1].source_map.as_ref().unwrap().as_ptr(),
+            8,
+        ),
+        (
+            bundle.assets["blob.bin"].as_ptr(),
+            output.assets[0].bytes.as_ptr(),
+            output.assets[0].bytes.len(),
+        ),
+    ];
+    let copied_bytes: usize = files
+        .iter()
+        .filter(|(view, source, _)| view != source)
+        .map(|(_, _, len)| *len)
+        .sum();
+    assert_eq!(copied_bytes, 0);
+    let weak = Arc::downgrade(&output);
+    let response = bundle.assets["blob.bin"].clone();
+    assert_eq!(response.as_ptr(), output.assets[0].bytes.as_ptr());
+    drop(bundle);
+    drop(output);
+    assert!(weak.upgrade().is_some());
+    assert_eq!(response[0], 17);
+    drop(response);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn repeated_shared_publications_release_generations_after_the_last_reader() {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let mut session = BuildSession::new(
+        fs.clone(),
+        BundlerBuildOptions {
+            module_hot: true,
+            source_map: true,
+            ..Default::default()
+        },
+    );
+    let mut published = PublishedMountGeneration::default();
+    let mut generations = Vec::new();
+    let mut slow_reader = None;
+    for id in 0..64 {
+        fs.insert("index.js", format!("console.log('edit-{id}');"));
+        session.invalidate_paths(&["index.js".into()], false);
+        let (output, deferred) = session.build_for_dev_server_shared(BuildRequest::new("index.js"));
+        assert!(!output.has_errors(), "{:?}", output.diagnostics);
+        generations.push(Arc::downgrade(&output));
+        let mut bundle = bundle_state_from_output(&output);
+        bundle.deferred = deferred;
+        published.install(PublishedMountCandidate {
+            bundle,
+            html: id.to_string(),
+            federation: None,
+        });
+        if id == 0 {
+            slow_reader = Some(published.bundle.maps["bundle.js.map"].ready().clone());
+        }
+        drop(output);
+        for (index, generation) in generations.iter().enumerate() {
+            assert_eq!(generation.upgrade().is_some(), index == 0 || index == id);
+        }
+    }
+    drop(slow_reader);
+    assert!(generations[0].upgrade().is_none());
+    drop(published);
+    drop(session);
+    assert!(generations.iter().all(|item| item.upgrade().is_none()));
+}
+
+#[test]
 fn published_mount_generation_never_exposes_crossed_bundle_and_manifest() {
     let first_snapshot = publication_snapshot("bundle-first", None);
     let second_snapshot = publication_snapshot("bundle-second", Some(&first_snapshot));
@@ -1206,7 +1317,7 @@ fn published_mount_generation_never_exposes_crossed_bundle_and_manifest() {
     let published = Arc::new(RwLock::new(PublishedMountGeneration::default()));
     let _ = published.write().unwrap().install(PublishedMountCandidate {
         bundle: BundleState {
-            js: "bundle-first".to_owned(),
+            js: "bundle-first".into(),
             ..BundleState::default()
         },
         html: "first".to_owned(),
@@ -1231,7 +1342,7 @@ fn published_mount_generation_never_exposes_crossed_bundle_and_manifest() {
                 .unwrap()
                 .install(PublishedMountCandidate {
                     bundle: BundleState {
-                        js: bundle.to_owned(),
+                        js: bundle.into(),
                         ..BundleState::default()
                     },
                     html: bundle.to_owned(),
@@ -1252,7 +1363,7 @@ fn published_mount_generation_never_exposes_crossed_bundle_and_manifest() {
             .manifest
             .build_id
             .as_str();
-        match generation.bundle.js.as_str() {
+        match std::str::from_utf8(&generation.bundle.js).unwrap() {
             "bundle-first" => assert_eq!(build_id, first_build_id),
             "bundle-second" => assert_eq!(build_id, second_build_id),
             bundle => panic!("unexpected bundle `{bundle}`"),
@@ -1384,7 +1495,11 @@ fn style_update_requires_a_single_changed_entry_link_and_identical_other_outputs
         html: render_dev_html(&[name.to_owned()], "<head></head>", "/app/", None, false),
         bundle: BundleState {
             entry_style: Some(name.to_owned()),
-            assets: [(name.to_owned(), vec![0]), ("icon.svg".into(), vec![1])].into(),
+            assets: [
+                (name.to_owned(), vec![0].into()),
+                ("icon.svg".into(), vec![1].into()),
+            ]
+            .into(),
             ..Default::default()
         },
         ..Default::default()
@@ -1398,9 +1513,11 @@ fn style_update_requires_a_single_changed_entry_link_and_identical_other_outputs
     assert_eq!(update["to"], "/app/b.css");
     assert!(style_update(&old, &old.bundle, &old.html, "/app/").is_none());
     for change in [
-        |old: &mut PublishedMountGeneration| old.bundle.js.push('x'),
+        |old: &mut PublishedMountGeneration| old.bundle.js = "x".into(),
         |old: &mut PublishedMountGeneration| old.html.push('x'),
-        |old: &mut PublishedMountGeneration| old.bundle.assets.get_mut("icon.svg").unwrap().push(2),
+        |old: &mut PublishedMountGeneration| {
+            *old.bundle.assets.get_mut("icon.svg").unwrap() = vec![1, 2].into()
+        },
         |old: &mut PublishedMountGeneration| old.bundle.error = Some("failed".into()),
         |old: &mut PublishedMountGeneration| old.bundle.entry_style = None,
         |old: &mut PublishedMountGeneration| old.html.push_str(&old.html.clone()),
@@ -2634,6 +2751,19 @@ fn lazy_mounts_build_once_and_route_by_the_longest_base_path() {
     assert!(first.contains("window.__WAKE_MOUNT__=\"rc-grid\""));
     assert!(second.starts_with("HTTP/1.1 200"), "{second}");
     assert!(second.contains("__workspace_marker"));
+    let source_map = second
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("SourceMap")
+                .then_some(value.trim())
+        })
+        .expect("mounted script advertises a map");
+    assert!(source_map.starts_with("/components/rc-grid/workbench/bundle.js.map?wake_map="));
+    let response = http_get(port, source_map);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("__workspace_marker"));
+    assert!(!response.contains("__site_marker"));
 
     let missing = http_get(port, "/components/rc-grid/workbench/missing.js");
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
@@ -3488,9 +3618,11 @@ fn module_patch_requires_same_graph_and_single_changed_factory() {
     );
     let mut build = |files: &[&str]| {
         session.invalidate_paths(&files.iter().map(PathBuf::from).collect::<Vec<_>>(), false);
-        let out = session.build_current_ref(BuildRequest::new("index.js"));
+        let (out, deferred) = session.build_for_dev_server_shared(BuildRequest::new("index.js"));
         assert!(!out.has_errors(), "{:?}", out.diagnostics);
-        bundle_state_from_output(out)
+        let mut bundle = bundle_state_from_output(&out);
+        bundle.deferred = deferred;
+        bundle
     };
     let mut prior = PublishedMountGeneration {
         bundle: build(&[]),
@@ -3540,15 +3672,21 @@ fn module_patch_awaits_imports_but_never_replays_direct_top_level_await() {
     );
     let mut build = |files: &[&str]| {
         session.invalidate_paths(&files.iter().map(PathBuf::from).collect::<Vec<_>>(), false);
-        let out = session.build_current_ref(BuildRequest::new("index.js"));
+        let (out, deferred) = session.build_for_dev_server_shared(BuildRequest::new("index.js"));
         assert!(!out.has_errors(), "{:?}", out.diagnostics);
-        bundle_state_from_output(out)
+        let mut bundle = bundle_state_from_output(&out);
+        bundle.deferred = deferred;
+        bundle
     };
     let mut prior = PublishedMountGeneration {
         bundle: build(&[]),
         ..Default::default()
     };
-    assert!(prior.bundle.js.contains("module.hot.discover"));
+    assert!(
+        std::str::from_utf8(prior.bundle.entry_source())
+            .unwrap()
+            .contains("module.hot.discover")
+    );
     fs.insert(
         "page.tsx",
         "import './guard.js'; export function Counter(){return 2}",
@@ -3567,8 +3705,8 @@ fn style_update_allows_only_one_runtime_sheet_reference() {
     let build = |file: &str| PublishedMountGeneration {
         bundle: BundleState {
             runtime_style: Some(file.into()),
-            js: format!(r#"Object.assign(W.s, {{1:["{file}"]}});"#),
-            assets: [(file.to_owned(), vec![0])].into(),
+            js: format!(r#"Object.assign(W.s, {{1:["{file}"]}});"#).into(),
+            assets: [(file.to_owned(), vec![0].into())].into(),
             ..Default::default()
         },
         ..Default::default()
@@ -3577,12 +3715,15 @@ fn style_update_allows_only_one_runtime_sheet_reference() {
     let mut next = build("b.css").bundle;
     assert!(style_update(&old, &next, "", "/").is_some());
     assert!(style_update(&old, &next, "new", "/").is_none());
-    next.js.push_str("console.log(1)");
+    let append = |bundle: &mut BundleState, suffix: &str| {
+        bundle.js = [bundle.js.as_ref(), suffix.as_bytes()].concat().into();
+    };
+    append(&mut next, "console.log(1)");
     assert!(style_update(&old, &next, "", "/").is_none());
     let mut old = old;
-    old.bundle.js.push_str(r#""a.css""#);
+    append(&mut old.bundle, r#""a.css""#);
     let mut next = build("b.css").bundle;
-    next.js.push_str(r#""a.css""#);
+    append(&mut next, r#""a.css""#);
     assert!(style_update(&old, &next, "", "/").is_none());
 }
 
@@ -3654,4 +3795,188 @@ fn paged_responses_pin_generation_and_keep_normal_build_filenames() {
         assert_eq!(&body[..], original.code.as_bytes());
         assert!(!chunk.is_materialized());
     }
+}
+
+#[test]
+fn a10_late_cancelled_and_failed_fragment_writes_preserve_complete_generations() {
+    let fs = Arc::new(MemoryFileSystem::default());
+    let mut entry = String::new();
+    for id in 0..1024 {
+        entry.push_str(&format!("import './m{id}.js';"));
+        fs.insert(format!("m{id}.js"), format!("console.log({id});"));
+    }
+    fs.insert("index.js", entry);
+    let mut session = BuildSession::new(
+        fs.clone(),
+        BundlerBuildOptions {
+            module_hot: true,
+            code_splitting: true,
+            source_map: true,
+            ..Default::default()
+        },
+    );
+    let mut build = |label: &str| {
+        fs.insert("m0.js", format!("console.log('{label}');"));
+        session.invalidate_paths(&["m0.js".into()], false);
+        let (out, deferred) = session.build_for_dev_server_shared(BuildRequest::new("index.js"));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let mut bundle = bundle_state_from_output(&out);
+        bundle.deferred = deferred;
+        assert_eq!(bundle.deferred.as_ref().unwrap().id(), 0);
+        PublishedMountCandidate {
+            bundle,
+            html: label.into(),
+            federation: None,
+        }
+    };
+    let first = build("first");
+    let old = first.bundle.deferred.clone().unwrap();
+    let retained_map = first.bundle.maps["bundle.js.map"].ready().clone();
+    let published = Arc::new(RwLock::new(PublishedMountGeneration::default()));
+    published.write().unwrap().install(first);
+    let failed = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(StopSignal::new());
+    let lease = WatchBackendLease::new(1, failed.clone(), stop.clone());
+    let late = build("late");
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let writer = {
+        let lease = lease.clone();
+        let published = published.clone();
+        std::thread::spawn(move || {
+            // Stop the producer immediately before its final fragment.
+            let pending = late.bundle.deferred.as_ref().unwrap();
+            let mut index = 0;
+            while pending.part(index + 1).is_some() {
+                index += 1;
+            }
+            ready_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            assert!(pending.part(index).is_some());
+            commit_watch_backend_publication(&lease, None, RefreshOutcome::Committed, || {
+                published.write().unwrap().install(late)
+            })
+        })
+    };
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut partial = vec![0; old.byte_len() - 1];
+    assert_eq!(
+        old.write_to(&mut partial[..]).unwrap_err().kind(),
+        std::io::ErrorKind::WriteZero
+    );
+    assert_eq!(published.read().unwrap().html, "first");
+
+    lease.revoke();
+    let current = WatchBackendLease::new(2, failed, stop.clone());
+    let latest = build("latest");
+    let expected_map = latest.bundle.maps["bundle.js.map"].ready().clone();
+    current
+        .commit(|| published.write().unwrap().install(latest))
+        .unwrap();
+    resume_tx.send(()).unwrap();
+    assert!(matches!(
+        writer.join().unwrap(),
+        Err(WatchCommitRejected::BackendLost)
+    ));
+
+    let cancelled = build("cancelled");
+    stop.request();
+    assert!(matches!(
+        current.commit(|| published.write().unwrap().install(cancelled)),
+        Err(WatchCommitRejected::Stopped)
+    ));
+    let snapshot = published.read().unwrap();
+    assert_eq!(snapshot.html, "latest");
+    assert_eq!(snapshot.bundle.maps["bundle.js.map"].ready(), &expected_map);
+    assert_ne!(retained_map, expected_map);
+    for (chunk, label) in [
+        (&old, "first"),
+        (snapshot.bundle.deferred.as_ref().unwrap(), "latest"),
+    ] {
+        let mut bytes = Vec::new();
+        chunk.write_to(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), chunk.byte_len());
+        assert!(String::from_utf8(bytes).unwrap().contains(label));
+        assert!(!chunk.is_materialized());
+    }
+}
+
+#[test]
+fn delayed_source_map_request_resolves_the_generation_that_served_the_script() {
+    use actix_web::test::{TestRequest, call_service, init_service, read_body};
+    actix_web::rt::System::new().block_on(async {
+        let published = Arc::new(RwLock::new(PublishedMountGeneration::default()));
+        let mount = Arc::new(MountedAppState {
+            name: None,
+            base_path: "/app/".into(),
+            published: published.clone(),
+            public_dir: PathBuf::new(),
+            federation_tx: broadcast::channel(1).0,
+            loading: Arc::new(MountLoadingState::new(
+                0,
+                MountLoadPhase::Loaded,
+                mpsc::channel().0,
+            )),
+        });
+        let state = AppState {
+            mounts: Arc::new(vec![mount]),
+            tx: broadcast::channel(1).0,
+            proxies: Arc::new(Vec::new()),
+            stop: Arc::new(StopSignal::new()),
+        };
+        let app = init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .default_service(web::route().to(serve_default)),
+        )
+        .await;
+        let install = |label: &'static str| {
+            let bytes = web::Bytes::from_static(label.as_bytes());
+            published.write().unwrap().install(PublishedMountCandidate {
+                bundle: BundleState {
+                    js: bytes.clone(),
+                    chunks: [("lazy.js".into(), bytes.clone())].into(),
+                    maps: [
+                        ("bundle.js.map".into(), MapBody::Ready(bytes.clone())),
+                        ("lazy.js.map".into(), MapBody::Ready(bytes)),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+                html: String::new(),
+                federation: None,
+            });
+        };
+        install("first");
+        let mut urls = Vec::new();
+        for route in ["/app/bundle.js", "/app/lazy.js"] {
+            let script = call_service(&app, TestRequest::get().uri(route).to_request()).await;
+            urls.push(
+                script
+                    .headers()
+                    .get("SourceMap")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            assert_eq!(read_body(script).await, "first");
+        }
+        install("second");
+        for url in &urls {
+            let map = call_service(&app, TestRequest::get().uri(url).to_request()).await;
+            assert_eq!(read_body(map).await, "first", "{url}");
+        }
+        install("third");
+        for url in &urls {
+            let map = call_service(&app, TestRequest::get().uri(url).to_request()).await;
+            assert_eq!(map.status(), actix_web::http::StatusCode::GONE, "{url}");
+        }
+        let current = call_service(
+            &app,
+            TestRequest::get().uri("/app/bundle.js.map").to_request(),
+        )
+        .await;
+        assert_eq!(read_body(current).await, "third");
+    });
 }

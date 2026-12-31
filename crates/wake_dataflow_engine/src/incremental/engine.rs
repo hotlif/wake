@@ -24,13 +24,12 @@
 //! （`tests/loom_single_flight.rs`），端到端语义由并发对拍压测覆盖。引擎本体不提供抢占任意
 //! 正在执行任务的通用 generation 取消，产品层在构建安全点协作取消。
 
-use arc_swap::ArcSwap;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod storage;
-use storage::{Inputs, Slot, Tasks};
+use storage::{Inputs, Published, Slot, Tasks};
 
 use crossbeam_utils::CachePadded;
 use wake_common::Hash64;
@@ -45,10 +44,14 @@ type AnyValue = Arc<dyn Any + Send + Sync>;
 /// 重算器：无参闭包，产出 `(擦除值, 指纹)`。深校验递归到某依赖需重算时调用它。
 type Recompute = Arc<dyn Fn() -> (AnyValue, Hash64) + Send + Sync>;
 
-/// 分片数（2 的幂，便于按位取模）。
+/// Each active partition owns an append buffer and up to two index pages.
+/// Keep the initial working set small for sparse generations. The mask only
+/// selects storage, never identity. Colliding task IDs retain separate slots.
 // Miri interprets every empty partition on each fork. Keep multiple shards
 // and exercise collisions without paying for the production capacity.
-const SHARD_COUNT: usize = if cfg!(miri) { 4 } else { 128 };
+const SHARD_COUNT: usize = if cfg!(miri) { 4 } else { 64 };
+const _: () = assert!(SHARD_COUNT.is_power_of_two());
+
 /// A value fingerprinted on a worker, before the driver publishes a revision.
 /// The fingerprint must always travel with the exact value that produced it.
 pub struct PreparedInput<T> {
@@ -78,15 +81,50 @@ struct InputCell {
     changed_at: Revision,
 }
 
+// A parser typically reads just one source cell. Avoid allocating and
+// retiring a separate edge buffer until a second distinct read occurs.
+#[derive(Clone, Default)]
+enum DirectDeps {
+    #[default]
+    Empty,
+    One(RawVc),
+    Many(Vec<RawVc>),
+}
+
+impl DirectDeps {
+    fn as_slice(&self) -> &[RawVc] {
+        match self {
+            Self::Empty => &[],
+            Self::One(first) => std::slice::from_ref(first),
+            Self::Many(edges) => edges,
+        }
+    }
+
+    fn record(&mut self, raw: RawVc) {
+        match self {
+            Self::Empty => *self = Self::One(raw),
+            Self::One(first) if *first != raw => {
+                let mut edges = Vec::with_capacity(4);
+                edges.extend([*first, raw]);
+                *self = Self::Many(edges);
+            }
+            Self::Many(edges) if !edges.contains(&raw) => edges.push(raw),
+            _ => {}
+        }
+    }
+}
+
 /// 派生任务的记忆条目。`changed_at` 是早期截断的关键量：重算后指纹未变则不推进它。
 #[derive(Clone)]
 struct Memo {
     // Published with the first result by the owner. One-shot tasks never replay.
     recompute: Option<Recompute>,
-    value: AnyValue,
+    // A quiescent graph can retire the output while preserving a handle's
+    // callback and change history. Empty memos never pass deep verification.
+    value: Option<AnyValue>,
     fingerprint: Hash64,
     changed_at: Revision,
-    deps: Vec<RawVc>,
+    deps: DirectDeps,
 }
 
 /// [`Engine::release_one_shot`] 已转移并析构的瞬态状态数量。
@@ -99,7 +137,8 @@ pub struct OneShotReleaseStats {
     pub input_cells: usize,
     pub memo_entries: usize,
     pub recomputer_entries: usize,
-    /// Retained for metrics compatibility. The actor runtime has no per-task mutexes.
+    /// Legacy task execution locks. A slot protects only its payload, never
+    /// execution of a task or verification of its dependencies.
     pub task_locks: usize,
     pub drop_batches: usize,
 }
@@ -124,7 +163,7 @@ thread_local! {
     /// 当前线程绑定的引擎（`Engine::enter` 期间有效）。
     static CURRENT: Cell<*const Engine> = const { Cell::new(std::ptr::null()) };
     /// 依赖收集栈：每层对应本线程正在执行的一个任务体。每 worker 线程一份。
-    static DEP_STACK: RefCell<Vec<Vec<RawVc>>> = const { RefCell::new(Vec::new()) };
+    static DEP_STACK: RefCell<Vec<DirectDeps>> = const { RefCell::new(Vec::new()) };
     /// 本线程当前正在处理（深校验/重算中）的任务栈，
     /// 用于同线程循环依赖检测（并发模型下每个请求在单线程内 DFS 展开子树，环必在同线程出现）。
     static ACTIVE: RefCell<Vec<TaskId>> = const { RefCell::new(Vec::new()) };
@@ -184,10 +223,8 @@ pub fn query_with_status<T: TaskOutput>(
 
 fn record_dependency(raw: RawVc) {
     DEP_STACK.with(|s| {
-        if let Some(top) = s.borrow_mut().last_mut()
-            && !top.contains(&raw)
-        {
-            top.push(raw);
+        if let Some(top) = s.borrow_mut().last_mut() {
+            top.record(raw);
         }
     });
 }
@@ -201,16 +238,64 @@ impl Engine {
     /// shared instrumentation separately. Exclusive access prevents snapshotting an active graph.
     pub fn fork(&mut self) -> Self {
         assert!(!self.one_shot, "one-shot graphs cannot be forked");
-        let next = Self::new();
+        let mut next = Self::new();
         next.revision.store(self.revision(), Ordering::Relaxed);
-        for (i, cell) in &self.inputs.cells {
-            let index = next.inputs.cells.push(ArcSwap::from(cell.load_full()));
-            debug_assert_eq!(i, index);
-        }
-        self.tasks.copy_into(&next.tasks);
+        self.inputs.retained.fork_into(&next.inputs.retained);
+        self.tasks.fork_into(&mut next.tasks);
         next.incremental
             .store(self.is_incremental(), Ordering::Relaxed);
         next
+    }
+
+    /// Drop a stale derived value between query waves. Keep its stable slot,
+    /// callback and change history so even a direct read through an existing
+    /// handle can reconstruct it. Current values, inputs and one-shot graphs
+    /// are ineligible. A fork or active reader keeps its own immutable value.
+    pub fn retire_stale_value<T>(&mut self, vc: Vc<T>) -> bool {
+        self.retire_memo(vc.raw(), false)
+    }
+
+    /// Equivalent to [`Self::retire_stale_value`] for a known query key.
+    /// A cache owner need not evaluate a discarded query to recover its handle.
+    pub fn retire_stale_task(&mut self, id: TaskId) -> bool {
+        self.retire_memo(RawVc::Task(id), false)
+    }
+
+    /// Best-effort eviction for routine cache maintenance. Unlike explicit
+    /// retirement, never copy a shared index just to discard a memo.
+    pub fn retire_local_stale_value<T>(&mut self, vc: Vc<T>) -> bool {
+        self.retire_memo(vc.raw(), true)
+    }
+
+    fn retire_memo(&mut self, raw: RawVc, local_only: bool) -> bool {
+        let RawVc::Task(id) = raw else {
+            return false;
+        };
+        if self.one_shot {
+            return false;
+        }
+        let revision = self.revision();
+        let Some(slot) = self.tasks.retirement_slot(id, local_only) else {
+            return false;
+        };
+        let Some(claim) = slot.claim(revision) else {
+            return false;
+        };
+        if claim.previous() == 0 {
+            return false;
+        }
+        let old = slot.memo.with(Clone::clone).expect("verified task");
+        claim.commit(
+            0,
+            Some(Memo {
+                recompute: old.recompute.clone(),
+                value: None,
+                fingerprint: old.fingerprint,
+                changed_at: old.changed_at,
+                deps: DirectDeps::Empty,
+            }),
+        );
+        true
     }
 
     pub fn new() -> Engine {
@@ -238,6 +323,42 @@ impl Engine {
         Self::with_mode(true)
     }
 
+    /// Retire a quiescent session into the host's existing completion window.
+    /// The host must reserve at least one slot and drain the window before
+    /// returning. A concurrent owner retains the entire usable graph.
+    #[cfg(not(loom))]
+    pub fn retire(
+        self: Arc<Self>,
+        pool: &Executor,
+        pending: &mut crate::worker::flow::Completions<()>,
+    ) {
+        let capacity = pending.available();
+        assert!(capacity > 0, "retiring an engine needs a completion slot");
+        if capacity == 1 || pool.num_threads() == 1 {
+            pending.push(pool.start(move || drop(self)));
+            return;
+        }
+        let engine = match Arc::try_unwrap(self) {
+            Ok(engine) => engine,
+            Err(shared) => {
+                pending.push(pool.start(move || drop(shared)));
+                return;
+            }
+        };
+        // Move whole partitions. Visiting their entries or copying each input
+        // on the driver would serialize retirement before any worker starts.
+        let mut partitions = engine.tasks.0.into_vec();
+        let width = partitions
+            .len()
+            .div_ceil((capacity - 1).min(pool.num_threads()));
+        while partitions.len() > width {
+            let group = partitions.split_off(partitions.len() - width);
+            pending.push(pool.start(move || drop(group)));
+        }
+        pending.push(pool.start(move || drop(partitions)));
+        pending.push(pool.start(move || drop(engine.inputs)));
+    }
+
     /// 终结瞬态引擎，并在现有工作窃取执行器上并行析构其任务图。
     ///
     /// 这是一个**消费型安全点**：调用方必须已经 join 所有 query，并把最后一个
@@ -245,7 +366,7 @@ impl Engine {
     /// 任一 worker、宿主或并发请求仍持有强引用时，本方法会在移动任何状态前 panic。
     /// 普通 red-green/session 引擎也会被拒绝，因其 memo 与 input 必须跨 generation 保留。
     ///
-    /// 成功后先把 input 与 128 个 任务 分片移成独立批次，再由
+    /// 成功后先把 input 与各个任务分片移成独立批次，再由
     /// `executor` 并行 drop。方法会等待全部批次完成后返回，因此返回即代表瞬态状态已经
     /// 释放；消费掉 Engine 也使旧 [`Vc`] 无法再被误读。
     #[cfg(not(loom))]
@@ -371,11 +492,16 @@ impl Engine {
             value.fingerprint()
         };
         let now = self.revision.load(Ordering::Acquire);
-        let idx = self.inputs.cells.push(ArcSwap::from_pointee(InputCell {
+        let cell = Published::new(InputCell {
             value: Arc::new(value),
             fingerprint,
             changed_at: now,
-        }));
+        });
+        let idx = if self.one_shot {
+            self.inputs.cells.push(cell)
+        } else {
+            self.inputs.retained.push(cell)
+        };
         Vc::from_raw(RawVc::Input(idx.try_into().expect("input index overflow")))
     }
 
@@ -423,11 +549,11 @@ impl Engine {
             return self.inputs.set_once(i, Arc::new(value));
         }
         let fingerprint = fingerprint.unwrap_or_else(|| value.fingerprint());
-        let cell = &self.inputs.cells[i];
-        if cell.load().fingerprint != fingerprint {
+        let cell = self.inputs.retained.cell(i);
+        if cell.with(|input| input.fingerprint) != fingerprint {
             let changed_at =
                 *revision.get_or_insert_with(|| self.revision.fetch_add(1, Ordering::AcqRel) + 1);
-            cell.store(Arc::new(InputCell {
+            drop(cell.swap(InputCell {
                 value: Arc::new(value),
                 fingerprint,
                 changed_at,
@@ -448,7 +574,7 @@ impl Engine {
         record_dependency(raw);
         let value = match raw {
             RawVc::Input(_) => self.value_of(raw),
-            RawVc::Task(id) => self.verified(id, |memo| memo.value.clone()),
+            RawVc::Task(id) => self.verified(id, |memo| memo.value.clone().expect("verified task")),
         };
         value
             .downcast::<T>()
@@ -478,10 +604,10 @@ impl Engine {
                 claim.commit(
                     now,
                     Some(Memo {
-                        value: Arc::new(compute()),
+                        value: Some(Arc::new(compute())),
                         fingerprint: 0,
                         changed_at: now,
-                        deps: Vec::new(),
+                        deps: DirectDeps::Empty,
                         recompute: None,
                     }),
                 );
@@ -504,7 +630,8 @@ impl Engine {
         if !slot.current(now) {
             self.verify(id, slot, now, || panic!("missing task {id:?}"));
         }
-        read(slot.memo.load().as_deref().expect("published memo"))
+        slot.memo
+            .with(|memo| read(memo.as_deref().expect("published memo")))
     }
 
     fn check_cycle(id: TaskId) {
@@ -528,9 +655,10 @@ impl Engine {
         };
         ACTIVE.with(|a| a.borrow_mut().push(id));
         let _active = ActiveGuard;
-        let snapshot = slot.memo.load_full();
+        let snapshot = slot.memo.with(Clone::clone);
         if let Some(memo) = &snapshot
-            && self.deep_verify(&memo.deps, claim.previous())
+            && memo.value.is_some()
+            && self.deep_verify(memo.deps.as_slice(), claim.previous())
         {
             claim.commit(now, None);
             return false;
@@ -547,7 +675,7 @@ impl Engine {
         claim.commit(
             now,
             Some(Memo {
-                value,
+                value: Some(value),
                 fingerprint,
                 changed_at,
                 deps,
@@ -558,7 +686,7 @@ impl Engine {
     }
 
     /// 执行任务体，返回 `(擦除值, 指纹, 本次读到的直接依赖)`。
-    fn execute(&self, recompute: &Recompute) -> (AnyValue, Hash64, Vec<RawVc>) {
+    fn execute(&self, recompute: &Recompute) -> (AnyValue, Hash64, DirectDeps) {
         self.exec_count.fetch_add(1, Ordering::Relaxed);
         struct Dependencies;
         impl Drop for Dependencies {
@@ -568,7 +696,7 @@ impl Engine {
                 });
             }
         }
-        DEP_STACK.with(|s| s.borrow_mut().push(Vec::new()));
+        DEP_STACK.with(|s| s.borrow_mut().push(DirectDeps::Empty));
         let guard = Dependencies;
         let (value, fingerprint) = recompute();
         let deps = DEP_STACK.with(|s| std::mem::take(s.borrow_mut().last_mut().unwrap()));
@@ -593,15 +721,26 @@ impl Engine {
     /// `raw` 的值自 revision `since` 起是否可能变化。
     fn maybe_changed_since(&self, raw: RawVc, since: Revision) -> bool {
         match raw {
-            RawVc::Input(i) => self.inputs.cells[i as usize].load().changed_at > since,
+            RawVc::Input(i) => self
+                .inputs
+                .retained
+                .cell(i as usize)
+                .with(|input| input.changed_at > since),
             RawVc::Task(id) => self.verified(id, |memo| memo.changed_at) > since,
         }
     }
 
     fn value_of(&self, raw: RawVc) -> AnyValue {
         match raw {
-            RawVc::Input(i) => self.inputs.cells[i as usize].load().value.clone(),
-            RawVc::Task(id) => self.verified(id, |m| m.value.clone()),
+            RawVc::Input(i) => {
+                let cell = if self.one_shot {
+                    &self.inputs.cells[i as usize]
+                } else {
+                    self.inputs.retained.cell(i as usize)
+                };
+                cell.with(|input| input.value.clone())
+            }
+            RawVc::Task(id) => self.verified(id, |m| m.value.clone().expect("verified task")),
         }
     }
 }
@@ -629,5 +768,147 @@ fn input_groups_only_advance_when_a_dependency_changes() {
         engine.publish_inputs([(a, PreparedInput::new(10)), (b, PreparedInput::new(11))]);
         assert_eq!(engine.revision(), original + 1);
         engine.enter(|| assert_eq!((*a.read(), *b.read()), (10, 11)));
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod retained_tests {
+    use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::worker::flow::Completions;
+
+    #[test]
+    fn explicit_retirement_never_registers_a_missing_query_or_retires_the_current_value() {
+        let mut engine = Engine::new();
+        let id = TaskId(1);
+        assert!(!engine.retire_stale_task(id));
+        let input = engine.new_input(4u64);
+        let value = engine.enter(|| query(id, move || *input.read() + 1));
+        assert!(!engine.retire_stale_task(id));
+        let fork = engine.fork();
+        engine.set_input(input, 7);
+        assert!(engine.retire_stale_task(id));
+        assert!(!engine.retire_stale_task(id));
+        assert_eq!(engine.enter(|| *value.read()), 8);
+        assert_eq!(fork.enter(|| *value.read()), 5);
+        assert_eq!(fork.exec_count(), 0);
+    }
+
+    #[test]
+    fn retired_values_rebuild_on_demand_and_do_not_invalidate_forks_and_readers() {
+        let mut engine = Engine::new();
+        let input = engine.new_input(7u64);
+        let unrelated = engine.new_input(0u64);
+        let (source, downstream, reader) = engine.enter(|| {
+            let source = query(TaskId(1), move || *input.read() + 1);
+            let downstream = query(TaskId(2), move || *source.read() + 1);
+            (source, downstream, source.read())
+        });
+        assert!(!engine.retire_stale_value(input));
+        assert!(!engine.retire_stale_value(source));
+        let before = engine.fork();
+        engine.set_input(unrelated, 1);
+        assert!(engine.retire_stale_value(source));
+        assert!(!engine.retire_stale_value(source));
+        let after = engine.fork();
+        let calls = engine.exec_count();
+        engine.enter(|| assert_eq!(*downstream.read(), 9));
+        // Same fingerprint. Only the retired source re-executed.
+        assert_eq!(engine.exec_count(), calls + 1);
+        after.set_input(input, 10);
+        after.enter(|| assert_eq!(*downstream.read(), 12));
+        before.enter(|| assert!(Arc::ptr_eq(&source.read(), &reader)));
+        assert_eq!(*reader, 8);
+        drop(before);
+        assert_eq!(Arc::strong_count(&reader), 1);
+    }
+
+    #[test]
+    fn a_partition_can_grow_past_its_bucket_count_and_fork() {
+        let mut engine = Engine::new();
+        let input = engine.new_input(7u64);
+        // All ids select partition zero, including pairs that previously
+        // differed in the highest partition bit. Cross multiple append
+        // segments and force collisions in the two 256-bucket index pages.
+        let count = if cfg!(miri) { 4 } else { 513 };
+        let tasks = engine.enter(|| {
+            (0..count)
+                .map(|n| {
+                    let id = TaskId((n * SHARD_COUNT as u64) << 32);
+                    query(id, move || *input.read() + n)
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(engine.tasks.0[0].count(), tasks.len());
+        let fork = engine.fork();
+        fork.set_input(input, 11);
+        for (n, task) in tasks.into_iter().enumerate() {
+            assert_eq!(engine.enter(|| *task.read()), 7 + n as u64);
+            assert_eq!(fork.enter(|| *task.read()), 11 + n as u64);
+        }
+    }
+
+    #[test]
+    fn single_dependency_needs_no_edge_buffer_and_revalidation_can_change_arity() {
+        let mut engine = Engine::new();
+        let condition = engine.new_input(0u64);
+        let other = engine.new_input(10u64);
+        let id = TaskId(23);
+        let derived = engine.enter(|| {
+            query(id, move || {
+                if *condition.read() == 0 {
+                    *condition.read()
+                } else {
+                    *condition.read() + *other.read()
+                }
+            })
+        });
+        let check_single = |e: &Engine| {
+            e.tasks.slot(id).memo.with(|memo| {
+                let deps = &memo.as_ref().unwrap().deps;
+                assert_eq!(deps.as_slice(), &[condition.raw()]);
+                assert!(matches!(deps, DirectDeps::One(_)));
+            });
+        };
+        check_single(&engine);
+        let fork = engine.fork();
+        engine.set_input(condition, 1);
+        engine.enter(|| assert_eq!(*derived.read(), 11));
+        engine.set_input(other, 12);
+        engine.enter(|| assert_eq!(*derived.read(), 13));
+        engine.set_input(condition, 0);
+        engine.enter(|| assert_eq!(*derived.read(), 0));
+        check_single(&engine);
+        fork.enter(|| assert_eq!(*derived.read(), 0));
+        check_single(&fork);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retained_release_distributes_owned_tasks_but_preserves_shared_graphs() {
+        let pool = Executor::new(3);
+        let mut pending = Completions::new(4);
+        let engine = Arc::new(Engine::new());
+        let input = engine.new_input(10u64);
+        let values: Vec<_> = engine.enter(|| {
+            (0..SHARD_COUNT)
+                .map(|i| {
+                    let vc = query(TaskId((i as u64) << 32), move || *input.read() + i as u64);
+                    (vc, Arc::downgrade(&vc.read()))
+                })
+                .collect()
+        });
+        let shared = engine.clone();
+        shared.retire(&pool, &mut pending);
+        assert_eq!(pending.available(), 3);
+        assert_eq!(pending.next_finished(), Some(()));
+        engine.enter(|| assert_eq!(*values[0].0.read(), 10));
+        engine.retire(&pool, &mut pending);
+        assert!(
+            pending.available() < 3,
+            "all partitions assigned to a single task"
+        );
+        drop(pending);
+        assert!(values.iter().all(|(_, weak)| weak.upgrade().is_none()));
     }
 }

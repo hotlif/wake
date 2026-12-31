@@ -1,7 +1,7 @@
 //! AST 遍历 trait（手写）。Phase 2.1 覆盖全节点递归；将来可用宏生成（DESIGN §4.2）。
 //!
 //! 覆盖 [`Visit::visit_program`] / `visit_statement` / `visit_expression` / `visit_pattern` 等，
-//! 默认实现继续下钻。依赖提取、结构指纹、未来 tree-shaking 都复用此遍历。
+//! 默认实现继续下钻。此遍历刻意排除非引用名称。完整字段遍历见 [`crate::schema::visit_fields`]。
 
 use crate::expr::*;
 use crate::literal::TemplateLiteral;

@@ -7,6 +7,7 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
   var records = plan.records, layers = plan.index.layers, deps = plan.index.deps;
   var W = { publicPath: plan.path, require: require, register: register };
 
+  W.lookup = function (id) { return instances[id] && instances[id].module; };
   function register(batch) {
     Object.assign(factories, batch);
   }
@@ -20,17 +21,24 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     }
     function local(slot) { return require(target(slot)[0]); }
     Object.assign(local, require);
-    local.import = function (_, slot) {
+    if (require.enter) {
+      local.enter = function (module, ids, tla) {
+        return require.enter(module, ids.map(function (slot) { return target(slot)[0]; }), tla);
+      };
+      local.namespace = function (slot) { return require.namespace(target(slot)[0]); };
+    }
+    local.import = function (_, slot, esm) {
       var pair = target(slot);
-      return require.import(pair[1], pair[0]);
+      return require.import(pair[1], pair[0], esm);
     };
     return local;
   }
 
-  function require(id) {
+  function require(id, internal) {
     var hit = instances[id];
     if (hit) {
       if (hit.failed) throw hit.error;
+      if (require.evaluate) return require.value(hit.module, internal);
       return hit.pending || hit.module.exports;
     }
     var factory = factories[id];
@@ -40,9 +48,11 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     // imports run in a later turn and join the same async evaluation, if any.
     var instance = instances[id] = { module: module };
     try {
+      if (require.evaluate) return require.evaluate(id, module, factory, localRequire(id), internal);
       var result = factory.call(module.exports, module, module.exports, localRequire(id));
       if (result && typeof result.then === "function") {
-        instance.pending = result.then(function () { return module.exports; });
+        module.evaluation = result;
+        instance.pending = module.p = result.then(function () { return module.exports; });
         return instance.pending;
       }
       return module.exports;
@@ -317,7 +327,7 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     return acquire(record.file, id, "script", record.hashes[record.file]);
   }
 
-  require.import = function (cid, id) {
+  require.import = function (cid, id, esm) {
     var ordered = closure(cid), maps = [], owned = [], styled = [];
     ordered.forEach(function (key) {
       var layer = layers[key];
@@ -378,6 +388,7 @@ function createChunkRuntime(interopStar, plan, nonce, entryURL) {
     }).then(function () {
       release(true);
       var value = require(id);
+      if (esm) return value;
       return value && typeof value.then === "function" ? value.then(interopStar) : interopStar(value);
     }, function (error) {
       open = false;

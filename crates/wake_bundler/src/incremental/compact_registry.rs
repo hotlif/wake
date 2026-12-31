@@ -26,18 +26,22 @@ fn compile(source: &str, prefix: &str) -> Option<String> {
     (code.starts_with(prefix) && code.len() < source.len()).then(|| code.to_owned())
 }
 
-pub(super) fn compact(prelude: &mut String, styles: bool) {
-    // Only two static variants exist for non-HMR, non-federated delivery.
+pub(super) fn compact(prelude: &mut String, styles: bool, asynchronous: bool) {
+    // Style loading and asynchronous evaluation independently change the
+    // static registry. Project-specific retry IDs are linked after compaction.
     // Keep the original prelude if the template or optimizer changes shape.
-    static CACHE: [OnceLock<Option<String>>; 2] = [const { OnceLock::new() }; 2];
+    static CACHE: [OnceLock<Option<String>>; 4] = [const { OnceLock::new() }; 4];
     let Some(start) = prelude.find("var __wake__ = ").map(|i| i + 4) else {
         return;
     };
     let Some(end) = prelude.find("\nif (typeof process") else {
         return;
     };
-    if let Some(compact) = CACHE[styles as usize].get_or_init(|| {
-        compile(&prelude[start..end], "__wake__=").filter(|js| js.contains("__WAKE_NS__"))
+    let index = usize::from(styles) + 2 * usize::from(asynchronous);
+    if let Some(compact) = CACHE[index].get_or_init(|| {
+        compile(&prelude[start..end], "__wake__=").filter(|js| {
+            js.contains("__WAKE_NS__") && (asynchronous || js.contains("__WAKE_RETRY__"))
+        })
     }) {
         prelude.replace_range(start..end, compact);
     }

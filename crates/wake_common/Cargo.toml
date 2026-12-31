@@ -16,6 +16,9 @@ arc-swap.workspace = true
 rustc-hash.workspace = true
 flate2.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 insta.workspace = true
 criterion.workspace = true

@@ -1,3 +1,6 @@
+mod planner;
+pub use planner::{CacheReleaseReason, ExecutionMode, ExecutionReport, PlanReason};
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -188,6 +191,7 @@ pub struct BuildSession {
     lifetime: SessionLifetime,
     generation: u64,
     committed: Option<CommittedBuild>,
+    planner: planner::Planner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,11 +205,14 @@ enum Publication {
     Eager,
     Deferred,
     Http,
+    HttpLazy,
     Files,
 }
 
 struct CommittedBuild {
     http: bool,
+    lazy_maps: Option<crate::DeferredSourceMaps>,
+    clean_hit: bool,
     generation: u64,
     entry: PathBuf,
     output: Arc<BuildOutput>,
@@ -228,6 +235,7 @@ impl BuildSession {
             lifetime: SessionLifetime::Retained,
             generation: 0,
             committed: None,
+            planner: Default::default(),
         }
     }
 
@@ -245,6 +253,7 @@ impl BuildSession {
             lifetime: SessionLifetime::OneShot,
             generation: 0,
             committed: None,
+            planner: Default::default(),
         }
     }
 
@@ -384,8 +393,51 @@ impl BuildSession {
         (&committed.output, committed.deferred.clone())
     }
 
+    /// Publish immutable HTTP bytes. Active readers keep their generation alive.
+    pub fn build_for_dev_server_shared(
+        &mut self,
+        request: BuildRequest,
+    ) -> (Arc<BuildOutput>, Option<Arc<crate::DeferredChunk>>) {
+        self.ensure_current(request, Publication::Http);
+        let committed = self.committed.as_ref().unwrap();
+        (Arc::clone(&committed.output), committed.deferred.clone())
+    }
+
+    /// HTTP publication with independently addressable, immutable source maps.
+    /// Use `maps.get(chunk.chunk_id)` instead of `chunk.source_map`. Reading
+    /// any map is safe after a subsequent build or after dropping the session.
+    #[doc(hidden)]
+    pub fn build_for_dev_server_lazy(
+        &mut self,
+        request: BuildRequest,
+    ) -> (
+        Arc<BuildOutput>,
+        Option<Arc<crate::DeferredChunk>>,
+        crate::DeferredSourceMaps,
+    ) {
+        self.ensure_current(request, Publication::HttpLazy);
+        let committed = self.committed.as_ref().unwrap();
+        (
+            Arc::clone(&committed.output),
+            committed.deferred.clone(),
+            committed.lazy_maps.clone().unwrap(),
+        )
+    }
+
     fn ensure_current(&mut self, request: BuildRequest, publication: Publication) {
         self.assert_retained_api();
+        if let Some(c) = &mut self.committed {
+            c.clean_hit = c.generation == self.generation
+                && c.entry == request.entry
+                && c.files_only == (publication == Publication::Files)
+                && c.http == matches!(publication, Publication::Http | Publication::HttpLazy)
+                && c.lazy_maps.is_some() == (publication == Publication::HttpLazy);
+            if c.clean_hit {
+                // Do not touch the cold counters unless a caller requests them.
+                return;
+            }
+        }
+        self.prepare_report();
         if let Some(committed) = &mut self.committed
             && let Some(check) = committed.recheck.take()
             && committed.entry == request.entry
@@ -394,6 +446,7 @@ impl BuildSession {
             // The filesystem generation still advances together with the dev server.
             committed.generation = self.generation;
             if committed.output.updated_module_count != 0 {
+                self.planner.detach_output(&committed.output);
                 let output = Arc::make_mut(&mut committed.output);
                 output.cached_module_count += output.updated_module_count;
                 output.updated_module_count = 0;
@@ -403,10 +456,14 @@ impl BuildSession {
             committed.generation != self.generation
                 || committed.entry != request.entry
                 || committed.files_only != (publication == Publication::Files)
-                || committed.http != (publication == Publication::Http)
+                || committed.http
+                    != matches!(publication, Publication::Http | Publication::HttpLazy)
+                || committed.lazy_maps.is_some() != (publication == Publication::HttpLazy)
         });
         if needs_build {
             self.commit_output(request, None, publication);
+        } else {
+            self.finish_report(false);
         }
     }
 
@@ -415,7 +472,31 @@ impl BuildSession {
         request: BuildRequest,
         linked: Option<&mut Vec<crate::LinkedModule>>,
     ) -> &BuildOutput {
+        self.prepare_report();
         self.commit_output(request, linked, Publication::Eager)
+    }
+
+    fn prepare_report(&mut self) {
+        self.verify_reported_siblings();
+        let has_inputs = self.committed.is_some() || self.planner.inherited;
+        self.planner.inherited = false;
+        let (selected, reason) = self.planner.choose(has_inputs);
+        if selected == ExecutionMode::Dense && !self.planner.rescan && has_inputs {
+            self.bundler.invalidate_filesystem();
+            if let Some(committed) = &mut self.committed {
+                committed.recheck = None;
+            }
+        }
+        self.planner.last = ExecutionReport {
+            selected,
+            reason,
+            generation: self.generation,
+            events: self.planner.events,
+            loads: self.load_exec_count(),
+            resolutions: self.resolve_exec_count(),
+            tasks: self.task_exec_count(),
+            ..Default::default()
+        };
     }
 
     fn commit_output(
@@ -424,9 +505,15 @@ impl BuildSession {
         linked: Option<&mut Vec<crate::LinkedModule>>,
         publication: Publication,
     ) -> &BuildOutput {
+        let topology = self.topology_reuse_count();
+        #[cfg(feature = "stage-profile")]
+        let compile = std::time::Instant::now();
+
+        let link = self.link_plan_reuse_count();
         let files_only = publication == Publication::Files;
-        let defer = matches!(publication, Publication::Http | Publication::Deferred);
-        let http = publication == Publication::Http;
+        let http = matches!(publication, Publication::Http | Publication::HttpLazy);
+        let defer = http || publication == Publication::Deferred;
+        let lazy_maps = publication == Publication::HttpLazy;
         let _progress =
             wake_common::progress::phase("rebuild", || request.entry.display().to_string());
         let previous = self.committed.as_mut().and_then(|old| {
@@ -441,6 +528,7 @@ impl BuildSession {
         });
         let mut chunks = crate::incremental::SessionChunks {
             http,
+            lazy_maps,
             defer,
             previous,
             layout: None,
@@ -452,13 +540,28 @@ impl BuildSession {
             (!files_only || !self.bundler.module_hot).then_some(&mut chunks),
             files_only,
         );
+        #[cfg(feature = "stage-profile")]
+        let publish = {
+            crate::work::compile_ns(compile.elapsed().as_nanos() as usize);
+            std::time::Instant::now()
+        };
+
         let (deferred, eager_layout) = if defer {
             (chunks.layout, None)
         } else {
             (None, chunks.layout)
         };
+        self.planner.observe_readers(self.committed.as_ref());
         self.committed = Some(CommittedBuild {
             http,
+            lazy_maps: lazy_maps.then(|| {
+                if output.has_errors() {
+                    crate::DeferredSourceMaps::default()
+                } else {
+                    self.bundler.map_fragments.clone().unwrap_or_default()
+                }
+            }),
+            clean_hit: false,
             generation: self.generation,
             entry: request.entry,
             output: Arc::new(output),
@@ -467,6 +570,12 @@ impl BuildSession {
             eager_layout,
             recheck: None,
         });
+        self.planner.last.reused_topology = self.topology_reuse_count() != topology;
+        self.planner.last.reused_link_plan = self.link_plan_reuse_count() != link;
+        self.finish_report(true);
+        #[cfg(feature = "stage-profile")]
+        crate::work::publish_ns(publish.elapsed().as_nanos() as usize);
+
         &self.committed.as_ref().expect("build committed").output
     }
 
@@ -474,11 +583,28 @@ impl BuildSession {
     pub fn invalidate_filesystem(&mut self) -> u64 {
         self.assert_retained_api();
         self.generation = self.generation.wrapping_add(1);
+        self.planner.reported.pending.clear();
+        self.mark_rescan();
+        self.generation
+    }
+
+    fn mark_rescan(&mut self) {
         if let Some(committed) = &mut self.committed {
             committed.recheck = None;
         }
+        self.planner.rescan = true;
         self.bundler.invalidate_filesystem();
-        self.generation
+    }
+
+    fn verify_reported_siblings(&mut self) {
+        if !self
+            .bundler
+            .verify_reported_siblings(&mut self.planner.reported)
+        {
+            self.planner.reported.rescans += 1;
+            // The report already advanced our generation.
+            self.mark_rescan();
+        }
     }
 
     /// 提交 watcher 合并后的一批具体变更。
@@ -487,6 +613,8 @@ impl BuildSession {
     /// 单纯 modify 只失效对应 loader 快照。
     pub fn invalidate_paths(&mut self, paths: &[PathBuf], structural: bool) -> u64 {
         self.assert_retained_api();
+        self.planner.events = self.planner.events.saturating_add(paths.len());
+        self.planner.structural |= structural;
         let check = self.bundler.invalidate_and_check(paths, structural);
         if let Some(committed) = &mut self.committed {
             // Coalesced batches cannot certify an earlier pending change.
@@ -501,11 +629,20 @@ impl BuildSession {
     /// Application context only. Reports have no create/modify tags. A single
     /// path must be an ordinary file at its physical project path. Batches
     /// remain structural even if each script has a known loader snapshot.
+    /// Alias verification runs against the next observed generation, before
+    /// either rebuilding or copying loader snapshots into a candidate.
     #[doc(hidden)]
     pub fn invalidate_reported_paths(&mut self, paths: &[PathBuf]) -> u64 {
         use crate::incremental::ReportedFile;
-        let known = match self.bundler.classify_reported_files(paths) {
-            ReportedFile::Ambiguous => return self.invalidate_filesystem(),
+        let known = match self
+            .bundler
+            .classify_reported_files(paths, &mut self.planner.reported)
+        {
+            ReportedFile::Ambiguous => {
+                self.planner.reported.rescans += 1;
+                self.planner.events = self.planner.events.saturating_add(paths.len());
+                return self.invalidate_filesystem();
+            }
             ReportedFile::Structural => false,
             ReportedFile::CurrentScript => self.committed.as_ref().is_some_and(|committed| {
                 committed.generation == self.generation && committed.output.diagnostics.is_empty()
@@ -527,13 +664,28 @@ impl BuildSession {
         changes: Option<(&[PathBuf], bool)>,
     ) -> Self {
         self.assert_retained_api();
+        self.verify_reported_siblings();
         let mut candidate = Self::new(fs, options);
+        candidate.set_execution_mode(self.planner.mode);
+        candidate.set_memory_budget(self.planner.memory_budget);
+        candidate.set_optimizer_budget(self.bundler.optimizer_budget);
         if candidate.options == self.options
             && candidate.bundler.inherit_compilation(&mut self.bundler)
         {
+            candidate.planner.inherited = self.committed.is_some() || self.planner.inherited;
+            candidate.planner.pressure = self.planner.pressure;
+            candidate.planner.budget_floor = self.planner.budget_floor;
+            candidate.planner.reentry_bytes = self.planner.reentry_bytes;
             match changes {
-                None => candidate.bundler.invalidate_filesystem(),
-                Some((paths, structural)) => candidate.bundler.invalidate_paths(paths, structural),
+                None => {
+                    candidate.planner.rescan = true;
+                    candidate.bundler.invalidate_filesystem();
+                }
+                Some((paths, structural)) => {
+                    candidate.planner.events = paths.len();
+                    candidate.planner.structural = structural;
+                    candidate.bundler.invalidate_paths(paths, structural);
+                }
             }
         }
         candidate

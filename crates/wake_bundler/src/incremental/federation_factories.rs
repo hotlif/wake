@@ -8,7 +8,7 @@ use wake_federation_contract::component::INSTANCE;
 pub(super) fn discovery(modules: &ModuleTable, diagnostics: Vec<Diagnostic>) -> BuildOutput {
     let mut dependencies = Vec::new();
     for issuer in modules.values() {
-        for dep in &issuer.dep_ids {
+        for dep in issuer.dep_ids.iter() {
             let Some(target) = modules.get(&dep.module_id) else {
                 continue;
             };
@@ -206,7 +206,7 @@ impl IncrementalBundler {
                 })
             });
             if let Some(keys) = &parsed.intents {
-                for dep in &module.dep_ids {
+                for dep in module.dep_ids.iter() {
                     if dep.request.kind == ModuleRequestKind::DynamicImport
                         && keys.contains(&dep.request.specifier)
                     {

@@ -27,12 +27,13 @@ impl EmitLinkerData {
     ) -> Self {
         Self {
             resource_urls,
-            deps: rec.dep_ids.clone(),
+            deps: rec.dep_ids.as_ref().clone(),
             dyn_chunks: Vec::new(),
             runtime_imports: rec.runtime_imports.clone(),
             runtime_import_expose: None,
             shared_imports: rec.shared_imports.clone(),
             async_deps: Vec::new(),
+            ordered_evaluation: rec.has_top_level_await,
             no_esmodule,
         }
     }
@@ -59,7 +60,7 @@ enum OptimizerInputs {
 /// Reuse the path's cell so unchanged values preserve the engine revision.
 pub(super) fn update_input<T: TaskOutput>(
     engine: &Engine,
-    cells: &mut FxHashMap<PathBuf, Vc<T>>,
+    cells: &mut super::ForkMap<PathBuf, Vc<T>>,
     path: &Path,
     data: T,
 ) -> Vc<T> {
@@ -292,7 +293,7 @@ impl IncrementalBundler {
         &self,
         plan: &mut CgPlan,
         module: &ModuleRec,
-    ) -> impl FnOnce() -> (Option<Vc<EmittedBody>>, Arc<EmittedBody>) + Send + use<> {
+    ) -> impl FnOnce() -> (Option<Vc<EmittedBody>>, Arc<EmittedBody>, bool) + Send + use<> {
         let direct = match plan.direct.take() {
             Some(DirectArtifact::Optimized(artifact)) => Some((
                 artifact,
@@ -318,16 +319,17 @@ impl IncrementalBundler {
                 (
                     None,
                     Arc::new(emit_body(&mut artifact, &data, &compiler, map_mode)),
+                    true,
                 )
             } else {
-                let (vc, body) = emit_body_request(
+                let (vc, body, executed) = emit_body_request(
                     optimized_vc.expect("body miss optimizer value"),
                     emit_linker_vc.expect("final linker value"),
                     compiler,
                     counts,
                     shard,
                 );
-                (Some(vc), body)
+                (Some(vc), body, executed)
             }
         }
     }

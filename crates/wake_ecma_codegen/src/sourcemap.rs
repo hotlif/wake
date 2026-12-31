@@ -119,7 +119,32 @@ impl SourceMap {
         ignored: &[usize],
         scopes: &[Option<String>],
         ranges: &[String],
+        resolve: impl FnMut(u32, u32) -> (u32, u32),
+    ) -> String {
+        self.to_debug_json_with_sources(ignored, scopes, ranges, resolve, |out, _| {
+            for (i, c) in self.sources_content.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                match c {
+                    Some(text) => json_string(out, text),
+                    None => out.push_str("null"),
+                }
+            }
+        })
+    }
+
+    /// A bundler may own immutable, already escaped pages of sourcesContent.
+    /// The callback receives the exact JSON span of the optional output file,
+    /// so a renamed chunk can reuse its mappings. Empty for an absent file.
+    #[doc(hidden)]
+    pub fn to_debug_json_with_sources(
+        &self,
+        ignored: &[usize],
+        scopes: &[Option<String>],
+        ranges: &[String],
         mut resolve: impl FnMut(u32, u32) -> (u32, u32),
+        write_sources: impl FnOnce(&mut String, std::ops::Range<usize>),
     ) -> String {
         // mappings 必须按产物位置有序；调用方通常已有序，这里做一次稳定排序兜底。
         let position = |m: &Mapping| (m.gen_line, m.gen_col);
@@ -132,11 +157,30 @@ impl SourceMap {
             &scratch
         };
 
-        let mut out = String::with_capacity(sorted.len() * 8 + 256);
+        self.to_debug_json_parts(ignored, scopes, ranges, write_sources, |out| {
+            MappingDeltas::default().encode(out, sorted, self.names.len(), &mut resolve)
+        })
+    }
+
+    /// Write an ordered map with a custom mappings field. A bundler may
+    /// assemble this field from already encoded, independently cached pages.
+    #[doc(hidden)]
+    pub fn to_debug_json_parts(
+        &self,
+        ignored: &[usize],
+        scopes: &[Option<String>],
+        ranges: &[String],
+        write_sources: impl FnOnce(&mut String, std::ops::Range<usize>),
+        write_mappings: impl FnOnce(&mut String),
+    ) -> String {
+        let mut out = String::with_capacity(self.mappings.len() * 8 + 256);
         out.push_str("{\"version\":3,");
+        let mut file_span = 0..0;
         if let Some(file) = &self.file {
             out.push_str("\"file\":");
+            let start = out.len();
             json_string(&mut out, file);
+            file_span = start..out.len();
             out.push(',');
         }
         if !ignored.is_empty() {
@@ -178,15 +222,7 @@ impl SourceMap {
             json_string(&mut out, s);
         }
         out.push_str("],\"sourcesContent\":[");
-        for (i, c) in self.sources_content.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            match c {
-                Some(text) => json_string(&mut out, text),
-                None => out.push_str("null"),
-            }
-        }
+        write_sources(&mut out, file_span);
         out.push_str("],\"names\":[");
         for (i, name) in self.names.iter().enumerate() {
             if i > 0 {
@@ -195,68 +231,74 @@ impl SourceMap {
             json_string(&mut out, name);
         }
         out.push_str("],\"mappings\":\"");
-        encode_mappings(&mut out, sorted, self.names.len(), &mut resolve);
+        write_mappings(&mut out);
         out.push_str("\"}");
         out
     }
 }
 
-/// 把有序映射编码为 V3 的 `mappings` 字符串。
-///
-/// 分号分隔产物行、逗号分隔段；unmapped 段只有 1 个 VLQ 字段（产物列），普通段有
-/// 4 个字段（产物列、源下标、源行、源列），命名段追加第 5 个原名下标字段。除产物列在换行时重置外，
-/// 其余字段**跨行连续**做差分；unmapped 段不改变任何源侧差分基准。
-fn encode_mappings(
-    out: &mut String,
-    sorted: &[Mapping],
-    name_count: usize,
-    resolve: &mut impl FnMut(u32, u32) -> (u32, u32),
-) {
-    // 差分基准（规范：产物列每行归零，其余三者全局连续）。
-    let mut prev_gen_col: i64 = 0;
-    let mut prev_src_index: i64 = 0;
-    let mut prev_src_line: i64 = 0;
-    let mut prev_src_col: i64 = 0;
-    let mut prev_name_index: i64 = 0;
-    let mut cur_line: u32 = 0;
-    let mut first_in_line = true;
+/// V3 fields that carry across generated lines. An encoded page is reusable
+/// only when both source/name dictionaries and these incoming deltas match.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct MappingDeltas {
+    source: i64,
+    line: i64,
+    column: i64,
+    name: i64,
+}
 
-    for m in sorted {
-        // 补足行分隔符；跨行时产物列基准归零。
-        while cur_line < m.gen_line {
-            out.push(';');
-            cur_line += 1;
-            prev_gen_col = 0;
-            first_in_line = true;
-        }
-        if !first_in_line {
-            out.push(',');
-        }
-        first_in_line = false;
+impl MappingDeltas {
+    /// Encode sorted mappings relative to a fresh generated line. The caller
+    /// writes any separators between complete lines from different pages.
+    pub fn encode(
+        &mut self,
+        out: &mut String,
+        sorted: &[Mapping],
+        name_count: usize,
+        resolve: &mut impl FnMut(u32, u32) -> (u32, u32),
+    ) {
+        let mut prev_gen_col: i64 = 0;
+        let mut cur_line: u32 = 0;
+        let mut first_in_line = true;
 
-        vlq(out, m.gen_col as i64 - prev_gen_col);
-        prev_gen_col = m.gen_col as i64;
-        if m.is_unmapped {
-            continue;
-        }
+        for m in sorted {
+            // 补足行分隔符；跨行时产物列基准归零。
+            while cur_line < m.gen_line {
+                out.push(';');
+                cur_line += 1;
+                prev_gen_col = 0;
+                first_in_line = true;
+            }
+            if !first_in_line {
+                out.push(',');
+            }
+            first_in_line = false;
 
-        let (src_line, src_col) = resolve(m.src_index, m.src_offset);
-        vlq(out, m.src_index as i64 - prev_src_index);
-        vlq(out, src_line as i64 - prev_src_line);
-        vlq(out, src_col as i64 - prev_src_col);
-        if let Some(name_index) = m.name_index.filter(|&index| {
-            debug_assert!(
-                (index as usize) < name_count,
-                "source-map name index is out of bounds"
-            );
-            (index as usize) < name_count
-        }) {
-            vlq(out, name_index as i64 - prev_name_index);
-            prev_name_index = name_index as i64;
+            vlq(out, m.gen_col as i64 - prev_gen_col);
+            prev_gen_col = m.gen_col as i64;
+            if m.is_unmapped {
+                continue;
+            }
+
+            let (src_line, src_col) = resolve(m.src_index, m.src_offset);
+            vlq(out, m.src_index as i64 - self.source);
+            vlq(out, src_line as i64 - self.line);
+            vlq(out, src_col as i64 - self.column);
+            if let Some(name_index) = m.name_index.filter(|&index| {
+                debug_assert!(
+                    (index as usize) < name_count,
+                    "source-map name index is out of bounds"
+                );
+                (index as usize) < name_count
+            }) {
+                vlq(out, name_index as i64 - self.name);
+                self.name = name_index as i64;
+            }
+            self.source = m.src_index as i64;
+            self.line = src_line as i64;
+            self.column = src_col as i64;
         }
-        prev_src_index = m.src_index as i64;
-        prev_src_line = src_line as i64;
-        prev_src_col = src_col as i64;
     }
 }
 
@@ -291,7 +333,8 @@ pub fn unsigned_vlq(out: &mut String, mut v: u64) {
 }
 
 /// 追加一个 JSON 字符串字面量（含转义）。
-fn json_string(out: &mut String, s: &str) {
+#[doc(hidden)]
+pub fn json_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {

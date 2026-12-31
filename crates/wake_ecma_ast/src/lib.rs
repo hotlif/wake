@@ -17,6 +17,7 @@ pub mod holder;
 pub mod literal;
 pub mod module;
 pub mod pattern;
+pub mod schema;
 pub mod source;
 pub mod stmt;
 pub mod visit;
@@ -180,6 +181,7 @@ pub fn build_sample<'a>(
 /// 结构指纹（不含指针地址，DESIGN §10.4）。见 [`hash::structure_hash`]。
 pub use hash::structure_hash;
 pub use owned_clone::{clone_program_owned, clone_program_owned_with_source};
+pub use schema::structurally_equal;
 
 /// Type syntax ranges on the original source. Collected only for checked TS modules.
 #[derive(Clone, Copy, Debug)]

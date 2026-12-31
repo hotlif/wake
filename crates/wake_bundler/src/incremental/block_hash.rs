@@ -8,6 +8,9 @@ use super::{Executor, factory_pages::DeferredChunk, flow};
 use std::sync::Arc;
 
 const BLOCK: usize = 1024;
+// Keep the same contribution budget at all output sizes. Beyond this
+// prefix, fold uncached blocks in byte order without throwing away the index.
+const CACHED_BLOCKS: usize = 16 * 1024 * 1024 / BLOCK;
 // Each independent job owns a reusable 32 KiB buffer for 512 KiB of input.
 const TILE: usize = 512;
 type Lanes = [u64; 8];
@@ -106,7 +109,7 @@ impl BlockHash {
         }
         let offsets = &self.offsets;
         let len = offsets[count + 2];
-        if !(16 * BLOCK..=16 * 1024 * 1024).contains(&len) {
+        if len < 16 * BLOCK {
             *self = Self::default();
             let mut hash = xxhash_rust::xxh3::Xxh3::new();
             for i in 0..count + 2 {
@@ -116,7 +119,8 @@ impl BlockHash {
             return hash.digest();
         }
         let mut read = block_reader(offsets, part);
-        let blocks = (len - 1) / BLOCK;
+        let full_blocks = (len - 1) / BLOCK;
+        let blocks = full_blocks.min(CACHED_BLOCKS);
         let sums = &mut self.sums;
         sums.resize_with(blocks.div_ceil(TILE), Vec::new);
         if let Some(i) = stable {
@@ -165,13 +169,18 @@ impl BlockHash {
             publish();
         }
         let mut acc = INITIAL;
-        for block in sums.iter().flatten() {
+        for block in sums
+            .iter()
+            .flatten()
+            .copied()
+            .chain((blocks..full_blocks).map(|b| read(b * BLOCK, BLOCK, 0)))
+        {
             for i in 0..8 {
                 let v = acc[i].wrapping_add(block[i]);
                 acc[i] = (v ^ (v >> 47) ^ word(&SECRET, 128 + i * 8)).wrapping_mul(0x9e3779b1);
             }
         }
-        let start = blocks * BLOCK;
+        let start = full_blocks * BLOCK;
         let tail = read(start, (len - start - 1) / 64 * 64, 0);
         let last = read(len - 64, 64, 121);
         for i in 0..8 {
@@ -198,7 +207,9 @@ fn fill_tile(
 ) {
     let start = index * TILE;
     tile.truncate(first.saturating_sub(start));
-    tile.extend((start.max(first)..(start + TILE).min(blocks)).map(|b| read(b * BLOCK, BLOCK, 0)));
+    let range = start.max(first)..(start + TILE).min(blocks);
+    tile.reserve_exact(range.len());
+    tile.extend(range.map(|b| read(b * BLOCK, BLOCK, 0)));
 }
 
 fn block_reader<'a, 'b>(
@@ -210,23 +221,26 @@ where
 {
     // Byte ranges may split UTF-8, and a block may span several pages.
     let mut scratch = [0u8; BLOCK];
+    // The same page normally supplies many consecutive blocks. Retain
+    // its borrowed bytes for this tile, including the last page of a split.
     let mut cursor = 0;
+    let mut current = part(0);
     move |start: usize, size: usize, secret_start: usize| {
         if offsets[cursor] > start || offsets[cursor + 1] <= start {
             cursor = offsets.partition_point(|&o| o <= start) - 1;
+            current = part(cursor);
         }
-        let mut i = cursor;
-        let first = &part(i)[start - offsets[i]..];
+        let first = &current[start - offsets[cursor]..];
         if first.len() >= size {
             return contribution(&first[..size], secret_start);
         }
         scratch[..first.len()].copy_from_slice(first);
         let mut filled = first.len();
         while filled < size {
-            i += 1;
-            let bytes = part(i);
-            let n = bytes.len().min(size - filled);
-            scratch[filled..filled + n].copy_from_slice(&bytes[..n]);
+            cursor += 1;
+            current = part(cursor);
+            let n = current.len().min(size - filled);
+            scratch[filled..filled + n].copy_from_slice(&current[..n]);
             filled += n;
         }
         contribution(&scratch[..size], secret_start)
@@ -301,6 +315,31 @@ mod tests {
             );
             let full = format!("b{}", pages.concat());
             assert_eq!(digest, xxhash_rust::xxh3::xxh3_64(full.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn crossing_the_contribution_budget_reuses_the_cached_prefix() {
+        let mut hash = BlockHash::default();
+        let mut pages = vec!["x".repeat(128 * BLOCK); 128];
+        for (index, size) in [(127, 126), (127, 129), (32, 128), (127, 127)] {
+            pages[index] = "y".repeat(size * BLOCK);
+            let changed = (!hash.offsets.is_empty()).then_some(index);
+            let digest = hash.digest(
+                "a",
+                pages.len(),
+                |i| {
+                    if changed.is_some() {
+                        assert!(i == 0 || i == 127 || index.abs_diff(i) <= 1);
+                    }
+                    &pages[i]
+                },
+                "b",
+                changed,
+            );
+            let expected = format!("a{}b", pages.concat());
+            assert_eq!(digest, xxhash_rust::xxh3::xxh3_64(expected.as_bytes()));
+            assert!(hash.sums.len() * TILE <= 16 * 1024);
         }
     }
 

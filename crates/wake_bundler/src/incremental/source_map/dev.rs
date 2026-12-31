@@ -1,7 +1,8 @@
 //! Developer-only annotations on the final chunk map. Never rewrite emitted JavaScript.
 use super::{FxHashMap, Mapping, SourceMap};
-use crate::IncrementalBundler;
-use crate::incremental::ModuleTable;
+use crate::incremental::{IncrementalBundler, ModuleRec, ParsedModule};
+use std::sync::Arc;
+use wake_common::source::EcmaPositions;
 use wake_ecma_ast::{ArrowBody, Expression, ObjectMember, SourceType, Visit, walk_expression};
 mod scopes;
 
@@ -22,53 +23,66 @@ pub(super) fn internal(name: &str) -> bool {
             && name.ends_with(".mjs")
 }
 
+// Resolve engine cells while the build generation is active. HTTP readers
+// retain only the few parsed modules needed for JSX events and AOT scopes.
+pub(super) fn debug_input(
+    module: &ModuleRec,
+    name: &str,
+    bundler: &IncrementalBundler,
+) -> Option<Arc<ParsedModule>> {
+    if !bundler.jsx.dev
+        || bundler.minify
+        || internal(name)
+        || !(matches!(module.source_type, SourceType::Tsx | SourceType::Jsx)
+            || module
+                .deps
+                .iter()
+                .any(|dep| dep.specifier == "@crab-dev/aot-dom"))
+    {
+        return None;
+    }
+    module
+        .parsed
+        .clone()
+        .or_else(|| module.parse_vc.map(|vc| bundler.engine.enter(|| vc.read())))
+}
+
+pub(super) fn has_aot_bindings(parsed: &ParsedModule) -> bool {
+    parsed.deps.iter().any(|dep| {
+        dep.specifier == "@crab-dev/aot-dom" || dep.specifier == "@crab-dev/aot-dom/static"
+    })
+}
+
 pub(super) fn annotate(
     map: &mut SourceMap,
-    modules: &ModuleTable,
-    sources: &FxHashMap<u32, (String, Option<String>)>,
-    bundler: &IncrementalBundler,
+    sources: &[&super::Source],
+    interner: Option<&wake_common::Interner>,
 ) -> DebugInfo {
     let mut info = DebugInfo::default();
     let mut entries = FxHashMap::default();
     let mut scopes = scopes::Encoder::default();
-    let mut ids: Vec<_> = sources.keys().copied().collect();
-    ids.sort_unstable();
-    for (index, id) in ids.into_iter().enumerate() {
-        let name = &map.sources[index];
-        if internal(name) {
+    for (index, source) in sources.iter().enumerate() {
+        if internal(&source.name) {
             info.ignored.push(index);
             continue;
         }
-        let module = &modules[&id];
-        if bundler.minify
-            || !(matches!(module.source_type, SourceType::Tsx | SourceType::Jsx)
-                || module
-                    .deps
-                    .iter()
-                    .any(|dep| dep.specifier == "@crab-dev/aot-dom"))
-        {
-            continue;
-        }
-        let parsed = module
-            .parsed
-            .clone()
-            .or_else(|| module.parse_vc.map(|vc| bundler.engine.enter(|| vc.read())));
-        let Some(parsed) = parsed else {
+        let Some(parsed) = &source.parsed else {
             continue;
         };
         parsed.ast.with_ast(|program| {
             let mut names = FxHashMap::default();
             Events {
                 source: &parsed.source,
+                lines: Default::default(),
+                prefixes: Default::default(),
                 index: index as u32,
                 entries: &mut entries,
                 names: &mut names,
             }
             .visit_program(program);
-            if parsed.deps.iter().any(|dep| {
-                dep.specifier == "@crab-dev/aot-dom" || dep.specifier == "@crab-dev/aot-dom/static"
-            }) {
-                scopes.add(index, map, &parsed, program, &bundler.interner, &names);
+            if has_aot_bindings(parsed) {
+                let interner = interner.expect("AOT scope snapshots retain their own atom table");
+                scopes.add(index, map, parsed, program, interner, &names);
             }
         });
     }
@@ -102,6 +116,8 @@ pub(super) fn annotate(
 struct Events<'s> {
     names: &'s mut FxHashMap<wake_common::Span, wake_common::Atom>,
     source: &'s str,
+    lines: std::cell::OnceCell<EcmaPositions<'s>>,
+    prefixes: FxHashMap<u32, u32>,
     index: u32,
     entries: &'s mut FxHashMap<(u32, u32), u32>,
 }
@@ -138,13 +154,21 @@ impl<'a> Visit<'a> for Events<'_> {
                         None => continue,
                     },
                 };
-                let before = &self.source[..entry as usize];
-                let start = before.rfind('\n').map_or(0, |i| i + 1);
-                if let Some(prefix) = before.get(start..prop.span.lo as usize) {
-                    let prefix = prefix.trim_start();
-                    if prefix.starts_with('<') || prefix.is_empty() {
-                        self.entries.insert((self.index, entry), start as u32);
-                    }
+                // A generated component may have thousands of handlers on
+                // one line. Resolve the line once and scan its indent once.
+                let start = self
+                    .lines
+                    .get_or_init(|| EcmaPositions::new(self.source))
+                    .line_start_at(entry);
+                if start > prop.span.lo {
+                    continue;
+                }
+                let first = *self.prefixes.entry(start).or_insert_with(|| {
+                    let rest = self.source[start as usize..].trim_start();
+                    (self.source.len() - rest.len()) as u32
+                });
+                if first >= prop.span.lo || self.source.as_bytes()[first as usize] == b'<' {
+                    self.entries.insert((self.index, entry), start);
                 }
             }
         }

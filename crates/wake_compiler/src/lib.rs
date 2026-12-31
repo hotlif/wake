@@ -467,7 +467,7 @@ pub fn transpile_module(
         SourceMapMode::Detached => MapMode::SourceMap,
     };
     let emission = backend
-        .emit_module(&optimized, &ModuleFinalizeFacts::default(), map_mode)
+        .emit_module_once(optimized, &ModuleFinalizeFacts::default(), map_mode)
         .map_err(map_compiler_error)?;
     let source_map = emission
         .source_map_json(source.name, source.code)

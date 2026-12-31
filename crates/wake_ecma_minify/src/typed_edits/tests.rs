@@ -381,7 +381,7 @@ fn binding_removal_preserves_initializer_evaluation_order() {
 
 #[test]
 fn dependency_report_uses_only_live_root_reachable_origins() {
-    let mut program = lower("keep();drop();");
+    let mut program = lower("keep(one, two, three);drop();");
     let calls = program
         .preorder()
         .unwrap()
@@ -431,6 +431,31 @@ fn dependency_report_uses_only_live_root_reachable_origins() {
             .collect::<Vec<_>>(),
         vec!["keep-dependency", "trusted-runtime"]
     );
+
+    // Feed the indexed path the same removed node, live duplicates and
+    // unanchored runtime edge, plus a different origin with the live span.
+    let mut dependencies = input.dependencies;
+    dependencies.push(TypedEditDependency {
+        specifier: "unrelated".into(),
+        origin: IrOrigin::Synthetic {
+            anchor: Some(calls[0].1),
+            kind: SyntheticOriginKind::TrustedEdit,
+        },
+    });
+    let copies = LINEAR_RETENTION_LIMIT + 1;
+    let wide: Vec<_> = dependencies
+        .iter()
+        .cycle()
+        .take(copies * dependencies.len())
+        .cloned()
+        .collect();
+    LINEAR_ORIGIN_CANDIDATES.set(0);
+    let actual = retain_live_dependencies(&program, &wide).unwrap();
+    assert_eq!(LINEAR_ORIGIN_CANDIDATES.get(), 0);
+    assert_eq!(actual.len(), copies * 2);
+    for pair in actual.chunks(2) {
+        assert_eq!(pair, report.retained_dependencies);
+    }
 }
 
 #[test]

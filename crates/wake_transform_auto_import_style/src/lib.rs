@@ -92,11 +92,15 @@ fn matches_package(pattern: &str, name: &str) -> bool {
 }
 
 // Use the manifest rather than physical directory names for workspaces and Yarn PnP.
+fn is_entry_name(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("index.js" | "index.mjs" | "index.cjs")
+    )
+}
+
 fn entry<'a>(fs: &dyn FileSystem, path: &'a Path) -> Option<(&'a Path, String)> {
-    if !matches!(
-        path.file_name()?.to_str()?,
-        "index.js" | "index.mjs" | "index.cjs"
-    ) {
+    if !is_entry_name(path) {
         return None;
     }
     let parent = path.parent()?;
@@ -125,6 +129,26 @@ pub fn crab_component_package_dir<'a>(fs: &dyn FileSystem, path: &'a Path) -> Op
 impl AutoImportStyle {
     pub fn disabled() -> Self {
         Self(Arc::default())
+    }
+
+    /// A missing style or manifest is also a dependency of these cached scripts.
+    /// Keep this conservative and free of filesystem probes.
+    pub fn may_associate(&self, path: &Path) -> bool {
+        !self.0.is_empty()
+            && matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("js" | "mjs" | "cjs")
+            )
+            && (is_entry_name(path)
+                || path.ancestors().skip(1).any(|dir| {
+                    dir.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|name| {
+                            self.0
+                                .iter()
+                                .any(|r| r.from.iter().any(|segment| segment == name))
+                        })
+                }))
     }
 
     /// Return a relative resource request. Fixed paths apply only to public entries.

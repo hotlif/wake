@@ -362,20 +362,6 @@ impl TypedModulePlan {
             Some(&self.runtime.external_require),
         ]
     }
-
-    fn namespace_specifier(&self, symbol: SymbolId) -> Option<&str> {
-        self.namespace_requests
-            .iter()
-            .find(|namespace| namespace.symbol == symbol)
-            .map(|namespace| namespace.specifier.as_str())
-    }
-
-    fn namespace_requires_interop(&self, symbol: SymbolId) -> bool {
-        self.namespace_requests
-            .iter()
-            .find(|namespace| namespace.symbol == symbol)
-            .is_some_and(|namespace| namespace.requires_namespace_interop)
-    }
 }
 
 /// Final target for one original module specifier.
@@ -424,6 +410,8 @@ pub struct TypedModuleSpecifierRewrite {
 /// Link/chunk facts which become stable only immediately before final emission.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TypedFinalModuleFacts {
+    /// The host can enter all static dependencies before suspending a factory.
+    pub ordered_async_evaluation: bool,
     pub modules: Vec<TypedResolvedModule>,
     pub request_rewrites: Vec<TypedModuleSpecifierRewrite>,
     /// Source span, original string value, and linker-owned public resource URL.
@@ -881,7 +869,6 @@ pub(crate) fn try_plan_readable_effects(
     }
     let body = program_body(&program)?;
     let mut sites = Vec::new();
-    let mut requests = Vec::new();
     for (index, &stmt) in program
         .list(body)
         .expect("validated body")
@@ -899,15 +886,10 @@ pub(crate) fn try_plan_readable_effects(
                 .list(specifiers)
                 .is_some_and(|list| list.items().is_empty()) =>
             {
-                let Some(text) = string_value(&program, source) else {
+                if string_value(&program, source).is_none() {
                     return Ok((program, None));
-                };
+                }
                 sites.push(index);
-                requests.push(TypedModuleRequestEdge {
-                    specifier: text.to_owned(),
-                    kind: TypedModuleRequestKind::StaticImport,
-                    origin: derived_origin(record.origin()),
-                });
             }
             IrNodeData::ExpressionStatement { expression, .. }
                 if plain_effect_call(&program, expression) => {}
@@ -915,22 +897,50 @@ pub(crate) fn try_plan_readable_effects(
         }
     }
     validate_liveness(&program, options)?;
+    if sites.last().is_some_and(|&last| last + 1 != sites.len()) {
+        program.hoist_static_requests(body);
+        for (i, site) in sites.iter_mut().enumerate() {
+            *site = i;
+        }
+    }
     let mut reserved = collect_reserved_names(&program);
     let mut plan = allocate_module_plan(&mut program, options, Some(sites), &mut reserved)?;
-    plan.had_esm = !requests.is_empty();
-    let mut edits = Vec::with_capacity(requests.len());
-    for (&index, edge) in plan.effect_sites.as_deref().unwrap().iter().zip(&requests) {
+    // Allocate edge strings only after proving the entire body. The new
+    // literal can share the original JsString while retaining its own origin.
+    let sites = plan.effect_sites.as_deref().unwrap();
+    plan.had_esm = !sites.is_empty();
+    let mut edits = Vec::with_capacity(sites.len());
+    plan.requests.reserve_exact(sites.len());
+    for &index in sites {
         let stmt = program.list(body).expect("validated body").items()[index];
-        let origin = program.node(stmt).expect("validated import").origin();
+        let record = program.node(stmt).expect("validated import");
+        let origin = record.origin();
+        let IrNodeData::ImportDeclaration { source, .. } = *record.data() else {
+            unreachable!("effect sites are imports");
+        };
+        let value = match program
+            .node(source)
+            .expect("validated module source")
+            .data()
+        {
+            IrNodeData::StringLiteral { value } => value.clone(),
+            _ => string_value(&program, source)
+                .expect("validated source name")
+                .into(),
+        };
+        plan.requests.push(TypedModuleRequestEdge {
+            specifier: value.as_str().expect("validated UTF-8 request").to_owned(),
+            kind: TypedModuleRequestKind::StaticImport,
+            origin: derived_origin(origin),
+        });
         let request = request_statement(
             &SyntheticFactory::new(&mut program),
             &plan.static_import_request,
-            &edge.specifier,
+            value,
             origin,
         )?;
         edits.push((index, [request]));
     }
-    plan.requests = requests;
     if !edits.is_empty() {
         program.replace_imports(body, &edits)?;
         program.validate()?;
@@ -1307,7 +1317,7 @@ fn finalize_typed_modules_in_place(
         ..TypedFinalModuleReport::default()
     };
 
-    finalize_requests(
+    let native_gate = finalize_requests(
         program,
         plan,
         &resolved,
@@ -1318,7 +1328,35 @@ fn finalize_typed_modules_in_place(
     rewrite_native_specifiers(program, facts, &mut report)?;
     rewrite_resource_urls(program, facts)?;
     insert_esmodule_marker(program, plan, facts.no_esmodule)?;
-    finalize_runtime_sentinels(program, plan)?;
+    finalize_runtime_sentinels(program, plan, facts.ordered_async_evaluation)?;
+    if facts.ordered_async_evaluation {
+        // Keep the whole lexical environment, including export getters and TDZ
+        // bindings, alive across the single dependency suspension. A generator
+        // lets the runtime resume synchronous ancestors without a Promise job.
+        let list = program_body(program)?;
+        let statements = program.take_program_statements(list);
+        let f = SyntheticFactory::new(program);
+        let function = f.function_expression(&[], statements)?;
+        let mut data = f.program.borrow().node(function).unwrap().data().clone();
+        if let IrNodeData::Function {
+            is_generator,
+            is_async,
+            ..
+        } = &mut data
+        {
+            *is_generator = true;
+            *is_async = native_gate.is_some();
+        }
+        f.program.borrow_mut().replace_node_data(function, data)?;
+        let module = binding_reference(&f, &plan.runtime.module)?;
+        let steps = f.member(module, "steps")?;
+        let install = f.expression_statement(f.assignment(steps, function)?)?;
+        if let Some(gate) = native_gate {
+            program.splice_list(list, 0..0, &[gate, install])?;
+        } else {
+            program.splice_list(list, 0..0, &[install])?;
+        }
+    }
     validate_no_pending_module_requests(program, plan)?;
     plan.finalized = true;
     plan.sealed_revision = Some(program.revision());
@@ -1713,36 +1751,60 @@ fn allocate_namespace_binding(
     Ok(Binding::from(&runtime))
 }
 
+// The first generator suspension must install live bindings synchronously.
+// Drive subsequent module awaits with promise reactions. Native for-await
+// needs the host async iterator protocol, including abrupt iterator closing.
+fn prepare_module_awaits(program: &mut TypedProgram) -> Result<bool, TypedModuleError> {
+    let mut sites = Vec::new();
+    for node in program.preorder_validated()? {
+        match program.node(node).unwrap().data() {
+            IrNodeData::ForOfStatement { is_await: true, .. } if at_module_level(program, node) => {
+                return Ok(true);
+            }
+            IrNodeData::AwaitExpression { .. } if at_module_level(program, node) => {
+                sites.push(node)
+            }
+            _ => {}
+        }
+    }
+    for node in sites {
+        program.suspend_await(node)?;
+    }
+    Ok(false)
+}
+
+fn at_module_level(program: &TypedProgram, mut node: NodeId) -> bool {
+    while let Some(parent) = program.node(node).and_then(|node| node.parent()) {
+        node = parent.parent();
+        if matches!(
+            program.node(node).expect("validated parent").data(),
+            IrNodeData::Function { .. } | IrNodeData::ArrowFunction { .. }
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 fn contains_top_level_await(program: &TypedProgram) -> Result<bool, TypedModuleError> {
     // Arena order cannot establish reachability, but absence proves that no
     // live node can match. Only walk from the root when there is a candidate.
-    if !program
-        .nodes()
-        .iter()
-        .any(|node| matches!(node.data(), IrNodeData::AwaitExpression { .. }))
-    {
+    if !program.nodes().iter().any(|node| {
+        matches!(
+            node.data(),
+            IrNodeData::AwaitExpression { .. } | IrNodeData::ForOfStatement { is_await: true, .. }
+        )
+    }) {
         return Ok(false);
     }
     for node in program.preorder_validated()? {
         if !matches!(
             program.node(node).expect("validated node").data(),
-            IrNodeData::AwaitExpression { .. }
+            IrNodeData::AwaitExpression { .. } | IrNodeData::ForOfStatement { is_await: true, .. }
         ) {
             continue;
         }
-        let mut cursor = node;
-        let mut nested = false;
-        while let Some(parent) = program.node(cursor).and_then(|node| node.parent()) {
-            cursor = parent.parent();
-            if matches!(
-                program.node(cursor).expect("validated parent").data(),
-                IrNodeData::Function { .. } | IrNodeData::ArrowFunction { .. }
-            ) {
-                nested = true;
-                break;
-            }
-        }
-        if !nested {
+        if at_module_level(program, node) {
             return Ok(true);
         }
     }
@@ -1845,7 +1907,7 @@ fn symbol_reference(
 ) -> Result<NodeId, TypedModuleError> {
     let emitted = {
         let program = factory.program.borrow();
-        program
+        let emitted = program
             .symbol(symbol)
             .ok_or_else(|| {
                 module_error(
@@ -1854,11 +1916,11 @@ fn symbol_reference(
                     format!("unknown symbol {symbol} while creating a module reference"),
                 )
             })?
-            .emitted_name()
-            .to_owned()
+            .emitted_name();
+        (emitted != original_name).then(|| emitted.to_owned())
     };
     let identifier = factory.identifier(original_name, NameRole::Reference, Some(symbol))?;
-    if emitted != original_name {
+    if let Some(emitted) = emitted {
         let occurrence = {
             let program = factory.program.borrow();
             let IrNodeData::Identifier { name } =
@@ -1945,7 +2007,7 @@ fn request_call(
 fn request_statement(
     factory: &SyntheticFactory<'_>,
     binding: &TypedRuntimeBinding,
-    specifier: &str,
+    specifier: impl Into<wake_common::JsString>,
     origin: IrOrigin,
 ) -> Result<NodeId, TypedModuleError> {
     let source = factory.string(specifier)?;
@@ -2159,6 +2221,9 @@ fn lower_esm_to_common_js(
     reserved: &mut HashSet<String>,
 ) -> Result<(), TypedModuleError> {
     let body = program_body(program)?;
+    if plan.mode == TypedModuleMode::BundledCommonJs {
+        program.hoist_static_requests(body);
+    }
     let original = program
         .list(body)
         .expect("validated body list")
@@ -4003,6 +4068,7 @@ fn default_snapshot_read(
 fn finalize_runtime_sentinels(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
+    ordered: bool,
 ) -> Result<(), TypedModuleError> {
     // The ordinary synchronous internal loader is already final. Only
     // materialize the reverse traversal when a sentinel can be present.
@@ -4022,6 +4088,7 @@ fn finalize_runtime_sentinels(
     {
         return Ok(());
     }
+    let mut getters = Vec::new();
     let nodes = program.preorder_validated()?;
     for node in nodes.into_iter().rev() {
         let Some(record) = program.node(node) else {
@@ -4052,7 +4119,7 @@ fn finalize_runtime_sentinels(
                     "export-live sentinel must have exports, name and getter arguments",
                 ));
             };
-            if let Some(read) = default_snapshot_read(program, plan, name, getter) {
+            if !ordered && let Some(read) = default_snapshot_read(program, plan, name, getter) {
                 let exports = program.clone_detached_subtree(exports)?;
                 let value = program.clone_detached_subtree(read)?;
                 let factory = SyntheticFactory::new(program);
@@ -4242,7 +4309,24 @@ fn finalize_runtime_sentinels(
         } else {
             continue;
         };
-        program.replace_node(node, replacement)?;
+        if ordered && symbol == plan.runtime.export_live.symbol {
+            // Install getter closures before traversing the SCC. Hoisted
+            // functions are usable immediately, while lexical reads retain
+            // their native TDZ. Optimizers may have merged the call into a
+            // sequence; leave its discarded position side-effect free.
+            let f = SyntheticFactory::new(program);
+            getters.push(f.expression_statement(replacement)?);
+            let empty = f.number(0.0)?;
+            program.replace_node(node, empty)?;
+        } else {
+            program.replace_node(node, replacement)?;
+        }
+    }
+    if !getters.is_empty() {
+        getters.reverse();
+        let body = program_body(program)?;
+        let insert = directive_prefix_len(program, body);
+        program.splice_list(body, insert..insert, &getters)?;
     }
     Ok(())
 }

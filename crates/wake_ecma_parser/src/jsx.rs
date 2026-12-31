@@ -1461,23 +1461,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
 
     /// 字节偏移 → (行, 列)，均 **1 基**；列按 UTF-16 code unit 计。惰性构建换行表并缓存。
     fn line_col_1based(&self, offset: u32) -> (u32, u32) {
-        let starts = self.line_starts.get_or_init(|| {
-            let mut v = Vec::with_capacity(self.source.len() / 32 + 1);
-            v.push(0u32);
-            for (i, b) in self.source.bytes().enumerate() {
-                if b == b'\n' {
-                    v.push(i as u32 + 1);
-                }
-            }
-            v
-        });
-        let idx = starts.partition_point(|&s| s <= offset).saturating_sub(1);
-        let line_start = starts[idx] as usize;
-        let col = self.source[line_start..offset as usize]
-            .encode_utf16()
-            .count()
-            + 1;
-        (idx as u32 + 1, col as u32)
+        let positions = self
+            .positions
+            .get_or_init(|| wake_common::source::EcmaPositions::new(self.source));
+        let (line, column) = positions.location0_utf16(offset);
+        (line + 1, column + 1)
     }
 
     /// With one named import and one expression statement there is exactly

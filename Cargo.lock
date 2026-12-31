@@ -4595,6 +4595,7 @@ dependencies = [
  "insta",
  "once_cell",
  "rustc-hash 2.1.4",
+ "rustix 1.1.6",
 ]
 
 [[package]]

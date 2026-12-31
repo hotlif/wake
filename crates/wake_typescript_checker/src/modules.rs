@@ -263,6 +263,27 @@ impl Checker<'_> {
 }
 
 impl Exports {
+    pub(super) fn bounded(&self) -> bool {
+        let mut work = 65_536;
+        self.values.values().all(|ty| ty.bounded(0, &mut work))
+            && self
+                .aliases
+                .values()
+                .all(|ty| ty.body.bounded(0, &mut work))
+            && self.functions.values().all(|sig| {
+                sig.generics
+                    .iter()
+                    .map(|(_, constraint)| constraint)
+                    .chain(&sig.params)
+                    .chain(&sig.result)
+                    .all(|ty| ty.bounded(0, &mut work))
+            })
+    }
+
+    pub fn provides_alias(&self, key: &str) -> bool {
+        self.aliases.contains_key(key)
+    }
+
     fn type_only(&self, key: &str) -> bool {
         self.aliases.contains_key(key)
             && !self.values.contains_key(key)
@@ -275,9 +296,191 @@ impl Exports {
     }
 }
 
+#[derive(Default)]
+struct Consumption {
+    names: Vec<String>,
+    // Type-only imports consumed as values of the type system cannot observe
+    // a change of declaration identity. Re-exports must preserve origins.
+    shapes: Vec<String>,
+    all_aliases: bool,
+    namespace: bool,
+}
+
+/// Owned by one parsed module. Keys include missing exports, so adding a
+/// previously absent name invalidates the same consumers as removing it.
+#[derive(Default)]
+pub struct ImportUses(FxHashMap<String, Consumption>);
+
+impl ImportUses {
+    pub fn new(ast: &ModuleAst, interner: &Interner, facts: &[TypeFact]) -> Self {
+        let mut uses = Self::default();
+        let Some(source) = ast.source() else {
+            return uses;
+        };
+        let request = |span: Span| {
+            source[span.lo as usize..span.hi as usize]
+                .trim_matches(['\'', '"'])
+                .to_owned()
+        };
+        let forwards_types = facts.iter().any(|f| {
+            matches!(
+                f,
+                TypeFact::TypeExport { request: None, .. } | TypeFact::Export { .. }
+            )
+        });
+        for &fact in facts {
+            match fact {
+                TypeFact::Import {
+                    request: span,
+                    imported,
+                    ..
+                } if !forwards_types => {
+                    uses.0
+                        .entry(request(span))
+                        .or_default()
+                        .shapes
+                        .push(interner.resolve(imported.name));
+                }
+                TypeFact::TypeExportAll { request: span } => {
+                    uses.0.entry(request(span)).or_default().all_aliases = true;
+                }
+                TypeFact::TypeExport {
+                    request: Some(span),
+                    local,
+                    ..
+                }
+                | TypeFact::Import {
+                    request: span,
+                    imported: Ident { name: local, .. },
+                    ..
+                } => {
+                    uses.0
+                        .entry(request(span))
+                        .or_default()
+                        .names
+                        .push(interner.resolve(local));
+                }
+                _ => {}
+            }
+        }
+        let name = |export| {
+            interner.resolve(match export {
+                ModuleExportName::Ident(id) => id.name,
+                ModuleExportName::String(atom) => atom,
+            })
+        };
+        ast.with_ast(|program| {
+            for stmt in &program.body {
+                let atom = match stmt {
+                    Statement::Import(i) => i.source,
+                    Statement::ExportNamed(e) => match e.source {
+                        Some(atom) => atom,
+                        None => continue,
+                    },
+                    Statement::ExportAll(e) => e.source,
+                    _ => continue,
+                };
+                let specifier = interner.resolve_js(atom);
+                let Some(key) = specifier.as_str() else {
+                    continue;
+                };
+                let usage = uses.0.entry(key.to_owned()).or_default();
+                match stmt {
+                    Statement::Import(i) => {
+                        for &spec in &i.specifiers {
+                            match spec {
+                                ImportSpecifier::Named { imported, .. } => {
+                                    usage.names.push(name(imported))
+                                }
+                                ImportSpecifier::Default { .. } => {
+                                    usage.names.push("default".into())
+                                }
+                                ImportSpecifier::Namespace { .. } => usage.namespace = true,
+                            }
+                        }
+                    }
+                    Statement::ExportNamed(e) => usage
+                        .names
+                        .extend(e.specifiers.iter().map(|s| name(s.local))),
+                    Statement::ExportAll(_) => usage.namespace = true,
+                    _ => unreachable!(),
+                }
+            }
+        });
+        uses
+    }
+
+    /// Compare one edge of an acyclic graph without materializing the
+    /// consumer's other imports. Unknown consumption stays conservative.
+    pub fn unchanged_request(&self, request: &str, old: &Exports, new: &Exports) -> bool {
+        let Some(usage) = self.0.get(request) else {
+            return old == new;
+        };
+        if usage.namespace {
+            return old == new;
+        }
+        (!usage.all_aliases || old.aliases == new.aliases)
+            && usage.names.iter().all(|key| old.same_name(new, key))
+            && usage
+                .shapes
+                .iter()
+                .all(|key| match (old.aliases.get(key), new.aliases.get(key)) {
+                    (Some(a), Some(b)) => a.same_shape(b),
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+
+    pub fn unchanged(&self, previous: &Imports, next: &Imports) -> bool {
+        previous.len() == next.len()
+            && previous.iter().all(|(request, old)| {
+                next.get(request).is_some_and(|new| {
+                    Arc::ptr_eq(old, new) || self.unchanged_request(request, old, new)
+                })
+            })
+    }
+}
+
 impl PreparedModule {
-    /// A changed dependency only matters when a consumed signature changes.
-    /// Wildcards are conservative. Never compare module-local symbol IDs across parses.
+    /// Bare type aliases are the only unguarded declaration edges in the
+    /// simple-alias fragment. Keep construction and spelling local to the checker.
+    pub fn direct_aliases(
+        &self,
+        ast: &ModuleAst,
+        interner: &Interner,
+    ) -> &[(wake_common::Atom, wake_common::Atom, Span)] {
+        assert!(self.bound.model_for(ast, interner).is_some());
+        self.aliases.get_or_init(|| {
+            let source = ast.source().expect("parser owned source");
+            ast.with_ast(|program| {
+                let mut edges = Vec::new();
+                for stmt in &program.body {
+                    let Statement::Empty(span) = *stmt else {
+                        continue;
+                    };
+                    let text = source[span.lo as usize..span.hi as usize].trim();
+                    let Some((name, target)) =
+                        text.strip_prefix("type").and_then(|s| s.split_once('='))
+                    else {
+                        continue;
+                    };
+                    let name = name.trim();
+                    let target = target.trim_end_matches(';').trim();
+                    if Ty::primitive(target).is_none()
+                        && [name, target].iter().all(|s| {
+                            !s.is_empty()
+                                && s.chars()
+                                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                        })
+                    {
+                        edges.push((interner.intern(name), interner.intern(target), span));
+                    }
+                }
+                edges
+            })
+        })
+    }
+
     pub fn imports_unchanged(
         &self,
         ast: &ModuleAst,
@@ -286,74 +489,8 @@ impl PreparedModule {
         previous: &Imports,
         next: &Imports,
     ) -> bool {
-        if previous.len() != next.len() || self.bound.model_for(ast, interner).is_none() {
-            return false;
-        }
-        let Some(source) = ast.source() else {
-            return false;
-        };
-        previous.iter().all(|(request, old)| {
-            let Some(new) = next.get(request) else {
-                return false;
-            };
-            if Arc::ptr_eq(old, new) || old == new {
-                return true;
-            }
-            let same = |name: ModuleExportName| {
-                let atom = match name {
-                    ModuleExportName::Ident(id) => id.name,
-                    ModuleExportName::String(atom) => atom,
-                };
-                interner.with_resolved(atom, |key| old.same_name(new, key))
-            };
-            let matches = |atom| interner.resolve_js(atom).as_str() == Some(request.as_str());
-            for fact in facts {
-                if let TypeFact::TypeExportAll { request: span } = fact
-                    && source[span.lo as usize..span.hi as usize].trim_matches(['\'', '"'])
-                        == request
-                    && old.aliases != new.aliases
-                {
-                    return false;
-                }
-                if let TypeFact::TypeExport {
-                    request: Some(span),
-                    local,
-                    ..
-                } = fact
-                    && source[span.lo as usize..span.hi as usize].trim_matches(['\'', '"'])
-                        == request
-                    && !interner.with_resolved(*local, |key| old.same_name(new, key))
-                {
-                    return false;
-                }
-                if let TypeFact::Import {
-                    request: span,
-                    imported,
-                    ..
-                } = fact
-                    && source[span.lo as usize..span.hi as usize].trim_matches(['\'', '"'])
-                        == request
-                    && !same(ModuleExportName::Ident(*imported))
-                {
-                    return false;
-                }
-            }
-            ast.with_ast(|program| {
-                program.body.iter().all(|stmt| match stmt {
-                    Statement::Import(i) if matches(i.source) => {
-                        i.specifiers.iter().all(|spec| match *spec {
-                            ImportSpecifier::Named { imported, .. } => same(imported),
-                            ImportSpecifier::Default { .. } => old.same_name(new, "default"),
-                            ImportSpecifier::Namespace { .. } => false,
-                        })
-                    }
-                    Statement::ExportNamed(e) if e.source.is_some_and(matches) => {
-                        e.specifiers.iter().all(|s| same(s.local))
-                    }
-                    Statement::ExportAll(e) if matches(e.source) => false,
-                    _ => true,
-                })
-            })
-        })
+        self.bound.model_for(ast, interner).is_some()
+            && ast.source().is_some()
+            && ImportUses::new(ast, interner, facts).unchanged(previous, next)
     }
 }

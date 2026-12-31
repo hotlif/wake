@@ -462,7 +462,7 @@ globalThis.__wake_result=lazy.then(module=>({
         build.code
     );
     assert!(
-        build.code.contains("__wake_require__.import(7,6)"),
+        build.code.contains("__wake_require__.import(7,6,!0)"),
         "{}",
         build.code
     );
@@ -493,7 +493,7 @@ function instantiate(id){{
   cache.set(id,value);return value;
 }}
 function __wake_require__(id){{events.push("require:"+id);return instantiate(id)}}
-__wake_require__.import=(chunk,id)=>{{events.push("import:"+chunk+":"+id);return Promise.resolve(instantiate(id))}};
+__wake_require__.import=(chunk,id,esm)=>{{if(!esm)throw Error("ESM projection");events.push("import:"+chunk+":"+id);return Promise.resolve(instantiate(id))}};
 {object_runtime}
 const exports={{}};
 {code}

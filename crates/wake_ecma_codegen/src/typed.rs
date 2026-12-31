@@ -328,6 +328,7 @@ pub(super) fn render_effects(
 
 #[derive(Default)]
 struct MapState<'program> {
+    ends_in_cr: bool,
     line: u32,
     col: u32,
     mappings: Vec<Mapping>,
@@ -339,21 +340,12 @@ struct MapState<'program> {
 
 impl<'program> MapState<'program> {
     fn advance(&mut self, text: &str) {
-        // Punctuation, keywords and most names have one UTF-16 unit per byte.
-        if text.is_ascii() && !text.as_bytes().contains(&b'\n') {
-            self.col += text.len() as u32;
-            return;
-        }
-        if let Some(last_newline) = text.rfind('\n') {
-            self.line += text.bytes().filter(|byte| *byte == b'\n').count() as u32;
-            self.col = text[last_newline + 1..]
-                .chars()
-                .map(char::len_utf16)
-                .sum::<usize>() as u32;
+        let previous = self.line;
+        (self.line, self.col) =
+            super::advance_map_cursor((self.line, self.col), &mut self.ends_in_cr, text);
+        if self.line != previous {
             self.last_source = None;
             self.last_unmapped = false;
-        } else {
-            self.col += text.chars().map(char::len_utf16).sum::<usize>() as u32;
         }
     }
 
@@ -2654,7 +2646,12 @@ mod tests {
         for piece in ["", "abcd", "=", "a\nb\n", "z", &label, "🪐", "\r"] {
             state.advance(piece);
         }
-        assert_eq!((state.line, state.col), (2, 7));
+        assert_eq!((state.line, state.col), (3, 0));
+        state.advance("");
+        state.advance("\n𝒳");
+        assert_eq!((state.line, state.col), (3, 2));
+        state.advance("a\u{2028}b\u{2029}c\rd\r\n😀");
+        assert_eq!((state.line, state.col), (7, 2));
         assert_eq!(state.names, ["𝒙名"]);
     }
 

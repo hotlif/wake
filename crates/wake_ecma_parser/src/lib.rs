@@ -14,7 +14,7 @@
 //! These are parser-owned source facts, not a stable plugin AST or a full JS/TS source tree.
 
 /// Stable parser implementation identity for caller-owned cache keys.
-pub const PIPELINE_VERSION: &str = "wake-ecma-parser-v68";
+pub const PIPELINE_VERSION: &str = "wake-ecma-parser-v69";
 
 mod declaration;
 mod early;
@@ -85,7 +85,7 @@ pub fn parse_with_comments(
     let mut capture = source::SourceCapture::new(false);
     let parsed = if !options.transform_features.needs_scope_lowering() {
         parse_with_mode::<false>(
-            source,
+            source.into(),
             interner,
             source_type,
             options,
@@ -95,7 +95,7 @@ pub fn parse_with_comments(
         )
     } else {
         parse_with_mode::<true>(
-            source,
+            source.into(),
             interner,
             source_type,
             options,
@@ -209,6 +209,28 @@ pub fn parse_with_attributes(
     script: Option<&wake_common::ScriptOptions>,
     attributes: Option<&dyn JsxAttributes>,
 ) -> ParseOutput {
+    parse_shared_with_attributes(
+        source.into(),
+        interner,
+        source_type,
+        options,
+        bundled,
+        script,
+        attributes,
+    )
+}
+
+/// Parse the exact immutable snapshot already held by the loader. The AST keeps
+/// the same allocation alive for span-based consumers after the input is dropped.
+pub fn parse_shared_with_attributes(
+    source: Arc<str>,
+    interner: &Interner,
+    source_type: SourceType,
+    options: ParseOptions<'_>,
+    bundled: bool,
+    script: Option<&wake_common::ScriptOptions>,
+    attributes: Option<&dyn JsxAttributes>,
+) -> ParseOutput {
     if !options.transform_features.needs_scope_lowering() {
         parse_with_mode::<false>(
             source,
@@ -268,7 +290,7 @@ pub fn parse_with_syntax(
     syntax: SyntaxOptions,
 ) -> ParseOutput {
     parse_with_mode::<false>(
-        source,
+        source.into(),
         interner,
         source_type,
         ParseOptions::default(),
@@ -284,7 +306,7 @@ pub fn parse_with_syntax(
 
 /// `LOWER=false` 是现代目标的整条专用路径；编译器会移除所有 lowering 分支。
 fn parse_with_mode<const LOWER: bool>(
-    source: &str,
+    source: Arc<str>,
     interner: &Interner,
     source_type: SourceType,
     options: ParseOptions<'_>,
@@ -300,7 +322,7 @@ fn parse_with_mode<const LOWER: bool>(
     // 源码指纹比构建后重新遍历 AST 更便宜；seed 覆盖所有会改变解析结果的配置输入。
     let bundled_dev =
         mode.bundled && options.jsx_dev && options.jsx_import_source == "@crab-dev/aot-dom";
-    let source_hash = parse_fingerprint(source, source_type, options)
+    let source_hash = parse_fingerprint(&source, source_type, options)
         ^ mode.attributes.map_or(0, JsxAttributes::cache_key)
         ^ (u64::from(mode.syntax.allow_await_identifier) << 2)
         ^ u64::from(mode.syntax.script_comments)
@@ -314,20 +336,18 @@ fn parse_with_mode<const LOWER: bool>(
         } else {
             0
         };
-    let owned_source: Arc<str> = Arc::from(source);
-    let parser_source = Arc::clone(&owned_source);
     let mut module = ModuleAst::from_source_builder_prehashed(
-        owned_source,
+        Arc::clone(&source),
         interner.identity(),
         source_hash,
         |arena| {
             let lexer = if capture.is_some() {
-                Lexer::new_with_comments(parser_source.as_ref())
+                Lexer::new_with_comments(&source)
             } else {
-                Lexer::new(parser_source.as_ref())
+                Lexer::new(&source)
             };
             let mut parser = Parser::<LOWER>::new_with_lexer(
-                parser_source.as_ref(),
+                &source,
                 interner,
                 arena,
                 source_type,
@@ -520,7 +540,7 @@ pub(crate) struct Parser<'a, 'src, const LOWER: bool> {
     /// 解析选项（JSX 运行时口径）。
     options: ParseOptions<'src>,
     /// 换行偏移表，惰性构建——仅 JSX dev runtime 需要把 span 换算成行列。
-    line_starts: OnceCell<Vec<u32>>,
+    positions: OnceCell<wake_common::source::EcmaPositions<'src>>,
     /// 本模块顶层是否出现过 `await` / `for await`（见 [`ParseOutput::has_top_level_await`]）。
     has_top_level_await: bool,
     /// Conservative trigger for private-brand lexical validation. Speculation may leave this
@@ -639,7 +659,7 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
             attributes: None,
             source,
             options,
-            line_starts: OnceCell::new(),
+            positions: OnceCell::new(),
             lexer,
             interner,
             arena,
@@ -1227,6 +1247,11 @@ impl<'a, 'src, const LOWER: bool> Parser<'a, 'src, LOWER> {
                         self.arena, export, exported, name,
                     ));
             } else {
+                // AST nodes are allocated between pushes, so bumpalo cannot grow this
+                // buffer in place. Skip the 1 → 2 → 4 growth for multi-statement files.
+                if program.body.is_empty() && !self.at(TokenKind::Eof) {
+                    program.body.reserve_exact(4);
+                }
                 program.body.push(stmt);
             }
             // 错误恢复：若一轮没有推进，强制吃一个 token 防死循环。

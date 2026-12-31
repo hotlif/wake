@@ -155,6 +155,102 @@ fn apply_external_rewrite(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static INDEXED_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LINEAR_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SPELLING_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Scratch for a single finalization. Plans may be cloned, rebound or
+// replayed, so keep the derived index out of their identity and lifetime.
+struct NamespaceIndex {
+    positions: Option<HashMap<SymbolId, usize>>,
+    spellings: Option<HashMap<SymbolId, Option<super::NameId>>>,
+}
+
+impl NamespaceIndex {
+    fn new(plan: &TypedModulePlan) -> Self {
+        let requests = &plan.namespace_requests;
+        let positions = (requests.len() > 16).then(|| {
+            let mut positions = HashMap::with_capacity(requests.len());
+            for (i, request) in requests.iter().enumerate() {
+                // Preserve the first matching request as in the small table.
+                positions.entry(request.symbol).or_insert(i);
+            }
+            positions
+        });
+        Self {
+            positions,
+            spellings: None,
+        }
+    }
+
+    fn get<'p>(
+        &self,
+        plan: &'p TypedModulePlan,
+        symbol: SymbolId,
+    ) -> Option<&'p super::NamespaceRequest> {
+        if let Some(positions) = &self.positions {
+            #[cfg(test)]
+            INDEXED_REQUESTS.set(INDEXED_REQUESTS.get() + 1);
+            return positions.get(&symbol).map(|&i| &plan.namespace_requests[i]);
+        }
+        plan.namespace_requests.iter().find(|request| {
+            #[cfg(test)]
+            LINEAR_COMPARISONS.set(LINEAR_COMPARISONS.get() + 1);
+            request.symbol == symbol
+        })
+    }
+
+    // Namespace reads must preserve the post-mangle spelling. These
+    // rewrites can copy references but never rename the sealed bindings.
+    // Only build this second index if a namespace read actually survives.
+    fn spelling<'p>(
+        &mut self,
+        program: &'p TypedProgram,
+        symbol: SymbolId,
+    ) -> Result<Option<&'p str>, TypedModuleError> {
+        let Some(positions) = &self.positions else {
+            return Ok(None);
+        };
+        if self.spellings.is_none() {
+            #[cfg(test)]
+            SPELLING_WALKS.set(SPELLING_WALKS.get() + 1);
+            // Name occurrences use stable arena indices. Keep the first name
+            // only when all occurrences agree. Conflicts and missing names
+            // fall back to the regular diagnostic with the complete set.
+            let mut names = HashMap::with_capacity(positions.len());
+            for node in program.preorder_validated()? {
+                let Some(IrNodeData::Name { name }) = program.node(node).map(IrNode::data) else {
+                    continue;
+                };
+                let Some(record) = program.name(*name) else {
+                    continue;
+                };
+                let Some(id) = record.symbol().filter(|id| positions.contains_key(id)) else {
+                    continue;
+                };
+                let first = names.entry(id).or_insert(Some(*name));
+                if let Some(previous) = first.and_then(|name| program.name(name))
+                    && previous.emitted() != record.emitted()
+                {
+                    *first = None;
+                }
+            }
+            self.spellings = Some(names);
+        }
+        Ok(self
+            .spellings
+            .as_ref()
+            .and_then(|names| names.get(&symbol))
+            .copied()
+            .flatten()
+            .and_then(|name| program.name(name))
+            .map(|record| record.emitted()))
+    }
+}
+
 pub(super) fn finalize_requests(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
@@ -162,7 +258,8 @@ pub(super) fn finalize_requests(
     facts: &TypedFinalModuleFacts,
     report: &mut TypedFinalModuleReport,
     generated_module_requests: &mut Vec<TypedGeneratedModuleRequest>,
-) -> Result<(), TypedModuleError> {
+) -> Result<Option<NodeId>, TypedModuleError> {
+    let mut namespaces = NamespaceIndex::new(plan);
     // The caller checked the sealed revision before any finalization edits.
     // Consume nested calls first, as in the full walk for unindexed plans.
     let nodes = if let Some(sites) = plan.request_sites.take() {
@@ -178,6 +275,37 @@ pub(super) fn finalize_requests(
             },
         )?
     };
+    // The sealing pass preserves source order. The replacement walk runs
+    // backwards, so collect the ordered dependencies before consuming sites.
+    let mut first_static = None;
+    let mut bindings = HashSet::new();
+    let mut dependencies = Vec::new();
+    if facts.ordered_async_evaluation {
+        for &site in &nodes {
+            let Some(IrNodeData::CallExpression {
+                callee, arguments, ..
+            }) = program.node(site).map(IrNode::data)
+            else {
+                continue;
+            };
+            if identifier_symbol(program, *callee) != Some(plan.static_import_request.symbol) {
+                continue;
+            }
+            let Some(specifier) = program
+                .list(*arguments)
+                .and_then(|list| list.items().first())
+                .and_then(|id| string_value(program, *id))
+            else {
+                continue;
+            };
+            if let Some(TypedFinalModuleTarget::Internal { module_id, .. }) =
+                resolved_target(resolved, specifier, TypedModuleRequestKind::StaticImport)
+            {
+                first_static.get_or_insert(program.node(site).unwrap().origin());
+                dependencies.push(module_id.0);
+            }
+        }
+    }
     for node in nodes.into_iter().rev() {
         let Some(record) = program.node(node) else {
             continue;
@@ -216,7 +344,16 @@ pub(super) fn finalize_requests(
             .as_ref()
             .is_some_and(|b| symbol == b.symbol)
         {
-            finalize_default_read(program, plan, node, *arguments, resolved, facts, report)?;
+            finalize_default_read(
+                program,
+                plan,
+                node,
+                *arguments,
+                resolved,
+                facts,
+                &namespaces,
+            )?;
+            report.lowered_default_reads += 1;
             continue;
         }
         if plan
@@ -224,7 +361,15 @@ pub(super) fn finalize_requests(
             .as_ref()
             .is_some_and(|b| symbol == b.symbol)
         {
-            finalize_namespace_read(program, plan, node, *arguments, resolved, facts)?;
+            finalize_namespace_read(
+                program,
+                plan,
+                node,
+                *arguments,
+                resolved,
+                facts,
+                &mut namespaces,
+            )?;
             continue;
         }
         let Some(kind) = kind else { continue };
@@ -282,8 +427,34 @@ pub(super) fn finalize_requests(
                 }
                 report.lowered_static_requests += 1;
                 let namespace = request_namespace_symbol(program, node);
+                // Only move an entire generated namespace declaration. Arbitrary
+                // expressions and CJS interop still run after dependency evaluation.
+                if facts.ordered_async_evaluation
+                    && namespace.is_some()
+                    && matches!(
+                        target,
+                        TypedFinalModuleTarget::Internal {
+                            async_dependency: true,
+                            ..
+                        } | TypedFinalModuleTarget::Internal { is_esm: true, .. }
+                    )
+                    && let Some(decl) = program
+                        .node(node)
+                        .and_then(IrNode::parent)
+                        .and_then(|p| program.node(p.parent()))
+                        .and_then(IrNode::parent)
+                    && let Some(IrNodeData::VariableDeclaration { declarations, .. }) =
+                        program.node(decl.parent()).map(IrNode::data)
+                    && program
+                        .list(*declarations)
+                        .is_some_and(|l| l.items().len() == 1)
+                {
+                    bindings.insert(decl.parent());
+                }
                 let namespace_interop = namespace.is_some_and(|symbol| {
-                    plan.namespace_requires_interop(symbol)
+                    namespaces
+                        .get(plan, symbol)
+                        .is_some_and(|request| request.requires_namespace_interop)
                         && !matches!(
                             target,
                             TypedFinalModuleTarget::Internal { is_esm: true, .. }
@@ -294,7 +465,11 @@ pub(super) fn finalize_requests(
                     plan,
                     &target,
                     origin,
-                    true,
+                    if facts.ordered_async_evaluation {
+                        StaticLoad::Scheduled
+                    } else {
+                        StaticLoad::Await
+                    },
                     namespace_interop,
                     report,
                 )?
@@ -308,7 +483,15 @@ pub(super) fn finalize_requests(
                     ));
                 }
                 report.lowered_require_requests += 1;
-                final_static_request(program, plan, &target, origin, false, false, report)?
+                final_static_request(
+                    program,
+                    plan,
+                    &target,
+                    origin,
+                    StaticLoad::Require,
+                    false,
+                    report,
+                )?
             }
             TypedModuleRequestKind::DynamicImport => {
                 if arguments.len() > 2 {
@@ -347,7 +530,28 @@ pub(super) fn finalize_requests(
             });
         }
     }
-    Ok(())
+    if facts.ordered_async_evaluation {
+        let origin = first_static.unwrap_or_else(|| program.node(program.root()).unwrap().origin());
+        let native = plan.has_top_level_await && super::prepare_module_awaits(program)?;
+        let (gate, registration) =
+            enter_static_dependencies(program, plan, origin, &dependencies, native)?;
+        let body = super::program_body(program)?;
+        let prefix = super::directive_prefix_len(program, body);
+        if bindings.is_empty() {
+            program.splice_list(body, prefix..prefix, &[gate])?;
+        } else {
+            let mut statements = program.take_program_statements(body);
+            let (mut early, late): (Vec<_>, Vec<_>) = statements
+                .drain(prefix..)
+                .partition(|id| bindings.contains(id));
+            statements.append(&mut early);
+            statements.push(gate);
+            statements.extend(late);
+            program.splice_list(body, 0..0, &statements)?;
+        }
+        return Ok(registration);
+    }
+    Ok(None)
 }
 
 /// Static imports are module-top-level syntax. Statement merging may place their generated request
@@ -436,12 +640,66 @@ struct FinalizedModuleRequest {
     target_node: Option<NodeId>,
 }
 
+// The generator continuation of a synchronous importer resumes in the same
+// job as the last dependency. Only a genuine TLA body may incur an await tick.
+fn enter_static_dependencies(
+    program: &mut TypedProgram,
+    plan: &TypedModulePlan,
+    origin: IrOrigin,
+    deps: &[u32],
+    native: bool,
+) -> Result<(NodeId, Option<NodeId>), TypedModuleError> {
+    let f = SyntheticFactory::new(program);
+    let require = binding_reference(&f, &plan.runtime.internal_require)?;
+    let enter = f.member(require, "enter")?;
+    let ids = deps
+        .iter()
+        .map(|id| f.number(f64::from(*id)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let module = || binding_reference(&f, &plan.runtime.module);
+    let mut args = vec![module()?, f.array(ids)?];
+    if plan.has_top_level_await {
+        args.push(f.boolean(true)?);
+    }
+    let enter = f.call(enter, args)?;
+    // Only a native async iterator fetched early for a live binding has
+    // to yield. Otherwise it must start synchronously in evaluation order.
+    let (test, registration) = if native {
+        (
+            f.member(module()?, "linking")?,
+            Some(f.expression_statement(enter)?),
+        )
+    } else {
+        (enter, None)
+    };
+    let wait = f
+        .program
+        .borrow_mut()
+        .append_detached_node_with(derived_origin(origin), |_| {
+            Ok(IrNodeData::YieldExpression {
+                argument: None,
+                delegate: false,
+            })
+        })?;
+    Ok((
+        f.expression_statement(f.logical(LogicalOperator::And, test, wait)?)?,
+        registration,
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticLoad {
+    Require,
+    Await,
+    Scheduled,
+}
+
 fn final_static_request(
     program: &mut TypedProgram,
     plan: &mut TypedModulePlan,
     target: &TypedFinalModuleTarget,
     origin: IrOrigin,
-    allow_await: bool,
+    load: StaticLoad,
     namespace_interop: bool,
     report: &mut TypedFinalModuleReport,
 ) -> Result<FinalizedModuleRequest, TypedModuleError> {
@@ -464,13 +722,20 @@ fn final_static_request(
         TypedFinalModuleTarget::Internal {
             module_id,
             async_dependency,
+            is_esm,
             ..
         } => {
             let id = factory.number(f64::from(module_id.0))?;
             let require = binding_reference(&factory, &plan.runtime.internal_require)?;
+            let require = if (*async_dependency || *is_esm) && load == StaticLoad::Scheduled {
+                report.requires_async_module |= *async_dependency;
+                factory.member(require, "namespace")?
+            } else {
+                require
+            };
             let call = factory.call(require, vec![id])?;
             let call = set_derived_origin(&factory, call, origin)?;
-            if *async_dependency && allow_await {
+            if *async_dependency && load == StaticLoad::Await {
                 report.requires_async_module = true;
                 let awaited = factory
                     .program
@@ -539,7 +804,12 @@ fn final_dynamic_request(
                     (external, resolve)
                 };
                 let loaded = factory.call(external, vec![source])?;
-                let promise = factory.call(resolve, vec![loaded])?;
+                // import() always returns a promise, even if the factory throws.
+                // Defer the load so reentrant imports cannot see a partial record.
+                let ready = factory.call(resolve, vec![])?;
+                let then = factory.member(ready, "then")?;
+                let thunk = ordinary_function_expression(&factory, &[], loaded)?;
+                let promise = factory.call(then, vec![thunk])?;
                 let then = factory.member(promise, "then")?;
                 let namespace = namespace_interop_function(&factory, plan)?;
                 let call = factory.call(then, vec![namespace])?;
@@ -572,7 +842,13 @@ fn final_dynamic_request(
                 let require = binding_reference(&factory, &plan.runtime.internal_require)?;
                 let import = factory.member(require, "import")?;
                 let chunk = factory.number(f64::from(chunk.0))?;
-                let call = factory.call(import, vec![chunk, id])?;
+                // Project ESM directly. Wrapping after Promise resolution would
+                // turn a user-exported then() result into a CJS default export.
+                let mut args = vec![chunk, id];
+                if *is_esm {
+                    args.push(factory.boolean(true)?);
+                }
+                let call = factory.call(import, args)?;
                 set_derived_origin(&factory, call, origin).map(|root| FinalizedModuleRequest {
                     root,
                     target_node: Some(id),
@@ -583,7 +859,12 @@ fn final_dynamic_request(
                 plan.runtime_capabilities.promise_resolve = true;
                 let resolve = binding_reference(&factory, &plan.runtime.internal_require)?;
                 let resolve = factory.member(resolve, "promiseResolve")?;
-                let promise = factory.call(resolve, vec![loaded])?;
+                // import() always returns a promise, even if the factory throws.
+                // Defer the load so reentrant imports cannot see a partial record.
+                let ready = factory.call(resolve, vec![])?;
+                let then = factory.member(ready, "then")?;
+                let thunk = ordinary_function_expression(&factory, &[], loaded)?;
+                let promise = factory.call(then, vec![thunk])?;
                 let call = if *is_esm {
                     promise
                 } else {
@@ -706,6 +987,7 @@ fn finalize_namespace_read(
     arguments: ListId,
     resolved: &Resolved<'_>,
     facts: &TypedFinalModuleFacts,
+    namespaces: &mut NamespaceIndex,
 ) -> Result<(), TypedModuleError> {
     let arguments = program
         .list(arguments)
@@ -726,8 +1008,9 @@ fn finalize_namespace_read(
             "namespace-read argument has no owned SymbolId",
         )
     })?;
-    let specifier = plan
-        .namespace_specifier(raw_symbol)
+    let specifier = namespaces
+        .get(plan, raw_symbol)
+        .map(|r| r.specifier.as_str())
         .ok_or_else(|| {
             module_error(
                 TypedModulePhase::Finalize,
@@ -748,7 +1031,7 @@ fn finalize_namespace_read(
             .to_owned(),
         });
     let origin = program.node(request).expect("namespace read").origin();
-    let raw = binding_for_symbol_current(program, raw_symbol)?;
+    let raw = binding_for_symbol_current(program, raw_symbol, namespaces)?;
     let factory = SyntheticFactory::new(program);
     let raw = current_binding_reference(&factory, &raw)?;
     let replacement = match target {
@@ -776,7 +1059,7 @@ fn finalize_default_read(
     arguments: ListId,
     resolved: &Resolved<'_>,
     facts: &TypedFinalModuleFacts,
-    report: &mut TypedFinalModuleReport,
+    namespaces: &NamespaceIndex,
 ) -> Result<(), TypedModuleError> {
     let arguments = program
         .list(arguments)
@@ -797,13 +1080,16 @@ fn finalize_default_read(
             "default-read namespace has no owned SymbolId",
         )
     })?;
-    let specifier = plan.namespace_specifier(namespace_symbol).ok_or_else(|| {
-        module_error(
-            TypedModulePhase::Finalize,
-            Some(request),
-            format!("namespace symbol {namespace_symbol} has no module request"),
-        )
-    })?;
+    let specifier = namespaces
+        .get(plan, namespace_symbol)
+        .map(|r| r.specifier.as_str())
+        .ok_or_else(|| {
+            module_error(
+                TypedModulePhase::Finalize,
+                Some(request),
+                format!("namespace symbol {namespace_symbol} has no module request"),
+            )
+        })?;
     let target = resolved_target(resolved, specifier, TypedModuleRequestKind::StaticImport)
         .cloned()
         .unwrap_or_else(|| TypedFinalModuleTarget::External {
@@ -862,13 +1148,13 @@ fn finalize_default_read(
         .program
         .borrow_mut()
         .replace_node(request, replacement)?;
-    report.lowered_default_reads += 1;
     Ok(())
 }
 
 fn binding_for_symbol_current(
     program: &TypedProgram,
     symbol: SymbolId,
+    namespaces: &mut NamespaceIndex,
 ) -> Result<CurrentBinding, TypedModuleError> {
     let original_name = program
         .symbol(symbol)
@@ -881,6 +1167,13 @@ fn binding_for_symbol_current(
         })?
         .original_name()
         .to_owned();
+    if let Some(spelling) = namespaces.spelling(program, symbol)? {
+        return Ok(CurrentBinding {
+            original_name,
+            emitted_name: spelling.to_owned(),
+            symbol,
+        });
+    }
     let emitted = program
         .preorder_validated()?
         .into_iter()

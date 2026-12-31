@@ -15,7 +15,9 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use wake_common::{Diagnostic as WakeDiagnostic, Interner, Severity as WakeSeverity, SourceFile};
+use wake_common::{
+    Diagnostic as WakeDiagnostic, Interner, Severity as WakeSeverity, source::EcmaPositions,
+};
 pub use wake_common::{JsxMode, ScriptOptions};
 use wake_ecma_ast::{
     Expression, MemberProperty, ModuleAst, Program, Statement, UnaryOperator, Visit,
@@ -27,8 +29,8 @@ use wake_ecma_codegen::{
     GeneratedModuleRuntimeNames as CodegenRuntimeNames, Mapping as CodegenMapping, ModuleLinker,
     ModuleMappings as CodegenMappings, ModuleSpecifierKind, ModuleSpecifierRewriter,
     PreserveModuleFormat, SourceMap as CodegenSourceMap, codegen_optimized_with_map_and_requests,
-    codegen_owned_optimized_with_requests, try_codegen_preserved_optimized,
-    try_codegen_preserved_optimized_with_map,
+    codegen_owned_optimized_with_requests, try_codegen_owned_preserved,
+    try_codegen_preserved_optimized, try_codegen_preserved_optimized_with_map,
 };
 use wake_ecma_minify::codegen_bridge::TypedModuleError;
 #[cfg(test)]
@@ -38,7 +40,7 @@ use wake_ecma_minify::{
     OneShotOptimizer, OptimizeDependency, OptimizeInput, OptimizedProgram, SyntheticReason,
     TrustedExpression, TrustedExpressionEdit, ValidatedDefine, optimize,
 };
-use wake_ecma_parser::{ParseOptions, parse, parse_with_attributes};
+use wake_ecma_parser::{ParseOptions, parse, parse_shared_with_attributes};
 
 pub use esm_bindings::EsmBindings;
 pub use wake_common::Span;
@@ -339,11 +341,40 @@ impl<'ast> Visit<'ast> for ModuleSyntaxScanner<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq)]
+enum ParseSource<'a> {
+    Borrowed(&'a str),
+    Shared(&'a Arc<str>),
+}
+
+impl<'a> ParseSource<'a> {
+    fn text(self) -> &'a str {
+        match self {
+            Self::Borrowed(text) => text,
+            Self::Shared(owner) => owner,
+        }
+    }
+
+    fn snapshot(self) -> Arc<str> {
+        match self {
+            Self::Borrowed(text) => Arc::from(text),
+            Self::Shared(owner) => Arc::clone(owner),
+        }
+    }
+}
+
+// Allocation identity never participates in parse request or cache identity.
+impl PartialEq for ParseSource<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text() == other.text()
+    }
+}
+
 /// Borrowed parse request. [`ParsedModule`] owns every source-backed result after parsing. The
 /// default target is ESNext, matching the parser's direct entry point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseInput<'source> {
-    source: &'source str,
+    source: ParseSource<'source>,
     source_type: SourceType,
     target: TargetEnv,
     script: ScriptOptions,
@@ -355,13 +386,21 @@ pub struct ParseInput<'source> {
 impl<'source> ParseInput<'source> {
     pub fn new(source: &'source str, source_type: SourceType) -> Self {
         Self {
-            source,
+            source: ParseSource::Borrowed(source),
             source_type,
             target: TargetEnv::esnext(),
             script: ScriptOptions::default(),
             jsx_import_source: "@crab-dev/aot-dom",
             jsx_development: false,
             file_name: "",
+        }
+    }
+
+    /// Reuse an immutable loader snapshot instead of copying it into the parser.
+    pub fn from_shared(source: &'source Arc<str>, source_type: SourceType) -> Self {
+        Self {
+            source: ParseSource::Shared(source),
+            ..Self::new(source, source_type)
         }
     }
 
@@ -388,7 +427,7 @@ impl<'source> ParseInput<'source> {
     }
 
     pub fn source(&self) -> &str {
-        self.source
+        self.source.text()
     }
 
     pub const fn source_type(&self) -> SourceType {
@@ -402,7 +441,7 @@ impl<'source> ParseInput<'source> {
 
 impl Hash for ParseInput<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.source.hash(state);
+        self.source().hash(state);
         source_type_tag(self.source_type).hash(state);
         self.target.hash(state);
         self.script.hash(state);
@@ -696,9 +735,13 @@ impl OptimizeLinkFacts {
         kind: ModuleRequestKind,
     ) {
         let request = ModuleRequest::new(specifier, kind);
-        if !self.internal_esm_requests.contains(&request) {
-            self.internal_esm_requests.push(request);
-            self.internal_esm_requests.sort_unstable();
+        // The bundler already visits these in sorted order. Keep the same
+        // canonical order for arbitrary callers without sorting every prefix.
+        let requests = &mut self.internal_esm_requests;
+        if requests.last().is_none_or(|last| last < &request) {
+            requests.push(request);
+        } else if let Err(index) = requests.binary_search(&request) {
+            requests.insert(index, request);
         }
     }
 }
@@ -748,6 +791,7 @@ struct RequestRewrite {
 /// from it is deliberately private and exists only during [`CompilerBackend::emit_module`].
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct ModuleFinalizeFacts {
+    ordered_async_evaluation: bool,
     resolutions: Vec<FinalModuleResolution>,
     rewrites: Vec<RequestRewrite>,
     resource_urls: Vec<(Span, String, String)>,
@@ -756,6 +800,11 @@ pub struct ModuleFinalizeFacts {
 }
 
 impl ModuleFinalizeFacts {
+    /// Defer static suspension to the bundler's ordered module evaluator.
+    pub fn enable_ordered_async_evaluation(&mut self) {
+        self.ordered_async_evaluation = true;
+    }
+
     /// Rewrite a parser-proven resource URL literal without editing source or generated text.
     /// The original span and value identify the typed literal; the URL belongs to the linker.
     pub fn rewrite_resource_url(&mut self, span: Span, source: String, url: String) {
@@ -1050,6 +1099,7 @@ pub struct CompilerEmission {
 
 #[cfg(test)]
 thread_local! {
+    static BORROWED_PRESERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BORROWED_BUNDLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1096,7 +1146,7 @@ impl CompilerEmission {
     /// supplied source is used both for `sourcesContent` and byte-offset to UTF-16 conversion.
     pub fn source_map_json(&self, source_name: &str, source_code: &str) -> Option<String> {
         let mappings = self.mappings.as_ref()?;
-        let source_file = SourceFile::new(source_name, source_code);
+        let source_file = EcmaPositions::new(source_code);
         let mut source_map = CodegenSourceMap::new();
         let source_index = source_map.add_source(source_name, Some(source_code.to_owned()));
         source_map.names = mappings.names.clone();
@@ -1219,18 +1269,18 @@ impl OptimizeStatistics {
     }
 }
 
-/// Detached statistics for one optimizer pass. Names are copied out of the lower-layer enum so
+/// Detached statistics for one optimizer pass. Names are static strings so
 /// consumers never depend on optimizer implementation types.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptimizePassStatistics {
-    name: String,
+    name: &'static str,
     runs: usize,
     changes: usize,
 }
 
 impl OptimizePassStatistics {
     pub fn name(&self) -> &str {
-        &self.name
+        self.name
     }
 
     pub const fn runs(&self) -> usize {
@@ -1359,19 +1409,19 @@ impl CompilerBackend {
         bundled: bool,
         attributes: Option<&dyn wake_ecma_parser::JsxAttributes>,
     ) -> Result<ParsedModule, CompilerError> {
-        if input.source.len() > u32::MAX as usize {
+        if input.source().len() > u32::MAX as usize {
             return Err(CompilerError::new(
                 CompilerErrorKind::SourceTooLarge,
                 CompilerStage::Parse,
                 format!(
                     "module contains {} bytes; Wake spans support at most {} bytes",
-                    input.source.len(),
+                    input.source().len(),
                     u32::MAX
                 ),
             ));
         }
-        let mut output = parse_with_attributes(
-            input.source,
+        let mut output = parse_shared_with_attributes(
+            input.source.snapshot(),
             &self.interner,
             input.source_type,
             ParseOptions {
@@ -1399,7 +1449,7 @@ impl CompilerBackend {
                         ..
                     } = fact
                     {
-                        let spec = input.source[request.lo as usize..request.hi as usize]
+                        let spec = input.source()[request.lo as usize..request.hi as usize]
                             .trim_matches(['\'', '"']);
                         if requests.last().is_none_or(|s| s != spec) {
                             requests.push(spec.to_owned());
@@ -1440,33 +1490,31 @@ impl CompilerBackend {
             .into_iter()
             .map(convert_diagnostic)
             .collect();
-        let dependencies = output
-            .dependencies
-            .iter()
-            .filter_map(|dependency| {
-                let Some(specifier) = dependency.specifier.as_str() else {
-                    diagnostics.push(CompilerDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        code: Some("WAKE0200".to_owned()),
-                        message: "模块说明符无法表示为 UTF-8 文件系统请求".to_owned(),
-                        path: None,
-                        labels: vec![CompilerDiagnosticLabel {
-                            span: dependency.span,
-                            message: None,
-                            primary: true,
-                        }],
-                        notes: Vec::new(),
-                    });
-                    return None;
-                };
-                Some(ParsedDependency {
-                    injected_polyfill: dependency.injected_polyfill,
-                    specifier: specifier.to_owned(),
-                    kind: dependency.kind.into(),
-                    span: dependency.span,
-                })
-            })
-            .collect();
+        // filter_map loses the lower size hint and over-allocates small retained lists.
+        let mut dependencies = Vec::with_capacity(output.dependencies.len());
+        for dependency in &output.dependencies {
+            let Some(specifier) = dependency.specifier.as_str() else {
+                diagnostics.push(CompilerDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: Some("WAKE0200".to_owned()),
+                    message: "模块说明符无法表示为 UTF-8 文件系统请求".to_owned(),
+                    path: None,
+                    labels: vec![CompilerDiagnosticLabel {
+                        span: dependency.span,
+                        message: None,
+                        primary: true,
+                    }],
+                    notes: Vec::new(),
+                });
+                continue;
+            };
+            dependencies.push(ParsedDependency {
+                injected_polyfill: dependency.injected_polyfill,
+                specifier: specifier.to_owned(),
+                kind: dependency.kind.into(),
+                span: dependency.span,
+            });
+        }
         let syntax = output.module.with_ast(|program| {
             let mut scanner = ModuleSyntaxScanner {
                 interner: &self.interner,
@@ -1673,19 +1721,24 @@ impl CompilerBackend {
             CompilerError::new(kind, CompilerStage::Optimize, error.to_string())
         })?;
 
+        // Keep first-use order. Small request lists need no second allocation,
+        // and the wide index borrows spellings from the sealed plan.
+        let requests = optimized.typed_module_plan().requests();
         let mut seen = HashSet::new();
-        let retained_requests = optimized
-            .typed_module_plan()
-            .requests()
-            .iter()
-            .filter_map(|request| {
-                let request = ModuleRequest::new(
-                    request.specifier.clone(),
-                    ModuleRequestKind::from_minify(request.kind),
-                );
-                seen.insert(request.clone()).then_some(request)
-            })
-            .collect();
+        let mut retained_requests = Vec::with_capacity(requests.len().min(16));
+        for request in requests {
+            let kind = ModuleRequestKind::from_minify(request.kind);
+            let duplicate = if requests.len() <= 8 {
+                retained_requests.iter().any(|prior: &ModuleRequest| {
+                    prior.kind == kind && prior.specifier == request.specifier
+                })
+            } else {
+                !seen.insert((request.specifier.as_str(), kind))
+            };
+            if !duplicate {
+                retained_requests.push(ModuleRequest::new(request.specifier.clone(), kind));
+            }
+        }
         let statistics = OptimizeStatistics {
             iterations: optimized.stats().iterations,
             passes: optimized
@@ -1693,7 +1746,7 @@ impl CompilerBackend {
                 .passes
                 .iter()
                 .map(|pass| OptimizePassStatistics {
-                    name: pass.pass.name().to_owned(),
+                    name: pass.pass.name(),
                     runs: pass.runs,
                     changes: pass.changes,
                 })
@@ -1727,7 +1780,7 @@ impl CompilerBackend {
             ModuleMode::BundledCommonJs => {
                 #[cfg(test)]
                 BORROWED_BUNDLES.set(BORROWED_BUNDLES.get() + 1);
-                let linker = FinalLinker { facts };
+                let linker = FinalLinker::new(facts);
                 // Bundled callers need request ranges and runtime names even when they do not
                 // consume a source map. The lower layer produces all three in one token walk.
                 let parts = codegen_optimized_with_map_and_requests(
@@ -1750,15 +1803,32 @@ impl CompilerBackend {
         facts: &ModuleFinalizeFacts,
         map_mode: MapMode,
     ) -> Result<CompilerEmission, CompilerError> {
-        if optimized.mode != ModuleMode::BundledCommonJs {
-            return self.emit_module(&optimized, facts, map_mode);
-        }
         let optimized = match Arc::try_unwrap(optimized) {
             Ok(module) => module,
             Err(shared) => return self.emit_module(&shared, facts, map_mode),
         };
         facts.validate()?;
-        let linker = FinalLinker { facts };
+        if optimized.mode != ModuleMode::BundledCommonJs {
+            let format = match optimized.mode {
+                ModuleMode::PreserveEsm => PreserveModuleFormat::EsModule,
+                ModuleMode::PreserveCommonJs => PreserveModuleFormat::CommonJs,
+                ModuleMode::BundledCommonJs => unreachable!(),
+            };
+            let (code, mappings) = try_codegen_owned_preserved(
+                optimized.optimized,
+                format,
+                &FinalSpecifierRewriter { facts },
+                map_mode == MapMode::SourceMap,
+            )
+            .map_err(compiler_error_from_codegen)?;
+            return Ok(CompilerEmission {
+                code,
+                mappings: mappings.map(convert_mappings),
+                generated_module_requests: Vec::new(),
+                runtime_names: None,
+            });
+        }
+        let linker = FinalLinker::new(facts);
         let batch = optimized.emitter.and_then(|batch| batch.upgrade());
         let parts = codegen_owned_optimized_with_requests(
             optimized.optimized,
@@ -1784,6 +1854,8 @@ impl CompilerBackend {
         format: PreserveModuleFormat,
         map_mode: MapMode,
     ) -> Result<CompilerEmission, CompilerError> {
+        #[cfg(test)]
+        BORROWED_PRESERVED.set(BORROWED_PRESERVED.get() + 1);
         let rewriter = FinalSpecifierRewriter { facts };
         let (code, mappings) = match map_mode {
             MapMode::None => (
@@ -1944,9 +2016,36 @@ impl ModuleSpecifierRewriter for FinalSpecifierRewriter<'_> {
 
 struct FinalLinker<'a> {
     facts: &'a ModuleFinalizeFacts,
+    async_ids: Option<HashSet<u32>>,
+}
+
+impl<'a> FinalLinker<'a> {
+    fn new(facts: &'a ModuleFinalizeFacts) -> Self {
+        // Several specifiers may resolve to one asynchronous module. Index the
+        // final targets after all replacements, outside the hashable facts.
+        let async_ids = (facts.resolutions.len() > 16).then(|| {
+            facts
+                .resolutions
+                .iter()
+                .filter_map(|r| match r.target {
+                    FinalModuleTarget::Internal {
+                        module_id,
+                        async_dependency: true,
+                        ..
+                    } => Some(module_id),
+                    _ => None,
+                })
+                .collect()
+        });
+        Self { facts, async_ids }
+    }
 }
 
 impl ModuleLinker for FinalLinker<'_> {
+    fn ordered_async_evaluation(&self) -> bool {
+        self.facts.ordered_async_evaluation
+    }
+
     fn synchronous_effect_target(&self, specifier: &str) -> Option<u32> {
         if !self.facts.resource_urls.is_empty() {
             return None;
@@ -2026,6 +2125,9 @@ impl ModuleLinker for FinalLinker<'_> {
     }
 
     fn is_async_module(&self, id: u32) -> bool {
+        if let Some(ids) = &self.async_ids {
+            return ids.contains(&id);
+        }
         self.facts.resolutions.iter().any(|resolution| {
             matches!(
                 resolution.target,
@@ -2159,6 +2261,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_module_preserves_shared_source_identity() {
+        let source = Arc::<str>::from("export const title = '世界';");
+        let backend = CompilerBackend::new();
+        let request = ParseInput::from_shared(&source, SourceType::Module);
+        assert_eq!(request, ParseInput::new(&source, SourceType::Module));
+        let parsed = backend.parse_bundled_module(request).unwrap();
+        assert!(std::ptr::eq(parsed.source(), source.as_ref()));
+    }
+
+    #[test]
+    fn small_module_retains_only_its_dependency_slots() {
+        let backend = CompilerBackend::new();
+        for source in ["import './a';", "import './a'; import './b'; import './c';"] {
+            let parsed = backend
+                .parse_bundled_module(ParseInput::new(source, SourceType::Module))
+                .unwrap();
+            assert!(!parsed.has_errors());
+            assert_eq!(parsed.dependencies.capacity(), parsed.dependencies.len());
+        }
+    }
+
+    #[test]
     fn codegen_unsupported_module_failure_keeps_its_structured_kind() {
         let error = compiler_error_from_codegen(CodegenError::ModuleFinalization(
             TypedModuleError::Unsupported {
@@ -2181,6 +2305,77 @@ mod tests {
 
         assert_eq!(error.kind(), CompilerErrorKind::Internal);
         assert_eq!(error.stage(), CompilerStage::Finalize);
+    }
+
+    #[test]
+    fn wide_finalization_indexes_async_targets_once_across_aliases() {
+        let mut facts = ModuleFinalizeFacts::default();
+        let kind = ModuleRequestKind::StaticImport;
+        for i in 0..256 {
+            facts.resolve_internal(format!("./{i}"), kind, i, false, None);
+        }
+        facts.resolve_internal("./alias", ModuleRequestKind::Require, 32, true, None);
+        facts.resolve_internal("./removed", kind, 31, true, None);
+        facts.resolve_external("./removed", kind);
+        let linker = FinalLinker::new(&facts);
+        assert_eq!(linker.async_ids.as_ref().unwrap().len(), 1);
+        assert_eq!(linker.synchronous_effect_target("./32"), None);
+        assert_eq!(linker.synchronous_effect_target("./31"), Some(31));
+        assert!(!linker.is_async_module(256));
+        facts.resolve_external("./alias", ModuleRequestKind::Require);
+        let linker = FinalLinker::new(&facts);
+        assert!(linker.async_ids.as_ref().unwrap().is_empty());
+        assert_eq!(linker.synchronous_effect_target("./32"), Some(32));
+    }
+
+    #[test]
+    fn internal_requests_are_canonical_for_mixed_insertion_orders() {
+        use ModuleRequestKind::{Require, StaticImport};
+        let mut facts = OptimizeLinkFacts::default();
+        let requests = [
+            ("z", StaticImport),
+            ("a", Require),
+            ("a", StaticImport),
+            ("z", StaticImport),
+            ("a", Require),
+            ("zz", Require),
+        ];
+        for (specifier, kind) in requests {
+            facts.add_internal_esm_request(specifier, kind);
+        }
+        let mut expected = requests
+            .map(|(s, kind)| ModuleRequest::new(s, kind))
+            .to_vec();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(facts.internal_esm_requests, expected);
+    }
+
+    #[test]
+    fn duplicate_requests_keep_first_use_order_across_index_threshold() {
+        let backend = CompilerBackend::new();
+        for n in [2, 8, 9, 128] {
+            let mut source = String::new();
+            for index in 0..n {
+                source.push_str(&format!("import './{index}';import './0';"));
+            }
+            let parsed = backend
+                .parse_module(ParseInput::new(&source, SourceType::Module))
+                .unwrap();
+            let optimized = backend
+                .optimize_module(
+                    &parsed,
+                    &OptimizeOptions::bundled_commonjs(),
+                    &OptimizeLinkFacts::default(),
+                    &TransformEdits::default(),
+                    LifetimeMode::OneShot,
+                )
+                .unwrap();
+            let expected: Vec<_> = (0..n)
+                .map(|i| ModuleRequest::new(format!("./{i}"), ModuleRequestKind::StaticImport))
+                .collect();
+            assert_eq!(optimized.retained_requests(), expected);
+        }
     }
 
     #[test]
@@ -2472,6 +2667,56 @@ mod tests {
                 1,
                 "exclusive emission borrowed the arena again"
             );
+        }
+    }
+
+    #[test]
+    fn terminal_preserved_emission_moves_exclusive_programs_and_preserves_mappings() {
+        let backend = CompilerBackend::new();
+        let parsed = backend
+            .parse_module(ParseInput::new(
+                "import { run } from './dep.js'; export const result = run('🚀');",
+                SourceType::Module,
+            ))
+            .unwrap();
+        let mut facts = ModuleFinalizeFacts::default();
+        facts.rewrite_request(
+            "./dep.js",
+            ModuleRequestKind::StaticImport,
+            "./rewritten.js",
+        );
+        for mut options in [
+            OptimizeOptions::preserve_esm(),
+            OptimizeOptions::preserve_commonjs(),
+        ] {
+            options.minify = false;
+            for mode in [MapMode::SourceMap, MapMode::None] {
+                let optimized = backend
+                    .optimize_module(
+                        &parsed,
+                        &options,
+                        &OptimizeLinkFacts::default(),
+                        &TransformEdits::default(),
+                        LifetimeMode::OneShot,
+                    )
+                    .unwrap();
+                let expected = backend.emit_module(&optimized, &facts, mode).unwrap();
+                assert!(expected.code.contains("./rewritten.js"));
+                assert_eq!(expected.mappings.is_some(), mode == MapMode::SourceMap);
+                BORROWED_PRESERVED.set(0);
+                let shared = backend
+                    .emit_module_once(Arc::clone(&optimized), &facts, mode)
+                    .unwrap();
+                assert_eq!(shared, expected);
+                assert_eq!(BORROWED_PRESERVED.get(), 1);
+                let owned = backend.emit_module_once(optimized, &facts, mode).unwrap();
+                assert_eq!(owned, expected);
+                assert_eq!(
+                    BORROWED_PRESERVED.get(),
+                    1,
+                    "only shared emission may clone the IR"
+                );
+            }
         }
     }
 

@@ -951,6 +951,7 @@ fn auto_import_style_changes_invalidate_retained_graph() {
     ]);
     let mut bundler = IncrementalBundler::new(Arc::new(fs));
     bundler.enable_css_extraction();
+    bundler.enable_load_cache();
     let custom =
         serde_json::from_str(r#"[{"package":"@crab-dev/rc-card","style":"theme.css"}]"#).unwrap();
     for (rules, expected) in [
@@ -968,6 +969,38 @@ fn auto_import_style_changes_invalidate_retained_graph() {
             assert!(String::from_utf8_lossy(&styles[0].bytes).contains(selector));
         }
     }
+}
+
+#[test]
+fn retained_component_tracks_style_presence_and_package_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = root.join("esm/Button.js");
+    let style = root.join("css/Button.css");
+    let manifest = root.join("package.json");
+    std::fs::create_dir(root.join("esm")).unwrap();
+    std::fs::create_dir(root.join("css")).unwrap();
+    std::fs::write(&entry, "export default 1;").unwrap();
+    let package = r#"{"name":"@crab-dev/rc-button"}"#;
+    std::fs::write(&manifest, package).unwrap();
+    let mut bundler = IncrementalBundler::new(Arc::new(OsFileSystem));
+    bundler.enable_css_extraction();
+    bundler.enable_load_cache();
+    let mut check = |path: &Path, structural: bool, expected: bool| {
+        bundler.invalidate_paths(&[path.to_owned()], structural);
+        let out = bundler.build(&entry);
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(out.assets.iter().any(|a| a.is_css), expected);
+    };
+    check(&entry, true, false);
+    std::fs::write(&style, ".button{color:green}").unwrap();
+    check(&style, true, true);
+    std::fs::write(&manifest, r#"{"name":"other"}"#).unwrap();
+    check(&manifest, false, false);
+    std::fs::write(&manifest, package).unwrap();
+    check(&manifest, false, true);
+    std::fs::remove_file(&style).unwrap();
+    check(&style, true, false);
 }
 
 fn extract_fixture_css(files: &[(&str, &str)]) -> BuildOutput {
