@@ -5586,6 +5586,7 @@ impl IncrementalBundler {
     pub fn set_auto_import_style(&mut self, rules: crate::AutoImportStyle) -> &mut Self {
         if self.auto_import_style != rules {
             self.auto_import_style = rules;
+            self.load_cache.clear();
             self.reset_parse_graph();
         }
         self
@@ -5648,7 +5649,11 @@ impl IncrementalBundler {
 
     /// 启用 Tree Shaking（移除未用导出，PLAN §6.6）。prod build 用；dev 保持关闭以缩短增量重建。
     pub fn enable_tree_shaking(&mut self) -> &mut Self {
-        self.tree_shaking = true;
+        if !self.tree_shaking {
+            // Retained modules were classified without package sideEffects.
+            self.stable_graph = None;
+            self.tree_shaking = true;
+        }
         self
     }
 
@@ -5772,7 +5777,7 @@ impl IncrementalBundler {
         paths: &[PathBuf],
         structural: bool,
     ) -> (FxHashSet<PathBuf>, bool) {
-        let normalized: FxHashSet<PathBuf> = paths.iter().map(|p| normalize(p)).collect();
+        let mut normalized: FxHashSet<PathBuf> = paths.iter().map(|p| normalize(p)).collect();
         let archive_changed = normalized.iter().any(|path| {
             path.extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
@@ -5818,6 +5823,25 @@ impl IncrementalBundler {
             self.resolution_environment
                 .invalidate_paths(normalized.iter().map(PathBuf::as_path));
             self.topology_invalidated.store(true, Ordering::Release);
+        }
+        // Style edges live on the cached JS load, including negative lookups.
+        // A normal stylesheet edit keeps the edge and only reloads the CSS.
+        if (structural || resolution_metadata_changed)
+            && normalized.iter().any(|path| {
+                path.ends_with("package.json")
+                    || (structural
+                        && path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("css")))
+            })
+        {
+            normalized.extend(
+                self.load_cache
+                    .entries
+                    .keys()
+                    .filter(|p| self.auto_import_style.may_associate(p))
+                    .cloned(),
+            );
         }
         (normalized, asset_changed)
     }

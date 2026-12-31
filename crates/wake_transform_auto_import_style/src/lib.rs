@@ -131,6 +131,26 @@ impl AutoImportStyle {
         Self(Arc::default())
     }
 
+    /// A missing style or manifest is also a dependency of these cached scripts.
+    /// Keep this conservative and free of filesystem probes.
+    pub fn may_associate(&self, path: &Path) -> bool {
+        !self.0.is_empty()
+            && matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("js" | "mjs" | "cjs")
+            )
+            && (is_entry_name(path)
+                || path.ancestors().skip(1).any(|dir| {
+                    dir.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|name| {
+                            self.0
+                                .iter()
+                                .any(|r| r.from.iter().any(|segment| segment == name))
+                        })
+                }))
+    }
+
     /// Return a relative resource request. Fixed paths apply only to public entries.
     pub fn resolve_style(&self, fs: &dyn FileSystem, path: &Path) -> Option<String> {
         self.resolve_with(fs, path, |root| {
