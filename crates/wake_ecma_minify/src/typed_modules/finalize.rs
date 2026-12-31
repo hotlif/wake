@@ -846,7 +846,9 @@ fn final_dynamic_request(
                 // turn a user-exported then() result into a CJS default export.
                 let mut args = vec![chunk, id];
                 if *is_esm {
-                    args.push(factory.boolean(true)?);
+                    // Both chunk runtimes test truthiness. A numeric flag saves
+                    // one byte per dynamic ESM import compared with minified true.
+                    args.push(factory.number(1.0)?);
                 }
                 let call = factory.call(import, args)?;
                 set_derived_origin(&factory, call, origin).map(|root| FinalizedModuleRequest {
